@@ -316,6 +316,13 @@ class Router:
             return f"mode '{mode}' circuit-broken on v{version}: {breaker.reason[:60]}"
 
         if (
+            (agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent")
+            and brief.access == AccessMode.READ_ONLY
+            and brief.requires_shell
+        ):
+            return "cursor-agent read-only mode denies Shell(*)"
+
+        if (
             (agent.agent_id == "kimi-code" or agent.adapter == "kimi-code")
             and brief.access == AccessMode.WRITE
             and brief.requires_shell
@@ -439,7 +446,11 @@ class Router:
             )
             return resolve_effort_for_option(
                 allowed, effort_target, effort_floor,
-                native_exempt=not is_critical and policy.is_native_effort_exempt(agent.agent_id, agent.executor),
+                native_exempt=(
+                    agent.agent_id == "native:self" and agent.executor == ExecutorKind.NATIVE
+                    and policy.native_critical_eligible
+                    if is_critical else policy.is_native_effort_exempt(agent.agent_id, agent.executor)
+                ),
             )
 
         disabled_ids = preferences.get("disabled_agents")
@@ -571,6 +582,11 @@ class Router:
                                 continue
                         else:
                             reason = f"cannot meet min_effort '{effort_floor}'"
+                            if is_critical and agent_id == "native:self":
+                                reason += (
+                                    " (declare a verified flagship xhigh host in host_model.json or set "
+                                    "routing.native_critical_eligible: true in preferences.yaml)"
+                                )
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason
             if brief.role == TaskRole.VERIFY_REVIEW and override and brief.risk != RiskLevel.CRITICAL:

@@ -335,6 +335,8 @@ class TaskBrief(BaseModel):
     max_changed_lines: int = 500
     max_changed_files: int | None = None
     max_tool_calls: int | None = None  # Wave 2 guard; 0 disables the guard.
+    tool_budget_mode: Literal["adaptive", "strict", "disabled"] | None = None
+    allow_frozen_path_updates: list[str] = Field(default_factory=list)
     max_inner_heal: int = 0
     allow_dependency_changes: bool = False
     agent: str = "auto"  # "auto" or explicit agent_id
@@ -480,6 +482,10 @@ class ToolBudgetObservation(BaseModel):
     wrapup_completed: bool = False
     wrapup_tool_calls: int = 0
     wrapup_failure_reason: str | None = None
+    replay_bytes_used: int = 0
+    replay_bytes_limit: int = 0
+    wrapup_exit_code: int | None = None
+    wrapup_failure_detail: str | None = None
     requires_budget_decision: bool = False
 
 

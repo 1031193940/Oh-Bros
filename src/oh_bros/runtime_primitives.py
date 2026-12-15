@@ -824,6 +824,9 @@ class ActivityWatchdog:
 
     def __post_init__(self) -> None:
         self.last_t2_at: float = self.last_event_at
+        # Idle time tracks structured progress. Sandbox recovery also accepts CPU/worktree activity.
+        self.last_progress_at = self.last_event_at
+        self._partial_stdout_at: float | None = None
         self._last_progress_at: float = self.last_event_at
         self.last_semantic_at = self.last_event_at
         self.thinking_started_at = None
@@ -892,7 +895,7 @@ class ActivityWatchdog:
             threshold = min(self.dead_tool_idle_s, self.tool_idle_timeout_s)
         else:
             dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
-            t2_anchor = max(self.last_event_at, self.last_t2_at)
+            t2_anchor = max(self.last_progress_at, self.last_t2_at)
             t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
             if t2_active:
                 threshold = self._effective_buffered_active_ceiling()
@@ -900,7 +903,7 @@ class ActivityWatchdog:
                 threshold = dead_reasoning_s
             else:
                 threshold = self._effective_remote_wait_ceiling()
-        if threshold > 0 and now >= self.last_event_at + 0.75 * threshold:
+        if threshold > 0 and now >= self.last_progress_at + 0.75 * threshold:
             return 5.0
         return 10.0
 
@@ -915,12 +918,9 @@ class ActivityWatchdog:
             self.last_event_at = self._advance_progress_ts(now)
         else:
             self.last_event_at = now if now > self.last_event_at else math.nextafter(self.last_event_at, math.inf)
-        self._last_progress_at = self.last_event_at
-        self.last_t2_at = max(self.last_t2_at, self.last_event_at)
-        self._t2_active_since_t1 = False
-        self.suspect_since = None
-        self.spin_started_at = None
-        self.state = "active"
+        self._partial_stdout_at = self.last_event_at
+        if self._sandbox_error_at is not None and now <= self.last_progress_at + 2.0:
+            self._last_progress_at = self.last_event_at
 
     def mark_event(self, *, event_type: str = "other", call_id: str | None = None) -> None:
         if self._triggered:
@@ -930,12 +930,7 @@ class ActivityWatchdog:
         # must still land strictly after `_sandbox_error_at`, so it reliably disarms the silent cutoff.
         # Without an observed sandbox error, keep the plain event timestamp (no needless ULP drift).
         self.last_event_at = self._advance_progress_ts(now)
-        self._last_progress_at = self.last_event_at
-        self.last_t2_at = max(self.last_t2_at, self.last_event_at)
-        self._t2_active_since_t1 = False
-        self.suspect_since = None
-        self.spin_started_at = None
-        self.state = "active"
+        self._partial_stdout_at = None
         if event_type == "thinking_delta":
             if self.thinking_started_at is None:
                 self.thinking_started_at = now
@@ -944,8 +939,18 @@ class ActivityWatchdog:
         ):
             self.last_semantic_at = self.last_event_at
             self.thinking_started_at = None
-        elif self.thinking_started_at is None:
-            self.last_semantic_at = self.last_event_at
+        else:
+            if self.thinking_started_at is None:
+                self.last_semantic_at = self.last_event_at
+            if event_type != "thinking":
+                return
+        self.last_progress_at = self.last_event_at
+        self._last_progress_at = self.last_event_at
+        self.last_t2_at = max(self.last_t2_at, self.last_event_at)
+        self._t2_active_since_t1 = False
+        self.suspect_since = None
+        self.spin_started_at = None
+        self.state = "active"
         if event_type == "tool_start":
             if call_id:
                 self.active_call_ids.add(call_id)
@@ -1011,7 +1016,6 @@ class ActivityWatchdog:
         silent_since_sandbox_error = (
             self._sandbox_errors_observed
             and self._sandbox_error_at is not None
-            and self.last_event_at <= self._sandbox_error_at
             and self._last_progress_at <= self._sandbox_error_at
         )
         # Never cut healthy TCP-established remote reasoning just because counters are incomplete. A shorter
@@ -1129,7 +1133,7 @@ class ActivityWatchdog:
 
     def _build_diagnostics(self, now: float) -> dict[str, Any]:
         dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
-        t2_anchor = max(self.last_event_at, self.last_t2_at)
+        t2_anchor = max(self.last_progress_at, self.last_t2_at)
         t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
         if self.phase == "tool_wait":
             effective_ceiling_s = float(self.tool_active_ceiling_s)
@@ -1142,7 +1146,7 @@ class ActivityWatchdog:
             "attribution": self.attribution,
             "phase": self.phase,
             "state": self.state,
-            "silent_s": round(max(0.0, now - self.last_event_at), 2),
+            "silent_s": round(max(0.0, now - self.last_progress_at), 2),
             "semantic_silent_s": round(max(0.0, now - self.last_semantic_at), 2),
             "thinking_elapsed_s": (
                 round(max(0.0, now - self.thinking_started_at), 2) if self.thinking_started_at is not None else 0.0
@@ -1190,21 +1194,23 @@ class ActivityWatchdog:
         if now >= self.started_at + self.total_timeout_s:
             return self._trigger(now, "total_deadline", "task_budget", "timeout")
 
-        t2_anchor = max(self.last_event_at, self.last_t2_at)
-        is_quiet = now >= self.last_event_at + 15.0 and now >= t2_anchor + 15.0
+        t2_anchor = max(self.last_progress_at, self.last_t2_at)
+        is_quiet = now >= t2_anchor + 15.0
+        # Give an incomplete JSONL frame at most two seconds to finish across an idle deadline.
+        partial = self._partial_stdout_at is not None and now < self._partial_stdout_at + 2.0
+        idle_anchor = t2_anchor + (2.0 if partial and self.suspect_since is None else 0.0)
 
         # Sandbox hang backstop applies in BOTH phases: a sandboxed shell can hang in TOOL_WAIT after a
         # sandbox spawn error, where the normal dead-tool cutoff would otherwise win. It is evaluated before
         # stderr-backed T2 activity so a benign stderr line cannot suppress the sandbox cutoff.
         if self._sandbox_hang_active():
-            progress_anchor = max(self.last_event_at, self._last_progress_at)
-            if now >= progress_anchor + self.sandbox_hang_s:
+            if now >= self._last_progress_at + self.sandbox_hang_s:
                 attr = "agent_tool" if self.phase == "tool_wait" else "agent_environment"
                 return self._enter_or_fire_suspect(now, "sandbox_hang", attr)
 
         if self.phase == "tool_wait":
             # T3 TCP is strictly disabled in TOOL_WAIT.
-            if now >= self.last_event_at + self.tool_active_ceiling_s:
+            if now >= self.last_progress_at + self.tool_active_ceiling_s:
                 return self._trigger(now, "active_work_ceiling", "agent_tool", "idle_timeout")
             if self.spin_started_at is not None:
                 if now >= self.spin_started_at + self.spin_budget_s:
@@ -1214,7 +1220,7 @@ class ActivityWatchdog:
                 self.state = "quiet" if is_quiet else "active"
                 return False, ""
             dead_tool_s = min(self.dead_tool_idle_s, self.tool_idle_timeout_s)
-            if now >= self.last_event_at + dead_tool_s and now >= t2_anchor + dead_tool_s:
+            if now >= idle_anchor + dead_tool_s:
                 return self._enter_or_fire_suspect(now, "dead_tool_hang", "agent_tool")
             self.suspect_since = None
             self.state = "quiet" if is_quiet else "active"
@@ -1232,7 +1238,9 @@ class ActivityWatchdog:
         t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
 
         if t2_active:
-            if now >= self.last_event_at + self._effective_buffered_active_ceiling():
+            # Allow a bounded stream startup delay while local work is independently confirmed.
+            buffered_anchor = min(self.last_event_at, self.last_progress_at + 10.0)
+            if now >= buffered_anchor + self._effective_buffered_active_ceiling():
                 attr = "agent_tool" if self.in_tool_call else "agent_environment"
                 return self._trigger(now, "active_work_ceiling", attr, "idle_timeout")
             self.suspect_since = None
@@ -1240,9 +1248,9 @@ class ActivityWatchdog:
             return False, ""
 
         if self.last_tcp_established is False and self._last_counters_complete and self._last_pids_complete:
-            if now >= self.last_event_at + dead_reasoning_s and now >= t2_anchor + dead_reasoning_s:
+            if now >= idle_anchor + dead_reasoning_s:
                 return self._enter_or_fire_suspect(now, "dead_reasoning_hang", "agent_environment")
-        elif now >= self.last_event_at + remote_ceiling_s:
+        elif now >= self.last_progress_at + remote_ceiling_s:
             return self._enter_or_fire_suspect(now, "model_wait_no_progress", "environment")
 
         self.suspect_since = None
@@ -1426,12 +1434,15 @@ _MODEL_CATALOG_PATTERNS = re.compile(
     r"\b(?:model|deployment)[_ -](?:not[_ -]found|deprecated|retired)\b|"
     r"\b(?:unknown|unsupported|deprecated|retired)\s+(?:model|deployment)\b|"
     r"\b(?:model|deployment)\b[^\n]{0,100}\b(?:404|not found|does not exist|deprecated|retired)\b|"
-    r"\b404\b[^\n]{0,100}\b(?:model|deployment)\b",
+    r"\b404\b[^\n]{0,100}\b(?:model|deployment)\b|"
+    r"\bmodel\b[^\n]{0,100}\bis not supported\b|\bis not supported when using\b|"
+    r"\bnot supported (?:for|with) (?:your|a) (?:chatgpt )?account\b",
     re.IGNORECASE,
 )
 
 _RETRY_AFTER_SECS_RE = re.compile(
-    r"(?:retry[- ]after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
+    r"(?:retry[- ]after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+)"
+    r"(?:\s*(ms|msecs?|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?))?\b",
     re.IGNORECASE,
 )
 
@@ -1455,7 +1466,9 @@ def parse_cooldown_seconds(text: str, default_s: int) -> tuple[int, str | None]:
     if m:
         val = int(m.group(1))
         unit = (m.group(2) or "s").lower()
-        if unit.startswith("h"):
+        if unit.startswith(("ms", "millisecond")):
+            val = (val + 999) // 1000
+        elif unit.startswith("h"):
             val *= 3600
         elif unit.startswith("m"):
             val *= 60
@@ -1475,6 +1488,10 @@ def channel_failure(text: str, stderr: str = "") -> tuple[FailureKind, str] | No
         (_RATE_LIMIT_PATTERNS, FailureKind.RATE_LIMITED),
     ):
         if pattern.search(text):
+            # A model-specific HTTP 403 does not invalidate the entire account.
+            if (kind == FailureKind.AUTH_EXPIRED and is_model_catalog_error(text)
+                    and not _AUTH_PHRASES.search(text) and not re.search(r"\b401\b", text)):
+                continue
             detail = _excerpt(text)
             if kind != FailureKind.AUTH_EXPIRED:
                 # Keep a server retry hint even if it is beyond the excerpt or on stderr.
@@ -1539,6 +1556,8 @@ def classify_failure(
             continue
         if failure := channel_failure(message, stderr_text):
             return failure
+        if is_model_catalog_error(message) and re.search(r"\b403\b", message):
+            return FailureKind.CRASH, _excerpt(message)
         if _PERMISSION_PATTERNS.search(message):
             return FailureKind.PERMISSION_BLOCKED, _excerpt(message)
         if _TRANSIENT_PATTERNS.search(message):

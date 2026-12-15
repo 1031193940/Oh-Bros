@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 
 from oh_bros.adapters.base import NormalizedEvent
-from oh_bros.execution.tool_budget import ToolBudgetPlan, ToolBudgetTracker
+from oh_bros.contracts import TaskBrief
+from oh_bros.execution.tool_budget import ToolBudgetPlan, ToolBudgetTracker, resolve_tool_budget
 
 
 def _plan(mode="adaptive", *, base=4, step=4, work=16, raw=8, effective=None, strict=0, replay=10**9,
@@ -242,13 +243,26 @@ def test_adaptive_raw_soft_drain_and_tool_start_rejection():
     assert (decision.phase, decision.reason) == ("abort", "tool_started_while_draining")
 
 
+def test_brief_limit_keeps_parallel_reads_unless_strict():
+    brief = TaskBrief(goal="read", max_tool_calls=2)
+    reads = [*_read("a"), *_read("b")]
+    adaptive = ToolBudgetTracker(resolve_tool_budget(brief, environ={}))
+    assert not adaptive.observe_frame(reads).should_abort
+    assert (adaptive.raw_calls, adaptive.work_quarters) == (2, 5)
+    strict = ToolBudgetTracker(resolve_tool_budget(brief.model_copy(update={"tool_budget_mode": "strict"}), environ={}))
+    assert strict.observe_frame(reads).reason == "strict_raw_limit"
+
+
 def test_history_replay_bytes_trigger_replay_abort():
-    tracker = ToolBudgetTracker(_plan(base=1, step=10, work=40, raw=20, replay=150, drain=0))
+    tracker = ToolBudgetTracker(_plan(base=1, step=10, work=40, raw=20, replay=150, drain=10))
     tracker.seed_initial_prompt("1234567890")
     tracker.observe_frame(_shell("a"))
     tracker.observe_frame([_event("message", text="abcdefghij"), *_shell("b")])
     assert tracker.visible_history_bytes == 20 and tracker.extra_replay_quarter_bytes == 80
-    decision = tracker.observe_frame(_shell("c"))
+    decision = tracker.observe_frame(_shell("c"), now=100)
+    assert decision.entered_draining and tracker.soft_reached and not decision.should_abort
+    assert tracker.evaluate(now=109).phase == "draining"
+    decision = tracker.evaluate(now=110)
     assert (decision.phase, decision.reason) == ("abort", "adaptive_replay_limit")
     assert tracker.extra_replay_quarter_bytes == 160
 

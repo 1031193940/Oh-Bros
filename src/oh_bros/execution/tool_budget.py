@@ -209,12 +209,13 @@ class ToolBudgetPlan:
         remaining_units = max(0.0, total - used_units)
         soft = int(self.soft_ratio * total)
         raw_remaining = max(0, self.raw_limit - max(0, used_raw_calls))
+        replay = f"replay ceiling {self.replay_limit_quarter_bytes // 4} bytes"
         if compact:
-            return f"Budget: {remaining_units:.1f}/{total} work units, {raw_remaining}/{self.raw_limit} calls, {wall}."
+            return f"Budget: {remaining_units:.1f}/{total} work units, {raw_remaining}/{self.raw_limit} calls, {replay}, {wall}."
         return (
             f"Execution budget: {total} work units (S={total}; 75% soft target = {soft} units, floor(0.75*S)); "
             f"{used_units:.1f} used, {remaining_units:.1f} remaining. Raw ceiling: {self.raw_limit} calls "
-            f"(H={self.raw_limit}; {raw_remaining} remaining; {wall}). Prefer parallel targeted "
+            f"(H={self.raw_limit}; {raw_remaining} remaining; {replay}; {wall}). Prefer parallel targeted "
             "`read`/`grep`/`glob` calls over dumping whole files. At the soft target, stop broad divergent "
             "scanning and shift to focused verification & wrap-up — never skip required checks. If required "
             "coverage cannot be completed safely, report `status: needs_decision` with concrete gaps."
@@ -306,10 +307,29 @@ def resolve_tool_budget(
     def strict(source: str, limit: int) -> ToolBudgetPlan:
         return _make_plan("strict", source, base, step=limit, raw=limit, effective=limit, strict=limit, **common)
 
+    def adaptive(source: str, step: int, *, complexity: int = 0, shadow: bool = False) -> ToolBudgetPlan:
+        prompt_bytes = max(0, context.prompt_char_len * 2) if context else 0
+        return _make_plan(
+            "shadow" if shadow else "adaptive", source, base, step=step, work=4 * step, raw=2 * step,
+            effective=base if shadow else 2 * step, strict=base if shadow else 0,
+            replay=4 * (step * 256 * 1024 + prompt_bytes), drain=0.0 if shadow else (20.0 if read_only else 10.0),
+            complexity=complexity, **common,
+        )
+
+    def configured(source: str, limit: int) -> ToolBudgetPlan:
+        if limit == 0:
+            return disabled(source)
+        return adaptive(source, limit) if brief.tool_budget_mode == "adaptive" else strict(source, limit)
+
+    mode = effective_contract.tool_budget.mode
+    if brief.tool_budget_mode == "disabled" or brief.max_tool_calls == 0:
+        return disabled("brief")
+    if brief.tool_budget_mode == "strict":
+        return strict("brief", brief.max_tool_calls if brief.max_tool_calls and brief.max_tool_calls > 0 else base)
     if brief.max_tool_calls is not None:
-        if brief.max_tool_calls == 0:
-            return disabled("brief")
         if brief.max_tool_calls > 0:
+            if mode == "adaptive":
+                return adaptive("brief_adaptive", brief.max_tool_calls)
             return strict("brief", brief.max_tool_calls)
         logger.warning("Ignoring negative TaskBrief.max_tool_calls=%r", brief.max_tool_calls)
     env = os.environ if environ is None else environ
@@ -321,10 +341,8 @@ def resolve_tool_budget(
             env_limit = -1
         if env_limit < 0:
             logger.warning("Ignoring invalid OH_BROS_MAX_TOOL_CALLS=%r; expected a non-negative integer", raw_env)
-        elif env_limit == 0:
-            return disabled("env")
         else:
-            return strict("env", env_limit)
+            return configured("env", env_limit)
 
     by_role = effective_contract.tool_budget.by_role
     role_enum = _coerce_task_role(role)
@@ -332,14 +350,13 @@ def resolve_tool_budget(
     if role_limit is None:
         role_limit = next((value for key, value in by_role.items() if _role_key(key) == role), None)
     if role_limit is not None:
-        return disabled("contract_by_role") if role_limit == 0 else strict("contract_by_role", role_limit)
+        return configured("contract_by_role", role_limit)
 
     global_limit = effective_contract.tool_budget.max_tool_calls
     if global_limit is not None:
-        return disabled("contract_global") if global_limit == 0 else strict("contract_global", global_limit)
+        return configured("contract_global", global_limit)
 
-    mode = effective_contract.tool_budget.mode
-    if mode == "legacy":
+    if mode == "legacy" and brief.tool_budget_mode != "adaptive":
         return _make_plan("legacy", "contract_mode", base, step=base, raw=base, effective=base, strict=base, **common)
 
     scope_score, resolved_scale = _scope_score(effective_contract, context)
@@ -358,14 +375,8 @@ def resolve_tool_budget(
         )
     complexity = min(4, scope_score + profile_score + risk_score + context_gap)
     step = (base * (4 + complexity) + 3) // 4
-    raw = 2 * step
-    shadow = mode == "shadow"
-    return _make_plan(
-        "shadow" if shadow else "adaptive", "role_adaptive", base, step=step, work=4 * step, raw=raw,
-        effective=base if shadow else raw, strict=base if shadow else 0,
-        replay=4 * base * 128 * 1024, drain=0.0 if shadow else (20.0 if read_only else 10.0),
-        complexity=complexity, repo=resolved_scale, coverage=coverage, read_only=read_only, timeout_s=timeout_s,
-    )
+    common["repo"] = resolved_scale
+    return adaptive("role_adaptive", step, complexity=complexity, shadow=mode == "shadow" and brief.tool_budget_mode is None)
 
 
 @dataclass(frozen=True)
@@ -459,7 +470,7 @@ class ToolBudgetTracker:
         return False
 
     def _abort_locked(self, reason: str) -> None:
-        if not self.plan.enabled or self.phase == "abort":
+        if self.phase == "abort" or (not self.plan.enabled and not self.deny_all_tools):
             return
         self.phase = "abort"
         self.live_aborted = True
@@ -469,10 +480,10 @@ class ToolBudgetTracker:
     def _evaluate_locked(
         self, now: float, *, elapsed_s: float = 0.0, remaining_wall_s: float | None = None,
     ) -> ToolBudgetDecision:
-        if not self.plan.enabled:
-            return ToolBudgetDecision(phase="running", should_abort=False)
         if self.phase == "abort":
             return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+        if not self.plan.enabled:
+            return ToolBudgetDecision(phase="running", should_abort=False)
         if self.plan.mode in ("strict", "legacy"):
             if self.raw_calls >= self.plan.strict_limit:
                 self._abort_locked("strict_raw_limit")
@@ -493,25 +504,28 @@ class ToolBudgetTracker:
         if self.raw_calls >= self.plan.raw_limit:
             self._abort_locked("adaptive_raw_limit")
             return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
-        if self.plan.replay_limit_quarter_bytes > 0 and self.extra_replay_quarter_bytes >= self.plan.replay_limit_quarter_bytes:
-            self._abort_locked("adaptive_replay_limit")
-            return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
-        entered_draining = False
-        if self.plan.work_limit_quarters > 0 and self.work_quarters >= self.plan.work_limit_quarters and self.phase != "draining":
-            self.phase, self.draining_started_at, entered_draining = "draining", now, True
+        replay_limit = self.plan.replay_limit_quarter_bytes
+        replay_full = replay_limit > 0 and self.extra_replay_quarter_bytes >= replay_limit
+        work_limit = self.plan.work_limit_quarters
+        work_full = work_limit > 0 and self.work_quarters >= work_limit
+        ratio = self.plan.soft_ratio
+        entered_soft = self.phase == "running" and (
+            (replay_limit > 0 and self.extra_replay_quarter_bytes >= ratio * replay_limit)
+            or (work_limit > 0 and self.work_quarters >= int(ratio * work_limit))
+            or (self.plan.timeout_s > 0 and elapsed_s >= ratio * self.plan.timeout_s)
+        )
+        if entered_soft:
+            self.phase, self.soft_reached = "soft", True
+        if (replay_full or work_full) and self.phase != "draining":
+            self.phase, self.draining_started_at = "draining", now
+            return ToolBudgetDecision(phase="draining", should_abort=False, entered_soft=entered_soft, entered_draining=True)
         if self.phase == "draining" and self.draining_started_at is not None:
             window = self.plan.drain_window_s
             if remaining_wall_s is not None:
                 window = min(window, max(0.0, remaining_wall_s))
             if now - self.draining_started_at >= window:
-                self._abort_locked("drain_deadline")
+                self._abort_locked("adaptive_replay_limit" if replay_full else "drain_deadline")
                 return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
-            return ToolBudgetDecision(phase="draining", should_abort=False, entered_draining=entered_draining)
-        entered_soft = False
-        wall_soft = self.plan.timeout_s > 0 and elapsed_s >= self.plan.soft_ratio * self.plan.timeout_s
-        soft = self.plan.work_limit_quarters > 0 and self.work_quarters >= int(self.plan.soft_ratio * self.plan.work_limit_quarters)
-        if self.phase == "running" and (soft or wall_soft):
-            self.phase, self.soft_reached, entered_soft = "soft", True, True
         return ToolBudgetDecision(phase=self.phase, should_abort=False, entered_soft=entered_soft)
 
     def observe_frame(
@@ -526,14 +540,17 @@ class ToolBudgetTracker:
             frame_open, frame_count = False, 0
             for event in events:
                 kind = str(event.kind or "").strip().lower()
+                call_id = str(event.call_id).strip() if event.call_id else ""
+                if self.deny_all_tools and kind in ("tool_start", "tool_end"):
+                    # A dropped start frame must not let a wrap-up tool escape the fence.
+                    if not call_id or call_id not in self.seen_call_ids:
+                        self.wrapup_tool_calls += 1
+                        if call_id:
+                            self.seen_call_ids.add(call_id)
+                    self._abort_locked("wrapup_tool_violation")
+                    continue
                 if kind == "tool_start":
-                    if self.deny_all_tools:
-                        # Wrap-up fence: even a pre-tool-call permission request or an
-                        # uncharged synthetic read must lock a tool-free wrap-up turn.
-                        self._abort_locked("wrapup_tool_violation")
-                        continue
                     name = str(event.tool_name or "").strip().lower()
-                    call_id = str(event.call_id).strip() if event.call_id else ""
                     if call_id and call_id in self.seen_call_ids:
                         continue
                     saw_tool_start = True
@@ -588,7 +605,6 @@ class ToolBudgetTracker:
                 elif kind == "tool_end":
                     frame_open, frame_count = False, 0
                     self._add_history_locked(event.text)
-                    call_id = str(event.call_id).strip() if event.call_id else ""
                     if call_id:
                         self.active_read_calls.pop(call_id, None)
                         if not self.active_read_calls:
@@ -617,10 +633,10 @@ class ToolBudgetTracker:
 
     def has_remaining_capacity(self) -> bool:
         with self._lock:
+            if self.deny_all_tools or self.phase in ("abort", "draining") or self.live_aborted:
+                return False
             if not self.plan.enabled:
                 return True
-            if self.phase == "abort" or self.live_aborted:
-                return False
             if self.plan.mode == "adaptive":
                 return self.raw_calls < self.plan.raw_limit and self.work_quarters < self.plan.work_limit_quarters
             return self.raw_calls < self.plan.strict_limit
@@ -693,6 +709,8 @@ class ToolBudgetTracker:
                 mode=self.plan.mode, source=self.plan.source, base_limit=self.plan.base_limit,
                 step_limit=self.plan.step_limit, raw_limit=self.plan.raw_limit, raw_calls=self.raw_calls,
                 work_quarters=self.work_quarters, complexity_score=self.plan.complexity_score,
+                replay_bytes_used=self.extra_replay_quarter_bytes // 4,
+                replay_bytes_limit=self.plan.replay_limit_quarter_bytes // 4,
                 repo_scale=self.plan.repo_scale, context_coverage=self.plan.context_coverage, enforcement=enforcement,
                 soft_reached=self.soft_reached, live_aborted=self.live_aborted, abort_reason=self.abort_reason,
                 shadow_would_abort_at=self.shadow_would_abort_at, discarded_round_calls=self.discarded_round_calls,
