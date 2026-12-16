@@ -51,6 +51,8 @@ _PRESERVED_REF_KEYS = (
     "roster_ref",
     "handoff_ref",
     "blind_review_pack",
+    "arena_meta_ref",
+    "review_pack_mode",
 )
 
 

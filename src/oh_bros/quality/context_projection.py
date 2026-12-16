@@ -13,14 +13,24 @@ from oh_bros.quality.report_parser import _escape_upstream_close, _has_blind_pac
 from oh_bros.storage.live_state import redact_sensitive_text
 
 _REWORK = re.compile(r"(?ms)^\[Rework Reason\][^\S\n]*$(.*?)(?=^(?:\[|## |<upstream|=== )|\Z)")
+_REWORK_START = "<!-- oh-bros-rework-start -->"
+_REWORK_END = "<!-- oh-bros-rework-end -->"
+_REWORK_BOUNDARY = re.compile(r"(?m)^(?:\[|## |<upstream|=== )")
+_REWORK_MARKED = re.compile(
+    rf"(?ms)^\[Rework Reason\][^\S\n]*\r?\n{re.escape(_REWORK_START)}\r?\n"
+    rf"(.*?)\r?\n{re.escape(_REWORK_END)}[^\S\n]*(?:\r?\n|$)"
+)
 _GRADING = "Effective Grading Checks"
 _CHECK = re.compile(r"(?m)^- `([^\r\n`]+)` \(([^)\r\n]*)\): `.*`(?=\r?$)")
 _TRUNCATED = "\n...[truncated]"
 
 
 def replace_rework_reason_block(extra_instructions: str, rework_reason: str) -> str:
-    cleaned = _REWORK.sub("", extra_instructions).strip()
+    cleaned = _REWORK.sub("", _REWORK_MARKED.sub("", extra_instructions)).strip()
     reason = rework_reason.strip()
+    if _REWORK_BOUNDARY.search(reason) or _REWORK_END in reason or _REWORK_START in reason:
+        safe_reason = reason.replace("<!-- oh-bros-rework-", "&lt;!-- oh-bros-rework-")
+        reason = f"{_REWORK_START}\n{safe_reason}\n{_REWORK_END}"
     return f"{cleaned}\n\n[Rework Reason]\n{reason}".strip() if reason else cleaned
 
 
@@ -62,6 +72,10 @@ def _safe(value: object) -> str:
     return _escape_upstream_close(redact_sensitive_text(str(value if value is not None else "").strip()))
 
 
+def _safe_line(value: object) -> str:
+    return " ".join(_safe(value).splitlines())
+
+
 def _claimed_lines(claimed: Mapping[str, Any]) -> list[str]:
     if claimed.get("parse_mode") == "raw_fallback":
         return ["report_unparsed"]
@@ -70,7 +84,7 @@ def _claimed_lines(claimed: Mapping[str, Any]) -> list[str]:
         for item in (claimed.get(key) or [])[:6]:
             if isinstance(item, Mapping):
                 item = f"{item.get('location', '')} {item.get('detail', '')}"
-            lines.append(f"[claimed] {label}: " + " ".join(_safe(item).splitlines()))
+            lines.append(f"[claimed] {label}: " + _safe_line(item))
     return lines
 
 
@@ -83,7 +97,7 @@ def render_epoch_card(
 ) -> str:
     observed = observed or {}
     digest = sha256(goal.encode()).hexdigest()[:16]
-    task, access, action = _safe(task_id), _safe(access), _safe(workspace_action)
+    task, access, action = _safe_line(task_id), _safe_line(access), _safe_line(workspace_action)
     warning = "\nWorkspace contains uncommitted edits; do NOT run git reset, git checkout, or git stash." if workspace_reused else ""
     # Reserve both ends, then prioritize frozen IDs and scope over the preview.
     goal_label = f"\nGoal (preview-only) goal_sha256={digest}: "
@@ -101,35 +115,40 @@ def render_epoch_card(
         if spare >= 0 or not width:
             break
         width //= 2
-    frozen = _safe(", ".join(frozen_ac_ids))[:max(0, spare)]
-    scope = _safe(", ".join(write_scope))[:max(0, spare - len(frozen))]
-    preview = _safe(goal)[:max(0, min(800, spare - len(frozen) - len(scope)))]
+    frozen = _safe_line(", ".join(frozen_ac_ids))[:max(0, spare)]
+    scope = _safe_line(", ".join(write_scope))[:max(0, spare - len(frozen))]
+    preview = _safe_line(goal)[:max(0, min(800, spare - len(frozen) - len(scope)))]
     head = metadata + scope + goal_label + preview + frozen_label + frozen
     room = max_chars - len(head) - len(workspace)
 
     checks = observed.get("checks") or []
     failures = [check for check in checks if not check.get("passed")]
-    reasons = _REWORK.findall(rework_reason)
+    latest = max(
+        (match for pattern in (_REWORK_MARKED, _REWORK) for match in pattern.finditer(rework_reason)),
+        key=lambda match: match.end(), default=None,
+    )
     state = [
         "\n### 3. Previous Epoch Observed State",
-        "failure_kind=" + _safe(observed.get("failure_kind")),
-        "failure_detail=" + _safe(observed.get("failure_detail")),
+        "failure_kind=" + _safe_line(observed.get("failure_kind")),
+        "failure_detail=" + _safe_line(observed.get("failure_detail")),
         f"passed={len(checks) - len(failures)} failed={len(failures)}",
-        *(f"{_safe(check.get('id'))}: FAIL (exit={_safe(check.get('exit_code'))})" for check in failures),
-        "diff_files=" + _safe(", ".join(observed.get("diff_files") or [])),
-        "rework_reason=" + _safe(reasons[-1] if reasons else rework_reason),
-        "feedback=" + _safe(feedback)[:400],
+        *(f"{_safe_line(check.get('id'))}: FAIL (exit={_safe_line(check.get('exit_code'))})" for check in failures),
+        "diff_files=" + _safe_line(", ".join(observed.get("diff_files") or [])),
+        "rework_reason=" + _safe_line(latest[1] if latest else rework_reason),
+        "feedback=" + _safe_line(feedback)[:400],
     ]
     before = "\n".join(state)
     after = "\n".join(["\n### 4. Open Questions / Findings [claimed]", *_claimed_lines(claimed or {})])
     evidence = "\n### 6. Evidence pointers\nhost/audit-only (do not assume readable inside worker sandbox)"
     for key in ("report_artifact_ref", "diff_artifact_ref", "diff_sha256"):
-        evidence += f"\n{key}={_safe(observed.get(key))}"
+        evidence += f"\n{key}={_safe_line(observed.get(key))}"
     available = room - len(before) - len(after) - len(evidence)
     if available >= 0:
-        label = "\ndiff_excerpt="
+        label = "\ndiff_excerpt=\n"
         if diff_excerpt and available > len(label):
-            before += label + _safe(diff_excerpt)[:min(2400, available - len(label))]
+            raw_excerpt = _safe(diff_excerpt)[:2400]
+            quoted = "\n".join(f"| {line}" for line in raw_excerpt.splitlines())
+            before += label + quoted[:available - len(label)]
         return head + before + after + workspace + evidence
 
     middle = before + after

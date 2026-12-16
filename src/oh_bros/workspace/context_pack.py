@@ -424,17 +424,20 @@ def _read_file_bytes_safe(
             return None
 
 
-def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | None:
-    """Stream `fd` in 64 KiB chunks with strict full-file UTF-8/NUL validation and bounded preview text."""
+def _read_fd_text_with_meta_strict(fd: int, *, max_bytes: int) -> tuple[str, str, bool] | None:
+    """Hash and validate the entire file, keeping only a UTF-8 boundary-safe preview."""
     limit = max(0, int(max_bytes))
+    digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     out_parts: list[str] = []
     bytes_read = 0
+    collected_bytes = 0
     collecting = limit > 0
     while True:
         chunk = os.read(fd, 65536)
         if not chunk:
             break
+        digest.update(chunk)
         if b"\x00" in chunk:
             return None
         prev_bytes = bytes_read
@@ -443,6 +446,7 @@ def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | 
             if not collecting:
                 decoder.decode(chunk, final=False)
             elif bytes_read <= limit:
+                collected_bytes = bytes_read
                 decoded = decoder.decode(chunk, final=False)
                 if decoded:
                     out_parts.append(decoded)
@@ -450,6 +454,7 @@ def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | 
                     collecting = False
             elif prev_bytes < limit:
                 cut = limit - prev_bytes
+                collected_bytes = limit
                 decoded_head = decoder.decode(chunk[:cut], final=False)
                 if decoded_head:
                     out_parts.append(decoded_head)
@@ -458,6 +463,7 @@ def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | 
                 while idx < len(tail) and decoder.getstate()[0]:
                     ch = decoder.decode(tail[idx : idx + 1], final=False)
                     idx += 1
+                    collected_bytes += 1
                     if ch:
                         out_parts.append(ch)
                 if not decoder.getstate()[0]:
@@ -470,6 +476,7 @@ def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | 
                 while idx < len(chunk) and decoder.getstate()[0]:
                     ch = decoder.decode(chunk[idx : idx + 1], final=False)
                     idx += 1
+                    collected_bytes += 1
                     if ch:
                         out_parts.append(ch)
                 if not decoder.getstate()[0]:
@@ -484,20 +491,31 @@ def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | 
             out_parts.append(flushed)
     except UnicodeDecodeError:
         return None
-    return "".join(out_parts)
+    return "".join(out_parts), digest.hexdigest(), bytes_read > collected_bytes
+
+
+def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | None:
+    result = _read_fd_text_with_meta_strict(fd, max_bytes=max_bytes)
+    return result[0] if result is not None else None
+
+
+def _read_text_with_meta_safe(
+    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
+) -> tuple[str, str, bool] | None:
+    with _open_file_fd_safe(work_dir, work_resolved, rel) as fd:
+        if fd is None:
+            return None
+        try:
+            return _read_fd_text_with_meta_strict(fd, max_bytes=max_bytes)
+        except OSError:
+            return None
 
 
 def _read_text_safe(
     work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
 ) -> str | None:
-    """Open + stream `rel` safely with strict full-file UTF-8/NUL validation and `_MAX_FILE_BYTES` text cap."""
-    with _open_file_fd_safe(work_dir, work_resolved, rel) as fd:
-        if fd is None:
-            return None
-        try:
-            return _read_fd_text_strict(fd, max_bytes=max_bytes)
-        except OSError:
-            return None
+    result = _read_text_with_meta_safe(work_dir, work_resolved, rel, max_bytes=max_bytes)
+    return result[0] if result is not None else None
 
 
 def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:
@@ -567,7 +585,7 @@ def _compute_pack_id(
     if allowed_paths:
         payload["allowed_paths"] = sorted({normalize_pattern(p) for p in allowed_paths})
     if omit_grading_check_ids:
-        payload["omit_grading_check_ids"] = sorted(omit_grading_check_ids)
+        payload["omit_grading_check_ids"] = sorted(set(omit_grading_check_ids))
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
@@ -682,10 +700,13 @@ def _format_file_body(
     return "\n".join(outline), True
 
 
+_FileBody = str | tuple[str, str, bool] | None
+
+
 def _render_sections(
     *, grading_checks: list[dict[str, Any]], baseline_excerpts: dict[str, Any],
-    write_scope_bodies: Sequence[tuple[str, str | None]], symbol_definitions: list[dict[str, Any]],
-    symbol_callers: list[dict[str, Any]], extra_bodies: Sequence[tuple[str, str | None]],
+    write_scope_bodies: Sequence[tuple[str, _FileBody]], symbol_definitions: list[dict[str, Any]],
+    symbol_callers: list[dict[str, Any]], extra_bodies: Sequence[tuple[str, _FileBody]],
     max_chars: int, max_lines_per_file: int,
     omit_grading_check_ids: Collection[str] | None = None,
 ) -> tuple[str, bool, list[FileDelivery]]:
@@ -730,17 +751,24 @@ def _render_sections(
             # Absolute character offsets in the joined sections, independent of header-like file content.
             section_start = sum(len(section) + len(separator) for section in sections)
             block_start = section_start + len(heading) + len(separator)
-            for rel, text in group:
-                if text is None:
+            for rel, body in group:
+                if body is None:
                     deliveries.append(FileDelivery(path=rel, representation="unavailable", reason="unreadable"))
                     continue
-                block, trimmed = _format_file_body(rel, text, max_lines_per_file, symbol_definitions)
-                truncated = truncated or trimmed
+                if isinstance(body, str):
+                    text, full_file_sha256, bytes_capped = body, hashlib.sha256(body.encode()).hexdigest(), False
+                else:
+                    text, full_file_sha256, bytes_capped = body
+                block, outline = _format_file_body(rel, text, max_lines_per_file, symbol_definitions)
+                truncated = truncated or outline or bytes_capped
+                reasons = [f"lines>{max_lines_per_file}"] if outline else []
+                if bytes_capped:
+                    reasons.append(f"bytes>{_MAX_FILE_BYTES}")
                 blocks.append(block)
                 delivery = FileDelivery(
-                    path=rel, content_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                    representation="outline" if trimmed else "full",
-                    reason=f"lines>{max_lines_per_file}" if trimmed else None,
+                    path=rel, content_sha256=full_file_sha256,
+                    representation="outline" if outline else "ranges" if bytes_capped else "full",
+                    reason=";".join(reasons) or None,
                 )
                 deliveries.append(delivery)
                 block_end = block_start + len(block)
@@ -920,14 +948,14 @@ def build_context_pack(
     ws_files, extra_files, walk_cache = resolved_files
 
     included_files = [*ws_files, *extra_files]
-    file_texts: dict[str, str] = {}
+    file_bodies: dict[str, tuple[str, str, bool]] = {}
     for rel in included_files:
-        text = _read_text_safe(work_dir, work_resolved, rel)
-        if text is not None:
-            file_texts[rel] = text
+        body = _read_text_with_meta_safe(work_dir, work_resolved, rel, max_bytes=_MAX_FILE_BYTES)
+        if body is not None:
+            file_bodies[rel] = body
 
     symbol_definitions = sorted(
-        [d for rel in included_files if rel in file_texts for d in _extract_symbols(rel, file_texts[rel])],
+        [d for rel, (text, _, _) in file_bodies.items() for d in _extract_symbols(rel, text)],
         key=lambda d: (d["file"], d["line"], d["name"]),
     )
     if not include_callers:
@@ -937,9 +965,9 @@ def build_context_pack(
     symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, callers)
     rendered, truncated, deliveries = _render_sections(
         grading_checks=grading_checks, baseline_excerpts=baseline_dict,
-        write_scope_bodies=[(r, file_texts.get(r)) for r in ws_files],
+        write_scope_bodies=[(r, file_bodies.get(r)) for r in ws_files],
         symbol_definitions=symbol_definitions, symbol_callers=symbol_callers,
-        extra_bodies=[(r, file_texts.get(r)) for r in extra_files],
+        extra_bodies=[(r, file_bodies.get(r)) for r in extra_files],
         max_chars=max_chars, max_lines_per_file=max_lines_per_file,
         omit_grading_check_ids=omit_grading_check_ids,
     )

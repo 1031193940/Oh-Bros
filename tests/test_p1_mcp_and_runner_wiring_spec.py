@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,10 +10,10 @@ import pytest
 import test_v05_phase1_fpy_pool_spec as phase1
 from oh_bros import mcp_server as mcp
 from oh_bros import runner
-from oh_bros.contracts import ContextBudgetConfig, FileDelivery, NormalizedEvent, TaskBrief
+from oh_bros.contracts import ContextBudgetConfig, CredentialStatus, FileDelivery, NormalizedEvent, TaskBrief
 from oh_bros.paths import resolve_paths
 from oh_bros.quality.blind_review import build_competing_group_blind_pack, pack_manifest_path
-from oh_bros.storage.artifacts import ARTIFACT_MAX_BYTES, index_artifact_file
+from oh_bros.storage.artifacts import ARTIFACT_MAX_BYTES, cap_mcp_json, index_artifact_file
 from oh_bros.storage.host_context import get_host_projection_bytes
 from oh_bros.workspace.context_pack import ContextPack
 
@@ -64,7 +65,17 @@ def test_diff_context_marker_is_not_a_closing_fence(tmp_path):
     assert after["title"] == "After"
 
 
+def test_capped_receipt_preserves_arena_refs():
+    payload = dict(ok=True, run_id="r", task_id="t", blind_review_pack="p", arena_meta_ref="a", review_pack_mode="arena", huge="x" * 10000)
+    receipt = json.loads(cap_mcp_json(payload, max_bytes=220))
+    assert receipt["arena_meta_ref"] == "a" and receipt["review_pack_mode"] == "arena"
+
+
 def test_arena_prepare_select_and_judge(lab, worker, monkeypatch):
+    agent = lab.db.get_agent_record("codex")
+    agent.model_options[0].credential = CredentialStatus.VERIFIED
+    lab.db.save_agent_record(agent)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda *args, **kwargs: [agent])
     run_dir = lab.paths.runs_dir / "phase1"
     run_dir.mkdir(parents=True, exist_ok=True)
     for family in ("alpha", "bravo"):
@@ -92,11 +103,15 @@ def test_arena_prepare_select_and_judge(lab, worker, monkeypatch):
     meta = Path(receipt["arena_meta_ref"])
     assert meta == run_dir / "arena" / "arch.meta.json"
     assert json.loads(meta.read_bytes())["rubric"] == "Score designs\n\n- R1: Low latency"
-    replay = prepare()
-    assert replay["review_pack_mode"] == "arena" and replay["arena_meta_ref"] == str(meta)
     brief = TaskBrief.model_validate_json(lab.db.get_task(receipt["task_id"])["brief_json"])
     assert {"alpha", "bravo"} <= set(brief.exclude_families)
     assert brief.upstream_refs == [str(pack)]
+    brief.upstream_refs.append(str(run_dir / "handoff.md"))
+    with closing(sqlite3.connect(lab.db.db_path)) as conn, conn:
+        conn.execute("UPDATE tasks SET brief_json=? WHERE task_id=?", (brief.model_dump_json(), receipt["task_id"]))
+    replay = prepare()
+    assert replay["review_pack_mode"] == "arena" and replay["arena_meta_ref"] == str(meta)
+    assert replay["blind_review_pack"] == str(pack) and pack.match("blind-arena-arch-*.md")
     assert "approved_checks: {}\napproved_check_specs: {}" in pack.read_text(encoding="utf-8")
 
     def select():
@@ -143,23 +158,26 @@ def test_single_letter_identities_preserve_prose():
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_runner_counts_delivered_bodies_and_renders_checks(lab, worker, monkeypatch, legacy):
+    check_cmd = f'"{sys.executable}" -c "print(\'once\')"'
     kinds = ["full", "ranges", "outline", "omitted", "unavailable"]
     pack = ContextPack(
         pack_id="fixture", base_commit=lab.head, included_files=["core.py", "a.py", "b.py"],
         deliveries=[] if legacy else [FileDelivery(path=kind, representation=kind) for kind in kinds],
-        rendered_markdown="### Effective Grading Checks\n- `AC1` (must_pass): `echo once`\n- `AC2` (warn): `echo repo`",
+        rendered_markdown=f"### Effective Grading Checks\n- `AC1` (must_pass): `{check_cmd}`\n- `AC2` (warn): `echo repo`",
     )
     monkeypatch.setattr(runner, "build_context_pack", lambda **kwargs: pack)
     task = phase1.task(lab, "inspect", files=["core.py"], role="explore", acceptance_criteria=[
-        {"id": "AC1", "text": "inline", "check": "echo once"}, {"id": "AC2", "text": "prose"},
+        {"id": "AC1", "text": "inline", "check": check_cmd}, {"id": "AC2", "text": "prose"},
     ])
     with patch.object(runner, "compute_context_gap", wraps=runner.compute_context_gap) as gap:
         result = runner.execute_task(task, paths=lab.paths)
-        assert result.state.value == "succeeded", result.observed.failure_detail
+        assert result.state.value == "succeeded", (
+            result.observed.failure_kind, result.observed.checks, result.observed.failure_detail,
+        )
         assert gap.call_args.kwargs["context_pack_included_count"] == (3 if legacy else 2)
     prompt = worker.turns[-1][1]
     assert ("outline=[outline]" in prompt) == (not legacy)
-    assert prompt.count("echo once") == 1 and "echo repo" in prompt and "(see Acceptance Criteria above)" in prompt
+    assert prompt.count(check_cmd) == 1 and "echo repo" in prompt and "(see Acceptance Criteria above)" in prompt
 
 
 def test_cumulative_adapter_cannot_report_a_window_peak():

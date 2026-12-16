@@ -63,6 +63,20 @@ def test_unavailable_never_serializes_content(tmp_path: Path, invalid: bytes) ->
     assert "PRIVATE_SENTINEL" not in pack.model_dump_json()
 
 
+def test_byte_cap_preserves_utf8_and_full_file_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(context_pack, "_MAX_FILE_BYTES", 1024)
+    full_bytes = b"x\n" + b"y" * 1021 + "雪".encode() + b"z" * 1024
+    (tmp_path / "large.txt").write_bytes(full_bytes)
+    brief = TaskBrief(goal="preview", write_scope=["large.txt"])
+    pack = build(tmp_path, brief)
+    (delivery,) = pack.deliveries
+    assert pack.truncated is True and "雪" in pack.rendered_markdown and "zzz" not in pack.rendered_markdown
+    assert delivery.representation == "ranges" and delivery.reason == "bytes>1024"
+    assert delivery.content_sha256 == hashlib.sha256(full_bytes).hexdigest()
+    outline = build(tmp_path, brief, max_lines_per_file=1).deliveries[0]
+    assert outline.representation == "outline" and outline.reason == "lines>1;bytes>1024"
+
+
 def test_budget_uses_block_spans_and_emitted_utf8_bytes(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_bytes(b"#### `c.txt`")
     second = ("雪  " + "x" * 80).encode()
@@ -115,6 +129,9 @@ def test_grading_command_deduplication_and_cache_key(tmp_path: Path) -> None:
     empty = build(tmp_path, brief, all_checks=checks, omit_grading_check_ids=[])
     compact = build(tmp_path, brief, all_checks=checks, omit_grading_check_ids=["lint", "other"])
     reordered = build(tmp_path, brief, all_checks=checks, omit_grading_check_ids=["other", "lint"])
+    single = build(tmp_path, brief, all_checks=checks, omit_grading_check_ids=["lint"])
+    duplicate = build(tmp_path, brief, all_checks=checks, omit_grading_check_ids=["lint", "lint"])
+    assert single.pack_id == duplicate.pack_id
     assert normal.pack_id == empty.pack_id != compact.pack_id == reordered.pack_id
     assert normal.grading_checks == compact.grading_checks
     assert "run-lint" in normal.rendered_markdown and "run-lint" not in compact.rendered_markdown

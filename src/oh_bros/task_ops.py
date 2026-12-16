@@ -1606,9 +1606,13 @@ def prepare_task_operation(
         existing_receipt = _prepare_receipt(existing, created=False)
         if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
             group_name = parse_competing_group_target(stored.review_target)
-            if group_name is not None and stored.upstream_refs:
+            arena_pack = next(
+                (ref for ref in reversed(stored.upstream_refs) if Path(ref).name.startswith(f"blind-arena-{group_name}-")),
+                None,
+            ) if group_name is not None else None
+            if arena_pack is not None:
                 existing_receipt.update(
-                    review_pack_mode="arena", blind_review_pack=stored.upstream_refs[-1],
+                    review_pack_mode="arena", blind_review_pack=arena_pack,
                     arena_meta_ref=str(paths.runs_dir / run_id / "arena" / f"{group_name}.meta.json"),
                 )
             else:
