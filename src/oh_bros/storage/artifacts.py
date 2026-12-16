@@ -7,6 +7,7 @@ report fits in one host turn instead of being split across many 2.8 KiB pages.
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import uuid
@@ -159,33 +160,47 @@ def read_artifact_slice(
         fh.seek(safe_offset)
         raw = fh.read(safe_limit)
 
-    def build(n: int) -> dict[str, Any]:
+    def build(n: int, *, force_byte: bool = False) -> dict[str, Any]:
         chunk = raw[:n]
-        end = safe_offset + len(chunk)
+        # Non-final UTF-8 decoding leaves up to three incomplete suffix bytes for the next page.
+        final = force_byte or safe_offset + n >= total
+        lossy = False
+        try:
+            content, consumed = codecs.utf_8_decode(chunk, "strict", final)
+        except UnicodeDecodeError:
+            content, consumed = codecs.utf_8_decode(chunk, "replace", final)
+            lossy = True
+        end = safe_offset + consumed
         more = end < total
         return {
             "exists": True,
             "path": str(path),
             "offset": safe_offset,
-            "bytes_read": len(chunk),
+            "bytes_read": consumed,
             "total_bytes": total,
             "has_more": more,
             "next_offset": end if more else None,
-            "content": chunk.decode("utf-8", errors="replace"),
+            "content": content,
+            **({"encoding_lossy": True} if lossy else {}),
         }
 
     def fits(page: dict[str, Any]) -> bool:
         return _nbytes(_dumps({"ok": True, **page})) <= max_json_bytes
 
     best = build(len(raw))
+    if raw and not best["bytes_read"]:  # Short read after stat, with only a partial character.
+        return build(1, force_byte=True)
     if fits(best) or len(raw) <= 1:
         return best
     lo, hi = 1, len(raw) - 1
-    best = build(1)
+    # Keep the one-byte progress fallback only if no complete character fits.
+    best = build(1, force_byte=True)
     while lo <= hi:
         mid = (lo + hi) // 2
         page = build(mid)
-        if fits(page):
+        if not page["bytes_read"]:
+            lo = mid + 1
+        elif fits(page):
             best = page
             lo = mid + 1
         else:
