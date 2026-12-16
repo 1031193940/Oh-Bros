@@ -38,7 +38,7 @@ import threading
 import time
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -83,6 +83,8 @@ from oh_bros.contracts import (
     AttemptPhaseTimings,
     BreakerState,
     ClaimedReport,
+    ContextBudgetConfig,
+    ContextObservation,
     FailureKind,
     ObservedReport,
     ReviewReplayReceipt,
@@ -93,6 +95,7 @@ from oh_bros.contracts import (
     TaskState,
     ToolBudgetObservation,
     VerificationCheckResult,
+    load_context_budget_config,
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
@@ -106,6 +109,7 @@ from oh_bros.execution.tool_budget import (
     ToolBudgetTracker,
     build_budget_target_paths,
     compute_context_gap,
+    evaluate_context_pressure,
     probe_repo_scale_cached,
     resolve_tool_budget,
 )
@@ -1918,6 +1922,141 @@ def _build_phase_timings(
         process_warm_hit=bool(process_warm_hit),
         session_resume_hit=bool(session_resume_hit),
     ).model_dump()
+
+
+def _context_events(source: Path | Sequence[NormalizedEvent]) -> Iterator[NormalizedEvent]:
+    if not isinstance(source, Path):
+        yield from source
+        return
+    with source.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                raw = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(raw, dict):
+                yield NormalizedEvent(kind="other", raw=raw)
+
+
+def _extract_context_peak_usage(
+    events_path_or_events: Path | Sequence[NormalizedEvent], *, adapter_kind: str, agent_transport: str,
+) -> tuple[int | None, int | None, str, str, int | None]:
+    """Only window updates and identified per-request frames can establish a peak."""
+    window_peak: int | None = None
+    context_size: int | None = None
+    step_peak: int | None = None
+    requests = 0
+    source = "none"
+    last_assistant = None
+    for event in _context_events(events_path_or_events):
+        raw = event.raw or {}
+        frame = str(raw.get("type") or raw.get("event") or event.kind).lower()
+        update = raw.get("sessionUpdate") or frame
+        if update == "usage_update" or (agent_transport in ("acp", "kimi-acp") and update in ("other", "acp.update")):
+            used = raw.get("used", raw.get("context_used"))
+            size = raw.get("size", raw.get("context_size"))
+            if type(used) is int and used >= 0:
+                window_peak = max(window_peak or 0, used)
+            if type(size) is int and size > 0:
+                context_size = size
+            continue
+
+        message = raw.get("message")
+        message = message if isinstance(message, dict) else {}
+        if adapter_kind == "claude-code" and frame == "assistant":
+            # One assistant frame may fan out into multiple tool_start events sharing the same raw object.
+            if raw is last_assistant and event.input_tokens is None:
+                continue
+            last_assistant = raw
+            source = "claude_assistant"
+            usage = message.get("usage", raw.get("usage"))
+            keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        elif adapter_kind == "deepseek-harness" and (
+            frame == "step_end" or (frame == "status" and str(raw.get("phase")).lower() == "step_end")
+        ):
+            source = "dsh_step"
+            usage = raw.get("usage")
+            keys = ("inputTokens", "cacheReadTokens", "cacheWriteTokens")
+            if event.input_tokens is None and isinstance(usage, dict):
+                usage = {
+                    "inputTokens": usage.get("inputTokens", usage.get("input_tokens")),
+                    "cacheReadTokens": usage.get("cacheReadTokens", usage.get("cache_read_tokens")),
+                    "cacheWriteTokens": usage.get("cacheWriteTokens", usage.get("cache_write_tokens")),
+                    "output": usage.get("outputTokens", usage.get("output_tokens")),
+                }
+        elif adapter_kind == "omp" and frame == "message_end" and message.get("role", "assistant") == "assistant":
+            source = "omp_message"
+            usage = message.get("usage", raw.get("usage"))
+            keys = ("input", "cacheRead", "cacheWrite")
+        else:
+            continue
+
+        # All three adapters already include cache reads and writes in normalized input_tokens.
+        total = event.input_tokens
+        if total is None and isinstance(usage, dict):
+            parts = [value for key in keys if type(value := usage.get(key)) is int and value >= 0]
+            total = sum(parts) if parts else None
+        if type(total) is int and total >= 0:
+            step_peak = max(step_peak or 0, total)
+            requests += 1
+        elif event.output_tokens is not None or (
+            isinstance(usage, dict) and type(usage.get("output_tokens", usage.get("output"))) is int
+        ):
+            # Output-only usage still identifies a request, but cannot establish its input size.
+            requests += 1
+    if window_peak is not None:
+        return window_peak, context_size, "acp_context_used", "reported_window", None
+    if step_peak is not None:
+        return step_peak, None, source, "per_step_total", requests
+    return None, context_size, "none", "none", requests or None
+
+
+def _round_context(
+    events: Sequence[NormalizedEvent], *, cfg: ContextBudgetConfig, brief: TaskBrief,
+    adapter_kind: str, agent_transport: str, prompt_bytes: int, use_resume_delta: bool,
+    workspace_reused: bool, tracker: ToolBudgetTracker, previous: ContextObservation | None,
+    wrapup: bool = False,
+) -> ContextObservation | None:
+    if cfg.mode == "off":
+        return None
+    peak, size, source, confidence, requests = _extract_context_peak_usage(
+        events, adapter_kind=adapter_kind, agent_transport=agent_transport,
+    )
+    if previous is not None:
+        size = size or previous.context_size
+        if previous.peak_input_tokens is not None and (peak is None or previous.peak_input_tokens > peak):
+            peak, source, confidence = previous.peak_input_tokens, previous.peak_source, previous.confidence
+        if previous.model_requests_observed is not None:
+            requests = previous.model_requests_observed + (requests or 0)
+
+    history, output, _ = tracker.context_byte_counters()
+    if wrapup:
+        # The separate wrap-up fence can replay its batch. Count the delivered events just once.
+        for event in events:
+            if event.text and event.kind in ("message", "final", "tool_start", "tool_end"):
+                length = len(event.text.encode("utf-8", errors="ignore"))
+                history += length
+                if event.kind == "tool_end":
+                    output += length
+    if peak is None and adapter_kind in ("codex", "cursor-agent", "kimi", "kimi-code") and history:
+        source, confidence = "history_bytes", "proxy_bytes"
+    resume_full = brief.session_mode == "resume" and not use_resume_delta
+    state, action = evaluate_context_pressure(
+        cfg, peak_input_tokens=peak, context_size=size, confidence=confidence,
+        visible_history_bytes=history, is_resume_delta=use_resume_delta, is_resume_full=resume_full,
+    )
+    if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
+        prompt_mode = "blind_review"
+    elif use_resume_delta:
+        prompt_mode = "resume_delta"
+    else:
+        prompt_mode = "resume_full_brief" if resume_full else "fresh_full"
+    return ContextObservation.model_validate({
+        "prompt_bytes": prompt_bytes, "prompt_mode": prompt_mode, "workspace_reused": workspace_reused,
+        "peak_input_tokens": peak, "context_size": size, "peak_ratio": round(peak / size, 4) if peak and size else None,
+        "peak_source": source, "confidence": confidence, "model_requests_observed": requests,
+        "visible_history_bytes": history, "tool_output_bytes": output, "pressure_state": state, "epoch_action": action,
+    })
 
 
 def _extract_round_usage(
@@ -4260,6 +4399,12 @@ def _run_claimed_attempt(
         if isinstance(adapter, GenericCLIAdapter)
         else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
     )
+    observe_context = partial(
+        _round_context, cfg=load_context_budget_config(paths), brief=brief, tracker=budget_tracker,
+        adapter_kind=adapter_kind, prompt_bytes=len(initial_prompt_text.encode("utf-8")),
+        use_resume_delta=use_resume_delta,
+        workspace_reused=bool(reuse_dir is not None and ws is not None and not ws.disposable),
+    )
     output_buffered = adapter_kind == "generic_cli"
     phase_state["output_buffered"] = output_buffered
     resume_access = brief.access
@@ -5314,6 +5459,11 @@ def _run_claimed_attempt(
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:
                 crash_context[token_key] = common_obs[token_key]
+        context_observation = observe_context(
+            events, agent_transport=agent_transport, previous=common_obs.get("context"),
+        )
+        if context_observation is not None:
+            common_obs["context"] = context_observation
 
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -5849,6 +5999,10 @@ def _run_claimed_attempt(
                 for token_key in _ROUND_USAGE_FIELDS:
                     if common_obs.get(token_key) is not None:
                         crash_context[token_key] = common_obs[token_key]
+                if context_observation is not None:
+                    common_obs["context"] = observe_context(
+                        wrapup_events, agent_transport=agent_transport, previous=context_observation, wrapup=True,
+                    )
         assistant_text = final_text
         messages = assistant_text or "\n".join(
             ev.text for ev in events if ev.kind in ("final", "message") and ev.text
@@ -6048,6 +6202,7 @@ def _run_claimed_attempt(
                 # never the broken round's counters or an auto-resume/inner-heal shim.
                 tool_use_count = 0
                 budget_tracker.reset_for_clean_fallback()
+                common_obs.pop("context", None)
                 prompt_text = initial_prompt_text
                 if budget_plan.enabled:
                     fallback_guidance = _current_budget_guidance(compact=True)

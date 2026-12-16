@@ -14,16 +14,18 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
 from oh_bros.ports import parse_utc_iso as _parse_utc_dt
 from oh_bros.host_family import resolve_host_native_family
-from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
 
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path).
 # The task id is CAPTURED from the `exec` argument: scanning the whole command could falsely match a
@@ -114,6 +116,8 @@ _LINE_COUNT_FIRST_CHUNK = 8192
 _LINE_COUNT_CHUNK = 65536
 _LINE_COUNT_SCAN_CAP = 1_048_576
 _RO_SQLITE_TIMEOUT_S = 0.25
+_TRANSCRIPT_POLL_CHUNK_BYTES = 4 * 1024 * 1024
+_TRANSCRIPT_POLL_SKIP_LIMIT_BYTES = 64 * 1024 * 1024
 
 
 def _utc_now_iso() -> str:
@@ -3551,8 +3555,240 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _host_transcript_polling_enabled(paths: OhBrosPaths) -> bool:
+    from oh_bros.paths import load_yaml_file
+
+    preferences = load_yaml_file(paths.config_dir / "preferences.yaml")
+    budget = preferences.get("context_budget", {})
+    if not isinstance(budget, dict):
+        return True
+    mode = budget.get("mode", "shadow")
+    host = budget.get("host")
+    # YAML also reads an unquoted "off" as False.
+    if mode == "off" or mode is False:
+        return False
+    return not isinstance(host, dict) or host.get("transcript_polling") is not False
+
+
+def _bound_run_ids(db_path: Path, workspace_root: str | None) -> list[str]:
+    """Use the explicit conversation's workspace. Never fall back to global runs."""
+    if not workspace_root or not db_path.is_file():
+        return []
+    with closing(_connect_readonly(db_path)) as conn:
+        conn.create_function("normalize_root", 1, _normalize_root)
+        rows = conn.execute(
+            "SELECT run_id FROM runs WHERE status = 'active' AND applied_state != 'applied' "
+            "AND COALESCE(norm_project_root, normalize_root(project_root)) = ? ORDER BY updated_at DESC, run_id",
+            (workspace_root,),
+        )
+        return [run_id for (run_id,) in rows if _SAFE_RUN_ID_RE.fullmatch(run_id)]
+
+
+def _checkpoint_anchor(db_path: Path, run_ids: Sequence[str], step: int) -> str:
+    message = (
+        f"Host context compacted (checkpoint step {step}). Call oh_bros_status(run_id='{run_ids[0]}', view='recovery') "
+        "to reload the authoritative contract and active tasks before dispatching or deciding."
+    )
+    if db_path.is_file():
+        with suppress(sqlite3.Error, OSError), closing(_connect_readonly(db_path)) as conn:
+            placeholders = ",".join("?" for _ in run_ids)
+            rows = conn.execute(
+                f"SELECT task_id FROM tasks WHERE run_id IN ({placeholders}) "
+                "AND state IN ('running', 'needs_decision') ORDER BY task_id LIMIT 8", run_ids,
+            )
+            task_ids = [task_id for (task_id,) in rows if _TASK_ID_RE.fullmatch(task_id)]
+            if task_ids:
+                message += " Active tasks include " + ", ".join(task_ids) + "."
+    for index, run_id in enumerate(run_ids[1:]):
+        suffix = (" Other runs include " if index == 0 else ", ") + run_id
+        if len(message) + len(suffix) > 600:
+            break
+        message += suffix
+    return message[:600]
+
+
+def _transcript_tokens(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _poll_host_transcript(
+    paths: OhBrosPaths, *, conversation_id: str, transcript_path: str | Path,
+    bound_run_ids: Sequence[str], ledger: Any = None, allow_inject: bool = False,
+) -> str | None:
+    """Consume complete JSONL records only. Persist counters and digests, never transcript text."""
+    if not conversation_id.strip() or not transcript_path or not _host_transcript_polling_enabled(paths):
+        return None
+    from oh_bros.storage.host_context import (
+        load_conversation_cursor, record_checkpoint_invalidation, record_host_projection_bytes, save_conversation_cursor,
+    )
+
+    path = Path(transcript_path)
+    try:
+        if _is_symlink_or_reparse(path) or not path.is_file():
+            return None
+        path_sha256 = sha256(str(path.resolve()).encode("utf-8")).hexdigest()
+        cursor = load_conversation_cursor(paths, conversation_id)
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            offset = max(0, _int_field(cursor.get("byte_offset")))
+            rotated = (
+                cursor.get("path_sha256") != path_sha256
+                or info.st_size < offset
+                or (info.st_ino and info.st_ino != cursor.get("file_ino"))
+            )
+            if rotated:
+                offset = 0
+                skipping = False
+                last_step = previous_checkpoint = checkpoint = injected = -1
+                last_input = 0
+            else:
+                skipping = cursor.get("skipping_oversized_line") is True
+                last_step = _int_field(cursor.get("last_step_index"), -1)
+                previous_checkpoint = checkpoint = _int_field(cursor.get("last_checkpoint_step"), -1)
+                injected = _int_field(cursor.get("last_injected_checkpoint_step"), -1)
+                last_input = _int_field(cursor.get("last_input_total"))
+                # Stop can consume the checkpoint before an invocation can inject its anchor.
+                if info.st_size == offset and not (
+                    allow_inject and bound_run_ids and checkpoint >= 0 and checkpoint > injected
+                ):
+                    return None
+            scan_budget = _TRANSCRIPT_POLL_SKIP_LIMIT_BYTES
+            chunk = b""
+            while offset < info.st_size:
+                if skipping:
+                    if scan_budget <= 0:
+                        break
+                    stream.seek(offset)
+                    buffer = stream.read(min(info.st_size - offset, scan_budget, 65536))
+                    if not buffer:
+                        break
+                    scan_budget -= len(buffer)
+                    newline = buffer.find(b"\n")
+                    if newline != -1:
+                        offset += newline + 1
+                        skipping = False
+                    else:
+                        offset += len(buffer)
+                    continue
+                stream.seek(offset)
+                chunk = stream.read(min(info.st_size - offset, _TRANSCRIPT_POLL_CHUNK_BYTES))
+                if not chunk:
+                    break
+                if b"\n" not in chunk and len(chunk) == _TRANSCRIPT_POLL_CHUNK_BYTES:
+                    offset += len(chunk)
+                    scan_budget = max(0, scan_budget - len(chunk))
+                    skipping = True
+                    chunk = b""
+                    continue
+                break
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+    retry_from: tuple[int, int] | None = None
+    complete_bytes = 0
+    records = BytesIO(chunk)
+    for line in records:
+        if not line.endswith(b"\n"):
+            break
+        complete_bytes = records.tell()
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        step = _int_field(event.get("step_index"), -1)
+        if step < 0:
+            continue
+        last_step = max(last_step, step)
+        event_type = event.get("type")
+        if event_type not in ("PLANNER_RESPONSE", "CHECKPOINT"):
+            continue
+        inputs = _transcript_tokens(event.get("input_tokens"))
+        cached = _transcript_tokens(event.get("cache_read_tokens"))
+        outputs = _transcript_tokens(event.get("output_tokens"))
+        if bound_run_ids and retry_from is None and (inputs is not None or cached is not None or outputs is not None):
+            created_at = event.get("created_at")
+            if not isinstance(created_at, str):
+                created_at = ""
+            try:
+                if ledger is None:
+                    from oh_bros.storage.sqlite_ledger import Ledger
+
+                    ledger = Ledger(paths.db_path)
+                identity = f"{conversation_id}:{step}:{created_at}:{event_type}"
+                ledger.record_host_usage(
+                    bound_run_ids[0], sha256(identity.encode("utf-8")).hexdigest()[:32],
+                    attribution="unattributed" if len(bound_run_ids) > 1 else "",
+                    input_tokens=inputs, cached_input_tokens=cached, output_tokens=outputs,
+                    source="antigravity_checkpoint" if event_type == "CHECKPOINT" else "antigravity_transcript",
+                )
+            except sqlite3.OperationalError:
+                # Don't wait for a busy ledger on every row. Retry from this line with its original input baseline.
+                retry_from = (complete_bytes - len(line), last_input)
+            except Exception:
+                # Telemetry failure must not prevent checkpoint recovery.
+                pass
+
+        if event_type == "CHECKPOINT":
+            if step >= checkpoint:
+                checkpoint = step
+                last_input = 0
+        else:
+            total = (inputs or 0) + (cached or 0)
+            if step > checkpoint and last_input >= 50_000 and 0 < total * 5 < last_input * 2:
+                checkpoint = step
+            if total > 0:
+                last_input = total
+
+    message = None
+    if bound_run_ids and checkpoint > previous_checkpoint:
+        record_checkpoint_invalidation(paths, conversation_id, checkpoint, bound_run_ids)
+    if not bound_run_ids:
+        injected = max(injected, checkpoint)
+    elif allow_inject and checkpoint >= 0 and checkpoint > injected:
+        injected = checkpoint
+        message = _checkpoint_anchor(paths.db_path, bound_run_ids, checkpoint)
+        record_host_projection_bytes(
+            paths, bound_run_ids[0], channel="hook_inject", byte_count=len(message.encode("utf-8")),
+        )
+    if retry_from is not None:
+        complete_bytes, last_input = retry_from
+    save_conversation_cursor(paths, conversation_id, {
+        "path_sha256": path_sha256, "file_ino": info.st_ino, "file_size": info.st_size,
+        "byte_offset": offset + complete_bytes, "last_step_index": last_step, "last_checkpoint_step": checkpoint,
+        "last_injected_checkpoint_step": injected, "last_input_total": last_input,
+        **({"skipping_oversized_line": True} if skipping else {}),
+    })
+    return message
+
+
+def _transcript_session_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if not payload.get("conversationId") and (payload.get("transcriptPath") or payload.get("transcript_path")):
+        return {**payload, "conversationId": payload.get("conversation_id")}
+    return payload
+
+
+def _poll_hook_transcript(
+    paths: OhBrosPaths, payload: dict[str, Any], state: dict[str, Any], *, allow_inject: bool,
+) -> str | None:
+    transcript_path = payload.get("transcriptPath") or payload.get("transcript_path")
+    conversation_id = payload.get("conversationId")
+    if not isinstance(transcript_path, (str, Path)) or not transcript_path:
+        return None
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return None
+    with suppress(Exception):
+        return _poll_host_transcript(
+            paths, conversation_id=conversation_id, transcript_path=transcript_path,
+            bound_run_ids=_bound_run_ids(paths.db_path, state.get("workspace_root")), allow_inject=allow_inject,
+        )
+    return None
+
+
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """Sync the current turn; inject roster/delegation hints ONLY in explicit Oh-Bros turns."""
+    payload = _transcript_session_payload(payload)
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         paths = resolve_paths()
@@ -3829,6 +4065,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 
             if changed:
                 _write_session(session_path, state)
+
+            anchor = _poll_hook_transcript(paths, payload, state, allow_inject=True)
+            if anchor:
+                steps.append({"systemMessage": {"systemMessage": anchor}})
 
         if steps:
             return {"injectSteps": steps}
@@ -4565,6 +4805,7 @@ def _is_confirmed_external_offline(db_path: Path, host_family: str) -> bool:
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     """Bounded Stop hook (Decision 5A): pending tasks, out-of-lock diff gate, strict review check,
     a 2-block burst cap, and a 3-block per-session ceiling across fingerprint bumps."""
+    payload = _transcript_session_payload(payload)
     _record_host_model(payload)
     if (
         payload.get("fullyIdle") is False
@@ -4638,6 +4879,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 _write_session(session_path, state)
                 return {"decision": "allow"}
 
+            _poll_hook_transcript(paths, payload, state, allow_inject=False)
             turn_started_at = state.get("turn_started_at")
             if not isinstance(turn_started_at, str) or not turn_started_at:
                 turn_started_at = state["started_at"]

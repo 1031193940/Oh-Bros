@@ -306,6 +306,7 @@ def compute_run_token_kpis(
         "host_usage_status": "available" if host_complete else ("partial" if host_rows else "unavailable"),
         "end_to_end_total_tokens": end_to_end_total,
         "end_to_end_determinable": end_to_end_total is not None,
+        "strict_end_to_end_complete": bool(host_complete and worker_complete),
         "end_to_end_kpi": end_to_end_kpi,
         "unique_successful_deliveries": deliveries,
         "branch_ready_runs": int(bool(run) and run[0]["applied_state"] == "branch_ready"),

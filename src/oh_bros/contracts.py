@@ -7,9 +7,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def utc_now_iso() -> str:
@@ -489,6 +489,37 @@ class ToolBudgetObservation(BaseModel):
     requires_budget_decision: bool = False
 
 
+class FileDelivery(BaseModel):
+    path: str = ""
+    content_sha256: str | None = None
+    representation: Literal["full", "ranges", "outline", "unavailable", "omitted"] = "omitted"
+    rendered_bytes: int = 0
+    reason: str | None = None
+
+
+class ContextObservation(BaseModel):
+    prompt_bytes: int | None = None
+    prompt_mode: Literal["fresh_full", "resume_delta", "resume_full_brief", "fresh_epoch", "blind_review"] | None = None
+    # Single-step window peak only. Cumulative billing totals cannot establish this value.
+    peak_input_tokens: int | None = None
+    context_size: int | None = None
+    peak_ratio: float | None = None
+    peak_source: Literal[
+        "claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript", "history_bytes", "none"
+    ] = "none"
+    confidence: Literal["reported_window", "per_step_total", "proxy_bytes", "none"] = "none"
+    visible_history_bytes: int = 0
+    tool_output_bytes: int = 0
+    model_requests_observed: int | None = None
+    pressure_state: Literal["normal", "soft", "high", "critical", "unknown"] = "unknown"
+    epoch_id: int = 0
+    epoch_action: Literal["none", "resume_delta", "resume_full", "fresh_epoch", "shadow_would_cut"] = "none"
+    epoch_reason: str | None = None
+    workspace_reused: bool = False
+    requires_context_decision: bool = False
+    summary_ref: str | None = None
+
+
 class ObservedReport(BaseModel):
     agent_id: str
     family: str
@@ -573,6 +604,7 @@ class ObservedReport(BaseModel):
     author_families: list[str] = Field(default_factory=list)
     # M4 Wave 1A: host-counted changed lines outside test files (`None` for pre-M4 reports).
     non_test_changed_lines: int | None = None
+    context: ContextObservation | None = None
 
 
 class TaskExecutionResult(BaseModel):
@@ -726,6 +758,91 @@ class ToolBudgetConfig(BaseModel):
                 )
             validated[role] = raw_count
         return validated
+
+
+_BudgetLimit = Annotated[int, Field(strict=True, gt=0)]
+_PressureRatio = Annotated[float, Field(strict=True, gt=0, le=1)]
+
+
+class ContextPressureRatios(BaseModel):
+    recovery: _PressureRatio = 0.50
+    soft: _PressureRatio = 0.60
+    high: _PressureRatio = 0.75
+    critical: _PressureRatio = 0.85
+
+    @model_validator(mode="after")
+    def _validate_order(self) -> Self:
+        if not self.recovery <= self.soft <= self.high <= self.critical:
+            raise ValueError("pressure ratios must satisfy recovery <= soft <= high <= critical")
+        return self
+
+
+class ContextProxyHistoryBytes(BaseModel):
+    soft: _BudgetLimit = 262_144
+    high: _BudgetLimit = 524_288
+
+    @model_validator(mode="after")
+    def _validate_order(self) -> Self:
+        if self.soft > self.high:
+            raise ValueError("proxy history bytes must satisfy soft <= high")
+        return self
+
+
+class WorkerContextBudgetConfig(BaseModel):
+    prompt_bytes_by_role: dict[str, _BudgetLimit] = Field(
+        default_factory=lambda: {
+            "explore": 32_768,
+            "design": 49_152,
+            "implement": 65_536,
+            "verify_review": 131_072,
+            "verify_ui": 49_152,
+        }
+    )
+    pack_stream_hard_bytes: _BudgetLimit = 2_097_152
+    p0_p1_omitted_prompt_cap: _BudgetLimit = 50
+    epoch_card_max_chars: _BudgetLimit = 4_000
+    max_epochs_per_task: _BudgetLimit = 3
+    allow_write_fresh_reuse: bool = False
+
+
+class HostContextBudgetConfig(BaseModel):
+    transcript_polling: bool = True
+    compact_ceiling_tokens: _BudgetLimit = 500_000
+    soft_ratio: _PressureRatio = 0.60
+    high_ratio: _PressureRatio = 0.75
+    artifact_default_view: Literal["raw", "index"] = "index"
+
+    @model_validator(mode="after")
+    def _validate_order(self) -> Self:
+        if self.soft_ratio > self.high_ratio:
+            raise ValueError("host ratios must satisfy soft_ratio <= high_ratio")
+        return self
+
+
+class ContextBudgetConfig(BaseModel):
+    mode: Literal["off", "shadow", "enforce"] = "shadow"
+    shadow_cut_rate_warn: float = Field(default=0.30, strict=True, ge=0, le=1)
+    pressure_ratio: ContextPressureRatios = Field(default_factory=ContextPressureRatios)
+    proxy_history_bytes: ContextProxyHistoryBytes = Field(default_factory=ContextProxyHistoryBytes)
+    worker: WorkerContextBudgetConfig = Field(default_factory=WorkerContextBudgetConfig)
+    host: HostContextBudgetConfig = Field(default_factory=HostContextBudgetConfig)
+
+
+def load_context_budget_config(paths: Any = None) -> ContextBudgetConfig:
+    """Read user preferences independently of the project contract and its digest."""
+    from oh_bros.paths import load_yaml_file, resolve_paths
+
+    try:
+        preferences = load_yaml_file((paths or resolve_paths()).config_dir / "preferences.yaml")
+        section = preferences.get("context_budget")
+        if isinstance(section, Mapping):
+            data = dict(section)
+            if data.get("mode") is False:  # YAML 1.1 parses unquoted off as False.
+                data["mode"] = "off"
+            return ContextBudgetConfig.model_validate(data)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return ContextBudgetConfig()
 
 
 class ProjectContract(BaseModel):

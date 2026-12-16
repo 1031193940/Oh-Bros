@@ -8,6 +8,7 @@ report fits in one host turn instead of being split across many 2.8 KiB pages.
 from __future__ import annotations
 
 import codecs
+import hashlib
 import json
 import os
 import uuid
@@ -138,6 +139,7 @@ def read_artifact_slice(
     offset: int = 0,
     limit: int = 12_000,
     max_json_bytes: int = ARTIFACT_PAGE_JSON_BYTES,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read a bounded UTF-8 slice from an artifact file.
 
@@ -155,10 +157,31 @@ def read_artifact_slice(
             "content": "",
             "has_more": False,
         }
-    total = path.stat().st_size
-    with path.open("rb") as fh:
-        fh.seek(safe_offset)
-        raw = fh.read(safe_limit)
+    actual = None
+    if expected_sha256:
+        # Capture the page from the very bytes hashed, even if the artifact is replaced mid-read.
+        expected = expected_sha256.strip().lower()
+        digest = hashlib.sha256()
+        total, raw = 0, b""
+        with path.open("rb") as fh:
+            while block := fh.read(64 * 1024):
+                digest.update(block)
+                start = max(0, safe_offset - total)
+                if start < len(block) and len(raw) < safe_limit:
+                    raw += block[start : start + safe_limit - len(raw)]
+                total += len(block)
+        actual = digest.hexdigest().strip().lower()
+        if actual != expected:
+            return {
+                "exists": True, "path": str(path), "offset": safe_offset, "bytes_read": 0,
+                "total_bytes": total, "has_more": False, "next_offset": None, "content": "",
+                "stale_artifact": True, "expected_sha256": expected, "actual_sha256": actual,
+            }
+    else:
+        total = path.stat().st_size
+        with path.open("rb") as fh:
+            fh.seek(safe_offset)
+            raw = fh.read(safe_limit)
 
     def build(n: int, *, force_byte: bool = False) -> dict[str, Any]:
         chunk = raw[:n]
@@ -181,6 +204,7 @@ def read_artifact_slice(
             "has_more": more,
             "next_offset": end if more else None,
             "content": content,
+            **({"sha256": actual} if actual else {}),
             **({"encoding_lossy": True} if lossy else {}),
         }
 
@@ -228,7 +252,9 @@ def _fits(obj: Any, max_bytes: int) -> tuple[bool, str]:
     return len(s.encode("utf-8")) <= max_bytes, s
 
 
-def cap_mcp_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str:
+def cap_mcp_json(
+    payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES, *, trim_tasks_from_front: bool | None = None
+) -> str:
     """Serialize JSON and strictly enforce UTF-8 byte cap (default 4 KiB)."""
     serialized = _dumps(payload)
     try:
@@ -243,8 +269,10 @@ def cap_mcp_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str
     # Progressive trimming if oversized
     trimmed = dict(payload)
     trimmed["_truncated"] = True
+    keep_focus_head = trim_tasks_from_front is False and payload.get("view") == "focus"
     # Run-scoped listings (`oh_bros_status(run_id)`) are chronological: keep the NEWEST tasks visible.
-    trim_front = {"tasks"} if "run_id" in payload else set()
+    if trim_tasks_from_front is None:
+        trim_tasks_from_front = "run_id" in payload
     trimmed_counts: dict[str, int] = {}
     for key in _TRIMMABLE_KEYS:
         if not isinstance(trimmed.get(key), list):
@@ -252,7 +280,9 @@ def cap_mcp_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str
         arr = list(trimmed[key])
         ok, _ = _fits(trimmed, max_bytes)
         while arr and not ok:
-            if key in trim_front:
+            if key == "tasks" and keep_focus_head and len(arr) == 1:
+                break  # Shed ready IDs, breakers and excess decisions before the first blocker.
+            if key == "tasks" and trim_tasks_from_front:
                 arr.pop(0)
             else:
                 arr.pop()

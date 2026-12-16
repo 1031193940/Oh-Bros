@@ -31,9 +31,10 @@ import shutil as shutil
 import sqlite3
 import sys as sys
 import time as time
+from collections import Counter
 from pathlib import Path
 from subprocess import SubprocessError
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import StrictInt, ValidationError
 
@@ -110,6 +111,7 @@ from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
     BreakerState,
+    ContextBudgetConfig,
     CredentialStatus,
     FailureKind,
     ModelOption,
@@ -120,6 +122,7 @@ from oh_bros.contracts import (
     TaskExecutionResult,
     TaskRole,
     TaskState,
+    load_context_budget_config,
     utc_now_iso,
 )
 from oh_bros.discovery.engine import DiscoveryEngine
@@ -164,6 +167,7 @@ from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
+from oh_bros.storage.host_context import get_run_checkpoint_epoch, record_host_projection_bytes
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import (
     ARTIFACT_MAX_BYTES,
@@ -178,6 +182,7 @@ from oh_bros.storage.mission_view import (
     build_human_decisions_projection,
     build_run_task_risk_meta,
     compute_task_risk_meta,
+    render_recovery_view,
     split_open_questions,
     update_mission_file,
     write_task_triage_snapshot,
@@ -1957,9 +1962,74 @@ def _fit_first_pending_decision(payload: dict[str, Any], *, max_bytes: int = MCP
         payload["_truncated"] = True
 
 
+_MISSION_REFRESH_SIG: dict[Path, str] = {}
+
+
+def _projection_output(
+    paths: OhBrosPaths, run_id: str, channel: str, out: str, cfg: ContextBudgetConfig
+) -> str:
+    if cfg.mode != "off":
+        try:
+            record_host_projection_bytes(paths, run_id, channel=channel, byte_count=len(out.encode("utf-8")))
+        except Exception:
+            pass  # Accounting must never prevent reading the projection.
+    return out
+
+
+def _snapshot_digest(value: Any) -> str:
+    canonical = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _run_breakers(tasks: list[dict[str, Any]], breakers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # "default" is a shared placeholder, not evidence that two providers share an account.
+    names = {
+        str(task[field]).strip().lower()
+        for task in tasks
+        for field in ("provider_channel", "provider", "family", "account_fingerprint", "agent_id")
+        if task.get(field)
+    } - {"", "default", "unknown"}
+    scoped = []
+    for breaker in breakers:
+        key = ":" + breaker["key"].lower().replace("#", ":") + ":"
+        if any(f":{name}:" in key for name in names):
+            scoped.append(breaker)
+    return sorted(scoped, key=lambda breaker: breaker["key"])
+
+
+def _focus_priority(entry: dict[str, Any], blocking: set[str]) -> int:
+    state = entry["state"]
+    if state == "needs_decision" or entry.get("cs") == "needs_decision" or entry["id"] in blocking:
+        return 0
+    if (
+        state in ("failed", "interrupted") or entry.get("halt") == "same_cause"
+        or "test_tampering" in entry or entry.get("reverted")
+    ):
+        return 1
+    if state == "running":
+        return 2
+    if state in ("queued", "prepared"):
+        return 3
+    if state == "succeeded":
+        return 4
+    if state in ("accepted", "findings_logged", "cancelled", "superseded"):
+        return 5
+    return 6
+
+
 @mcp.tool()
-def oh_bros_status(run_id: str | None = None) -> str:
-    """Return a compact ledger digest (<=4 KiB) of tasks, integration state, open questions, and breakers."""
+def oh_bros_status(
+    run_id: str | None = None,
+    view: Literal["legacy", "focus", "recovery"] = "legacy",
+    cursor: str | None = None,
+    task_id: str | None = None,
+    limit: int | None = None,
+) -> str:
+    """List runs or return a <=4 KiB digest. Poll focus with its cursor, or use recovery for Markdown anchors."""
+    if view not in ("legacy", "focus", "recovery"):
+        return _err("view must be legacy, focus or recovery.")
+    if limit is not None and (type(limit) is not int or limit <= 0):
+        return _err("limit must be a positive integer.")
     paths = resolve_paths()
     ensure_dirs(paths)
     ledger = Ledger(paths.db_path)
@@ -2013,7 +2083,6 @@ def oh_bros_status(run_id: str | None = None) -> str:
     )
     status_root = _resolve_run_project_root(run_row)
     status_contract = load_project_contract(status_root) if status_root is not None else ProjectContract()
-    review_convergence = _evaluate_run_review_convergence(run_id, ledger, status_contract)
     risk_meta_map = build_run_task_risk_meta(
         tasks,
         ledger=ledger,
@@ -2022,20 +2091,84 @@ def oh_bros_status(run_id: str | None = None) -> str:
         min_lane=status_policy.min_lane,
         run_dir=run_dir,
     )
-    mission_path = update_mission_file(
-        run_dir,
-        run=run_row,
-        tasks=tasks,
-        breakers=raw_breakers,
-        disabled_agents=disabled_agents,
-        task_risk_meta=risk_meta_map,
-        # Explicit (possibly None) so MISSION.md rendering never re-reads the checkpoint and
-        # races the one-shot read above.
-        runtime_checkpoint=runtime_checkpoint,
-    )
+    cfg = load_context_budget_config(paths)
+    pending = decisions["pending_human_decisions"]
+    breaker_entries = [
+        {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
+        for b in active_breakers
+    ]
+    snapshot_cursor = ""
+    reset = False
+    if view != "legacy":
+        epoch = get_run_checkpoint_epoch(paths, run_id)
+        breaker_entries = _run_breakers(tasks, breaker_entries)
+        task_versions = sorted(
+            (t["task_id"], t["revision"], t["attempt"], t["state"], bool(t.get("integrated")),
+             risk_meta_map[t["task_id"]]["risk_effective"])
+            for t in tasks
+        )
+        digest = _snapshot_digest((
+            run_id, epoch, run_row.get("status"), run_row.get("applied_state"), task_versions,
+            _snapshot_digest(pending), _snapshot_digest(breaker_entries), len(active_breakers),
+            task_id or "", limit or 0,
+        ))
+        snapshot_cursor = f"v1:{epoch}:{digest[:16]}"
+        if view == "focus" and cursor == snapshot_cursor:
+            out = cap_mcp_json({"ok": True, "changed": False, "run_id": run_id, "view": view, "cursor": cursor})
+            return _projection_output(paths, run_id, "status", out, cfg)
+        previous = re.match(r"v1:([0-9]{1,20}):.+", cursor or "")
+        reset = previous is not None and int(previous[1]) < epoch
 
+    # Include direct SQL edits and the actual decision projection even on coarse timestamp filesystems.
+    mission_path = run_dir / "MISSION.md"
+    try:
+        checkpoint_stamp = (run_dir / "runtime_state.json").stat().st_mtime_ns
+    except OSError:
+        checkpoint_stamp = None
+    task_stamps = [
+        (t["task_id"], t["state"], t["revision"], t["attempt"], t.get("integrated"), t.get("updated_at"),
+         t["role"], t["agent_id"], t["family"], t.get("digest"), hash(t.get("result_json") or ""))
+        for t in tasks
+    ]
+    signature = _snapshot_digest((
+        run_row, task_stamps, checkpoint_stamp, decisions, risk_meta_map, active_breakers, disabled_breakers,
+    ))
+    if _MISSION_REFRESH_SIG.get(mission_path) != signature or not mission_path.is_file():
+        update_mission_file(
+            run_dir, run=run_row, tasks=tasks, breakers=raw_breakers, disabled_agents=disabled_agents,
+            task_risk_meta=risk_meta_map, runtime_checkpoint=runtime_checkpoint,
+        )
+        if mission_path not in _MISSION_REFRESH_SIG and len(_MISSION_REFRESH_SIG) >= 256:
+            _MISSION_REFRESH_SIG.pop(next(iter(_MISSION_REFRESH_SIG)))
+        _MISSION_REFRESH_SIG[mission_path] = signature
+
+    if view == "recovery":
+        recovery = {
+            "ok": True, "run_id": run_id, "view": view, "cursor": snapshot_cursor,
+            "mission_ref": str(mission_path), "recovery_markdown": "",
+        }
+        markdown = render_recovery_view(
+            run_row, tasks, runtime_checkpoint=runtime_checkpoint, decisions=decisions,
+            max_chars=cfg.worker.epoch_card_max_chars,
+        )
+        if _json_bytes(recovery) + _json_str_content_bytes(markdown.split("\n", 1)[0] + "\n...[truncated]") > MCP_MAX_BYTES:
+            recovery["mission_ref"] = f"{run_id}/MISSION.md"
+        budget = MCP_MAX_BYTES - _json_bytes(recovery)
+        if _json_str_content_bytes(markdown) > budget:
+            marker = "\n...[truncated]"
+            prefix, _ = _truncate_json_bytes(markdown, budget - _json_str_content_bytes(marker))
+            markdown = prefix.rpartition("\n")[0] + marker
+        recovery["recovery_markdown"] = markdown
+        return _projection_output(paths, run_id, "status", cap_mcp_json(recovery, max_bytes=4096), cfg)
+
+    selected = tasks
+    if view == "focus":
+        selected = sorted(
+            (t for t in tasks if not task_id or t["task_id"] == task_id),
+            key=lambda t: (t.get("updated_at") or "", t["revision"], t["task_id"]), reverse=True,
+        )
     compact_tasks = []
-    for t in tasks:
+    for t in selected:
         wb = risk_meta_map.get(str(t["task_id"])) or compute_task_risk_meta(
             t,
             ledger=ledger,
@@ -2119,6 +2252,39 @@ def oh_bros_status(run_id: str | None = None) -> str:
         for item in decisions["pending_human_decisions"]
         if isinstance(item, dict)
     ]
+    if view == "focus":
+        blocking = {item["task_id"] for item in pending if item.get("task_id")}
+        compact_tasks.sort(key=lambda entry: _focus_priority(entry, blocking))
+        payload.update(
+            view=view, cursor=snapshot_cursor, total_tasks=len(tasks), task_counts=dict(Counter(t["state"] for t in tasks)),
+            active_breakers=breaker_entries, all_breakers_count=len(active_breakers),
+        )
+        if reset:
+            payload["reset"] = True
+
+        def task_index(entry: dict[str, Any]) -> dict[str, Any]:
+            return {key: entry[key] for key in ("id", "role", "state", "int", "rev", "att")}
+
+        payload["tasks"] = [
+            task_index(entry) if _focus_priority(entry, blocking) == 5 else entry
+            for entry in compact_tasks[:limit]
+        ]
+        # Reserve the head index alongside the first decision, even for very large reports.
+        if compact_tasks and _json_bytes(payload) > MCP_MAX_BYTES:
+            head = task_index(compact_tasks[0])
+            _fit_first_pending_decision(payload, max_bytes=MCP_MAX_BYTES - _json_bytes(head))
+            rows = payload.setdefault("tasks", [head])
+            shell = {key: [] if key in _STATUS_SHEDDABLE_KEYS and isinstance(value, list) else value
+                     for key, value in payload.items()}
+            shell["pending_human_decisions"] = payload["pending_human_decisions"][:1]
+            shell.update(tasks=rows[:1], _truncated=True)
+            if _json_bytes(shell) > MCP_MAX_BYTES:
+                rows[0] = head
+                payload["_truncated"] = True
+        else:
+            _fit_first_pending_decision(payload)
+        out = cap_mcp_json(payload, trim_tasks_from_front=False)
+        return _projection_output(paths, run_id, "status", out, cfg)
     if decisions["assumptions"]:
         # Re-bound at the MCP boundary: a single huge assumption must never starve the
         # blocking decisions while `cap_mcp_json` trims to 4 KiB.
@@ -2131,15 +2297,13 @@ def oh_bros_status(run_id: str | None = None) -> str:
             if isinstance(item, dict)
         ]
     payload["tasks"] = compact_tasks
-    payload["active_breakers"] = [
-        {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
-        for b in active_breakers
-    ]
+    payload["active_breakers"] = breaker_entries
     if disabled_breakers:
         payload["disabled_breakers"] = [
             {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
             for b in disabled_breakers
         ]
+    review_convergence = _evaluate_run_review_convergence(run_id, ledger, status_contract)
     if review_convergence.round_count > 0 and review_convergence.should_halt:
         payload["review_convergence"] = {
             "should_halt": True,
@@ -2149,7 +2313,7 @@ def oh_bros_status(run_id: str | None = None) -> str:
             "oscillating_files": review_convergence.oscillating_files[:4],
         }
     _fit_first_pending_decision(payload)
-    return cap_mcp_json(payload)
+    return _projection_output(paths, run_id, "status", cap_mcp_json(payload), cfg)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2241,10 +2405,12 @@ def oh_bros_artifact(
     ref: str,
     offset: int = 0,
     limit: int = 12_000,
+    expected_sha256: str | None = None,
 ) -> str:
     """Paginate an artifact file (`report.md`, `diff.patch`, `blind-*.md`, `MISSION.md`, `_roster_full.json`)
     within the 16 KiB artifact envelope. Only files under the Oh-Bros runs directory are readable
     (ledger DB / overlays are blocked). The default 12 KB page fits most reports in one host turn.
+    Supply expected_sha256 to reject stale pages when the whole file digest has changed.
     """
     paths = resolve_paths()
     denied = "Access denied: artifact path must reside inside the Oh-Bros runs directory."
@@ -2268,7 +2434,9 @@ def oh_bros_artifact(
         safe_limit = int(limit)
     except (TypeError, ValueError):
         return _err("offset and limit must be integers.")
-    slice_kwargs = _supported_kwargs(read_artifact_slice, max_json_bytes=ARTIFACT_MAX_BYTES)
+    slice_kwargs = _supported_kwargs(
+        read_artifact_slice, max_json_bytes=ARTIFACT_MAX_BYTES, expected_sha256=expected_sha256,
+    )
     try:
         sliced = read_artifact_slice(target, offset=safe_offset, limit=safe_limit, **slice_kwargs)
     except OSError as exc:
@@ -2296,7 +2464,13 @@ def oh_bros_artifact(
         except OSError as exc:
             return _err(f"Failed to read artifact: {exc}")
         payload = {"ok": True, **sliced}
-    return cap_mcp_json(payload, max_bytes=ARTIFACT_MAX_BYTES)
+    if sliced.get("stale_artifact"):
+        payload = {"ok": False, "error": "stale_artifact", **sliced}
+    out = cap_mcp_json(payload, max_bytes=ARTIFACT_MAX_BYTES)
+    parts = target.relative_to(runs_root).parts
+    if len(parts) >= 2:
+        return _projection_output(paths, parts[0], "artifact", out, load_context_budget_config(paths))
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
