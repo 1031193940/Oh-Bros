@@ -187,6 +187,7 @@ from oh_bros.storage.mission_view import (
     build_human_decisions_projection,
     build_run_task_risk_meta,
     compute_task_risk_meta,
+    recovery_view_path,
     render_recovery_view,
     split_open_questions,
     update_mission_file,
@@ -2037,6 +2038,45 @@ def _focus_priority(entry: dict[str, Any], blocking: set[str]) -> int:
     return 6
 
 
+def _focus_delta_output(
+    capped: str, *, compact_tasks: list[dict[str, Any]], pending_changes: list[dict[str, Any]],
+    prev_seq: int, latest_seq: int, cursor_at: Callable[[int], str],
+) -> str:
+    """Acknowledge only the contiguous prefix represented by the final wire payload."""
+    page = json.loads(capped)
+    tasks_by_id = {entry["id"]: entry for entry in compact_tasks}
+    rows = page.get("tasks", [])
+    first_pending = next((
+        change["entity_id"] for change in pending_changes
+        if change["entity_kind"] == "task" and change["entity_id"] in tasks_by_id
+    ), None)
+    if rows and first_pending and not any(row["id"] == first_pending for row in rows):
+        # Blockers alone filled the page. Keep their decision projection and give the
+        # last available task slot to the oldest unseen change to avoid a stuck cursor.
+        rows[-1] = _focus_task_index(tasks_by_id[first_pending])
+        while len(rows) > 1 and _json_bytes(page) > MCP_MAX_BYTES:
+            rows.pop(-2)
+        page = json.loads(cap_mcp_json(page, trim_tasks_from_front=False))
+
+    returned_task_ids = {entry["id"] for entry in page.get("tasks", [])}
+    returned_seq = prev_seq
+    for change in pending_changes:
+        if (
+            change["entity_kind"] == "task" and change["entity_id"] in tasks_by_id
+            and change["entity_id"] not in returned_task_ids
+        ):
+            break
+        returned_seq = int(change["seq"])
+    page["cursor"] = cursor_at(returned_seq)
+    if returned_seq == latest_seq:
+        page.pop("has_more_changes", None)
+    return cap_mcp_json(page, trim_tasks_from_front=False)
+
+
+def _focus_task_index(entry: dict[str, Any]) -> dict[str, Any]:
+    return {key: entry[key] for key in ("id", "role", "state", "int", "rev", "att")}
+
+
 @mcp.tool()
 def oh_bros_status(
     run_id: str | None = None,
@@ -2082,8 +2122,15 @@ def oh_bros_status(
     if run_row is None:
         return _err(f"Run '{run_id}' not found.")
 
+    # Pin the upper bound before reading tasks so a concurrent commit stays visible next poll.
+    latest_seq = ledger.latest_context_change_seq(run_id) if view != "legacy" else 0
     tasks = ledger.list_tasks(run_id)
     run_dir = paths.runs_dir / run_id
+    try:
+        checkpoint_stat = (run_dir / "runtime_state.json").stat()
+        checkpoint_stamp = (checkpoint_stat.st_mtime_ns, checkpoint_stat.st_size)
+    except OSError:
+        checkpoint_stamp = None
     # Strictly read-only: viewing status must never mutate the runtime checkpoint or authorize apply.
     runtime_checkpoint = load_runtime_checkpoint_readonly(run_dir)
     decisions = build_human_decisions_projection(
@@ -2119,32 +2166,55 @@ def oh_bros_status(
     ]
     snapshot_cursor = ""
     reset = False
+    pending_changes: list[dict[str, Any]] = []
+    changed_task_first_seq: dict[str, int] = {}
+    prev_seq = latest_seq
     if view != "legacy":
         epoch = get_run_checkpoint_epoch(paths, run_id)
+        intent_rev = int(run_row.get("intent_revision") or 0)
+        eff_obj_sha = str(run_row.get("effective_objective_sha256") or "")
         breaker_entries = _run_breakers(tasks, breaker_entries)
+        breaker_digest = _snapshot_digest(breaker_entries)
+        ext_digest = _snapshot_digest((
+            run_id, epoch, intent_rev, eff_obj_sha, checkpoint_stamp, breaker_digest, len(active_breakers),
+        ))[:12]
         task_versions = sorted(
             (t["task_id"], t["revision"], t["attempt"], t["state"], bool(t.get("integrated")),
              risk_meta_map[t["task_id"]]["risk_effective"])
             for t in tasks
         )
-        digest = _snapshot_digest((
-            run_id, epoch, run_row.get("status"), run_row.get("applied_state"), task_versions,
-            _snapshot_digest(pending), _snapshot_digest(breaker_entries), len(active_breakers),
-            task_id or "", limit or 0,
-        ))
-        snapshot_cursor = f"v1:{epoch}:{digest[:16]}"
+        full_digest = _snapshot_digest((
+            run_id, epoch, intent_rev, eff_obj_sha, run_row.get("status"), run_row.get("applied_state"),
+            task_versions, _snapshot_digest(pending), breaker_digest, len(active_breakers), task_id or "", limit or 0,
+        ))[:12]
+
+        def cursor_at(seq: int) -> str:
+            return f"v2:{epoch}:{intent_rev}:{seq}:{ext_digest}:{full_digest}"
+
+        snapshot_cursor = cursor_at(latest_seq)
         if view == "focus" and cursor == snapshot_cursor:
             out = cap_mcp_json({"ok": True, "changed": False, "run_id": run_id, "view": view, "cursor": cursor})
             return _projection_output(paths, run_id, "status", out, cfg)
-        previous = re.match(r"v1:([0-9]{1,20}):.+", cursor or "")
-        reset = previous is not None and int(previous[1]) < epoch
+        previous = re.fullmatch(r"v2:(\d{1,20}):(\d{1,20}):(\d{1,20}):([0-9a-f]{1,32}):([0-9a-f]{1,32})", cursor or "")
+        if previous:
+            prev_seq = int(previous[3])
+            reset = (
+                int(previous[1]) < epoch or int(previous[2]) != intent_rev
+                or previous[4] != ext_digest or prev_seq > latest_seq
+            )
+            if view == "focus" and not reset and not task_id and prev_seq < latest_seq:
+                for change in ledger.list_context_changes(run_id, after_seq=prev_seq, limit=200):
+                    seq = int(change["seq"])
+                    if seq > latest_seq:
+                        break
+                    pending_changes.append(change)
+                    if change["entity_kind"] == "task":
+                        changed_task_first_seq.setdefault(change["entity_id"], seq)
+        elif legacy := re.fullmatch(r"v1:(\d{1,20}):.+", cursor or ""):
+            reset = int(legacy[1]) < epoch or intent_rev > 0
 
     # Include direct SQL edits and the actual decision projection even on coarse timestamp filesystems.
     mission_path = run_dir / "MISSION.md"
-    try:
-        checkpoint_stamp = (run_dir / "runtime_state.json").stat().st_mtime_ns
-    except OSError:
-        checkpoint_stamp = None
     task_stamps = [
         (t["task_id"], t["state"], t["revision"], t["attempt"], t.get("integrated"), t.get("updated_at"),
          t["role"], t["agent_id"], t["family"], t.get("digest"), hash(t.get("result_json") or ""))
@@ -2156,7 +2226,7 @@ def oh_bros_status(
     if _MISSION_REFRESH_SIG.get(mission_path) != signature or not mission_path.is_file():
         update_mission_file(
             run_dir, run=run_row, tasks=tasks, breakers=raw_breakers, disabled_agents=disabled_agents,
-            task_risk_meta=risk_meta_map, runtime_checkpoint=runtime_checkpoint,
+            task_risk_meta=risk_meta_map, runtime_checkpoint=runtime_checkpoint, write_recovery=False,
         )
         if mission_path not in _MISSION_REFRESH_SIG and len(_MISSION_REFRESH_SIG) >= 256:
             _MISSION_REFRESH_SIG.pop(next(iter(_MISSION_REFRESH_SIG)))
@@ -2167,12 +2237,18 @@ def oh_bros_status(
             "ok": True, "run_id": run_id, "view": view, "cursor": snapshot_cursor,
             "mission_ref": str(mission_path), "recovery_markdown": "",
         }
+        recovery_path = recovery_view_path(run_dir)
+        if recovery_path.is_file():
+            recovery["recovery_ref"] = str(recovery_path)
         markdown = render_recovery_view(
             run_row, tasks, runtime_checkpoint=runtime_checkpoint, decisions=decisions,
-            max_chars=cfg.worker.epoch_card_max_chars,
+            max_chars=cfg.worker.epoch_card_max_chars, run_dir=run_dir,
         )
-        if _json_bytes(recovery) + _json_str_content_bytes(markdown.split("\n", 1)[0] + "\n...[truncated]") > MCP_MAX_BYTES:
+        min_markdown_bytes = _json_str_content_bytes(markdown.split("\n", 1)[0] + "\n...[truncated]")
+        if _json_bytes(recovery) + min_markdown_bytes > MCP_MAX_BYTES:
             recovery["mission_ref"] = f"{run_id}/MISSION.md"
+            if "recovery_ref" in recovery:
+                recovery["recovery_ref"] = f"{run_id}/context/recovery.v1.md"
         budget = MCP_MAX_BYTES - _json_bytes(recovery)
         if _json_str_content_bytes(markdown) > budget:
             marker = "\n...[truncated]"
@@ -2274,24 +2350,34 @@ def oh_bros_status(
     ]
     if view == "focus":
         blocking = {item["task_id"] for item in pending if item.get("task_id")}
-        compact_tasks.sort(key=lambda entry: _focus_priority(entry, blocking))
+
+        def focus_order(entry: dict[str, Any]) -> tuple[int, int]:
+            priority = _focus_priority(entry, blocking)
+            first_seq = changed_task_first_seq.get(entry["id"])
+            if priority == 0:
+                return (0, first_seq if first_seq is not None else latest_seq + 1)
+            if first_seq is not None:
+                return (1, first_seq)
+            return (2, priority)
+
+        compact_tasks.sort(key=focus_order)
         payload.update(
             view=view, cursor=snapshot_cursor, total_tasks=len(tasks), task_counts=dict(Counter(t["state"] for t in tasks)),
             active_breakers=breaker_entries, all_breakers_count=len(active_breakers),
         )
         if reset:
             payload["reset"] = True
-
-        def task_index(entry: dict[str, Any]) -> dict[str, Any]:
-            return {key: entry[key] for key in ("id", "role", "state", "int", "rev", "att")}
+        if pending_changes:
+            # Reserve both the flag and the widest possible sequence before byte trimming.
+            payload["has_more_changes"] = True
 
         payload["tasks"] = [
-            task_index(entry) if _focus_priority(entry, blocking) == 5 else entry
+            _focus_task_index(entry) if _focus_priority(entry, blocking) == 5 else entry
             for entry in compact_tasks[:limit]
         ]
         # Reserve the head index alongside the first decision, even for very large reports.
         if compact_tasks and _json_bytes(payload) > MCP_MAX_BYTES:
-            head = task_index(compact_tasks[0])
+            head = _focus_task_index(compact_tasks[0])
             _fit_first_pending_decision(payload, max_bytes=MCP_MAX_BYTES - _json_bytes(head))
             rows = payload.setdefault("tasks", [head])
             shell = {key: [] if key in _STATUS_SHEDDABLE_KEYS and isinstance(value, list) else value
@@ -2304,6 +2390,11 @@ def oh_bros_status(
         else:
             _fit_first_pending_decision(payload)
         out = cap_mcp_json(payload, trim_tasks_from_front=False)
+        if pending_changes:
+            out = _focus_delta_output(
+                out, compact_tasks=compact_tasks, pending_changes=pending_changes,
+                prev_seq=prev_seq, latest_seq=latest_seq, cursor_at=cursor_at,
+            )
         return _projection_output(paths, run_id, "status", out, cfg)
     if decisions["assumptions"]:
         # Re-bound at the MCP boundary: a single huge assumption must never starve the

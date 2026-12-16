@@ -3786,6 +3786,115 @@ def _poll_hook_transcript(
     return None
 
 
+def _check_intent_revision_steps(
+    paths: OhBrosPaths, bound_run_ids: Sequence[str], state: dict[str, Any],
+) -> tuple[list[dict[str, Any]], bool]:
+    if not bound_run_ids or not paths.db_path.is_file():
+        return [], False
+    try:
+        with closing(_connect_readonly(paths.db_path)) as conn:
+            placeholders = ",".join("?" for _ in bound_run_ids)
+            rows = conn.execute(
+                "SELECT run_id, intent_revision, effective_objective_sha256 FROM runs "
+                f"WHERE run_id IN ({placeholders})", bound_run_ids,
+            )
+            revisions = {run_id: _int_field(revision) for run_id, revision, _ in rows}
+    except sqlite3.OperationalError:
+        return [], False  # Older ledgers may not have intent columns yet.
+
+    seen = state.get("seen_intent_revs")
+    updates: dict[str, int] = {}
+    steps: list[dict[str, Any]] = []
+    for run_id in bound_run_ids:
+        cur_rev = revisions.get(run_id, 0)
+        prev_rev = _int_field(seen.get(run_id)) if isinstance(seen, dict) else 0
+        if cur_rev <= 0 or cur_rev <= prev_rev:
+            continue
+        from oh_bros.storage.host_context import read_intent_log, record_host_projection_bytes
+        from oh_bros.storage.live_state import redact_sensitive_text
+
+        entries = read_intent_log(paths.runs_dir / run_id, after_rev=prev_rev, max_rev=cur_rev)
+        summaries = []
+        for entry in entries[-3:]:
+            line = f"v{entry.get('rev')} [{entry.get('action')}]: {entry.get('text', '')}"
+            summaries.append(" ".join(redact_sensitive_text(line).split())[:120])
+        header = f"[Intent Updated v{prev_rev} -> v{cur_rev}] run_id='{run_id}'. "
+        reload_hint = f" Call oh_bros_status(run_id='{run_id}', view='recovery') to reload the latest contract."
+        summary = " | ".join(summaries)[:600 - len(header) - len(reload_hint)]
+        message = header + summary + reload_hint
+        steps.append({"systemMessage": {"systemMessage": message}})
+        record_host_projection_bytes(paths, run_id, channel="hook_inject", byte_count=len(message.encode("utf-8")))
+        updates[run_id] = cur_rev
+
+    if updates:
+        retained = {key: value for key, value in seen.items() if key not in updates} if isinstance(seen, dict) else {}
+        retained.update(updates)
+        state["seen_intent_revs"] = dict(list(retained.items())[-64:])
+    return steps, bool(updates)
+
+
+def _ensure_recovery_file(paths: OhBrosPaths, run_id: str) -> None:
+    from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
+    from oh_bros.storage.mission_view import recovery_view_path, write_recovery_view_file
+
+    run_dir = paths.runs_dir / run_id
+    path = recovery_view_path(run_dir)
+    if not paths.db_path.is_file() or path.is_file():
+        return
+    with closing(_connect_readonly(paths.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if run is None:
+            return
+        tasks = [dict(row) for row in conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,))]
+    if not path.exists():
+        write_recovery_view_file(
+            run_dir, run=dict(run), tasks=tasks, runtime_checkpoint=load_runtime_checkpoint_readonly(run_dir),
+        )
+
+
+def _host_pressure_hint_step(
+    paths: OhBrosPaths, *, conversation_id: str, bound_run_ids: Sequence[str], turn_seq: int, state: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool]:
+    if not conversation_id.strip() or not bound_run_ids:
+        return None, False
+    from oh_bros.storage.host_context import load_conversation_cursor
+
+    cursor = load_conversation_cursor(paths, conversation_id)
+    last_input = _int_field(cursor.get("last_input_total"))
+    if last_input <= 0:
+        return None, False
+    from oh_bros.contracts import load_context_budget_config
+    from oh_bros.execution.context_budget import evaluate_host_pressure_band
+
+    cfg = load_context_budget_config(paths)
+    band = evaluate_host_pressure_band(cfg, last_input_total=last_input)
+    if band is None:
+        return None, False
+    run_id = bound_run_ids[0]
+    dedup_key = f"{conversation_id}|{run_id}|{turn_seq}|{band}"
+    raw_keys = state.get("pressure_hint_keys")
+    keys = [key for key in raw_keys if isinstance(key, str)] if isinstance(raw_keys, list) else []
+    if dedup_key in keys:
+        return None, False
+
+    ceiling = cfg.host.compact_ceiling_tokens
+    user_markdown = (
+        f"Host context **{band}** at {round(100 * last_input / ceiling)}% ({last_input} / {ceiling} tokens). "
+        f"Use `/compact`, then `oh_bros_status(run_id='{run_id}', view='recovery')`."
+    )
+    if band == "high":
+        with suppress(Exception):
+            _ensure_recovery_file(paths, run_id)
+        user_markdown += (
+            f" At a wave boundary, start a fresh conversation with `/bros-orchestrate` and `run_id={run_id}`. "
+            f"Recovery file `runs/{run_id}/context/recovery.v1.md`."
+        )
+    keys.append(dedup_key)
+    state["pressure_hint_keys"] = keys[-32:]
+    return {"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": user_markdown}}}, True
+
+
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """Sync the current turn; inject roster/delegation hints ONLY in explicit Oh-Bros turns."""
     payload = _transcript_session_payload(payload)
@@ -4063,12 +4172,24 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                         }
                     )
 
-            if changed:
-                _write_session(session_path, state)
-
             anchor = _poll_hook_transcript(paths, payload, state, allow_inject=True)
             if anchor:
                 steps.append({"systemMessage": {"systemMessage": anchor}})
+            if not has_token:
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    bound_run_ids = _bound_run_ids(paths.db_path, state.get("workspace_root"))
+                    intent_steps, intent_changed = _check_intent_revision_steps(paths, bound_run_ids, state)
+                    steps.extend(intent_steps)
+                    changed |= intent_changed
+                    hint, hint_changed = _host_pressure_hint_step(
+                        paths, conversation_id=str(payload.get("conversationId") or ""),
+                        bound_run_ids=bound_run_ids, turn_seq=expected_turn_seq, state=state,
+                    )
+                    if hint:
+                        steps.append(hint)
+                    changed |= hint_changed
+            if changed:
+                _write_session(session_path, state)
 
         if steps:
             return {"injectSteps": steps}

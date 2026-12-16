@@ -46,9 +46,11 @@ from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
 from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
+from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.mission_view import (
     build_run_task_risk_meta, compact_ratchet_events, compute_task_risk_meta,
-    read_task_triage_snapshot, update_mission_file, write_task_triage_snapshot,
+    read_task_triage_snapshot, recovery_view_path, update_mission_file, write_recovery_view_file,
+    write_task_triage_snapshot,
 )
 from oh_bros.storage.sqlite_ledger import (
     ACTIVE_SCOPE_STATES, _ADJUDICATION_DISPOSITIONS, _ADJUDICATION_SEVERITIES, _CREATED_TASK_SINK, ConflictError, Ledger, ScopeConflictError,
@@ -2748,6 +2750,53 @@ class DecideServices:
     cap_receipt: Callable[[dict[str, Any]], str] = _cap_dispatch_receipt
 
 
+def record_intent_amendment_operation(
+    ledger: Ledger, *, paths: OhBrosPaths, run_id: str, source: str, action: str, text: str,
+    target: str = "run", old_ref: str | None = None, reason: str = "",
+) -> dict[str, Any]:
+    """Commit the amendment first. Derived views can be rebuilt if their refresh fails."""
+    try:
+        run_dir = paths.runs_dir / _validated_run_id(run_id, paths)
+        result = ledger.append_intent_amendment(
+            run_id, run_dir=run_dir, source=source, action=action, text=text,
+            target=target, old_ref=old_ref, reason=reason,
+        )
+    except ValueError as exc:
+        return json.loads(_err("invalid_intent_amendment", detail=str(exc)))
+    except KeyError as exc:
+        return json.loads(_err("run_not_found", detail=str(exc)))
+    except OSError as exc:
+        return json.loads(_err("intent_log_error", detail=str(exc)))
+
+    try:
+        run_after = ledger.get_run(run_id)
+        if run_after is not None:
+            mission_breakers = _mission_breaker_kwargs(ledger, paths)
+            update_mission_file(
+                run_dir, run=run_after, tasks=ledger.list_tasks(run_id),
+                breakers=mission_breakers["breakers"], disabled_agents=mission_breakers["disabled_agents"],
+                active_amendments=result["active_amendments"], write_recovery=True,
+            )
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    if result["stopping_action"] and result["stale_running_task_ids"]:
+        result["recommended_action"] = "stop_or_await_stale_running_tasks"
+    return {**result, "recovery_ref": str(recovery_view_path(run_dir))}
+
+
+def _refresh_decision_recovery(ledger: Ledger, paths: OhBrosPaths, run_id: str) -> None:
+    try:
+        run = ledger.get_run(run_id)
+        if run is not None:
+            run_dir = paths.runs_dir / run_id
+            write_recovery_view_file(
+                run_dir, run=run, tasks=ledger.list_tasks(run_id),
+                runtime_checkpoint=load_runtime_checkpoint_readonly(run_dir),
+            )
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+
+
 @_serialize_task_mutation
 @_decide_span
 def decide_task_operation(
@@ -3439,9 +3488,12 @@ def decide_task_operation(
                     tasks=ledger.list_tasks(run_id),
                     breakers=mission_breakers["breakers"],
                     disabled_agents=mission_breakers["disabled_agents"],
+                    write_recovery=True,
                 )
         except (OSError, KeyError, TypeError, ValueError):
             pass
+    elif dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE, DecisionKind.CANCEL):
+        _refresh_decision_recovery(ledger, paths, run_id)
 
     integration_info: dict[str, Any] | None = None
     if dec_kind == DecisionKind.ACCEPT:
@@ -3466,6 +3518,8 @@ def decide_task_operation(
             if adjudications_recorded:
                 payload["adjudications_recorded"] = adjudications_recorded
             return cap_mcp_json(payload)
+        finally:
+            _refresh_decision_recovery(ledger, paths, run_id)
         integration_info = {
             "merged": int_res.merged_tasks,
             "pending_deps": int_res.pending_deps_tasks,
