@@ -353,14 +353,21 @@ def build_reroute_handoff(
             author_families = extract_task_author_families(task_row)
         except (KeyError, TypeError, ValueError):
             author_families = [str(task_row.get("family") or "")]
+        patch = Path(carry_patch_path)
         try:
-            patch = Path(carry_patch_path)
             meta = write_carry_patch_binding(
                 patch, task_id=task_id, attempt=attempt, author_families=author_families,
                 boundary=paths.runs_dir if patch.is_relative_to(paths.runs_dir) else None,
             )
             carry_patch_sha256 = meta["patch_sha256"]
         except (OSError, ValueError) as exc:
+            if not precomputed_attached:
+                for artifact in (patch, carry_patch_meta_path(patch)):
+                    try:
+                        if not _has_link_in_ancestors(artifact, boundary=paths.runs_dir):
+                            artifact.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             carry_patch_path = None
             carry_note = f"carry_diff binding rejected: {exc}"[:240]
 

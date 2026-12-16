@@ -1,12 +1,10 @@
 """Write resumes must retain verified edits. Patch handoffs are single-use."""
 
-import hashlib
 import json
 import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pytest
@@ -66,16 +64,30 @@ def test_takeover_identity_and_selfcheck(tmp_path):
     assert verify(str(tmp_path)) == (True, "")
 
 
-def test_workspace_binding_is_read_only():
-    outputs = ["abcd\n", " M file\0", "line\r\n"]
-    with patch.object(runner, "_run_git", side_effect=[CompletedProcess([], 0, text) for text in outputs]) as git:
-        binding = runner._compute_workspace_binding(Path("."), ws_mode="git_worktree")
-        assert [call.args[1] for call in git.call_args_list] == [
-            ["rev-parse", "HEAD"], ["status", "--porcelain=v1", "-z"], ["diff", "HEAD"],
-        ]
-    assert binding["head"] == "abcd"
-    assert binding["diff_sha256"] == hashlib.sha256(b"abcd\0 M file\0\0line\r\n").hexdigest()
-    with patch.object(runner, "_run_git", side_effect=OSError):
+def test_workspace_binding_is_read_only(tmp_path):
+    status = b"R  new\0?? old\0 C copy\0?? source\0?? nested/raw\0"
+    raw = phase1.put(tmp_path, "nested/raw", "start")
+
+    def binding(diff=b"\xff"):
+        with patch.object(runner.snapshot_evidence, "_git", side_effect=[b"abcd\n", status, diff]) as git:
+            result = runner._compute_workspace_binding(tmp_path, ws_mode="git_worktree")
+            assert [call.args[1:] for call in git.call_args_list] == [
+                ("rev-parse", "HEAD"), ("status", "--porcelain=v1", "-z", "--untracked-files=all"),
+                ("diff", "--binary", "HEAD"),
+            ]
+            assert result["head"] == ("abcd" if result["diff_sha256"] else "")
+            return result["diff_sha256"]
+
+    raw.write_bytes(b"a" * 65536 + b"\xff")
+    original = binding()
+    assert original and original == binding() and original != binding(b"\xfe")
+    raw.write_bytes(b"a" * 65536 + b"\xfe")
+    assert original != binding()
+    raw.unlink()
+    assert not binding()
+    with patch.object(runner, "is_reparse_or_symlink", return_value=True):
+        assert binding() and binding() != original
+    with patch.object(runner.snapshot_evidence, "_git", side_effect=OSError):
         assert not runner._compute_workspace_binding(Path("."), ws_mode="git_worktree")["diff_sha256"]
 
 
@@ -89,7 +101,7 @@ def test_discard_only_owned_patch_and_binding(tmp_path, precomputed):
     assert cpath.exists() == handoff.carry_patch_meta_path(cpath).exists() == precomputed
 
 
-def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in=True, session_id="prior"):
+def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in=True, session_id="prior", epoch=0):
     cfg = ContextBudgetConfig(mode="enforce")
     cfg.worker.allow_write_fresh_reuse = opt_in
     monkeypatch.setattr(runner, "load_context_budget_config", lambda paths: cfg)
@@ -107,7 +119,8 @@ def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in
     (worktree / "core.py").write_text("answer = 42\n", encoding="utf-8")
     if fault == "scope":
         (worktree / "outside.py").write_text("unexpected", encoding="utf-8")
-    previous = {"context": {"pressure_state": "normal" if intent else "high", "confidence": "reported_window"}}
+    previous = {"context": {"pressure_state": "normal" if intent else "high", "confidence": "reported_window",
+                            "epoch_id": epoch}}
     previous["cwd"] = str(lab.repo if fault == "cwd" else worktree)
     if fault == "shared":
         other = phase1.task(lab, "other", access="write", write_scope=["other.py"])
@@ -168,14 +181,51 @@ def test_write_fresh_epoch_preserves_dirty_workspace(lab, worker, tmp_path, monk
     assert json.loads(summary.read_text(encoding="utf-8"))["workspace_binding"] == expected
 
 
+@pytest.mark.parametrize("reason", ["resume_unavailable", "intent_revision_changed", "context_pressure_high"])
+def test_write_takeover_fuse_preserves_dirty_workspace(lab, worker, tmp_path, monkeypatch, reason):
+    limit = ContextBudgetConfig().worker.max_epochs_per_task
+    intent = reason == "intent_revision_changed"
+    task_id, worktree = _resume_writer(
+        lab, tmp_path, monkeypatch, intent=intent, epoch=limit,
+        session_id=None if reason == "resume_unavailable" else "prior",
+    )
+    result = runner.execute_task(task_id, paths=lab.paths)
+    assert result.state == TaskState.NEEDS_DECISION and not worker.turns
+    context = result.observed.context
+    assert context.epoch_id == limit and context.epoch_reason == "epoch_fuse_exhausted"
+    assert context.requires_context_decision and context.pressure_state == ("normal" if intent else "high")
+    assert (worktree / "core.py").read_text() == "answer = 42\n"
+
+
 def test_host_quarantine_precedes_unavailable_resume(lab, worker, tmp_path, monkeypatch):
     task_id, worktree = _resume_writer(lab, tmp_path, monkeypatch, fault="host", opt_in=False)
-    monkeypatch.setattr(runner, "_adapter_supports_resume", lambda *args: False)
-    result = runner.execute_task(task_id, paths=lab.paths)
+    with patch.object(runner, "get_adapter", side_effect=KeyError("unregistered")) as lookup:
+        result = runner.execute_task(task_id, paths=lab.paths)
+    lookup.assert_not_called()
     assert not worker.turns and result.state == TaskState.FAILED
     assert result.observed.failure_kind == FailureKind.PERMISSION_BLOCKED
     assert result.observed.failure_detail == runner._HOST_TAMPERING_DETAIL + "git:config"
     assert result.observed.cwd == str(worktree)
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("readonly_view.json"), KeyError("version"),
+                                   ValueError("broken JSON"), TypeError("wrong type")])
+def test_invalid_readonly_view_after_worker(lab, worker, tmp_path, error):
+    task_id = phase1.task(lab, "inspect", role="explore")
+    workspace = runner.PreparedWorkspace
+
+    def verify(**kwargs):
+        if worker.turns:
+            raise error
+
+    with (
+        patch.object(runner, "PreparedWorkspace", lambda **kw: workspace(readonly_manifest=tmp_path / "view", **kw)),
+        patch.object(runner, "verify_readonly_integration_view", verify),
+    ):
+        result = runner.execute_task(task_id, paths=lab.paths)
+    assert worker.turns and result.state == TaskState.FAILED
+    assert result.observed.failure_kind == FailureKind.CRASH
+    assert result.observed.failure_detail == f"Read-only integration view invalid: {error}"
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -242,6 +292,22 @@ def _bound_patch(lab, tmp_path):
     return task_id, cpath
 
 
+def test_epoch_fuse_precedes_carry_claim(lab, worker, tmp_path, monkeypatch):
+    task_id, cpath = _bound_patch(lab, tmp_path)
+    cfg = ContextBudgetConfig(mode="enforce")
+    monkeypatch.setattr(runner, "load_context_budget_config", lambda paths: cfg)
+    previous = {"observed": {"context": {"epoch_id": cfg.worker.max_epochs_per_task}}}
+    with closing(sqlite3.connect(lab.db.db_path)) as connection, connection:
+        connection.execute("UPDATE tasks SET result_json=? WHERE task_id=?", (json.dumps(previous), task_id))
+    lab.db.append_intent_amendment(
+        "phase1", run_dir=lab.paths.runs_dir / "phase1", source="user_explicit", action="add", text="Review carry",
+    )
+    result = _retry_carry(lab, task_id)
+    assert not worker.turns and result.state == TaskState.NEEDS_DECISION
+    assert result.observed.context.epoch_reason == "epoch_fuse_exhausted"
+    assert not handoff.carry_patch_consumed_path(cpath).exists()
+
+
 def test_reuse_skips_only_absent_patch_and_marker(tmp_path, monkeypatch):
     cpath = tmp_path / "missing.patch"
     marker = handoff.carry_patch_consumed_path(cpath)
@@ -250,6 +316,9 @@ def test_reuse_skips_only_absent_patch_and_marker(tmp_path, monkeypatch):
         return runner._check_reused_carry_patch(cpath, task_id="t", worktree=tmp_path, boundary=tmp_path)
 
     assert check() == ([], "")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(handoff, "_is_link", lambda path: path == handoff.carry_patch_meta_path(cpath))
+        assert check() == ([], "carry_patch_meta_symlink_rejected")
     for link in (cpath, marker):
         with monkeypatch.context() as scoped:
             scoped.setattr(handoff, "_is_link", lambda path, target=link: path == target)
@@ -399,7 +468,9 @@ def test_native_rejects_invalid_patch_and_cleans_up(lab, tmp_path, fault):
     assert not handoff.carry_patch_consumed_path(cpath).exists()
 
 
-@pytest.mark.parametrize("mode", ["unbound", "bound", "consumed", "linked", "tampered", "lost_cas"])
+@pytest.mark.parametrize("mode", [
+    "unbound", "bound", "consumed", "linked", "tampered", "lost_cas", "invalid_preflight", "invalid_postbuild",
+])
 def test_reroute_precomputed_patch(lab, tmp_path, monkeypatch, mode):
     task_id = phase1.task(lab, "prior", access="write", write_scope=["core.py"])
     args = dict(task_id=task_id, bucket_key="codex:default", pid=os.getpid())
@@ -411,7 +482,7 @@ def test_reroute_precomputed_patch(lab, tmp_path, monkeypatch, mode):
         observed=ObservedReport(agent_id="codex", family="codex", cwd=str(lab.repo), exit_code=1, duration_s=1),
     )
     assert lab.db.commit_attempt_result(result=failed, slot_id=slot)
-    if mode == "lost_cas":
+    if mode in ("lost_cas", "invalid_preflight", "invalid_postbuild"):
         materialize = task_ops._prepare_reroute_carry_patch
         created = []
 
@@ -425,12 +496,31 @@ def test_reroute_precomputed_patch(lab, tmp_path, monkeypatch, mode):
             raise task_ops.ConflictError("lost CAS")
 
         monkeypatch.setattr(task_ops, "_prepare_reroute_carry_patch", prepare)
-        monkeypatch.setattr(type(lab.db), "record_decision", lose_cas)
+        if mode == "lost_cas":
+            monkeypatch.setattr(type(lab.db), "record_decision", lose_cas)
+        else:
+            bind = task_ops._reroute_carry_binding
+            calls = []
+
+            def reject_binding(path, row):
+                binding = bind(path, row)
+                assert binding is not None and handoff.carry_patch_meta_path(path).is_file()
+                calls.append(path)
+                return binding if mode == "invalid_postbuild" and len(calls) == 1 else None
+
+            monkeypatch.setattr(task_ops, "_reroute_carry_binding", reject_binding)
         receipt = task_ops.decide_task_operation(
             "phase1", task_id, lab.db.get_task(task_id)["revision"], "reroute",
             handoff_mode="carry_diff", reroute_agent="codex", paths=lab.paths,
         )
-        assert "lost CAS" in receipt and not created[0].exists()
+        if mode == "lost_cas":
+            assert "lost CAS" in receipt
+        else:
+            assert json.loads(receipt)["ok"]
+            assert len(calls) == (2 if mode == "invalid_postbuild" else 1)
+            brief = TaskBrief.model_validate_json(lab.db.get_task(task_id)["brief_json"])
+            assert brief.handoff_mode == "clean_base" and not brief.carry_patch_path
+        assert not created[0].exists()
         assert not handoff.carry_patch_meta_path(created[0]).exists()
         return
     cpath = phase1.put(tmp_path, "precomputed.patch", "verified bytes")
@@ -459,3 +549,4 @@ def test_reroute_precomputed_patch(lab, tmp_path, monkeypatch, mode):
         assert brief.carried_author_families == (["codex", "prior"] if mode == "bound" else ["codex"])
     else:
         assert brief.handoff_mode == "clean_base" and not brief.carry_patch_path and not brief.carried_author_families
+        assert handoff.carry_patch_meta_path(cpath).is_file()

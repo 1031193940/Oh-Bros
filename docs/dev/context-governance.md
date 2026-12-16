@@ -51,7 +51,7 @@ context_budget:
 | `proxy_bytes` | `visible_history_bytes` | 仅 soft、high |
 | `none` | 无可靠测量 | 只计数 |
 
-前两类只接受 `claude_assistant`、`dsh_step`、`acp_context_used`、`omp_message`、`host_transcript` 的有限 `peak_ratio`，缺失或非有限时可由非负峰值除以正窗口大小计算。`codex` / `cursor-agent` 的累计计费值（`codex_turn` / `cursor_result`）以及 `history_bytes` 不能当作窗口峰值，不能据此 abort 或触发 `critical`。
+前两类只接受 `claude_assistant`、`dsh_step`、`acp_context_used`、`omp_message`、`host_transcript` 的非负有限 `peak_ratio`，缺失或非有限时可由非负峰值除以正窗口大小计算。`codex` / `cursor-agent` 的累计计费值（`codex_turn` / `cursor_result`）以及 `history_bytes` 不能当作窗口峰值，不能据此 abort 或触发 `critical`。
 
 `calibrate_context_budget_thresholds(db_path)` 只读查询账本的 `observed.context`。按 `adapters[agent_id][confidence]` 查看样本数、模拟切换率和测量的 p50、p90、最大值。模拟切换率 **> 30%** 时告警。每桶至少 20 个有效样本才建议阈值。窗口用 p50/p60/p75/p85，限制在 [0.05, 0.98]，代理用 p60/p75，最低 1024 字节。校准只建议 `shadow`，不会改写偏好。
 
@@ -84,12 +84,13 @@ context_budget:
 - 同一工作区已有关键主机元数据篡改记录时，优先隔离并原样保留失败详情，返回 `FAILED` 和 `PERMISSION_BLOCKED`。仅有测试篡改记录时，阻止接管并要求人工决策。
 - 上次观测的 `cwd` 非空时，解析后的路径必须与本次工作区一致。还要排除 SelfCheckPortal 遗留异常、symlink/reparse 路径替换，并核对基线与预期 upstream tip。只读任务也必须绑定获准的只读工作区。
 - 池化工作区必须持有归属当前任务的有效池锁，校验租约类型和 generation。独立工作区（`max_worktree_pool: 0` 或池满溢出）必须严格位于 `worktree_root` 下，从根目录到工作区的每一级都不得是符号链接或 reparse point，同一运行内不得有其他任务登记同一路径。
-- 切换 epoch 时清空旧会话 ID。Epoch Card 记录已验证的进度和保留的改动，明确禁止 `git reset`、`git checkout`、`git stash`。接管时必须把 `workspace_binding` 写入 `context_summary.json`。必需的摘要写入失败时返回 `INTERRUPTED` 和 `requires_context_decision=true`，不启动 worker。
+- `worker.max_epochs_per_task` 限制每次 `fresh_epoch` 或写工作区接管产生的递增，包括压力触发、意图变更和无法恢复会话。首次从 0 增至 1，达到上限后在消费补丁前返回 `NEEDS_DECISION`，保留原 epoch 和写工作区。
+- 切换 epoch 时清空旧会话 ID。Epoch Card 记录已验证的进度和保留的改动，明确禁止 `git reset`、`git checkout`、`git stash`。接管时必须把 `workspace_binding` 写入 `context_summary.json`。Git 绑定按原始字节计算 HEAD、状态和二进制差异的摘要，并按路径排序纳入未跟踪文件的内容，链接只记录标记。必需的摘要写入失败时返回 `INTERRUPTED` 和 `requires_context_decision=true`，不启动 worker。
 
 ## 补丁交接
 
 CLI 和 `native:self` 在新建 Git 工作区时共用 `consume_carry_patch_bytes`。对现存的 `carry_diff` 补丁，旁车 `.meta.json` 缺失或损坏、补丁或受检祖先含符号链接或 reparse point、SHA-256 或 `task_id` 不匹配、已有 `.consumed.json`，均拒绝应用。运行目录内检查到 `runs_dir` 本身，外部路径检查文件及上两级目录。验证绑定后以 `O_EXCL` 独占创建消费标记，重新读取并核对哈希，经 stdin 将同一份字节交给 Git。即使应用失败也保留标记，历史作者族参与后续盲审隔离。
 
-领取时 `.consumed.json` 记录 `applied: false`。只有 Git 应用成功后，CLI 和 `native:self` 才原子更新为 `applied: true` 并写入 `worktree_path`。CLI 复用 Git 工作区时，必须确认标记版本为 1、`applied: true`、`task_id` 匹配且解析后的工作区路径一致，才会跳过重复应用。校验失败返回 `FAILED` 和 `PERMISSION_BLOCKED`，需用 `clean_base` 或新的 `carry_diff` 重新路由。
+领取时 `.consumed.json` 记录 `applied: false`。只有 Git 应用成功后，CLI 和 `native:self` 才原子更新为 `applied: true` 并写入 `worktree_path`。CLI 复用 Git 工作区时，必须确认标记版本为 1、`applied: true`、`task_id` 匹配且解析后的工作区路径一致。跳过重复应用前，还须验证 `.meta.json` 可安全读取、版本为整数 1、任务一致且作者族为字符串列表。消费标记含 `patch_sha256` 时，两者的哈希必须一致。校验失败返回 `FAILED` 和 `PERMISSION_BLOCKED`，需用 `clean_base` 或新的 `carry_diff` 重新路由。
 
 为兼容旧任务，CLI 仅在补丁与消费标记都不存在时跳过检查，悬空链接仍会被拒绝。`native_verify.py` 对缺失补丁也拒绝并清理新工作区。`native:self` 的写任务 `continue` 能否复用既有工作区由 `task_ops.py` 单独判断，复用时不会再次应用补丁。

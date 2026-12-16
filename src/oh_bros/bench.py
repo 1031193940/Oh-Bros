@@ -3558,7 +3558,7 @@ def _context_measurement(context: Mapping[str, Any], confidence: str) -> float |
         return None
     ratio = _finite_number(context.get("peak_ratio"))
     if ratio is not None:
-        return ratio
+        return ratio if ratio >= 0 else None
     peak = _finite_number(context.get("peak_input_tokens"))
     size = _finite_number(context.get("context_size"))
     if peak is not None and peak >= 0 and size is not None and size > 0:

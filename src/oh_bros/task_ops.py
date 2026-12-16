@@ -2393,7 +2393,7 @@ def _reroute_spec_changed(
 def _discard_handoff(
     handoff: Any, precomputed_carry_patch_path: Path | None = None, *, prepared_patch: Path | None = None,
 ) -> None:
-    """Remove un-published handoff artifacts produced by a request that lost the revision CAS."""
+    """Remove unpublished request-owned artifacts after a downgrade or a failed revision CAS."""
     patch = getattr(handoff, "carry_patch_path", None)
     artifacts = [getattr(handoff, "handoff_doc_path", None)]
     for owned in {Path(patch) if patch else None, prepared_patch}:
@@ -2713,6 +2713,11 @@ def _apply_reroute_context(brief: TaskBrief, summary: str, rework_reason: str) -
         brief.extra_instructions = replace_rework_reason_block(brief.extra_instructions, rework_reason)
 
 
+def _request_carry_patch_path(paths: OhBrosPaths, run_id: str, task_id: str, attempt: int, token: str) -> Path:
+    safe_token = re.sub(r"[^A-Za-z0-9_-]", "", token)[:32] or uuid.uuid4().hex[:8]
+    return paths.runs_dir / run_id / "handoffs" / f"{task_id}-a{attempt}-{safe_token}-carry.patch"
+
+
 def _prepare_reroute_carry_patch(
     task_row: dict[str, Any],
     *,
@@ -2735,8 +2740,7 @@ def _prepare_reroute_carry_patch(
         return None
     if not task_id:
         return None
-    safe_token = re.sub(r"[^A-Za-z0-9_-]", "", token)[:32] or uuid.uuid4().hex[:8]
-    patch_path = paths.runs_dir / run_id / "handoffs" / f"{task_id}-a{attempt}-{safe_token}-carry.patch"
+    patch_path = _request_carry_patch_path(paths, run_id, task_id, attempt, token)
     try:
         if _has_link_in_ancestors(patch_path, boundary=paths.runs_dir):
             return None
@@ -2960,10 +2964,12 @@ def decide_task_operation(
     handoff: Any = None
     handoff_unique = False
     prepared_patch: Path | None = None
+    precomputed_carry_patch_path: Path | None = None
 
     def discard_unpublished_handoff() -> None:
-        # The preflight patch belongs to this request even when a legacy builder has no unique doc.
-        _discard_handoff(handoff if handoff_unique else None, prepared_patch=prepared_patch)
+        _discard_handoff(
+            handoff if handoff_unique else None, precomputed_carry_patch_path, prepared_patch=prepared_patch,
+        )
 
     escalated_from: str | None = None
     diversity_warning: str | None = None
@@ -3155,8 +3161,15 @@ def decide_task_operation(
                 verified_bytes=verified_auto_bytes if norm_handoff == "auto" else None,
             )
             if prepared_patch is not None:
+                # Only the token-scoped export belongs to this request. Preserve supplied patches.
+                if prepared_patch != _request_carry_patch_path(
+                    paths, run_id, task_id, int(task_row.get("attempt") or 0), token,
+                ):
+                    precomputed_carry_patch_path = prepared_patch
                 prepared_binding = _reroute_carry_binding(prepared_patch, task_row)
             if prepared_binding is None:
+                discard_unpublished_handoff()
+                prepared_patch = None
                 final_handoff_mode = "clean_base"
             else:
                 carried_families.update(extract_task_author_families(task_row))
@@ -3196,6 +3209,8 @@ def decide_task_operation(
             else:
                 # The builder could not attach the preflight patch (e.g. worktree raced away). Rebuild
                 # a truthful clean-base handoff instead of returning carry_diff text with no patch.
+                _discard_handoff(handoff, precomputed_carry_patch_path, prepared_patch=prepared_patch)
+                prepared_patch = None
                 final_handoff_mode = "clean_base"
                 try:
                     handoff = services.build_handoff(

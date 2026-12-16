@@ -86,6 +86,50 @@ def test_apply_marker_binds_task_and_worktree(patch_path: Path) -> None:
     assert check() == (False, "carry_patch_consumed_corrupt")
 
 
+def test_reuse_requires_bound_metadata(patch_path: Path) -> None:
+    from oh_bros import runner
+
+    def check():
+        return runner._check_reused_carry_patch(
+            patch_path, task_id="t", worktree=patch_path.parent, boundary=patch_path.parent,
+        )
+
+    handoff.mark_carry_patch_applied(
+        patch_path, task_id="t", attempt=2, worktree_path=str(patch_path.parent), patch_sha256=DIGEST,
+    )
+    assert check() == ([], "carry_patch_meta_missing")
+    meta = write_carry_patch_binding(patch_path, task_id="t", attempt=1, author_families=["prior"])
+    assert check() == (["prior"], "")
+    sidecar = carry_patch_meta_path(patch_path)
+    for edit, reason in (
+        ({"version": True}, "meta_corrupt"), ({"version": 2}, "meta_corrupt"),
+        ({"task_id": "other"}, "task_mismatch"), ({"patch_sha256": "wrong"}, "hash_mismatch"),
+        ({"author_families": "prior"}, "meta_corrupt"), ({"author_families": ["prior", 1]}, "meta_corrupt"),
+    ):
+        sidecar.write_bytes(json.dumps({**meta, **edit}).encode())
+        assert check() == ([], "carry_patch_" + reason)
+    sidecar.write_bytes(b"{")
+    assert check() == ([], "carry_patch_meta_corrupt")
+    sidecar.unlink()
+    sidecar.mkdir()
+    assert check() == ([], "carry_patch_meta_unreadable")
+
+
+def test_dangling_metadata_blocks_legacy_reuse(tmp_path: Path) -> None:
+    from oh_bros import runner
+
+    missing = tmp_path / "absent.patch"
+    sidecar = carry_patch_meta_path(missing)
+    try:
+        sidecar.symlink_to(missing)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Cannot create symlinks: {exc}")
+    assert handoff._has_link_in_ancestors(sidecar, boundary=tmp_path)
+    assert runner._check_reused_carry_patch(
+        missing, task_id="t", worktree=tmp_path, boundary=tmp_path,
+    ) == ([], "carry_patch_meta_symlink_rejected")
+
+
 def test_legacy_and_missing(patch_path: Path) -> None:
     assert verify_carry_patch_binding(patch_path, task_id="t") == (True, "", {
         "version": 0, "patch_sha256": DIGEST, "patch_bytes": len(RAW), "task_id": "t", "author_families": [],
@@ -230,7 +274,8 @@ def test_repeated_handoff_preserves_patch_and_authors(tmp_path: Path, patch_path
         assert meta["source_attempt"] == 4
 
 
-def test_fresh_export_is_bound(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reject", [False, True])
+def test_fresh_export_is_bound_or_discarded(tmp_path: Path, reject: bool) -> None:
     from oh_bros.workspace import snapshot_evidence
 
     brief = TaskBrief(goal="carry", access=AccessMode.WRITE, write_scope=["src/"])
@@ -244,13 +289,25 @@ def test_fresh_export_is_bound(tmp_path: Path) -> None:
         destination.write_bytes(RAW)
         return True
 
+    def bind(path: Path, **kwargs):
+        binding = write_carry_patch_binding(path, **kwargs)
+        if reject:
+            raise OSError("binding failed after writing sidecar")
+        return binding
+
     with (
         patch.object(snapshot_evidence, "_worker_artifacts", return_value=[]),
-        patch.object(snapshot_evidence, "export_task_patch_git", side_effect=export),
+        patch.object(snapshot_evidence, "export_task_patch_git", side_effect=export) as exported,
+        patch.object(handoff, "write_carry_patch_binding", side_effect=bind),
     ):
         result = build_reroute_handoff(
             run_id="r", task_row=row, feedback="", paths=SimpleNamespace(runs_dir=tmp_path), handoff_mode="carry_diff",
         )
+    if reject:
+        destination = exported.call_args.args[2]
+        assert not destination.exists() and not carry_patch_meta_path(destination).exists()
+        assert result.carry_patch_path is None and result.carry_patch_sha256 is None
+        return
     assert result.carry_patch_path and result.carry_patch_sha256 == DIGEST
     valid, reason, meta = verify_carry_patch_binding(Path(result.carry_patch_path), task_id="t", require_meta=True)
     assert valid and not reason and meta and meta["patch_sha256"] == DIGEST

@@ -67,6 +67,7 @@ class CalibrationTests(unittest.TestCase):
         for source in ("acp_context_used", "omp_message", "host_transcript"):
             record("second", "reported_window", source, peak_ratio=.8)
         record("second", "reported_window", "host_transcript", peak_ratio=float("inf"))
+        record("second", "reported_window", "host_transcript", peak_ratio=-.1, peak_input_tokens=4, context_size=10)
         record("second", "reported_window", "host_transcript", peak_input_tokens=4, context_size=0)
         record("  ", "none", "none", peak_ratio=.5)
 

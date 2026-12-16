@@ -208,7 +208,7 @@ from oh_bros.workspace.isolation import (
     PreparedWorkspace,
     WorkspaceObservation,
     WorkspaceSnapshotError,
-    _run_git,
+    _run_git as _run_git,
     _win32_final_path_for_fd as _win32_final_path_for_fd,
     cleanup_workspace,
     compute_diff_budget_stats,
@@ -2107,17 +2107,54 @@ def _compute_workspace_binding(work_dir: Path, *, ws_mode: str) -> dict[str, str
     empty = {"mode": ws_mode, "head": "", "diff_sha256": ""}
     if ws_mode != "git_worktree":
         return empty
+    digest = hashlib.sha256()
+
+    def add_bytes(data: bytes) -> None:
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+
     try:
-        head_result = _run_git(work_dir, ["rev-parse", "HEAD"])
-        status = _run_git(work_dir, ["status", "--porcelain=v1", "-z"])
-        diff = _run_git(work_dir, ["diff", "HEAD"])
-    except (OSError, subprocess.TimeoutExpired):
+        head = snapshot_evidence._git(work_dir, "rev-parse", "HEAD")
+        status = snapshot_evidence._git(work_dir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        add_bytes(head)
+        add_bytes(status)
+        add_bytes(snapshot_evidence._git(work_dir, "diff", "--binary", "HEAD"))
+
+        untracked = []
+        entries = iter(status.split(b"\0"))
+        for entry in entries:
+            if entry.startswith(b"?? "):
+                untracked.append(entry[3:])
+            elif b"R" in entry[:2] or b"C" in entry[:2]:
+                next(entries)  # The second path is payload, even when its name starts with "?? ".
+
+        for name in sorted(untracked):
+            relative = Path(os.fsdecode(name))
+            if relative.anchor or ".." in relative.parts or not relative.parts:
+                return empty
+            path = work_dir / relative
+            if _has_link_in_ancestors(path.parent, boundary=work_dir):
+                return empty
+            add_bytes(name)
+            if is_reparse_or_symlink(path):
+                add_bytes(b"link")
+                continue
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return empty
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return empty
+                add_bytes(b"file")
+                digest.update(info.st_size.to_bytes(8, "big"))
+                while chunk := stream.read(64 * 1024):
+                    digest.update(chunk)
+                if stream.tell() != info.st_size:
+                    return empty
+        return {"mode": ws_mode, "head": head.strip().decode("ascii"), "diff_sha256": digest.hexdigest()}
+    except (OSError, ValueError, RuntimeError, StopIteration, subprocess.TimeoutExpired):
         return empty
-    if head_result.returncode or status.returncode or diff.returncode:
-        return empty
-    head = head_result.stdout.strip()
-    raw = f"{head}\0{status.stdout}\0{diff.stdout}".encode("utf-8", errors="surrogateescape")
-    return {"mode": ws_mode, "head": head, "diff_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def _write_context_summary(attempt_dir: Path, payload: Mapping[str, Any]) -> str | None:
@@ -2135,9 +2172,15 @@ def _check_reused_carry_patch(
     cpath: Path, *, task_id: str, worktree: Path, boundary: Path | None,
 ) -> tuple[list[str], str]:
     consumed = carry_patch_consumed_path(cpath)
+    meta_path = carry_patch_meta_path(cpath)
+    for path in (cpath, consumed, meta_path):
+        prefix = "carry_patch_meta" if path == meta_path else "carry_patch"
+        try:
+            if _has_link_in_ancestors(path, boundary=boundary):
+                return [], f"{prefix}_symlink_rejected"
+        except (OSError, ValueError):
+            return [], f"{prefix}_unreadable"
     try:
-        if any(_has_link_in_ancestors(path, boundary=boundary) for path in (cpath, consumed)):
-            return [], "carry_patch_symlink_rejected"
         try:
             cpath.lstat()
         except FileNotFoundError:
@@ -2152,15 +2195,32 @@ def _check_reused_carry_patch(
     )
     if not applied:
         return [], reason
-    # Supplement the brief and ledger provenance when the original binding is still available.
     try:
-        meta = json.loads(_read_patch_bytes_nofollow(carry_patch_meta_path(cpath), boundary=boundary))
+        meta = json.loads(_read_patch_bytes_nofollow(meta_path, boundary=boundary))
+    except FileNotFoundError:
+        return [], "carry_patch_meta_missing"
+    except OSError:
+        return [], "carry_patch_meta_unreadable"
+    except (ValueError, RecursionError):
+        return [], "carry_patch_meta_corrupt"
+    if not isinstance(meta, dict) or type(meta.get("version")) is not int or meta["version"] != 1:
+        return [], "carry_patch_meta_corrupt"
+    if meta.get("task_id") != str(task_id):
+        return [], "carry_patch_task_mismatch"
+    families = meta.get("author_families")
+    if not isinstance(families, list) or not all(isinstance(family, str) for family in families):
+        return [], "carry_patch_meta_corrupt"
+    try:
+        marker = json.loads(_read_patch_bytes_nofollow(consumed, boundary=boundary))
     except (OSError, ValueError, RecursionError):
-        return [], ""
-    families = meta.get("author_families") if isinstance(meta, dict) and meta.get("task_id") == task_id else None
-    if not isinstance(families, list):
-        return [], ""
-    return [family for family in families if isinstance(family, str)], ""
+        return [], "carry_patch_consumed_corrupt"
+    if not isinstance(marker, dict):
+        return [], "carry_patch_consumed_corrupt"
+    if "patch_sha256" in marker and (
+        not isinstance(marker["patch_sha256"], str) or meta.get("patch_sha256") != marker["patch_sha256"]
+    ):
+        return [], "carry_patch_hash_mismatch"
+    return families, ""
 
 
 def _previous_attempt_context(
@@ -3811,6 +3871,17 @@ def _run_claimed_attempt(
         if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))
         else None
     )
+    if (
+        reuse_dir is not None and prev_observed.get("cwd") == str(reuse_dir)
+        and str(prev_observed.get("failure_detail", "")).startswith(_HOST_TAMPERING_DETAIL)
+    ):
+        obs = _observed(
+            agent_id=agent.agent_id, family=agent.family, cwd=str(reuse_dir), exit_code=-1,
+            duration_s=round(time.monotonic() - start_ts, 2),
+            failure_kind=FailureKind.PERMISSION_BLOCKED, failure_detail=prev_observed["failure_detail"],
+            **common_obs,
+        )
+        return finish_attempt(state=TaskState.FAILED, obs=obs)
     adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
     adapter_kind = (
         "generic_cli"
@@ -3863,17 +3934,6 @@ def _run_claimed_attempt(
         ))
 
     if reuse_dir is not None:
-        if (
-            prev_observed.get("cwd") == str(reuse_dir)
-            and str(prev_observed.get("failure_detail", "")).startswith(_HOST_TAMPERING_DETAIL)
-        ):
-            obs = _observed(
-                agent_id=agent.agent_id, family=agent.family, cwd=str(reuse_dir), exit_code=-1,
-                duration_s=round(time.monotonic() - start_ts, 2),
-                failure_kind=FailureKind.PERMISSION_BLOCKED, failure_detail=prev_observed["failure_detail"],
-                **common_obs,
-            )
-            return finish_attempt(state=TaskState.FAILED, obs=obs)
         # Only write resumes have a reuse_dir. Preserve it until the operator chooses a handoff.
         if intent_changed and intent_substantial and not ctx_cfg.worker.allow_write_fresh_reuse:
             obs = _observed(
@@ -4278,11 +4338,16 @@ def _run_claimed_attempt(
         if ws.readonly_manifest is not None:
             fresh = ledger.get_run(task_row["run_id"]) or {}
             seq = ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
-            verify_readonly_integration_view(
-                run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
-                source=Path(str(fresh.get("integration_worktree") or "")),
-                view=ws.work_dir, integration_seq=seq if seq is not None else -1,
-            )
+            try:
+                verify_readonly_integration_view(
+                    run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
+                    source=Path(str(fresh.get("integration_worktree") or "")),
+                    view=ws.work_dir, integration_seq=seq if seq is not None else -1,
+                )
+            except WorkspaceSnapshotError:
+                raise
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                raise WorkspaceSnapshotError(f"Read-only integration view invalid: {exc}") from exc
         if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
             return _observe_bounded_non_git_workspace(
                 ws,
@@ -4532,6 +4597,27 @@ def _run_claimed_attempt(
                 baseline_s = _non_neg_s(time.monotonic() - baseline_start)
                 phase_state["baseline_s"] = baseline_s
 
+        requires_takeover_bundle = requires_write_takeover or (
+            continuation_plan.session_action == "fresh" and continuation_plan.prompt_mode == "fresh_epoch"
+        )
+        if continuation_plan.epoch_fuse_tripped or (
+            requires_takeover_bundle and fresh_epoch_exhausted(prev_epoch_id, ctx_cfg)
+        ):
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.NONE,
+                failure_detail=(
+                    f"Context budget reached max_epochs_per_task={ctx_cfg.worker.max_epochs_per_task}. "
+                    "Choose how to proceed before starting another worker."
+                ),
+                context=ContextObservation.model_validate({
+                    "epoch_id": prev_epoch_id, "epoch_reason": "epoch_fuse_exhausted",
+                    "pressure_state": prev_pressure_state, "requires_context_decision": True,
+                }),
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.NEEDS_DECISION, obs=obs)
+
         # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
         carried_binding_families: list[str] | None = None
         if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree":
@@ -4586,29 +4672,10 @@ def _run_claimed_attempt(
                     )
                     return finish_attempt(state=TaskState.FAILED, obs=obs)
 
-        if continuation_plan.epoch_fuse_tripped:
-            obs = _observed(
-                agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
-                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.NONE,
-                failure_detail=(
-                    f"Context budget reached max_epochs_per_task={ctx_cfg.worker.max_epochs_per_task}. "
-                    "Choose how to proceed before starting another worker."
-                ),
-                context=ContextObservation.model_validate({
-                    "epoch_id": prev_epoch_id, "epoch_reason": "epoch_fuse_exhausted",
-                    "pressure_state": prev_pressure_state, "requires_context_decision": True,
-                }),
-                **common_obs,
-            )
-            return finish_attempt(state=TaskState.NEEDS_DECISION, obs=obs)
-
         active_epoch_id = prev_epoch_id
         epoch_reason: str | None = None
         epoch_card_text = ""
         use_resume_delta = continuation_plan.prompt_mode == "resume_delta"
-        requires_takeover_bundle = requires_write_takeover or (
-            continuation_plan.session_action == "fresh" and continuation_plan.prompt_mode == "fresh_epoch"
-        )
         if requires_takeover_bundle:
             active_epoch_id += 1
             resume_sid = None
