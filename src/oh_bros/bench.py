@@ -3543,7 +3543,7 @@ def _trial_metrics(pair: Mapping[str, Any], arm_name: str) -> dict[str, Any]:
     kind = pair["kind"]
     unit = pair["delivery_unit_id"]
     errors: Counter[str] = Counter()
-    worker = host = missing_worker = missing_host = 0
+    worker = host = missing_worker = missing_host = host_usage_rows = 0
     delivered = False
     for attempt in attempts:
         if attempt.get("delivery_unit_id") != unit:
@@ -3551,6 +3551,7 @@ def _trial_metrics(pair: Mapping[str, Any], arm_name: str) -> dict[str, Any]:
         agent_tokens, host_tokens = attempt.get("agent_tokens"), attempt.get("host_tokens")
         worker += _count(agent_tokens, "agent_tokens") if agent_tokens is not None else 0
         host += _count(host_tokens, "host_tokens") if host_tokens is not None else 0
+        host_usage_rows += _count(attempt.get("host_usage_count", int(host_tokens is not None)), "host usage count")
         missing_worker += max(agent_tokens is None, _count(attempt.get("rounds_missing_usage", 0), "missing rounds"))
         missing_host += max(host_tokens is None, _count(attempt.get("host_calls_missing", 0), "missing host calls"))
         if attempt.get("error"):
@@ -3578,6 +3579,7 @@ def _trial_metrics(pair: Mapping[str, Any], arm_name: str) -> dict[str, Any]:
         "unique_successes": int(kind == "code" and delivered), "accepted_reports": int(kind == "report" and delivered),
         "agent_only_total_tokens": worker, "end_to_end_total_tokens": worker + host,
         "rounds_missing_usage": missing_worker, "host_calls_missing": missing_host,
+        "host_usage_rows": host_usage_rows,
         "wall_s": wall, "orchestration_ratio": orch / wall if orch is not None and wall else None,
         "errors": errors, "quality_regressed": trial.get("quality_regressed", False),
     }
@@ -3587,6 +3589,7 @@ def _arm_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     totals: dict[str, Any] = {key: sum(row[key] for row in rows) for key in (
         "attempts", "code_attempts", "code_units", "report_units", "unique_successes", "accepted_reports",
         "agent_only_total_tokens", "end_to_end_total_tokens", "rounds_missing_usage", "host_calls_missing",
+        "host_usage_rows",
     )}
     n = totals["unique_successes"]
     agent_complete = bool(rows) and totals["rounds_missing_usage"] == 0
@@ -3596,6 +3599,7 @@ def _arm_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         successes_per_code_attempt=n / totals["code_attempts"] if totals["code_attempts"] else None,
         accepted_report_rate=totals["accepted_reports"] / totals["report_units"] if totals["report_units"] else None,
         agent_only_determinable=agent_complete, end_to_end_determinable=end_complete,
+        strict_end_to_end_complete=bool(end_complete and totals["attempts"] > 0 and totals["host_usage_rows"] > 0),
         agent_only_kpi=totals["agent_only_total_tokens"] / n if n and agent_complete else None,
         end_to_end_kpi=totals["end_to_end_total_tokens"] / n if n and end_complete else None,
     )

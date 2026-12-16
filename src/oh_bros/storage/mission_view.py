@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from oh_bros import ports
-from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief
+from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import load_yaml_file, resolve_paths
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing.circuit_breaker import project_breakers_for_display
@@ -924,6 +926,63 @@ def _format_breaker_alert(breaker: Mapping[str, Any]) -> str:
         f"- **`{breaker['key']}`**: `{breaker['state']}` (`{breaker.get('failure_kind')}`): "
         f"{breaker.get('reason')}{rem}"
     )
+
+
+def render_recovery_view(
+    run: Mapping[str, Any],
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    runtime_checkpoint: Mapping[str, Any] | None = None,
+    decisions: Mapping[str, Any] | None = None,
+    max_chars: int = 4000,
+) -> str:
+    """Render only recovery anchors, never serialize a task, report or checkpoint."""
+    if decisions is None:
+        decisions = build_human_decisions_projection(
+            run=dict(run), tasks=[dict(task) for task in tasks],
+            runtime_checkpoint=dict(runtime_checkpoint) if runtime_checkpoint else None,
+        )
+
+    def preview(value: Any, limit: int = 100) -> str:
+        if not isinstance(value, str):
+            return ""
+        if re.search(r"\b(lease_token|result_json|transcript|credentials|env)\b", value, re.I):
+            return "[redacted]"
+        return _clean_prose(value, limit)
+
+    objective = run.get("objective") or ""
+    goal_hash = hashlib.sha256(objective.encode("utf-8", errors="replace")).hexdigest()[:16]
+    counts = Counter(task.get("state") for task in tasks)
+    lines = [
+        f"# Recovery · run_id={run.get('run_id')}",
+        f"status={run.get('status')} applied_state={run.get('applied_state', 'unapplied')}",
+        f"integration_branch={preview(run.get('integration_branch'))} base_commit={preview(run.get('base_commit'))}",
+        f"goal_sha256={goal_hash}",
+        f"objective: {preview(objective, 600)}",
+        "See MISSION.md and task evidence. Verify Ledger revision before deciding or applying.",
+        "task_counts: " + " ".join(f"{state}={counts[state]}" for state in TaskState if counts[state]),
+        "## pending_human_decisions",
+    ]
+    for decision in decisions.get("pending_human_decisions", []):
+        lines.append(
+            f"- {preview(decision.get('reason'))} task_id={decision.get('task_id') or '-'} "
+            f"revision={decision.get('revision', 0)} {preview(decision.get('detail'))}".rstrip()
+        )
+    lines.append("## Active, blocked and failed tasks")
+    for task in tasks:
+        if task.get("state") in ("accepted", "findings_logged", "cancelled", "superseded"):
+            continue
+        lines.append(
+            f"- {task.get('task_id')} state={task.get('state')} rev={_task_revision(task)} "
+            f"att={task.get('attempt')} {preview(task.get('digest'))}".rstrip()
+        )
+    markdown = "\n".join(lines)
+    if len(markdown) <= max_chars:
+        return markdown
+    marker = "\n...[truncated]"
+    if max_chars <= len(marker):
+        return marker[:max(0, max_chars)]
+    return markdown[:max_chars - len(marker) + 1].rpartition("\n")[0] + marker
 
 
 def render_mission_markdown(

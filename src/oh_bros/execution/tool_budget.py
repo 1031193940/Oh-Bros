@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from oh_bros.adapters.base import NormalizedEvent
-from oh_bros.contracts import AccessMode, TaskBrief, TaskRole, ToolBudgetObservation, normalize_task_profile
+from oh_bros.contracts import (
+    AccessMode, ContextBudgetConfig, TaskBrief, TaskRole, ToolBudgetObservation, normalize_task_profile,
+)
 from oh_bros.workspace.project_contract import ProjectContract
 
 logger = logging.getLogger(__name__)
@@ -392,6 +394,41 @@ def _add_saturated(current: int, delta: int) -> int:
     return current if delta <= 0 else min(_MAX_INT, current + delta)
 
 
+def evaluate_context_pressure(
+    cfg: ContextBudgetConfig, *, peak_input_tokens: int | None, context_size: int | None,
+    confidence: str, visible_history_bytes: int, is_resume_delta: bool = False, is_resume_full: bool = False,
+) -> tuple[str, str]:
+    """Classify context evidence without changing the execution budget."""
+    if cfg.mode == "off":
+        return "unknown", "none"
+
+    state = "unknown"
+    if (confidence in ("reported_window", "per_step_total") and peak_input_tokens is not None
+            and context_size is not None and context_size > 0):
+        ratio = peak_input_tokens / context_size
+        if ratio >= cfg.pressure_ratio.critical:
+            state = "critical"
+        elif ratio >= cfg.pressure_ratio.high:
+            state = "high"
+        elif ratio >= cfg.pressure_ratio.soft:
+            state = "soft"
+        else:
+            state = "normal"
+    elif confidence == "proxy_bytes":
+        if visible_history_bytes >= cfg.proxy_history_bytes.high:
+            state = "high"
+        elif visible_history_bytes >= cfg.proxy_history_bytes.soft:
+            state = "soft"
+        else:
+            state = "normal"
+
+    if cfg.mode == "shadow" and state in ("high", "critical"):
+        return state, "shadow_would_cut"
+    if is_resume_delta:
+        return state, "resume_delta"
+    return state, "resume_full" if is_resume_full else "none"
+
+
 class ToolBudgetTracker:
     """Thread-safe live/replay tracker for one worker turn."""
     def __init__(
@@ -404,6 +441,7 @@ class ToolBudgetTracker:
         self.deny_all_tools = bool(deny_all_tools)
         self._lock = threading.Lock()
         self.raw_calls = self.work_quarters = self.visible_history_bytes = self.extra_replay_quarter_bytes = 0
+        self._replay_history_bytes = self.tool_output_bytes = self.largest_tool_result_bytes = 0
         self.seen_call_ids: set[str] = set()
         self.active_read_calls: dict[str, float] = {}
         self.active_batch_read_count = 0
@@ -424,15 +462,23 @@ class ToolBudgetTracker:
         with self._lock:
             self.prompt_char_len = len(prompt_text)
             self.adapter_kind = adapter_kind
-            self.visible_history_bytes = len(prompt_text.encode("utf-8", errors="ignore"))
+            self.visible_history_bytes = self._replay_history_bytes = len(prompt_text.encode("utf-8", errors="ignore"))
             self._kimi_prompt_file = kimi_prompt_file
             self._kimi_prompt_armed = "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
 
-    def _add_history_locked(self, text: str | None) -> None:
+    def context_byte_counters(self) -> tuple[int, int, int]:
+        with self._lock:
+            return self.visible_history_bytes, self.tool_output_bytes, self.largest_tool_result_bytes
+
+    def _add_history_locked(self, text: str | None, *, tool_result: bool = False) -> None:
         if text:
-            self.visible_history_bytes = _add_saturated(
-                self.visible_history_bytes, len(text.encode("utf-8", errors="ignore"))
-            )
+            size = len(text.encode("utf-8", errors="ignore"))
+            self.visible_history_bytes = _add_saturated(self.visible_history_bytes, size)
+            # Replay has always charged only the prompt, tool results and assistant text.
+            self._replay_history_bytes = _add_saturated(self._replay_history_bytes, size)
+            if tool_result:
+                self.tool_output_bytes = _add_saturated(self.tool_output_bytes, size)
+                self.largest_tool_result_bytes = max(self.largest_tool_result_bytes, size)
 
     def _evict_stale_reads_locked(self, now: float) -> None:
         for call_id in [key for key, started in self.active_read_calls.items() if now - started > _READ_STALE_S]:
@@ -445,7 +491,7 @@ class ToolBudgetTracker:
         self.work_quarters = _add_saturated(self.work_quarters, quarters)
         if self.raw_calls > self.plan.base_limit:
             self.extra_replay_quarter_bytes = _add_saturated(
-                self.extra_replay_quarter_bytes, quarters * self.visible_history_bytes
+                self.extra_replay_quarter_bytes, quarters * self._replay_history_bytes
             )
 
     def _is_kimi_prompt_read_locked(self, event: NormalizedEvent, tool_name: str) -> bool:
@@ -538,6 +584,7 @@ class ToolBudgetTracker:
                 self._kimi_prompt_armed = True
             was_draining, saw_tool_start = self.phase == "draining", False
             frame_open, frame_count = False, 0
+            last_call_frame = None
             for event in events:
                 kind = str(event.kind or "").strip().lower()
                 call_id = str(event.call_id).strip() if event.call_id else ""
@@ -553,6 +600,18 @@ class ToolBudgetTracker:
                     name = str(event.tool_name or "").strip().lower()
                     if call_id and call_id in self.seen_call_ids:
                         continue
+                    # Most adapters expose calls only in raw. Claude shares one frame across tool blocks.
+                    call_text = event.text
+                    if not call_text and event.raw and event.raw is not last_call_frame:
+                        last_call_frame = event.raw
+                        try:
+                            call_text = json.dumps(event.raw, ensure_ascii=False, separators=(",", ":"))
+                        except (TypeError, ValueError, RecursionError):
+                            pass
+                    if call_text:
+                        self.visible_history_bytes = _add_saturated(
+                            self.visible_history_bytes, len(call_text.encode("utf-8", errors="ignore"))
+                        )
                     saw_tool_start = True
                     if self._is_kimi_prompt_read_locked(event, name):
                         self.kimi_prompt_read_exempted = True
@@ -604,7 +663,7 @@ class ToolBudgetTracker:
                     self.active_batch_read_count = 0
                 elif kind == "tool_end":
                     frame_open, frame_count = False, 0
-                    self._add_history_locked(event.text)
+                    self._add_history_locked(event.text, tool_result=True)
                     if call_id:
                         self.active_read_calls.pop(call_id, None)
                         if not self.active_read_calls:
@@ -672,6 +731,7 @@ class ToolBudgetTracker:
             self.discarded_round_calls += self.raw_calls
             self.__dict__.update({
                 "raw_calls": 0, "work_quarters": 0, "visible_history_bytes": 0, "extra_replay_quarter_bytes": 0,
+                "_replay_history_bytes": 0, "tool_output_bytes": 0, "largest_tool_result_bytes": 0,
                 "active_batch_read_count": 0, "phase": "running", "soft_reached": False, "draining_started_at": None,
                 "live_aborted": False, "abort_reason": None, "shadow_would_abort_at": None, "kimi_prompt_read_exempted": False,
                 "wrapup_attempted": False, "wrapup_completed": False, "wrapup_tool_calls": 0,

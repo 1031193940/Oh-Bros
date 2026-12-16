@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import time
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -23,6 +24,7 @@ from oh_bros.contracts import (
     CheckKind,
     CheckMode,
     TaskBrief,
+    load_context_budget_config,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
 from oh_bros.quality.review_pack_meta import (
@@ -370,41 +372,148 @@ _PROMPT_STRIPPED_HEADER_KEYS = frozenset(
 )
 
 
-def _read_pack_manifest(pack_path: Path) -> Mapping[str, Any] | None:
+_PACK_CHUNK_BYTES = 65_536
+_OMITTED_KEY = "p0_p1_omitted_files"
+_OMITTED_NOTICE = (
+    "Some P0/P1 omitted files were truncated from the prompt view; "
+    "full coverage cannot pass without inspecting the complete manifest.\n"
+)
+
+
+def _read_bounded(stream: BinaryIO, limit: int, prefix: bytes = b"") -> bytearray:
+    """Keep one lookahead byte to distinguish exact fits from truncated input."""
+    data = bytearray(prefix)
+    while len(data) <= limit:
+        chunk = stream.read(min(_PACK_CHUNK_BYTES, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data
+
+
+def _read_pack_manifest(pack_path: Path, limit: int) -> Mapping[str, Any] | None:
     """Read the sibling manifest only when it is a regular file (never a symlink)."""
     manifest_path = pack_manifest_path(pack_path)
     try:
         info = manifest_path.lstat()
     except OSError:
         return None
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
         return None
     try:
-        decoded = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        with manifest_path.open("rb") as stream:
+            data = _read_bounded(stream, limit)
+        if len(data) > limit:
+            return None
+        decoded = json.loads(data.decode("utf-8", errors="replace"))
     except (OSError, ValueError, RecursionError):
         return None
     return decoded if isinstance(decoded, Mapping) else None
 
 
-def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
-    """Parse pack header metadata, transparently hydrating machine keys from the sidecar manifest.
+def _restore_omissions(fields: dict[str, str], manifest: Mapping[str, Any]) -> None:
+    """A marked on-disk preview is never sufficient evidence for replay."""
+    preview = fields.pop(_OMITTED_KEY, "")
+    complete = manifest.get(_OMITTED_KEY)
+    if not isinstance(complete, list) or str(len(complete)) != fields.get("p0_p1_omitted_total"):
+        return
+    if any(fields.get(key) != manifest.get(key) for key in (
+        "review_target", "diff_sha256", "spec_digest", "contract_spec_digest",
+        "integration_state_id", "contract_sha256", "review_policy_digest",
+    )):
+        return
+    try:
+        names = json.loads(preview)
+    except (ValueError, RecursionError):
+        return
+    if isinstance(names, list) and names == complete[:len(names)] and all(isinstance(name, str) for name in complete):
+        fields[_OMITTED_KEY] = json.dumps(complete, ensure_ascii=False, separators=(",", ":"))
 
-    Inline `.md` header keys always win; the sibling `*.manifest.json` only fills keys the header
-    does not already carry (legacy/streamed/sidecar-only packs). Dict/list manifest values are
-    serialized as compact JSON strings so every existing caller keeps the same shape.
-    """
-    with pack_path.open(encoding="utf-8") as stream:
-        next(stream, None)
-        fields: dict[str, str] = {}
-        for line in stream:
-            key, separator, value = line.rstrip("\n").partition(": ")
-            if not separator:
+
+def _prompt_body(stream: BinaryIO, prefix: bytes, limit: int) -> str:
+    data = _read_bounded(stream, limit, prefix)
+    truncated = len(data) > limit
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    body = decoder.decode(data[:limit], final=not truncated).replace("\r\n", "\n").replace("\r", "\n")
+    if truncated:
+        body += f"\n[Review pack body truncated: body exceeded max_stream_bytes ({limit}); full coverage cannot pass.]\n"
+    return body
+
+
+def _header_line(stream: BinaryIO, chunk: bytes, budget: int) -> bytearray | None:
+    """A zero budget drains a stripped field without retaining any of its chunks."""
+    data: bytearray | None = bytearray() if budget else None
+    while chunk:
+        if data is not None:
+            if len(data) + len(chunk) > budget:
+                data = None
+            else:
+                data.extend(chunk)
+        if chunk.endswith(b"\n"):
+            break
+        chunk = stream.readline(_PACK_CHUNK_BYTES)
+    return data
+
+
+def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, str], list[tuple[str, str]], str]:
+    """Drain oversized physical lines without interpreting their tails as new headers."""
+    if limit <= 0:
+        raise ValueError("max_stream_bytes must be positive")
+    fields: dict[str, str] = {}
+    header: list[tuple[str, str]] = []
+    body = ""
+    unavailable: set[str] = set()
+    remaining = limit  # Bound the aggregate visible header as well as each machine field.
+    title = True
+    with pack_path.open("rb") as stream:
+        # A small fixed prefix identifies machine keys even with a tiny body budget.
+        while chunk := stream.readline(min(_PACK_CHUNK_BYTES, max(64, limit))):
+            key_bytes, separator, _ = chunk.partition(b": ")
+            if not title and not separator:
+                if prompt:
+                    body = _prompt_body(stream, chunk, limit)
                 break
-            fields[key] = value
-    manifest = _read_pack_manifest(pack_path)
+            key = "" if title else key_bytes.decode("utf-8", errors="replace")
+            machine = key in _PROMPT_STRIPPED_HEADER_KEYS
+            summary = key in ("approved_checks", _OMITTED_KEY)
+            # A truncated spec also needs its inline catalog to verify the AC sidecar.
+            need_catalog = key == "ac_catalog" and fields.get("spec_truncated") == "true"
+            keep = not prompt or not machine or summary or need_catalog
+            if prompt and summary and key not in fields and key not in unavailable:
+                header.append((key, ""))
+            budget = limit if machine else remaining
+            data = _header_line(stream, chunk, budget if keep else 0)
+            if data is None:
+                if keep:
+                    unavailable.add(key if machine else "header")
+                    if key == "p0_p1_omitted_truncated":
+                        unavailable.add(_OMITTED_KEY)
+            else:
+                line = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                if not machine:
+                    remaining -= len(data)
+                    if prompt and key not in ("p0_p1_omitted_total", "p0_p1_omitted_truncated"):
+                        header.append((key, line))
+                if not title:
+                    fields[key] = line.rstrip("\n").partition(": ")[2]
+            title = False
+
+    preview = fields.get("p0_p1_omitted_truncated") == "true"
+    needed = {"approved_checks", _OMITTED_KEY, "spec_truncated"}
+    if fields.get("spec_truncated") != "false":
+        needed.update(("ac_catalog", "ac_delivery_digest"))
+    # A complete inline prompt needs no machine-only lists from the JSON sidecar.
+    need_manifest = not prompt or preview or bool(needed.difference(fields, unavailable))
+    manifest = _read_pack_manifest(pack_path, limit) if need_manifest else None
+    if preview:
+        _restore_omissions(fields, manifest or {})
+        if _OMITTED_KEY not in fields:
+            unavailable.add(_OMITTED_KEY)
     if manifest is not None:
         for key in _MANIFEST_HYDRATED_KEYS:
-            if key in fields:
+            if key in fields or key in unavailable:
+                continue
+            if prompt and key not in needed:
                 continue
             manifest_value = manifest.get(key)
             if manifest_value is None:
@@ -416,12 +525,29 @@ def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
                     manifest_value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
                 )
             )
-    return fields
+    if unavailable:
+        fields["truncated"] = "true"
+        for key in unavailable:
+            fields.pop(key, None)
+        if _OMITTED_KEY in unavailable:
+            fields["p0_p1_omitted_truncated"] = "true"
+        if "approved_checks" in unavailable:
+            fields["approved_checks_truncated"] = "true"
+        if prompt and "header" in unavailable:
+            header.append(("", "Review pack header truncated. Full coverage cannot pass.\n"))
+    return fields, header, body
+
+
+def parse_blind_review_pack_metadata(pack_path: Path, *, max_stream_bytes: int | None = None) -> dict[str, str]:
+    """Read bounded header fields. Inline values win over the manifest except for marked previews."""
+    if max_stream_bytes is None:
+        max_stream_bytes = load_context_budget_config().worker.pack_stream_hard_bytes
+    return _scan_pack(pack_path, max_stream_bytes, prompt=False)[0]
 
 
 def render_blind_pack_for_prompt(
     pack_path: Path, *, ac_read_path: Path | None = None, inline_budget: int = AC_INLINE_BYTES,
-    run_id: str | None = None,
+    run_id: str | None = None, max_stream_bytes: int | None = None, p0_p1_omitted_cap: int | None = None,
 ) -> str:
     """Render a pack for LLM prompt injection with bulky machine-only header lines stripped.
 
@@ -429,8 +555,14 @@ def render_blind_pack_for_prompt(
     prompt view changes. `approved_checks` collapses to sorted criterion IDs (never raw commands)
     and a compact P0/P1 omission hint is preserved so the reviewer still knows what to read.
     """
-    text = pack_path.read_text(encoding="utf-8", errors="replace")
-    metadata = parse_blind_review_pack_metadata(pack_path)
+    if max_stream_bytes is None or p0_p1_omitted_cap is None:
+        worker = load_context_budget_config().worker
+        if max_stream_bytes is None:
+            max_stream_bytes = worker.pack_stream_hard_bytes
+        if p0_p1_omitted_cap is None:
+            p0_p1_omitted_cap = worker.p0_p1_omitted_prompt_cap
+    cap = max(0, p0_p1_omitted_cap)
+    metadata, header, body = _scan_pack(pack_path, max_stream_bytes, prompt=True)
     try:
         decoded_checks = json.loads(metadata.get("approved_checks") or "{}")
     except (TypeError, ValueError, RecursionError):
@@ -450,34 +582,24 @@ def render_blind_pack_for_prompt(
         else []
     )
 
-    lines = text.splitlines(keepends=True)
-    header_end = 1 if lines else 0
-    for index in range(1, len(lines)):
-        if not lines[index].rstrip("\n").partition(": ")[1]:
-            break
-        header_end = index + 1
-    header, body = lines[:header_end], lines[header_end:]
-    rendered: list[str] = []
-    emitted_ids = False
-    for index, line in enumerate(header):
-        if index == 0:
-            rendered.append(line)
-            continue
-        key, separator, _value = line.partition(": ")
-        if separator and key in _PROMPT_STRIPPED_HEADER_KEYS:
-            if key == "approved_checks":
-                rendered.append(
-                    f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n"
-                )
-                emitted_ids = True
-            elif key == "p0_p1_omitted_files" and omitted_files:
-                rendered.append(
-                    f"omitted_p0_p1_files: {json.dumps(omitted_files, ensure_ascii=False)}\n"
-                )
-            continue
-        rendered.append(line)
-    if not emitted_ids and header:
-        rendered.append(f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n")
+    truncated = len(omitted_files) > cap or metadata.get("p0_p1_omitted_truncated") == "true"
+    omitted_summary = ""
+    if omitted_files:
+        omitted_summary = f"omitted_p0_p1_files: {json.dumps(omitted_files[:cap], ensure_ascii=False)}\n"
+    if truncated:
+        total = metadata.get("p0_p1_omitted_total", str(len(omitted_files)) if omitted_files else "")
+        if total.isdecimal():
+            omitted_summary += f"omitted_p0_p1_total: {total}\n"
+        omitted_summary += "omitted_p0_p1_truncated: true\n" + _OMITTED_NOTICE
+        if not any(key == _OMITTED_KEY for key, _ in header):
+            header.append((_OMITTED_KEY, ""))
+    approved_summary = f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n"
+    if metadata.get("approved_checks_truncated") == "true":
+        approved_summary = "Approved checks unavailable (stream limit exceeded). Full coverage cannot pass.\n"
+    if header and not any(key == "approved_checks" for key, _ in header):
+        header.append(("approved_checks", ""))
+    summaries = {"approved_checks": approved_summary, _OMITTED_KEY: omitted_summary}
+    rendered = [summaries.get(key, line) for key, line in header]
     if metadata.get("spec_truncated") == "true":
         full_ac = verified_ac_body(pack_path, metadata, run_id=run_id or pack_path.parent.parent.name)
         if full_ac is None:
@@ -489,7 +611,7 @@ def render_blind_pack_for_prompt(
         else:
             instruction = "Full acceptance criteria exceed inline transport budget. Full coverage cannot pass."
         rendered.append("\n" + instruction + "\nCite criterion: AC-NNNN with inspected path evidence for every item.\n")
-    return "".join([*rendered, *body])
+    return "".join(rendered) + body
 
 
 def _visible(rel: str, paths: list[str] | None) -> bool:
@@ -2299,6 +2421,30 @@ def _threat_model_section(
     return lines
 
 
+def _omitted_header(names: Sequence[str]) -> list[str]:
+    """Keep the normal json.dumps layout without serializing an unbounded list."""
+    encoded: list[str] = []
+    size = 2  # brackets
+    byte_limit = 262_144
+    preview_count = 50
+    candidates = names[:preview_count] if len(names) > 2_000 else names
+    for name in candidates:
+        if len(name) > byte_limit:
+            break
+        entry = json.dumps(name)
+        size += len(entry) + (2 if encoded else 0)  # ensure_ascii=True, comma and space
+        if size > byte_limit:
+            break
+        encoded.append(entry)
+    if len(encoded) == len(names):
+        return [f"p0_p1_omitted_files: [{', '.join(encoded)}]"]
+    return [
+        f"p0_p1_omitted_files: [{', '.join(encoded[:preview_count])}]",
+        f"p0_p1_omitted_total: {len(names)}",
+        "p0_p1_omitted_truncated: true",
+    ]
+
+
 def _write_pack_manifest(
     pack_path: Path,
     *,
@@ -2944,7 +3090,7 @@ def build_blind_review_pack(
         f"omitted_files: {json.dumps(omitted[:20])}",
         *([f"omitted_files_total: {len(omitted)}"] if len(omitted) > 20 else []),
         f"target_diff_files: {json.dumps(target_diff_files)}",
-        f"p0_p1_omitted_files: {json.dumps(p0_p1_omitted_files)}",
+        *_omitted_header(p0_p1_omitted_files),
         f"approved_checks: {approved_checks_json}",
         f"approved_check_specs: {approved_check_specs_json}",
         f"contract_sha256: {contract_sha256}",
