@@ -796,6 +796,9 @@ def build_human_decisions_projection(
             if reason:
                 tid = str(interrupt.get("task_id") or "").strip()
                 task_row = by_id.get(tid)
+                task_state = _task_state(task_row) if task_row is not None else ""
+                # Cancellation resolves the task's question, but the DAG remains halted.
+                cancelled_failure = reason == "execution_failed" and task_state == "cancelled"
                 # Dispatch run-level reasons FIRST: the generic task-state shortcut would hide an
                 # apply door once the run was applied and a merge door on ONE resolved task.
                 if reason == "apply_confirmation_required":
@@ -808,8 +811,7 @@ def build_human_decisions_projection(
                     # interrupt is additionally resolved by a successful finish whose claim no longer
                     # asks for a decision; other reasons (`uncontracted_api_or_security`, ...) stay
                     # visible on `succeeded` until the operator explicitly resolves them.
-                    task_state = _task_state(task_row) if task_row is not None else ""
-                    resolved = bool(tid) and task_row is not None and (
+                    resolved = bool(tid) and task_row is not None and not cancelled_failure and (
                         task_state in _RESOLVED_INTERRUPT_TASK_STATES
                         or (
                             reason == "needs_decision"
@@ -824,7 +826,7 @@ def build_human_decisions_projection(
                         "task_id": tid,
                         "detail": str(interrupt.get("detail") or ""),
                         "scope": _interrupt_scope(interrupt, task_row, tasks_by_id=by_id),
-                        "options": _decision_options(reason),
+                        "options": [] if cancelled_failure else _decision_options(reason),
                         "revision": _task_revision(task_row),
                     }
                     if (

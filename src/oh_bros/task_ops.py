@@ -3310,7 +3310,9 @@ def decide_task_operation(
             )
         )
     if dec_kind == DecisionKind.CONTINUE and expand_added:
-        extra_kwargs.update(_supported_kwargs(ledger.record_decision, spec_changed=True))
+        extra_kwargs.update(
+            _supported_kwargs(ledger.record_decision, spec_changed=True, expanded_write_scope=expand_added)
+        )
     if explicit_override:
         extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
 

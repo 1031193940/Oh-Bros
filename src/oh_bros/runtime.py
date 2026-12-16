@@ -84,7 +84,7 @@ from oh_bros.workspace.isolation import (
     is_reparse_or_symlink,
 )
 from oh_bros.workspace.project_contract import load_project_contract
-from oh_bros.workspace.scope_lock import path_matches_pattern
+from oh_bros.workspace.scope_lock import path_matches_pattern, scopes_overlap
 
 OneWayDoorReason = Literal[
     "needs_decision",
@@ -2623,6 +2623,7 @@ class AutonomousDagRuntime:
                 TaskState.RUNNING.value,
                 TaskState.SUCCEEDED.value,
                 TaskState.ACCEPTED.value,
+                TaskState.CANCELLED.value,
             }
 
             def _row_resolved_from_needs_decision(candidate: Mapping[str, Any] | None) -> bool:
@@ -3171,6 +3172,8 @@ class AutonomousDagRuntime:
         expected_risk: RiskLevel | None = None,
         expected_frozen_paths: Sequence[str] = (),
         expected_allow_dependency_changes: bool = False,
+        ledger: Ledger | None = None,
+        expanded_scopes: dict[str, list[str]] | None = None,
     ) -> tuple[bool, str]:
         """Verify that an existing ledger task row strictly matches the slice's contract."""
         if str(row.get("run_id") or "") != run_id:
@@ -3204,8 +3207,15 @@ class AutonomousDagRuntime:
                 return False, f"risk downgrade ({brief.risk.value!r} < {expected_risk.value!r})"
         expected_sig = cls._normalized_scope_signature(expected_write_scope)
         actual_sig = cls._normalized_scope_signature(brief.write_scope)
-        if expected_access == AccessMode.WRITE or expected_sig or actual_sig:
-            if actual_sig != expected_sig:
+        if actual_sig != expected_sig:
+            authorized_added = (
+                ledger.list_authorized_scope_expansions(run_id, str(row["task_id"]))
+                if ledger is not None and expected_access == AccessMode.WRITE else []
+            )
+            # Exact union preserves every original path and excludes unaudited additions.
+            if not authorized_added or actual_sig != cls._normalized_scope_signature(
+                [*expected_write_scope, *authorized_added]
+            ):
                 return False, f"write_scope mismatch ({actual_sig!r} != {expected_sig!r})"
         if expected_frozen_paths:
             expected_frozen = set(cls._normalized_scope_signature(expected_frozen_paths))
@@ -3236,6 +3246,8 @@ class AutonomousDagRuntime:
             actual_row_deps = sorted({str(d).strip() for d in parsed_deps if str(d).strip()})
             if actual_row_deps != expected_deps:
                 return False, f"depends_on_json mismatch ({actual_row_deps!r} != {expected_deps!r})"
+        if actual_sig != expected_sig and expanded_scopes is not None:
+            expanded_scopes[slice_id] = actual_sig
         return True, ""
 
     @classmethod
@@ -3351,13 +3363,15 @@ class AutonomousDagRuntime:
         by_task_id = {str(row["task_id"]): row for row in rows}
         by_request = {str(row.get("request_id") or ""): row for row in rows}
         expectations = cls._slice_expectations(plan)
+        expanded_scopes: dict[str, list[str]] = {}
 
         mapping: dict[str, str] = {}
         bound_rows: dict[str, tuple[str, Mapping[str, Any]]] = {}
         used_task_ids: set[str] = set()
         missing: list[str] = []
 
-        for slice_id, _goal in cls._ordered_slices(plan):
+        order = cls._ordered_slices(plan)
+        for slice_id, _goal in order:
             spec = expectations[slice_id]
             candidate: Mapping[str, Any] | None = None
             source_label = ""
@@ -3390,6 +3404,8 @@ class AutonomousDagRuntime:
                 expected_dep_tids = [mapping[dep] for dep in spec.depends_on]
                 ok, reason = cls._bind_existing_task(
                     candidate,
+                    ledger=ledger,
+                    expanded_scopes=expanded_scopes,
                     run_id=plan.run_id,
                     slice_id=slice_id,
                     expected_access=spec.access,
@@ -3404,7 +3420,7 @@ class AutonomousDagRuntime:
                 )
                 if not ok:
                     raise ValueError(
-                        f"task_binding_mismatch: {source_label} for slice {slice_id!r}: {reason}"
+                        f"task_binding_mismatch: {reason} for {source_label} for slice {slice_id!r}"
                     )
                 task_id = str(candidate["task_id"])
                 if task_id in used_task_ids:
@@ -3417,6 +3433,26 @@ class AutonomousDagRuntime:
                 continue
 
             missing.append(slice_id)
+
+        if expanded_scopes:
+            # Check both sides' effective scopes, including peers without an active lease.
+            # Keep the original plan intact as the binding baseline for future resumes.
+            ancestors: dict[str, set[str]] = {}
+            for slice_id, _ in order:
+                parents = expectations[slice_id].depends_on
+                ancestors[slice_id] = set(parents)
+                for parent in parents:
+                    ancestors[slice_id].update(ancestors[parent])
+            for slice_id, scope in expanded_scopes.items():
+                for peer_id, peer in expectations.items():
+                    if peer_id == slice_id or peer.access != AccessMode.WRITE:
+                        continue
+                    if peer_id in ancestors[slice_id] or slice_id in ancestors[peer_id]:
+                        continue
+                    if scopes_overlap(scope, expanded_scopes.get(peer_id, peer.write_scope)):
+                        raise ValueError(
+                            f"task_binding_mismatch: write_scope overlap after expansion: {slice_id} <-> {peer_id}"
+                        )
 
         return bound_rows, missing
 
@@ -3836,7 +3872,13 @@ class AutonomousDagRuntime:
                         contract_paths=contract_paths,
                         claimed=stored_claimed,
                     )
-                    recovery_owds = [cand for cand in (persisted_owd, owd) if cand is not None]
+                    # Cancellation keeps the last attempt's result and claim for audit.
+                    # Neither can reopen the decision the operator just resolved.
+                    recovery_owds = [
+                        candidate for candidate in (persisted_owd, owd)
+                        if candidate is not None
+                        and not (task_state == TaskState.CANCELLED.value and candidate.reason == "needs_decision")
+                    ]
                     if recovery_owds:
                         best_recovery_owd = min(
                             recovery_owds,

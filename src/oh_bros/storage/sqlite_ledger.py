@@ -463,6 +463,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "author_families_json", "TEXT NOT NULL DEFAULT '[]'"),
     # M4 Wave 1A: native phase attribution on the existing v6 attempt_phases table.
     ("attempt_phases", "agent_id", "TEXT NOT NULL DEFAULT ''"),
+    ("decisions", "expanded_write_scope_json", "TEXT"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -2615,6 +2616,7 @@ class Ledger:
         spec_changed: bool = False,
         regression_test_paths: list[str] | None = None,
         expected_check_ids: list[str] | None = None,
+        expanded_write_scope: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         override = (override_reason or "").strip()
@@ -2796,8 +2798,8 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO decisions(run_id, task_id, revision, decision, feedback, created_at,
-                                      failure_sig, override_reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                      failure_sig, override_reason, expanded_write_scope_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -2808,6 +2810,8 @@ class Ledger:
                     now,
                     str(task["last_failure_sig"] or ""),
                     override,
+                    json.dumps(list(expanded_write_scope))
+                    if decision == DecisionKind.CONTINUE and expanded_write_scope else None,
                 ),
             )
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
@@ -3267,6 +3271,23 @@ class Ledger:
                 (run_id, task_id, task_id, max(0, limit)),
             )
             return [dict(row) for row in rows]
+
+    def list_authorized_scope_expansions(self, run_id: str, task_id: str) -> list[str]:
+        """Replay all audited additions in decision order, failing closed on malformed history."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT expanded_write_scope_json FROM decisions
+                   WHERE run_id = ? AND task_id = ? AND decision = 'continue'
+                     AND expanded_write_scope_json IS NOT NULL ORDER BY id""",
+                (run_id, task_id),
+            )
+            additions: list[str] = []
+            for row in rows:
+                paths = _json_list(row["expanded_write_scope_json"])
+                if not paths or not all(isinstance(path, str) and path.strip() for path in paths):
+                    return []
+                additions.extend(paths)
+            return list(dict.fromkeys(additions))
 
     def record_span(
         self, run_id: str, phase: str, start_s: float, *, span_id: str | None = None,
