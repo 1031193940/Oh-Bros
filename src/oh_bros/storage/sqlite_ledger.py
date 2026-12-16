@@ -693,45 +693,19 @@ def _context_decision_msg(task_id: str) -> str:
     )
 
 
-def _row_requires_context_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+def _current_interrupted_observed(row: Mapping[str, Any] | sqlite3.Row) -> Mapping[str, Any]:
+    """Continue/reroute preserves result_json, even if the next attempt loses its lease."""
     try:
         if row["state"] != TaskState.INTERRUPTED.value:
-            return False
+            return {}
         raw = row["result_json"]
         if not isinstance(raw, str) or not raw.strip():
-            return False
-        result = json.loads(raw)
-    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
-        return False
-    observed = result.get("observed") if isinstance(result, dict) else None
-    context = observed.get("context") if isinstance(observed, dict) else None
-    return isinstance(context, dict) and context.get("requires_context_decision") is True
-
-
-def _row_requires_budget_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
-    """True only for an `interrupted` row whose stored observation demands a budget decision.
-
-    Deliberately state-aware: `record_decision(continue|reroute)` moves the row to `prepared`
-    without clearing `result_json`, so the stale flag is ignored and the task can be claimed.
-    """
-    try:
-        state = str(row["state"] or "")
-    except (KeyError, IndexError):
-        return False
-    if state != TaskState.INTERRUPTED.value:
-        return False
-    try:
-        raw = row["result_json"]
-    except (KeyError, IndexError):
-        return False
-    if not isinstance(raw, str) or not raw.strip():
-        return False
-    try:
+            return {}
         parsed = json.loads(raw)
-    except (TypeError, ValueError, RecursionError):
-        return False
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        return {}
     if not isinstance(parsed, Mapping):
-        return False
+        return {}
     try:
         row_attempt_raw = row["attempt"]
     except (KeyError, IndexError):
@@ -750,11 +724,18 @@ def _row_requires_budget_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
     if row_attempt is not None and res_attempt is not None and res_attempt < row_attempt:
         # A later attempt was claimed and then interrupted without overwriting `result_json`:
         # the stored observation belongs to an earlier attempt, so it cannot gate this one.
-        return False
+        return {}
     observed = parsed.get("observed")
-    if not isinstance(observed, Mapping):
-        return False
-    budget = observed.get("tool_budget")
+    return observed if isinstance(observed, Mapping) else {}
+
+
+def _row_requires_context_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+    context = _current_interrupted_observed(row).get("context")
+    return isinstance(context, Mapping) and context.get("requires_context_decision") is True
+
+
+def _row_requires_budget_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+    budget = _current_interrupted_observed(row).get("tool_budget")
     if not isinstance(budget, Mapping):
         return False
     return budget.get("requires_budget_decision") is True
@@ -1560,10 +1541,15 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             now = utc_now_iso()
             updated = conn.execute(
-                """UPDATE tasks SET last_intent_revision = ?, intent_stale = 0, intent_stale_stopping = 0,
-                   updated_at = ? WHERE task_id = ?
-                   AND (last_intent_revision != ? OR intent_stale != 0 OR intent_stale_stopping != 0)""",
-                (intent_revision, now, task_id, intent_revision),
+                """UPDATE tasks SET last_intent_revision = :revision,
+                   intent_stale = CASE WHEN runs.intent_revision > :revision THEN intent_stale ELSE 0 END,
+                   intent_stale_stopping = CASE WHEN runs.intent_revision > :revision
+                                                THEN intent_stale_stopping ELSE 0 END,
+                   updated_at = :now FROM runs WHERE tasks.run_id = runs.run_id AND tasks.task_id = :task_id
+                   AND (last_intent_revision < :revision
+                        OR (last_intent_revision = :revision AND runs.intent_revision <= :revision
+                            AND (intent_stale != 0 OR intent_stale_stopping != 0)))""",
+                {"revision": intent_revision, "now": now, "task_id": task_id},
             )
             if updated.rowcount:
                 self._record_task_change(conn, task_id, "task_intent_synced", now)

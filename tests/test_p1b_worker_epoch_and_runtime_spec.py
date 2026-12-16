@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 from contextlib import closing
 from functools import partial
 from unittest.mock import Mock, patch
@@ -13,11 +14,15 @@ import pytest
 import test_v05_phase1_fpy_pool_spec as phase1
 from oh_bros import runner
 from oh_bros.contracts import (
+    ClaimedReport,
     ContextBudgetConfig,
     ContextObservation,
+    DecisionKind,
     FailureKind,
     NormalizedEvent,
+    ObservedReport,
     TaskBrief,
+    TaskExecutionResult,
     TaskState,
 )
 from oh_bros.execution.context_budget import ContextBudgetMachine
@@ -57,8 +62,9 @@ def test_interrupt_wave_logs_only_updated_attempts(lab):
 def test_context_interrupt_released_by_prepared_state():
     row = {
         "state": "interrupted",
+        "attempt": 1,
         "brief_json": TaskBrief(goal="inspect").model_dump_json(),
-        "result_json": json.dumps({"observed": {"context": {"requires_context_decision": True}}}),
+        "result_json": json.dumps({"attempt": 1, "observed": {"context": {"requires_context_decision": True}}}),
     }
     inspect = partial(
         AutonomousDagRuntime._inspect_row_for_interrupt, task_id="task", row=row, observed=None, contract_paths=[],
@@ -334,6 +340,93 @@ def test_intent_arriving_during_prompt_sync_is_not_lost(lab, worker, monkeypatch
 
     monkeypatch.setattr(runner.Ledger, "mark_task_intent_synced", amend_then_sync)
     result = runner.execute_task(task_id, paths=lab.paths)
-    assert lab.db.get_task(task_id)["last_intent_revision"] == 1
+    task = lab.db.get_task(task_id)
+    assert task["last_intent_revision"] == 1
+    assert task["intent_stale"] == task["intent_stale_stopping"] == 1
     assert result.state == TaskState.NEEDS_DECISION
     assert "intent_revision changed (1 -> 2)" in result.observed.failure_detail
+
+
+@pytest.mark.parametrize("failure", ["lease_loss", "crash"])
+def test_fresh_epoch_without_replacement_session_replays_intent(lab, worker, failure):
+    task_id = phase1.task(lab, "inspect", role="explore", session_mode="resume")
+    attempt, _ = lab.db.claim_task_attempt(task_id=task_id, account_key="account", pid=os.getpid())
+    assert lab.db.commit_attempt_result(result=TaskExecutionResult(
+        run_id="phase1", task_id=task_id, attempt=attempt, state=TaskState.INTERRUPTED, claimed=ClaimedReport(),
+        observed=ObservedReport(agent_id="codex", family="codex", cwd=".", exit_code=-1, duration_s=1, session_id="S"),
+    ))
+    _amend(lab, "tighten")
+    lab.db.record_decision(
+        run_id="phase1", task_id=task_id, expected_revision=lab.db.get_task(task_id)["revision"],
+        decision=DecisionKind.CONTINUE,
+    )
+    if failure == "lease_loss":
+        lost = threading.Event()
+        lost.set()
+        with patch.object(runner, "_start_heartbeat", return_value=(Mock(), Mock(), lost)):
+            result = runner.execute_task(task_id, paths=lab.paths)
+        assert result.state == TaskState.INTERRUPTED and not worker.turns
+        assert "before the worker was spawned" in result.observed.failure_detail
+    else:
+        spawn = runner.spawn_managed_process
+
+        def crash_before_session(argv, **kwargs):
+            return spawn([sys.executable, "-I", "-c", "raise SystemExit(1)"], **kwargs)
+
+        with (
+            patch.object(runner, "spawn_managed_process", crash_before_session),
+            patch.object(runner.CircuitBreakerManager, "record_failure"),
+        ):
+            result = runner.execute_task(task_id, paths=lab.paths)
+        assert result.observed.exit_code == 1 and result.observed.context.prompt_mode == "fresh_epoch"
+    assert result.attempt == 2 and result.observed.session_id is None
+    task = lab.db.get_task(task_id)
+    assert task["session_id"] == "S" and task["last_intent_revision"] == 0
+    lab.db.record_decision(
+        run_id="phase1", task_id=task_id, expected_revision=task["revision"], decision=DecisionKind.CONTINUE,
+    )
+    adapter = runner.get_adapter("codex", paths=lab.paths)
+    with patch.object(type(adapter), "build_invocation", wraps=adapter.build_invocation) as invocation:
+        retry = runner.execute_task(task_id, paths=lab.paths)
+    assert retry.attempt == 3 and retry.state == TaskState.SUCCEEDED, retry.observed.failure_detail
+    assert retry.observed.context.prompt_mode == "fresh_epoch"
+    assert retry.observed.context.epoch_reason == "intent_revision_changed"
+    assert invocation.call_args.kwargs["resume_session_id"] is None
+    assert "Keep the public interface stable" in worker.turns[-1][1] and "## Resume Delta" not in worker.turns[-1][1]
+    task = lab.db.get_task(task_id)
+    assert task["session_id"] == "fixture-session" and task["last_intent_revision"] == 1
+
+
+@pytest.mark.parametrize("arena", [False, True])
+def test_review_pack_must_match_live_intent(lab, arena):
+    run_dir = lab.paths.runs_dir / "phase1"
+    if arena:
+        target = "competing_group:arch"
+        for name in ("alpha", "bravo"):
+            task_id = phase1.task(lab, name, agent=name, role="design", competing_group="arch")
+            report = phase1.put(run_dir, f"{name}.md", f"Proposal from {name}")
+            result = json.dumps({"observed": {"report_artifact_ref": str(report)}})
+            with lab.db._tx(immediate=True) as connection:
+                connection.execute("UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?", (result, task_id))
+    else:
+        target = phase1.task(lab, "inspect", role="explore")
+    brief = TaskBrief(goal="review", role="verify_review", review_target=target)
+    build = partial(runner.build_blind_review_pack, "phase1", target=target, ledger=lab.db, paths=lab.paths)
+    select = partial(
+        runner._select_blind_review_pack, run_id="phase1", run_dir=run_dir, brief=brief, ledger=lab.db, paths=lab.paths,
+    )
+    original = build().pack_path
+    assert select([original])[0] == original
+    _amend(lab, "tighten")
+    assert select([original]) == (None, {})
+    rebuilt = build().pack_path
+    assert select([rebuilt])[0] == rebuilt
+
+
+def test_early_exit_falls_back_only_with_real_database(lab):
+    run = lab.db.ensure_run("phase1", str(lab.repo))
+    with patch.object(runner.ports, "refresh_mission_view", None), patch.object(runner.subprocess, "run") as spawn:
+        runner._refresh_early_exit(object(), lab.paths, run, lab.repo)
+        spawn.assert_not_called()
+        runner._refresh_early_exit(lab.db, lab.paths, run, lab.repo)
+    assert spawn.call_args.args[0] == [sys.executable, "-m", "oh_bros.storage.mission_view"]

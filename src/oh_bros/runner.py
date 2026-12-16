@@ -139,6 +139,8 @@ from oh_bros.quality.baseline import (
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
     _arena_rubric,
+    _contract_spec_digest,
+    _run_intent_binding,
     build_blind_review_pack,
     build_competing_group_blind_pack,
     compute_contract_sha256,
@@ -2621,6 +2623,7 @@ def _prior_integration_pack_state_mismatched(
 
 def _select_arena_pack(
     refs: Sequence[Path], run_dir: Path, target: str, group_name: str,
+    *, intent_revision: int = 0, effective_objective_sha256: str = "",
 ) -> tuple[Path | None, dict[str, str]]:
     # The prepared pack pins the judge's rubric and anonymous ordering, not a Git state.
     reviews = run_dir / "reviews"
@@ -2648,6 +2651,12 @@ def _select_arena_pack(
             and manifest.get("review_policy_digest") == meta.get("review_policy_digest")
         ):
             continue
+        if intent_revision > 0 or effective_objective_sha256:
+            if meta["contract_spec_digest"] != _contract_spec_digest(
+                meta["spec_digest"], meta["contract_sha256"], meta["review_policy_digest"],
+                intent_revision=intent_revision, effective_objective_sha256=effective_objective_sha256,
+            ):
+                continue
         if any(manifest.get(key) != [] for key in ("target_diff_files", "omitted_files", "p0_p1_omitted_files")):
             continue
         if any(manifest.get(key) != {} for key in ("approved_checks", "approved_check_specs")):
@@ -2671,9 +2680,15 @@ def _select_blind_review_pack(
         return None, {}
     target = str(brief.review_target)
     group_name = parse_competing_group_target(target)
-    if group_name is not None:
-        return _select_arena_pack(refs, run_dir, target, group_name)
     try:
+        get_run = getattr(ledger, "get_run", None)
+        run_row = get_run(run_id) if callable(get_run) else None
+        intent_revision, effective_hash = _run_intent_binding(run_row if isinstance(run_row, Mapping) else None)
+        if group_name is not None:
+            return _select_arena_pack(
+                refs, run_dir, target, group_name,
+                intent_revision=intent_revision, effective_objective_sha256=effective_hash,
+            )
         expected_state, expected_spec = _live_review_target_state(
             run_id=run_id, target=target, ledger=ledger, paths=paths
         )
@@ -2690,8 +2705,6 @@ def _select_blind_review_pack(
     # must never satisfy a review of the live policy; legacy packs without the key compare as "".
     live_policy_digest: str | None = None
     live_contract_sha256: str | None = None
-    get_run = getattr(ledger, "get_run", None)
-    run_row = get_run(run_id) if callable(get_run) else None
     raw_project_root = run_row.get("project_root") if isinstance(run_row, Mapping) else None
     project_root = (
         str(raw_project_root)
@@ -2736,6 +2749,15 @@ def _select_blind_review_pack(
         pack_spec = (meta.get("spec_digest") or "").strip()
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
+        pack_digest = str(meta.get("contract_spec_digest") or "").strip()
+        if pack_digest or intent_revision > 0 or effective_hash:
+            expected_digest = _contract_spec_digest(
+                expected_spec or pack_spec, live_contract_sha256 or pack_contract_sha256,
+                live_policy_digest if live_policy_digest is not None else str(meta.get("review_policy_digest") or ""),
+                intent_revision=intent_revision, effective_objective_sha256=effective_hash,
+            )
+            if pack_digest != expected_digest:
+                continue
         if (target in ("integration", "workspace_diff") and not ref.name.startswith("blind-delta-")
                 and meta.get("spec_truncated") not in ("true", "false")):
             list_tasks = getattr(ledger, "list_tasks", None)
@@ -3054,9 +3076,11 @@ def _refresh_early_exit(
     ledger: Ledger, paths: OhBrosPaths, run: dict[str, Any], project_root: Path,
     contract: ProjectContract | None = None,
 ) -> None:
-    if ports.refresh_mission_view is None:
-        return
     try:
+        if ports.refresh_mission_view is None:
+            db_path = getattr(ledger, "db_path", None)
+            if not isinstance(db_path, (str, Path)) or not Path(db_path).is_file():
+                return
         _refresh_run_mission(
             ledger, paths, paths.runs_dir / run["run_id"], run, project_root,
             contract or load_project_contract(project_root),
@@ -4595,16 +4619,6 @@ def _run_claimed_attempt(
         budget_tracker = _RunnerBudgetTracker(budget_plan, role=role_label)
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
-        stale_during_sync = False
-        if current_intent_rev > 0 and current_intent_rev != last_intent_rev:
-            mark_synced = getattr(ledger, "mark_task_intent_synced", None)
-            if callable(mark_synced):
-                mark_synced(task_id, intent_revision=current_intent_rev)
-                # Sync clears intent_stale, including changes that raced prompt preparation.
-                get_run = getattr(ledger, "get_run", None)
-                if callable(get_run):
-                    synced_run = get_run(run_id) or {}
-                    stale_during_sync = int(synced_run.get("intent_revision") or 0) > current_intent_rev
         budget_tracker.seed_initial_prompt(
             prompt_text,
             adapter_kind=adapter_kind,
@@ -4665,6 +4679,8 @@ def _run_claimed_attempt(
     acp_disabled_for_attempt = False
     acp_attempted = False
     cli_attempted = False
+    prompt_dispatched = False
+    prev_recorded_session_id = str(task_row.get("session_id") or "").strip()
     acp_fallback_reason = ""
     codex_force_unelevated = False
     codex_unelevated_fallback_used = False
@@ -4687,8 +4703,6 @@ def _run_claimed_attempt(
         return ctx_obs is None or can_inner_heal_same_session(ctx_cfg, ctx_obs.pressure_state, ctx_obs.confidence)
 
     def _task_is_intent_stale_now() -> bool:
-        if stale_during_sync:
-            return True
         checker = getattr(ledger, "is_task_intent_stale", None)
         return bool(checker(task_id)) if callable(checker) else False
 
@@ -5603,6 +5617,7 @@ def _run_claimed_attempt(
                     spawn_recorded = True
 
         turn_exit_ts = cli_exit_ts if cli_exit_ts is not None else time.monotonic()
+        prompt_dispatched = cli_attempted or acp_attempted
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:
             release_channel_slot()
@@ -7327,6 +7342,18 @@ def _run_claimed_attempt(
                         review_verdict = "fail"
                     elif any(receipt.verdict == "inconclusive" for receipt in replay_receipts):
                         review_verdict = "unverified"
+        # A missing session ID leaves the previous session in the ledger via COALESCE.
+        dispatched_session_id = session_id.strip() if isinstance(session_id, str) else ""
+        if (
+            prompt_dispatched and current_intent_rev > 0 and current_intent_rev > last_intent_rev
+            and (
+                not forced_fresh_epoch or not prev_recorded_session_id
+                or (dispatched_session_id and dispatched_session_id != prev_recorded_session_id)
+            )
+        ):
+            mark_synced = getattr(ledger, "mark_task_intent_synced", None)
+            if callable(mark_synced):
+                mark_synced(task_id, intent_revision=current_intent_rev)
         if final_state not in (TaskState.CANCELLED, TaskState.NEEDS_DECISION) and _task_is_intent_stale_now():
             run_now = ledger.get_run(run_id) if callable(getattr(ledger, "get_run", None)) else None
             now_rev = int((run_now or {}).get("intent_revision") or current_intent_rev)

@@ -253,6 +253,24 @@ def test_interrupted_context_requires_decision_before_claim_or_queue(ledger, dec
     assert ledger.try_claim_queued_attempt(**queue)[0] == 2
 
 
+def test_unleased_attempt_does_not_inherit_previous_context_decision(ledger):
+    task_id = _prepare(ledger)["task_id"]
+    _complete(ledger, task_id, TaskState.INTERRUPTED)
+    first = ledger.get_task(task_id)
+    assert _row_requires_context_decision(first)
+    ledger.record_decision(
+        run_id="r1", task_id=task_id, expected_revision=first["revision"], decision=DecisionKind.CONTINUE,
+    )
+    attempt, slot = ledger.claim_task_attempt(task_id=task_id, account_key="account", pid=os.getpid())
+    assert attempt == 2
+    ledger.release_lease(slot)
+    ledger.recover_zombie_tasks()
+    interrupted = ledger.get_task(task_id)
+    assert interrupted["state"] == "interrupted" and interrupted["result_json"] == first["result_json"]
+    assert not _row_requires_context_decision(interrupted)
+    assert _claim(ledger, task_id) == interrupted["attempt"] + 1
+
+
 def test_context_guard_ignores_malformed_flags():
     for raw in (None, True, "{", "[]", "[" * 2000, '{"observed":[]}', '{"observed":{"context":"bad"}}'):
         assert not _row_requires_context_decision({"state": "interrupted", "result_json": raw})
