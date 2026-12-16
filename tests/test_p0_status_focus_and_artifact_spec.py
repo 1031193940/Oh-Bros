@@ -112,6 +112,13 @@ def test_focus_blocker_survives_trimming_and_breakers_are_run_scoped() -> None:
     changed = json.loads(mcp_server.oh_bros_status(RUN, view="focus", cursor=snapshot["cursor"]))
     assert [entry["key"] for entry in changed["active_breakers"]] == ["channel:openai:default"]
     assert changed["cursor"] != snapshot["cursor"] and changed["all_breakers_count"] == 2
+    ledger.save_breaker(CircuitBreakerRecord(key="account:omp:default", state=BreakerState.OPEN))
+    updated = json.loads(mcp_server.oh_bros_status(RUN, view="focus", cursor=changed["cursor"]))
+    assert updated.get("changed") is not False and updated["all_breakers_count"] == 3
+    assert updated["cursor"] != changed["cursor"]
+    assert [entry["key"] for entry in updated["active_breakers"]] == ["channel:openai:default"]
+    unchanged = json.loads(mcp_server.oh_bros_status(RUN, view="focus", cursor=updated["cursor"]))
+    assert unchanged["changed"] is False
 
 
 def test_focus_priority_and_validation() -> None:
@@ -145,3 +152,14 @@ def test_recovery_is_a_bounded_utf8_index(task_count: int, truncated: bool) -> N
     assert markdown.endswith("\n...[truncated]") is truncated
     short = render_recovery_view({"run_id": RUN, "lease_token": "private"}, [], max_chars=60)
     assert len(short) <= 60 and short.endswith("\n...[truncated]") and "private" not in short
+
+
+def test_recovery_redacts_secrets_and_sanitizes_decision_fields() -> None:
+    markdown = render_recovery_view(
+        {"run_id": "r", "objective": "api_key=sk-live-SECRET keep"}, [],
+        decisions={"pending_human_decisions": [
+            {"reason": "check", "task_id": "Bearer tok1", "revision": "Bearer tok2", "detail": "Bearer abc123"},
+        ]},
+    )
+    assert all(secret not in markdown for secret in ("sk-live-SECRET", "SECRET", "tok1", "tok2", "abc123"))
+    assert "revision=0" in markdown and "keep" in markdown

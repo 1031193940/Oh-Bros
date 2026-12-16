@@ -254,6 +254,12 @@ def test_hooks_merge_anchor_and_stop_observes_without_injection(paths, ledger, m
     with path.open("ab") as stream:
         stream.write(_line(3, "CHECKPOINT"))
     assert hooks.handle_pre_invocation(payload) == {}
+    assert load_conversation_cursor(paths, "conv")["last_checkpoint_step"] == 2
+    resumed = hooks.handle_pre_invocation({**payload, "lastUserInput": "/bros-review continue"})
+    assert any("checkpoint step 3" in step["systemMessage"]["systemMessage"] for step in resumed["injectSteps"])
+    assert load_conversation_cursor(paths, "conv")["last_injected_checkpoint_step"] == 3
+    assert get_run_checkpoint_epoch(paths, "active") == 3
+    assert hooks.handle_pre_invocation(payload) == {}
 
 
 def test_strict_audit_requires_complete_worker_and_host(ledger):

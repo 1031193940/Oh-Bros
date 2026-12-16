@@ -2109,7 +2109,8 @@ def oh_bros_status(
         )
         digest = _snapshot_digest((
             run_id, epoch, run_row.get("status"), run_row.get("applied_state"), task_versions,
-            _snapshot_digest(pending), _snapshot_digest(breaker_entries), task_id or "", limit or 0,
+            _snapshot_digest(pending), _snapshot_digest(breaker_entries), len(active_breakers),
+            task_id or "", limit or 0,
         ))
         snapshot_cursor = f"v1:{epoch}:{digest[:16]}"
         if view == "focus" and cursor == snapshot_cursor:

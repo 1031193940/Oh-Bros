@@ -19,6 +19,7 @@ from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.storage.live_state import redact_sensitive_text
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
 _RISK_ORDER: tuple[RiskLevel, ...] = (
@@ -948,13 +949,13 @@ def render_recovery_view(
             return ""
         if re.search(r"\b(lease_token|result_json|transcript|credentials|env)\b", value, re.I):
             return "[redacted]"
-        return _clean_prose(value, limit)
+        return _clean_prose(redact_sensitive_text(value), limit)
 
     objective = run.get("objective") or ""
     goal_hash = hashlib.sha256(objective.encode("utf-8", errors="replace")).hexdigest()[:16]
     counts = Counter(task.get("state") for task in tasks)
     lines = [
-        f"# Recovery · run_id={run.get('run_id')}",
+        f"# Recovery · run_id={preview(run.get('run_id'), 128) or '-'}",
         f"status={run.get('status')} applied_state={run.get('applied_state', 'unapplied')}",
         f"integration_branch={preview(run.get('integration_branch'))} base_commit={preview(run.get('base_commit'))}",
         f"goal_sha256={goal_hash}",
@@ -964,9 +965,11 @@ def render_recovery_view(
         "## pending_human_decisions",
     ]
     for decision in decisions.get("pending_human_decisions", []):
+        raw_rev = decision.get("revision", 0)
+        rev = raw_rev if type(raw_rev) is int else 0
         lines.append(
-            f"- {preview(decision.get('reason'))} task_id={decision.get('task_id') or '-'} "
-            f"revision={decision.get('revision', 0)} {preview(decision.get('detail'))}".rstrip()
+            f"- {preview(decision.get('reason'))} task_id={preview(decision.get('task_id'), 64) or '-'} "
+            f"revision={rev} {preview(decision.get('detail'))}".rstrip()
         )
     lines.append("## Active, blocked and failed tasks")
     for task in tasks:
