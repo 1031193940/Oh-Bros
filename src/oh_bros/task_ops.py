@@ -34,7 +34,10 @@ from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import parse_competing_group_target
 from oh_bros.quality.context_projection import replace_rework_reason_block
-from oh_bros.quality.handoff import build_reroute_handoff
+from oh_bros.quality.handoff import (
+    build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
+    verify_carry_patch_binding, write_carry_patch_binding,
+)
 from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.routing import circuit_breaker as _cb
@@ -47,6 +50,7 @@ from oh_bros.runner import _file_mutex
 from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
+from oh_bros.storage.host_context import _is_link
 from oh_bros.storage.mission_view import (
     build_run_task_risk_meta, compact_ratchet_events, compute_task_risk_meta,
     read_task_triage_snapshot, recovery_view_path, update_mission_file, write_recovery_view_file,
@@ -2386,15 +2390,40 @@ def _reroute_spec_changed(
     return _spec_view(new_brief) != _spec_view(old_brief)
 
 
-def _discard_handoff(handoff: Any) -> None:
+def _discard_handoff(handoff: Any, precomputed_carry_patch_path: Path | None = None) -> None:
     """Remove un-published handoff artifacts produced by a request that lost the revision CAS."""
-    for raw in (getattr(handoff, "handoff_doc_path", None), getattr(handoff, "carry_patch_path", None)):
+    patch = getattr(handoff, "carry_patch_path", None)
+    artifacts = [getattr(handoff, "handoff_doc_path", None)]
+    if patch and Path(patch) != precomputed_carry_patch_path:
+        artifacts.extend([patch, carry_patch_meta_path(Path(patch))])
+    for raw in artifacts:
         if not raw:
             continue
         try:
-            Path(raw).unlink(missing_ok=True)
+            path = Path(raw)
+            if path != precomputed_carry_patch_path and not _is_link(path.parent):
+                path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _reroute_carry_binding(cpath: Path, task_row: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate existing provenance before a builder can replace it, or bind new bytes."""
+    try:
+        meta_path = carry_patch_meta_path(cpath)
+        consumed = carry_patch_consumed_path(cpath)
+        if any(_is_link(path) for path in (cpath.parent, cpath, meta_path, consumed)) or consumed.exists():
+            return None
+        task_id = str(task_row["task_id"])
+        if not meta_path.exists():
+            return write_carry_patch_binding(
+                cpath, task_id=task_id, attempt=int(task_row.get("attempt") or 0),
+                author_families=extract_task_author_families(task_row),
+            )
+        ok, _, meta = verify_carry_patch_binding(cpath, task_id=task_id, require_meta=True)
+        return meta if ok else None
+    except (OSError, ValueError):
+        return None
 
 
 def _has_any_reparse_component(path: Path) -> bool:
@@ -2922,6 +2951,7 @@ def decide_task_operation(
     handoff_ref: str | None = None
     handoff: Any = None
     handoff_unique = False
+    prepared_patch: Path | None = None
     escalated_from: str | None = None
     diversity_warning: str | None = None
     explicit_override = str(override_reason or "").strip()
@@ -3098,7 +3128,8 @@ def decide_task_operation(
                 except (TypeError, ValueError, RecursionError):
                     pass
         final_handoff_mode: Literal["clean_base", "carry_diff"] = safe_handoff_mode
-        prepared_patch: Path | None = None
+        prepared_binding = None
+        carried_families: set[str] = set()
         if final_handoff_mode == "carry_diff":
             # Resolve and materialize the patch first; the handoff doc must describe the state that
             # the next worker will actually inherit.
@@ -3110,8 +3141,14 @@ def decide_task_operation(
                 token=token,
                 verified_bytes=verified_auto_bytes if norm_handoff == "auto" else None,
             )
-            if prepared_patch is None:
+            if prepared_patch is not None:
+                prepared_binding = _reroute_carry_binding(prepared_patch, task_row)
+            if prepared_binding is None:
                 final_handoff_mode = "clean_base"
+            else:
+                carried_families.update(extract_task_author_families(task_row))
+                carried_families.update(prepared_binding.get("author_families") or [])
+                handoff_task_row = {**handoff_task_row, "author_families_json": json.dumps(sorted(carried_families))}
         precomputed_kwargs: dict[str, Any] = {}
         if final_handoff_mode == "carry_diff" and prepared_patch is not None:
             precomputed_kwargs["precomputed_carry_patch_path"] = prepared_patch
@@ -3134,7 +3171,15 @@ def decide_task_operation(
                 # `auto` MUST publish the single-FD verified bytes; never trust the builder's own
                 # worktree re-export (which could observe a post-verification disk swap).
                 handoff.carry_patch_path = str(prepared_patch)
-            elif not handoff.carry_patch_path:
+            binding = None
+            if handoff.carry_patch_path:
+                cpath = Path(handoff.carry_patch_path)
+                binding = _reroute_carry_binding(cpath, task_row)
+                if binding and prepared_binding and binding["patch_sha256"] != prepared_binding["patch_sha256"]:
+                    binding = None
+            if binding is not None:
+                carried_families.update(binding.get("author_families") or [])
+            else:
                 # The builder could not attach the preflight patch (e.g. worktree raced away). Rebuild
                 # a truthful clean-base handoff instead of returning carry_diff text with no patch.
                 final_handoff_mode = "clean_base"
@@ -3162,9 +3207,7 @@ def decide_task_operation(
         brief.carry_patch_path = handoff.carry_patch_path
         # Carry-diff inherits historical bytes, so every prior author family stays excluded from a
         # later blind review. Clean-base starts from the verified base and drops that history.
-        brief.carried_author_families = (
-            extract_task_author_families(task_row) if safe_handoff_mode == "carry_diff" else []
-        )
+        brief.carried_author_families = sorted(carried_families) if safe_handoff_mode == "carry_diff" else []
         brief.agent = reroute_agent or "auto"
         if brief.agent != str(task_row["agent_id"]):
             # Model/provider pins belong to the previous agent; let the router pick anew.
@@ -3279,7 +3322,7 @@ def decide_task_operation(
                         and _TIER_RANK.get(sel_tier, 99) > _TIER_RANK.get(orig_tier, 99)
                     ):
                         if handoff_unique:
-                            _discard_handoff(handoff)
+                            _discard_handoff(handoff, prepared_patch)
                         return _err(
                             f"No healthy candidate at tier '{orig_tier}' after {prev_kind}; "
                             "pass escalate_tier=True to upgrade."
@@ -3316,14 +3359,14 @@ def decide_task_operation(
                 sel_family in caller_excluded
             ):
                 if handoff_unique:
-                    _discard_handoff(handoff)
+                    _discard_handoff(handoff, prepared_patch)
                 return _err(
                     f"No independent agent available for reroute (selected family '{sel_family}' is excluded).",
                     exclude_families=brief.exclude_families[:6],
                 )
         if routed.selected_agent is None:
             if handoff_unique:
-                _discard_handoff(handoff)
+                _discard_handoff(handoff, prepared_patch)
             return _err(_route_failure(routed, reroute_brief, "No alternate agent available for reroute."))
         new_meta = _route_meta(routed)
         if effective_reroute_risk == RiskLevel.CRITICAL or brief.risk == RiskLevel.CRITICAL:
@@ -3331,7 +3374,7 @@ def decide_task_operation(
                 routed.selected_agent, routed.selected_model, routed.selected_effort, new_meta, policy,
             ):
                 if handoff_unique:
-                    _discard_handoff(handoff)
+                    _discard_handoff(handoff, prepared_patch)
                 return _err(error)
         new_brief = brief
         new_agent_id = routed.selected_agent.agent_id
@@ -3419,7 +3462,7 @@ def decide_task_operation(
         )
     except (ConflictError, KeyError, ValueError) as exc:
         if handoff is not None and handoff_unique:
-            _discard_handoff(handoff)
+            _discard_handoff(handoff, prepared_patch)
         return _err(str(exc))
     invalidate_quick_discovery_cache()
 

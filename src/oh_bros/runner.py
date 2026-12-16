@@ -106,6 +106,7 @@ from oh_bros.execution.context_budget import (
     ContextBudgetMachine,
     can_inner_heal_same_session,
     decide_continuation,
+    fresh_epoch_exhausted,
 )
 from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
@@ -161,6 +162,7 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
+from oh_bros.quality.handoff import _read_patch_bytes_nofollow, mark_carry_patch_consumed, verify_carry_patch_binding
 from oh_bros.quality.review_pack_meta import (
     AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_diff_truncated, remove_staged_ac,
     stage_ac_sidecar, verified_ac_body,
@@ -168,7 +170,9 @@ from oh_bros.quality.review_pack_meta import (
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
-from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
+from oh_bros.quality.verifier import (
+    find_frozen_scope_conflicts, freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay,
+)
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -224,6 +228,7 @@ from oh_bros.workspace.project_contract import (
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 from oh_bros.workspace.worktree_pool import (
     WorktreePool,
+    _resolve_pool_bucket_for_slot,
     acquire_selfcheck_worktree_guard,
     is_worktree_busy_in_selfcheck,
     release_selfcheck_worktree_guard,
@@ -2035,6 +2040,90 @@ def _extract_context_peak_usage(
     return None, context_size, "none", "none", requests or None
 
 
+def _verify_write_fresh_reuse_takeover(
+    raw_worktree: str | None, *, is_read_only: bool, prev_observed: Mapping[str, Any],
+    paths: OhBrosPaths, task_row: Mapping[str, Any],
+) -> tuple[bool, str]:
+    if is_read_only:
+        return False, "read_only_task"
+    if not raw_worktree or not str(raw_worktree).strip():
+        return False, "worktree_missing"
+    wt = Path(str(raw_worktree))
+    if is_reparse_or_symlink(wt):
+        return False, "worktree_symlink_rejected"
+    if not wt.exists() or not wt.is_dir():
+        return False, "worktree_missing"
+    if prev_observed.get("test_tampering_detected") or str(prev_observed.get("failure_detail", "")).startswith(
+        _HOST_TAMPERING_DETAIL
+    ):
+        return False, "tampering_recorded"
+    if prev_observed.get("reparse_violations"):
+        return False, "reparse_violations_recorded"
+    if prev_observed.get("scope_violations"):
+        return False, "scope_violations_recorded"
+    if prev_observed.get("head_moved"):
+        return False, "head_moved_recorded"
+    if prev_observed.get("overlay_errors") or prev_observed.get("unrestored_artifacts"):
+        return False, "overlay_unrestored"
+    if _is_selfcheck_worktree_active(wt, paths=paths):
+        return False, "selfcheck_active"
+    if str(task_row.get("worktree_path") or "").strip() != str(wt):
+        return False, "worktree_binding_mismatch"
+    return True, ""
+
+
+def _compute_workspace_binding(work_dir: Path, *, ws_mode: str) -> dict[str, str]:
+    empty = {"mode": ws_mode, "head": "", "diff_sha256": ""}
+    if ws_mode != "git_worktree":
+        return empty
+    try:
+        head_result = _run_git(work_dir, ["rev-parse", "HEAD"])
+        status = _run_git(work_dir, ["status", "--porcelain=v1", "-z"])
+        diff = _run_git(work_dir, ["diff", "HEAD"])
+    except (OSError, subprocess.TimeoutExpired):
+        return empty
+    if head_result.returncode or status.returncode or diff.returncode:
+        return empty
+    head = head_result.stdout.strip()
+    raw = f"{head}\0{status.stdout}\0{diff.stdout}".encode("utf-8", errors="surrogateescape")
+    return {"mode": ws_mode, "head": head, "diff_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _write_context_summary(attempt_dir: Path, payload: Mapping[str, Any]) -> str | None:
+    summary_path = attempt_dir / "context_summary.json"
+    try:
+        if is_reparse_or_symlink(attempt_dir) or is_reparse_or_symlink(summary_path):
+            return None
+        write_text_atomic(summary_path, json.dumps(dict(payload), separators=(",", ":")))
+        return str(summary_path)
+    except OSError:
+        return None
+
+
+def _consume_carry_patch(cpath: Path, *, task_id: str, attempt: int) -> tuple[list[str] | None, str]:
+    """Return author families on success, or None for an absent legacy patch."""
+    try:
+        if is_reparse_or_symlink(cpath.parent) or is_reparse_or_symlink(cpath):
+            return None, "carry_patch_symlink_rejected"
+        if not cpath.exists():
+            return None, ""
+    except OSError:
+        return None, "carry_patch_unreadable"
+    ok, reason, meta = verify_carry_patch_binding(cpath, task_id=task_id, require_meta=False)
+    if not ok or meta is None:
+        return None, reason or "carry_patch_meta_missing"
+    try:
+        if not mark_carry_patch_consumed(
+            cpath, task_id=task_id, attempt=attempt, patch_sha256=meta["patch_sha256"],
+        ):
+            return None, "carry_patch_already_consumed"
+        if hashlib.sha256(_read_patch_bytes_nofollow(cpath)).hexdigest() != meta["patch_sha256"]:
+            return None, "carry_patch_hash_mismatch"
+    except (OSError, ValueError):
+        return None, "carry_patch_consume_failed"
+    return list(meta.get("author_families") or []), ""
+
+
 def _previous_attempt_context(
     task_row: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], str, str, int]:
@@ -2105,6 +2194,7 @@ def _round_context(
     wrapup: bool = False, context_signal: str | None = None,
     budget_machine: ContextBudgetMachine | None = None, is_read_only: bool = True,
     epoch_id: int = 0, epoch_reason: str | None = None, prompt_mode_override: str | None = None,
+    summary_ref: str | None = None,
 ) -> ContextObservation | None:
     if cfg.mode == "off":
         return None
@@ -2165,6 +2255,7 @@ def _round_context(
         "peak_source": source, "confidence": confidence, "model_requests_observed": requests,
         "visible_history_bytes": history, "tool_output_bytes": output, "pressure_state": state, "epoch_action": action,
         "epoch_id": epoch_id, "epoch_reason": epoch_reason, "requires_context_decision": requires_decision,
+        "summary_ref": summary_ref,
     })
 
 
@@ -3681,6 +3772,28 @@ def _run_claimed_attempt(
         if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))
         else None
     )
+    pressure_wants_write_fresh = bool(
+        ctx_cfg.mode == "enforce" and prev_pressure_state in ("high", "critical")
+        and prev_confidence in HIGH_CONFIDENCE_SOURCES and not fresh_epoch_exhausted(prev_epoch_id, ctx_cfg)
+    )
+    intent_wants_write_fresh = bool(intent_changed and intent_substantial)
+    write_fresh_reuse_requested = bool(
+        not is_read_only and brief.session_mode == "resume" and ctx_cfg.worker.allow_write_fresh_reuse
+        and (intent_wants_write_fresh or pressure_wants_write_fresh)
+    )
+
+    def block_write_takeover(reason: str) -> TaskExecutionResult:
+        return finish_attempt(state=TaskState.INTERRUPTED, obs=_observed(
+            agent_id=agent_id, family=str(task_row["family"]), cwd=str(project_root), exit_code=-1,
+            duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CANCELLED,
+            failure_detail=f"Write-task fresh-epoch reuse blocked ({reason}). Reroute with clean_base or carry_diff.",
+            context=ContextObservation(
+                epoch_id=prev_epoch_id, epoch_reason=f"write_fresh_reuse_blocked:{reason}",
+                requires_context_decision=True,
+            ),
+            **common_obs,
+        ))
+
     if reuse_dir is not None:
         if prev_observed.get("cwd") == str(reuse_dir) and str(prev_observed.get("failure_detail", "")).startswith(
             _HOST_TAMPERING_DETAIL
@@ -3709,8 +3822,18 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-    if reuse_dir is not None and _is_selfcheck_worktree_active(reuse_dir, paths=paths):
-        # Never reuse a worktree while an older attempt's background SelfCheckPortal thread is still running on it.
+    if write_fresh_reuse_requested:
+        try:
+            verified, rejection = _verify_write_fresh_reuse_takeover(
+                task_row.get("worktree_path"), is_read_only=is_read_only, prev_observed=prev_observed,
+                paths=paths, task_row=task_row,
+            )
+        except OSError:
+            return block_write_takeover("workspace_observation_failed")
+        if not verified:
+            return block_write_takeover(rejection)
+    elif reuse_dir is not None and (not reuse_dir.exists() or _is_selfcheck_worktree_active(reuse_dir, paths=paths)):
+        # A new workspace must still go through carry verification even if a stale path was recorded.
         reuse_dir = None
     is_git, toplevel, head_commit = detect_git_repo(project_root)
     host_root = toplevel or project_root
@@ -3909,6 +4032,8 @@ def _run_claimed_attempt(
             baseline_dir=None if is_git else resume_baseline,
             baseline_hashes={} if is_git else reused_resume_hashes,
         )
+    elif write_fresh_reuse_requested:
+        return block_write_takeover("workspace_not_reused")
     elif is_git and toplevel and base_commit:
         upstream_tip = _integrated_upstream_tip(ledger, run_row, brief, toplevel)
         if upstream_tip:
@@ -4038,6 +4163,28 @@ def _run_claimed_attempt(
     worktree_s = _non_neg_s(wt_end - wt_start)
     phase_state["worktree_s"] = worktree_s
 
+    if write_fresh_reuse_requested:
+        if reuse_dir is None or ws.disposable or ws.work_dir != reuse_dir or not reuse_dir.is_dir():
+            return block_write_takeover("workspace_not_reused")
+        pooled = _resolve_pool_bucket_for_slot(reuse_dir, paths=paths)
+        if pooled is not None:
+            # A new runner has no in-memory generation for a slot leased by the previous attempt.
+            bucket, slot = pooled
+            try:
+                with pool._bucket_mutex(bucket):
+                    lock_info = pool._read_lock(pool._lock_path(bucket, slot)) or {}
+                    generation = lock_info.get("generation")
+                    owned = (
+                        lock_info.get("task_id") == task_id and lock_info.get("lease_mode") == "task"
+                        and isinstance(generation, str) and bool(generation)
+                        and pool.get_lock_generation(slot) in (None, generation)
+                    )
+            except (OSError, sqlite3.Error):
+                return block_write_takeover("workspace_not_reused")
+            if not owned:
+                return block_write_takeover("workspace_not_reused")
+            slot_generation = generation
+
     if ws.mode == "git_worktree" and ws.base_commit and hasattr(ledger, "set_task_base_commit_used"):
         ledger.set_task_base_commit_used(task_id, ws.base_commit, attempt=attempt)
 
@@ -4049,6 +4196,31 @@ def _run_claimed_attempt(
     poisoned_workspace = True
     released = False
     hydrated_baseline_dir: Path | None = None
+
+    def _observe_workspace() -> WorkspaceObservation:
+        if ws.readonly_manifest is not None:
+            fresh = ledger.get_run(task_row["run_id"]) or {}
+            seq = ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
+            verify_readonly_integration_view(
+                run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
+                source=Path(str(fresh.get("integration_worktree") or "")),
+                view=ws.work_dir, integration_seq=seq if seq is not None else -1,
+            )
+        if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
+            return _observe_bounded_non_git_workspace(
+                ws,
+                read_only=is_read_only,
+                write_scope=brief.write_scope,
+                exclude_patterns=resumed_non_git_excludes,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+                preflight_dest_parent=resolve_worktree_root(project_root, paths=paths),
+            )
+        return observe_workspace_changes(
+            ws,
+            read_only=is_read_only,
+            write_scope=brief.write_scope,
+        )
 
     def release_workspace() -> None:
         nonlocal poisoned_workspace, released
@@ -4235,6 +4407,20 @@ def _run_claimed_attempt(
                 if staging is not None and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
 
+        if write_fresh_reuse_requested:
+            try:
+                takeover_obs = _observe_workspace()
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                return block_write_takeover("workspace_observation_failed")
+            copied_env = set(hydration.copied_env_files) - set(takeover_obs.diff_files)
+            touched_paths = [*takeover_obs.diff_files, *takeover_obs.untracked_files]
+            if (
+                takeover_obs.head_moved or takeover_obs.reparse_violations
+                or set(takeover_obs.scope_violations) - copied_env
+                or find_frozen_scope_conflicts(touched_paths, frozen_paths, brief.allow_frozen_path_updates)
+            ):
+                return block_write_takeover("workspace_observation_failed")
+
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
         freeze_dir: Path | None = None
         if ws.mode != "direct":
@@ -4270,9 +4456,20 @@ def _run_claimed_attempt(
                 phase_state["baseline_s"] = baseline_s
 
         # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
-        if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree":
+        carried_binding_families: list[str] | None = None
+        if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree" and reuse_dir is None:
             cpath = Path(brief.carry_patch_path)
-            if cpath.exists():
+            carried_binding_families, patch_rejection = _consume_carry_patch(
+                cpath, task_id=task_id, attempt=attempt,
+            )
+            if patch_rejection:
+                poisoned_workspace = True
+                return finish_attempt(state=TaskState.FAILED, obs=_observed(
+                    agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.PERMISSION_BLOCKED,
+                    failure_detail=f"carry_diff patch rejected ({patch_rejection}): {cpath}", **common_obs,
+                ))
+            if carried_binding_families is not None:
                 apply_r = _run_git(ws.work_dir, ["apply", "--3way", "--whitespace=nowarn", str(cpath)])
                 if apply_r.returncode != 0:
                     poisoned_workspace = True
@@ -4307,7 +4504,8 @@ def _run_claimed_attempt(
             resume_sid=resume_sid, delta_fits=True, previous_pressure_state=prev_pressure_state,
             previous_confidence=prev_confidence, previous_epoch_id=prev_epoch_id,
             intent_changed=intent_changed, intent_substantial=intent_substantial,
-            worktree_exists=reuse_dir is not None and reuse_dir.exists(),
+            worktree_exists=bool(reuse_dir is not None and reuse_dir.exists()),
+            allow_write_fresh_reuse=ctx_cfg.worker.allow_write_fresh_reuse,
         )
         if continuation_plan.epoch_fuse_tripped:
             obs = _observed(
@@ -4436,6 +4634,13 @@ def _run_claimed_attempt(
             if brief.session_mode == "resume" else feedback
         )
         workspace_reused = bool(reuse_dir is not None and ws is not None and not ws.disposable)
+        workspace_binding: dict[str, str] = {}
+        if forced_fresh_epoch and workspace_reused:
+            workspace_binding = _compute_workspace_binding(ws.work_dir, ws_mode=ws.mode)
+            if ws.mode == "git_worktree" and (
+                not workspace_binding["head"] or workspace_binding["head"] != ws.base_commit
+            ):
+                return block_write_takeover("workspace_observation_failed")
         if forced_fresh_epoch and brief.role != TaskRole.VERIFY_REVIEW:
             epoch_card_text = render_epoch_card(
                 task_id=task_id, attempt=attempt, epoch_id=active_epoch_id, intent_revision=current_intent_rev,
@@ -4447,6 +4652,13 @@ def _run_claimed_attempt(
                 feedback=effective_feedback, rework_reason=brief.extra_instructions,
                 max_chars=ctx_cfg.worker.epoch_card_max_chars,
             )
+            if workspace_binding and epoch_card_text:
+                binding_line = (
+                    f"\nworkspace_binding=head:{workspace_binding['head']} "
+                    f"diff_sha256:{workspace_binding['diff_sha256'][:16]}"
+                )
+                if len(epoch_card_text) + len(binding_line) <= ctx_cfg.worker.epoch_card_max_chars:
+                    epoch_card_text += binding_line
 
         def _make_budget_ctx(pack: ContextPack | None, *, is_delta: bool, prompt_char_len: int) -> ToolBudgetContext:
             included_files = tuple(getattr(pack, "included_files", ()) or ())
@@ -4630,6 +4842,14 @@ def _run_claimed_attempt(
         budget_tracker = _RunnerBudgetTracker(budget_plan, role=role_label)
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
+        summary_ref = None
+        if forced_fresh_epoch:
+            summary_ref = _write_context_summary(attempt_dir, {
+                "task_id": task_id, "attempt": attempt, "intent_revision": current_intent_rev,
+                "epoch_id": active_epoch_id, "epoch_reason": epoch_reason, "epoch_card": epoch_card_text,
+                "prompt_mode": continuation_plan.prompt_mode, "workspace_action": continuation_plan.workspace_action,
+                "workspace_reused": workspace_reused, "workspace_binding": workspace_binding,
+            })
         budget_tracker.seed_initial_prompt(
             prompt_text,
             adapter_kind=adapter_kind,
@@ -4708,6 +4928,7 @@ def _run_claimed_attempt(
         use_resume_delta=use_resume_delta, workspace_reused=workspace_reused,
         budget_machine=ctx_machine, is_read_only=is_read_only, epoch_id=active_epoch_id,
         epoch_reason=epoch_reason, prompt_mode_override="fresh_epoch" if forced_fresh_epoch else None,
+        summary_ref=summary_ref,
     )
 
     def _context_allows_same_session_resume(ctx_obs: ContextObservation | None) -> bool:
@@ -4851,31 +5072,6 @@ def _run_claimed_attempt(
 
     def _remaining_exec_budget_s() -> float | None:
         return None if exec_budget_start is None else float(brief.timeout_s) - (time.monotonic() - exec_budget_start)
-
-    def _observe_step8() -> WorkspaceObservation:
-        if ws.readonly_manifest is not None:
-            fresh = ledger.get_run(task_row["run_id"]) or {}
-            seq = ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
-            verify_readonly_integration_view(
-                run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
-                source=Path(str(fresh.get("integration_worktree") or "")),
-                view=ws.work_dir, integration_seq=seq if seq is not None else -1,
-            )
-        if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
-            return _observe_bounded_non_git_workspace(
-                ws,
-                read_only=is_read_only,
-                write_scope=brief.write_scope,
-                exclude_patterns=resumed_non_git_excludes,
-                max_files=contract.max_snapshot_files,
-                max_bytes=contract.max_snapshot_bytes,
-                preflight_dest_parent=resolve_worktree_root(project_root, paths=paths),
-            )
-        return observe_workspace_changes(
-            ws,
-            read_only=is_read_only,
-            write_scope=brief.write_scope,
-        )
 
     # Fallback-round state shared across spawn rounds.
     fresh_fallback_round = False
@@ -6506,7 +6702,7 @@ def _run_claimed_attempt(
                 # Never revert here; the untouched Step 8/9 path remains the single fail-closed source
                 # of truth for frozen tampering, reparse/head moves and revert evidence.
                 try:
-                    fallback_obs = _observe_step8()
+                    fallback_obs = _observe_workspace()
                 except (WorkspaceSnapshotError, OSError, ValueError):
                     fallback_blocked = True
                 else:
@@ -6648,6 +6844,7 @@ def _run_claimed_attempt(
             if isinstance(persisted, list):
                 author_family_sources.extend(str(f) for f in persisted if isinstance(f, str))
         author_family_sources.extend(str(f) for f in brief.carried_author_families)
+        author_family_sources.extend(carried_binding_families or [])
         author_family_sources.extend((routed_family, agent.family))
         observed_author_families = sorted(
             {f.strip().casefold() for f in author_family_sources if f and f.strip()}
@@ -6743,7 +6940,7 @@ def _run_claimed_attempt(
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
         try:
-            pre_obs = _observe_step8()
+            pre_obs = _observe_workspace()
         except WorkspaceSnapshotError as exc:
             poisoned_workspace = True
             obs = _observed(
@@ -6808,7 +7005,7 @@ def _run_claimed_attempt(
             return finish_attempt(state=TaskState.FAILED, obs=obs)
 
         try:
-            ws_obs = _observe_step8() if revert_res.reverted_files or revert_failures else pre_obs
+            ws_obs = _observe_workspace() if revert_res.reverted_files or revert_failures else pre_obs
         except WorkspaceSnapshotError as exc:
             poisoned_workspace = True
             obs = _observed(
