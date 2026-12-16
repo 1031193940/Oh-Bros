@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -8,7 +9,16 @@ import pytest
 
 from oh_bros import hooks_cmd as hooks
 from oh_bros import mcp_server, task_ops
-from oh_bros.contracts import BreakerState, CircuitBreakerRecord, TaskBrief
+from oh_bros.contracts import (
+    BreakerState,
+    CircuitBreakerRecord,
+    ClaimedReport,
+    DecisionKind,
+    ObservedReport,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskState,
+)
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.storage.host_context import (
@@ -17,7 +27,7 @@ from oh_bros.storage.host_context import (
     save_conversation_cursor,
 )
 from oh_bros.storage.mission_view import recovery_view_path
-from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.storage.sqlite_ledger import Ledger, compute_task_logged_state_digest
 from oh_bros.workspace.project_contract import load_project_contract
 
 RUN = "r-p1b"
@@ -32,10 +42,10 @@ def ledger() -> Ledger:
     return ledger
 
 
-def _task(ledger, request, state="prepared"):
+def _task(ledger, request, state="prepared", *, tier=None):
     task, _ = ledger.prepare_task(
         run_id=RUN, request_id=request, project_root=str(Path.cwd()), brief=TaskBrief(goal=request),
-        agent_id="codex", family="openai", model=None, effort=None, provider_channel="openai:default",
+        agent_id="codex", family="openai", model=None, effort=None, provider_channel="openai:default", tier=tier,
     )
     if state != "prepared":
         with ledger._tx(immediate=True) as conn:
@@ -130,15 +140,15 @@ def _focus(**kwargs):
 @pytest.mark.parametrize(("count", "limit"), [(5, 2), (25, None)])
 def test_focus_advances_only_through_delivered_changes(ledger, count, limit):
     cursor = _focus(limit=limit)["cursor"]
-    task_ids = [_task(ledger, f"req-{number}") for number in range(count)]
-    if limit is None:
-        with ledger._tx(immediate=True) as conn:
-            conn.execute("UPDATE tasks SET digest=?", ("进度" * 100,))
+    # Exercise UTF-8 trimming with a logged payload. A direct digest edit must reset the cursor.
+    tier = "进度" * 100 if limit is None else None
+    task_ids = [_task(ledger, f"req-{number}", tier=tier) for number in range(count)]
     changes = ledger.list_context_changes(RUN, after_seq=int(cursor.split(":")[3]))
     assert [change["entity_id"] for change in changes] == task_ids
     delivered = 0
     while delivered < count:
         page = _focus(cursor=cursor, limit=limit)
+        assert not page.get("reset")
         previous_seq = int(cursor.split(":")[3])
         cursor = page["cursor"]
         seq = int(cursor.split(":")[3])
@@ -224,6 +234,56 @@ def test_focus_reset_on_unlogged_change_only(ledger):
     with ledger._tx(immediate=True) as conn:
         conn.execute("UPDATE tasks SET state='succeeded' WHERE task_id=?", (task_id,))
     assert _focus(cursor=cursor)["reset"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE tasks SET state='succeeded' WHERE task_id=?",
+    "UPDATE tasks SET digest='edited' WHERE task_id=?",
+    "DELETE FROM tasks WHERE task_id=?",
+    "UPDATE runs SET status='cancelled' WHERE run_id=?",
+    "UPDATE runs SET applied_state='applied' WHERE run_id=?",
+])
+def test_focus_unlogged_change_survives_logged_prepare(ledger, mutation):
+    first = _task(ledger, "A")
+    cursor = _focus(limit=1)["cursor"]
+    with ledger._tx(immediate=True) as conn:
+        conn.execute(mutation, (RUN if mutation.startswith("UPDATE runs") else first,))
+    _task(ledger, "B")
+    assert ledger.latest_context_change_seq(RUN) > int(cursor.split(":")[3])
+    page = _focus(limit=1, cursor=cursor)
+    assert page["reset"] is True
+    assert _focus(limit=1, cursor=page["cursor"])["changed"] is False
+    third = _task(ledger, "C")
+    delta = _focus(limit=1, cursor=page["cursor"])
+    assert not delta.get("reset")
+    assert [task["id"] for task in delta["tasks"]] == [third]
+
+
+def test_focus_logged_task_lifecycle_stays_incremental(ledger):
+    def advance(cursor):
+        row = ledger.get_task(task_id)
+        assert row["logged_state_digest"] == compute_task_logged_state_digest(row)
+        assert ledger.get_run(RUN)["logged_task_count"] == 1
+        page = _focus(cursor=cursor)
+        assert not page.get("reset") and page["tasks"][0]["id"] == task_id
+        return page["cursor"]
+
+    cursor = _focus()["cursor"]
+    task_id = _task(ledger, "tracked")
+    cursor = advance(cursor)
+    attempt, slot_id = ledger.claim_task_attempt(task_id=task_id, account_key="openai:default", pid=os.getpid())
+    cursor = advance(cursor)
+    result = TaskExecutionResult(
+        run_id=RUN, task_id=task_id, attempt=attempt, state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done"), digest="completed",
+        observed=ObservedReport(agent_id="codex", family="openai", cwd=str(Path.cwd()), exit_code=0, duration_s=1),
+    )
+    assert ledger.commit_attempt_result(result=result, slot_id=slot_id)
+    cursor = advance(cursor)
+    ledger.record_decision(
+        run_id=RUN, task_id=task_id, expected_revision=ledger.get_task(task_id)["revision"], decision=DecisionKind.ACCEPT,
+    )
+    advance(cursor)
 
 
 def test_focus_reset_bindings(ledger):

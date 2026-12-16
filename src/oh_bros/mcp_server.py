@@ -197,6 +197,7 @@ from oh_bros.storage.sqlite_ledger import (
     _CREATED_TASK_SINK,
     ConflictError,
     Ledger,
+    compute_task_logged_state_digest,
     extract_task_author_families,
 )
 from oh_bros.workspace.feature_partitioner import (
@@ -2123,13 +2124,15 @@ def oh_bros_status(
     except (ValueError, TypeError) as exc:
         return _err(str(exc))
 
-    run_row = ledger.get_run(run_id)
+    if view == "legacy":
+        run_row = ledger.get_run(run_id)
+        latest_seq = 0
+        tasks = ledger.list_tasks(run_id) if run_row else []
+    else:
+        run_row, latest_seq, tasks, missing_task_ids = ledger._status_snapshot(run_id)
     if run_row is None:
         return _err(f"Run '{run_id}' not found.")
 
-    # Pin the upper bound before reading tasks so a concurrent commit stays visible next poll.
-    latest_seq = ledger.latest_context_change_seq(run_id) if view != "legacy" else 0
-    tasks = ledger.list_tasks(run_id)
     run_dir = paths.runs_dir / run_id
     try:
         checkpoint_stat = (run_dir / "runtime_state.json").stat()
@@ -2180,21 +2183,29 @@ def oh_bros_status(
         eff_obj_sha = str(run_row.get("effective_objective_sha256") or "")
         breaker_entries = _run_breakers(tasks, breaker_entries)
         breaker_digest = _snapshot_digest(breaker_entries)
+        task_versions = []
+        unlogged_tasks = []
+        for task in tasks:
+            version = (
+                task["task_id"], task["revision"], task["attempt"], task["state"], bool(task.get("integrated")),
+                risk_meta_map[task["task_id"]]["risk_effective"],
+            )
+            task_versions.append(version)
+            digest = compute_task_logged_state_digest(task)
+            if str(task.get("logged_state_digest") or "") != digest:
+                unlogged_tasks.append((*version, digest))
+        count_delta = len(tasks) - int(run_row.get("logged_task_count") or 0)
         ext_digest = _snapshot_digest((
             run_id, epoch, intent_rev, eff_obj_sha, checkpoint_stamp, breaker_digest, len(active_breakers),
+            sorted(unlogged_tasks), count_delta, missing_task_ids, run_row.get("status"), run_row.get("applied_state"),
         ))[:12]
-        task_versions = sorted(
-            (t["task_id"], t["revision"], t["attempt"], t["state"], bool(t.get("integrated")),
-             risk_meta_map[t["task_id"]]["risk_effective"])
-            for t in tasks
-        )
         data_digest = _snapshot_digest((
-            task_versions, pending, run_row.get("status"), run_row.get("applied_state"),
+            sorted(task_versions), pending, run_row.get("status"), run_row.get("applied_state"),
         ))[:12]
         filter_digest = _snapshot_digest((task_id or "", limit or 0))[:8]
 
         def cursor_at(seq: int) -> str:
-            # Keep the v2 field count. Only the data prefix detects unlogged mutations.
+            # External changes invalidate even a partially consumed sequence range.
             return f"v2:{epoch}:{intent_rev}:{seq}:{ext_digest}:{data_digest}{filter_digest}"
 
         snapshot_cursor = cursor_at(latest_seq)

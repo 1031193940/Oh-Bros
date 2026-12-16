@@ -493,6 +493,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "intent_stale", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "intent_stale_stopping", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "last_intent_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "logged_state_digest", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "logged_task_count", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -661,6 +663,18 @@ def _parse_iso(value: str | None) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def compute_task_logged_state_digest(row: Mapping[str, Any] | sqlite3.Row) -> str:
+    """Fingerprint task inputs to focus status, excluding independently updated paths and intent flags."""
+    values = (
+        str(row["task_id"] or ""), str(row["run_id"] or ""), str(row["state"] or ""),
+        int(row["revision"] or 0), int(row["attempt"] or 0), int(row["integrated"] or 0),
+        str(row["brief_json"] or ""), str(row["result_json"] or ""), str(row["digest"] or ""),
+        str(row["author_families_json"] or ""),
+    )
+    canonical = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _brief_from_json(raw: str | None) -> TaskBrief | None:
@@ -1421,10 +1435,25 @@ class Ledger:
             )
 
     @staticmethod
+    def _stamp_task_logged_state(conn: sqlite3.Connection, task_id: str, run_id: str) -> None:
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ? AND run_id = ?", (task_id, run_id)).fetchone()
+        if row is not None:
+            conn.execute(
+                "UPDATE tasks SET logged_state_digest = ? WHERE task_id = ?",
+                (compute_task_logged_state_digest(row), task_id),
+            )
+        conn.execute(
+            "UPDATE runs SET logged_task_count = (SELECT COUNT(*) FROM tasks WHERE run_id = ?) WHERE run_id = ?",
+            (run_id, run_id),
+        )
+
+    @staticmethod
     def _record_context_change(
         conn: sqlite3.Connection, *, run_id: str, entity_kind: str, entity_id: str,
         revision: int = 0, attempt: int = 0, change_kind: str, created_at: str | None = None,
     ) -> int:
+        if entity_kind == "task":
+            Ledger._stamp_task_logged_state(conn, entity_id, run_id)
         cursor = conn.execute(
             """INSERT INTO context_changes(run_id, entity_kind, entity_id, revision, attempt, change_kind, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -1442,6 +1471,22 @@ class Ledger:
                 conn, run_id=task["run_id"], entity_kind="task", entity_id=task_id,
                 revision=task["revision"], attempt=task["attempt"], change_kind=change_kind, created_at=now,
             )
+
+    def _status_snapshot(self, run_id: str) -> tuple[dict[str, Any] | None, int, list[dict[str, Any]], list[str]]:
+        """Read the count, sequence and rows from one snapshot so concurrent prepares don't cause resets."""
+        with self._tx() as conn:
+            run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            latest = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM context_changes WHERE run_id = ?", (run_id,),
+            ).fetchone()[0]
+            tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at ASC", (run_id,))
+            # A later logged write refreshes COUNT(*) even if a different task was deleted out of band.
+            missing = conn.execute(
+                """SELECT entity_id FROM context_changes WHERE run_id = ? AND entity_kind = 'task'
+                   EXCEPT SELECT task_id FROM tasks WHERE run_id = ? ORDER BY 1""",
+                (run_id, run_id),
+            )
+            return dict(run) if run else None, int(latest), [dict(row) for row in tasks], [row[0] for row in missing]
 
     def list_context_changes(self, run_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
         with self._tx() as conn:
