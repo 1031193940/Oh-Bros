@@ -25,10 +25,21 @@ description: >-
 If scope is ambiguous, explicitly state your interpretation upfront and begin
 exploring — the user can redirect. Strictly read-only: never modify code.
 
+State the requested baseline. For current behavior, include the working tree.
+For a named revision, keep local edits separate. In Git, record HEAD and check
+`git status --short --untracked-files=all` and `git diff HEAD` for relevant paths.
+Read in-scope untracked files separately. A missing `dirty_workspace_warning`
+does not establish a clean tree.
+
 调用 oh_bros_prepare 时，在 `summary` 中用 10–30 字的中文短句概括要讲解的模块，例如“梳理调度器从入队到执行的完整链路”。
 
 ## 2. Adaptive Oh-Bros Exploration
 1. Call `oh_bros_discover()` to get the live roster and healthy model families.
+   Ask every worker to identify its source view. A Git CLI worktree normally
+   starts at the run's `base_commit` and omits local edits. Check `stale_base_warning`
+   and use `depends_on` for an intended integrated upstream. A Native worker
+   without a `worktree_path` may see the live project. Supply relevant local
+   changes as sanitized background to workers on a different baseline.
 2. **Focused single-module question**: dispatch ONE read-only worker via
    `oh_bros_prepare(role="explore", access="read_only", files=[...])` whose brief is
    to write an architectural explanation for a senior engineer unfamiliar with this
@@ -51,6 +62,9 @@ exploring — the user can redirect. Strictly read-only: never modify code.
    `oh_bros_decide(...)`.
 
 ## 3. Synthesize & Present
+- Reconcile worker views against the requested version before combining paths.
+  Recheck changed call sites and new files on the host. Label local differences
+  and mark any unresolved version mismatch as unverified.
 - Present a clear senior-engineer mental model: end-to-end flow (diagram when
   helpful), module responsibilities with `path:line` anchors, invariants and edge
   cases, and placement/layering guidance ("where should new code live?").

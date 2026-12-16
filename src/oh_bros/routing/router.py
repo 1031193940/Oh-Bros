@@ -389,15 +389,26 @@ class Router:
         policy, preferences, error = load_routing_policy_safe(self.paths)
         if error:
             return RouteDecision(None, None, None, degraded_reason=error)
+        # The unsharded integration gate consumes this reason to authorize another round.
+        # Preserve it for audit and replay without granting a second, unrelated routing waiver.
+        convergence_override = (
+            brief.role == TaskRole.VERIFY_REVIEW
+            and brief.review_target == "integration"
+            and not brief.review_paths
+            and bool((brief.override_reason or "").strip())
+        )
+        if convergence_override:
+            brief = brief.model_copy(update={"override_reason": None, "allow_tier_downgrade": False})
         is_critical = brief.risk == RiskLevel.CRITICAL
+        strict_floors = is_critical or convergence_override
         hard_tier_floor = _deliverable_tier_floor(brief, policy)
-        hard_effort_floor = _deliverable_effort_floor(brief, policy)
+        hard_effort_floor = convergence_override or _deliverable_effort_floor(brief, policy)
         # LOW deliverables fail closed even when the catalog lacks a flagship (Round-1 contract);
         # higher risks gate on actual flagship availability below so a flagship-less catalog still
         # gets an explicitly-degraded fallback instead of a false "no eligible agent".
         min_tier = (
             ModelTier.FLAGSHIP
-            if is_critical or (hard_tier_floor and brief.risk == RiskLevel.LOW)
+            if strict_floors or (hard_tier_floor and brief.risk == RiskLevel.LOW)
             else policy.effective_min_tier(brief.role)
         )
         min_effort = "xhigh" if is_critical else policy.effective_min_effort(brief.role)
@@ -409,7 +420,7 @@ class Router:
         if requested_effort and requested_effort not in EFFORT_RANK and not is_critical:
             return RouteDecision(None, None, None, degraded_reason=f"Unknown effort '{requested_effort}'.")
         try:
-            target = ModelTier.FLAGSHIP if is_critical else desired_tier(brief, self.priors, policy)
+            target = ModelTier.FLAGSHIP if strict_floors else desired_tier(brief, self.priors, policy)
         except RoutingPolicyError as error:
             return RouteDecision(None, None, None, degraded_reason=str(error))
         override = (brief.override_reason or "").strip()
@@ -426,12 +437,14 @@ class Router:
                 # of failing the whole route (which would also break resuming stored briefs).
                 riq_clamp = axis == "effort" and hard_effort_floor and not is_critical
                 if not override and brief.pin_mode == "strict" and not is_critical and not riq_clamp:
-                    return RouteDecision(None, None, None, degraded_reason=f"{detail} Supply an override_reason.")
+                    if not convergence_override:
+                        detail += " Supply an override_reason."
+                    return RouteDecision(None, None, None, degraded_reason=detail)
                 notes.append(detail if override or is_critical else f"{detail} Clamped to '{floor}'.")
         tier_efforts = {**self.priors.get("tier_effort_map", {}), **policy.tier_effort_map}
         ladder = {**self.priors.get("effort_ladder", {}).get(brief.role, {}), **policy.effort_ladder.get(brief.role, {})}
         tier_action = "fail" if is_critical else policy.effective_on_tier_floor_unmet(brief.role)
-        effort_action = "strict" if is_critical else policy.effective_on_effort_floor_unmet(brief.role)
+        effort_action = "strict" if strict_floors else policy.effective_on_effort_floor_unmet(brief.role)
         effort_floor = min_effort
         if effort_conflict and override and not is_critical:
             effort_floor = requested_effort
@@ -444,14 +457,14 @@ class Router:
                 (tier_efforts.get(option.tier), ladder.get(brief.risk)),
                 key=lambda name: EFFORT_RANK.get(name, -1) if name is not None else -1,
             )
-            return resolve_effort_for_option(
-                allowed, effort_target, effort_floor,
-                native_exempt=(
+            if is_critical:
+                native_exempt = (
                     agent.agent_id == "native:self" and agent.executor == ExecutorKind.NATIVE
                     and policy.native_critical_eligible
-                    if is_critical else policy.is_native_effort_exempt(agent.agent_id, agent.executor)
-                ),
-            )
+                )
+            else:
+                native_exempt = not convergence_override and policy.is_native_effort_exempt(agent.agent_id, agent.executor)
+            return resolve_effort_for_option(allowed, effort_target, effort_floor, native_exempt=native_exempt)
 
         disabled_ids = preferences.get("disabled_agents")
         disabled = {str(agent_id) for agent_id in disabled_ids} if isinstance(disabled_ids, list) else set()
@@ -499,7 +512,7 @@ class Router:
             # A non-pinned deliverable under the R-IQ hard tier floor must fail closed: the generic
             # `on_tier_floor_unmet="fallback"` action may never silently waive that floor.  Pinned
             # requests and non-deliverable roles keep the legacy fallback behavior.
-            fallback = (not is_critical and not brief.model and not (hard_tier_floor and not pinned) and (
+            fallback = (not strict_floors and not brief.model and not (hard_tier_floor and not pinned) and (
                 tier_action == "fallback" or (brief.allow_tier_downgrade and bool(override))
             ) and (brief.risk != RiskLevel.HIGH or brief.allow_tier_downgrade))
             for entry_index, (agent_id, *providers) in enumerate(entries):
@@ -528,7 +541,7 @@ class Router:
                         filtered[label] = rejection
                         continue
                     exempt = (
-                        not is_critical
+                        not strict_floors
                         and policy.is_native_tier_exempt(agent_id, agent.executor)
                         and not (hard_tier_floor and not pinned and policy.native_policy != "exempt_all")
                     )
@@ -546,6 +559,8 @@ class Router:
                         agent, option, brief, multi_channel=multi_channel,
                         allow_unknown=pinned or not agent.model_options,
                     )
+                    if not reason and convergence_override and option.family.strip().casefold() in ("", "unknown"):
+                        reason = "cannot verify the reviewer's family"
                     denied = policy.is_model_denied(option.slug)
                     if not reason and denied and not pin_override:
                         reason = f"'{option.slug}' is in denied_models"
@@ -702,7 +717,7 @@ class Router:
             filtered.setdefault(label, reason)
         if not eligible:
             detail = next(iter(filtered.values()), "")
-            if any("below min_tier" in reason for reason in filtered.values()):
+            if not convergence_override and any("below min_tier" in reason for reason in filtered.values()):
                 if tier_action == "fail":
                     detail += f" Bypassing min_tier '{min_tier}' requires both allow_tier_downgrade and an override_reason."
                 elif brief.risk == RiskLevel.HIGH and not brief.allow_tier_downgrade:

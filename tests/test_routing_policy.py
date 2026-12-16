@@ -83,6 +83,34 @@ def test_role_floors_and_matrix_overrides(oh_env):
     assert route(oh_env, [agent]).selected_effort == "medium"
 
 
+@pytest.mark.parametrize("executor", [ExecutorKind.CLI, ExecutorKind.NATIVE])
+@pytest.mark.parametrize("efforts,requested", [(["low", "high"], "default"), ([], "high")])
+def test_extra_round_uses_declared_efforts_even_with_low_defaults(oh_env, executor, efforts, requested):
+    configure(oh_env, tier_effort_map={"flagship": "low"}, effort_ladder={"verify_review": {"medium": "low"}})
+    reviewer = _tri_agent()
+    reviewer.executor = executor
+    reviewer.efforts = []
+    reviewer.model_options[0].efforts = efforts
+    decision = route(oh_env, [reviewer], role="verify_review", risk="medium", access="read_only",
+                     review_target="integration", override_reason="extra round", effort=requested)
+    if efforts:
+        assert (decision.selected_tier, decision.selected_effort) == ("flagship", "high")
+    else:
+        assert decision.selected_agent is None
+
+
+@pytest.mark.parametrize("tier", [None, "workhorse"])
+def test_extra_round_does_not_suggest_an_ineffective_downgrade(oh_env, tier):
+    configure(oh_env, preset="flagship")
+    reviewer = _tri_agent()
+    reviewer.model_options = reviewer.model_options[1:]
+    decision = route(oh_env, [reviewer], role="verify_review", access="read_only", tier=tier,
+                     review_target="integration", override_reason="extra round")
+    assert decision.selected_agent is None and "flagship" in decision.degraded_reason
+    assert "override_reason" not in decision.degraded_reason
+    assert "allow_tier_downgrade" not in decision.degraded_reason
+
+
 @pytest.mark.parametrize("pattern", ["CLAUDE-OPUS-9-9", "*-OpUs-?-[0-9]"])
 def test_denied_models_and_audited_pin(oh_env, pattern):
     agent = _tri_agent()

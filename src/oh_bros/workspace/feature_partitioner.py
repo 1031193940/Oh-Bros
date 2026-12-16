@@ -13,7 +13,7 @@ from collections import Counter, deque
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, RiskLevel, TaskRole, normalize_task_summary
 from oh_bros.workspace.scope_lock import scopes_overlap
@@ -49,6 +49,8 @@ def _coerce_optional_int(value: Any, *, field_name: str, allow_zero: bool) -> in
 
 class ModuleSlice(BaseModel):
     """One independently executable Stage 1 module slice."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     slice_id: str
     goal: str
@@ -87,6 +89,8 @@ class ModuleSlice(BaseModel):
 class ContractStageSpec(BaseModel):
     """Stage 0 contract slice every Stage 1 slice depends on."""
 
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
     slice_id: str = "stage0-contract"
     goal: str
     summary: str = ""
@@ -119,6 +123,8 @@ class ContractStageSpec(BaseModel):
 
 class PartitionPlan(BaseModel):
     """Validated, wave-annotated feature partition plan."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     run_id: str
     project_root: str

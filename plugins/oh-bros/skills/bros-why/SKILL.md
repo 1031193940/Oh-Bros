@@ -28,11 +28,16 @@ first using read-only history commands before dispatching any worker:
 - `git log -S"<symbol>" -- <path>`, `git log -L <start>,<end>:<file>` (or
   `git log -L :<funcname>:<file>`), `git blame <file>`, `git show <sha>`,
   `git log --grep="<keyword>"`.
-- `gh pr list` / `gh pr view <n>` when the GitHub CLI is available — PR descriptions,
-  review threads, and linked issues usually carry the actual rationale.
+- With GitHub CLI, use a known PR number or find merged PRs with
+  `gh pr list --state merged --search "<SHA>" --json number,url`. If needed,
+  broaden to `--state all` with relevant keywords. Confirm the commit or change matches.
+- Read the rationale with `gh pr view <n> --json url,body,comments,reviews,closingIssuesReferences`.
+  For inline discussions, use `gh api --paginate "repos/{owner}/{repo}/pulls/<n>/comments"`.
+  If GitHub is unavailable (missing CLI, authentication or access), distinguish
+  that from a search with no match. Continue with Git and local documents.
 - Repo docs, ADRs, changelogs, and design notes mentioning the decision.
 Produce a compact timeline: introducing commit → follow-up fixes/refactors → current
-state, each entry with SHA, date, author, and PR link.
+state. Give SHA, date and author for commits. Link PRs only when verified.
 
 调用 oh_bros_prepare 时，在 `summary` 中用 10–30 字的中文短句概括调查目标，例如“追溯重试阈值为何定为三次”。
 
@@ -42,9 +47,10 @@ state, each entry with SHA, date, author, and PR link.
    is multi-module or contested (track 1: historical commit/PR rationale; track 2:
    current code constraints & regression path) — via
    `oh_bros_prepare(role="explore", task_profile="investigation", access="read_only",
-   files=[...], background="<harvested commit/PR record>")`. If `executor == "cli"`,
-   run background `oh-bros exec <task_id>` and stop calling tools until woken; if
-   `executor == "native"` (e.g. `native:research`), pass the latest prepare or continue/reroute receipt’s
+   files=[...], background="<harvested commit/PR record>")`.
+   Execute every prepared worker before waiting. For `executor == "cli"`, launch
+   `oh-bros exec <task_id>` in the background. For `executor == "native"`
+   (e.g. `native:research`), pass the latest prepare or continue/reroute receipt’s
    `lease_token`, `expected_attempt` and `expected_revision` to `oh_bros_native_ack`.
    Keep the replacement credentials from the ack receipt for heartbeats and
    `oh_bros_report_submit`. Invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the

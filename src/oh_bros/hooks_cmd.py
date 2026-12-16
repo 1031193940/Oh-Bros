@@ -4476,11 +4476,9 @@ def _has_fresh_passing_external_review(
                 brief = json.loads(row["brief_json"])
                 if isinstance(brief, dict):
                     review_target = brief.get("review_target")
-        if review_target is not None:
-            if not isinstance(review_target, str) or review_target.strip() not in _VALID_STOP_REVIEW_TARGETS:
-                continue
-
-        return True
+        # Targetless design interrogations also use verify_review, but cannot cover workspace edits.
+        if isinstance(review_target, str) and review_target.strip() in _VALID_STOP_REVIEW_TARGETS:
+            return True
 
     return False
 

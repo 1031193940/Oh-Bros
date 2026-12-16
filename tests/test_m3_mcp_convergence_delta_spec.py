@@ -17,6 +17,7 @@ from oh_bros import mcp_server as mcp
 from oh_bros.contracts import AccessMode, AgentRecord, ModelOption, RiskLevel, TaskBrief, TaskRole
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import blind_review as blind
+from oh_bros.routing.router import Router
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.project_contract import compute_review_policy_digest, load_project_contract
 
@@ -200,9 +201,55 @@ def test_convergence_override_and_status_projection(project, monkeypatch, tmp_pa
     reply = _prepare(project, run_id, "override-review", override_reason="explicit extra round")
     assert reply["ok"] is True, reply
     assert reply["review_pack_mode"] == "full"
+    assert reply["family"] in {"deepseek", "google"} and reply["tier"] == "flagship"
+    assert reply["effort"] in {"high", "xhigh"}
+    stored = TaskBrief.model_validate_json(ledger.get_task(reply["task_id"])["brief_json"])
+    assert stored.override_reason == "explicit extra round"
+    replay = _prepare(project, run_id, "override-review", override_reason="explicit extra round")
+    assert replay["task_id"] == reply["task_id"]
     status = json.loads(mcp.oh_bros_status(run_id))
     assert status["review_convergence"] == {"should_halt": True, "trigger": "round_cap_low_medium",
                                             "round_count": 2, "round_limit": 2, "oscillating_files": []}
+
+
+@pytest.mark.parametrize("pin", ["strict", "prefer"])
+def test_extra_round_cannot_authorize_the_writer_as_reviewer(project, monkeypatch, tmp_path, pin):
+    ledger = _db()
+    run_id = "review-override-pin"
+    head, _ = _seed_integration(ledger, project, run_id)
+    for index in range(2):
+        _seed_review(ledger, project, run_id, f"prior-{index}")
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda *args, **kwargs: _fake_pack(tmp_path))
+    before = len(ledger.list_tasks(run_id))
+    reply = _prepare(project, run_id, "retry", agent="writer-a", pin_mode=pin, override_reason="extra round")
+    if pin == "strict":
+        assert not reply["ok"] and "excluded family" in str(reply), reply
+        assert len(ledger.list_tasks(run_id)) == before
+    else:
+        assert reply["ok"] and reply["family"] in {"deepseek", "google"}, reply
+
+
+@pytest.mark.parametrize("family,tier,efforts", [
+    ("openai", "flagship", ["high"]),
+    ("unknown", "flagship", ["high"]),
+    ("google", "workhorse", ["high"]),
+    ("google", "flagship", ["medium"]),
+])
+def test_extra_round_cannot_lower_review_requirements(paths, family, tier, efforts):
+    reviewer = _agent("pinned", family)
+    reviewer.model_options = [ModelOption(slug="pinned", family=family, tier=tier,
+                                          credential="verified", efforts=efforts)]
+    brief = TaskBrief(goal="extra round", role="verify_review", access="read_only", review_target="integration",
+                      override_reason="further review", allow_tier_downgrade=True,
+                      agent="pinned", exclude_families=["openai"])
+    router = Router(_db(), paths=paths)
+    assert router.route(brief, [reviewer]).selected_agent is None
+    assert brief.override_reason == "further review" and brief.allow_tier_downgrade
+    fallback = brief.model_copy(update={"pin_mode": "prefer"})
+    decision = router.route(fallback, [reviewer, _agent("independent", "deepseek")])
+    assert decision.selected_agent and decision.selected_agent.agent_id == "independent"
+    assert decision.review_independence == "independent"
 
 
 def test_invalid_review_mode_is_rejected(project):

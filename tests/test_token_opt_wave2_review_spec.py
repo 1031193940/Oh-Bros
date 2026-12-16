@@ -8,7 +8,7 @@ import pytest
 from oh_bros.contracts import RiskLevel, TaskBrief, TaskRole
 from oh_bros.paths import resolve_paths
 from oh_bros.quality import blind_review as blind
-from oh_bros.quality.report_parser import render_worker_prompt
+from oh_bros.quality.report_parser import parse_claimed_report, render_worker_prompt
 from oh_bros.quality.review_orchestrator import ReviewerOutcome, evaluate_early_stop, evaluate_review_evidence
 from oh_bros.storage.sqlite_ledger import Ledger
 from test_wave2b_runner_review_spec import _git, _project
@@ -122,6 +122,47 @@ def test_worker_prompt_shares_directives_and_keeps_one_spec(role, pack, skip):
     assert all(token in prompts[0] for token in ["## Goal\ninspect", pack, "## Required Final Response Format"])
     if role == TaskRole.VERIFY_REVIEW:
         assert all(token in prompts[0] for token in ["[blocker]", "[high]", "[low]", "data-loss", "do not block"])
+
+
+@pytest.mark.parametrize("target", ["t-0123456789", "workspace_diff", "integration"])
+def test_targeted_review_template_round_trips_verdict_and_coverage(target):
+    brief = TaskBrief(goal="inspect", role=TaskRole.VERIFY_REVIEW, review_target=target)
+    prompt = render_worker_prompt(brief, task_id="review", attempt=1, workspace_dir=".")
+    assert "omitted_p0_p1_files" in prompt and "criterion: AC-" in prompt and "same line" in prompt
+    template = prompt.split("## Required Final Response Format", 1)[1].split("```markdown\n", 1)[1].split("```", 1)[0]
+    summary, findings = template.split("## Summary\n", 1)[1].split("## Findings\n", 1)
+    verdict_line = summary.strip().splitlines()[-1]
+    assert verdict_line == "Verdict: <pass|fail|unverified>"
+    assert "- none" in findings.split("## Open Questions", 1)[0]
+    evidence = "criterion: AC-0001 inspected src/app.py:4"
+    def filled_report(verdict):
+        line = verdict_line.replace("<pass|fail|unverified>", verdict)
+        return f"## Status\ndone\n## Summary\n{evidence}\n{line}\n## Findings\n- none\n## Open Questions\n- none"
+
+    for verdict in ("pass", "fail", "unverified"):
+        report = filled_report(verdict)
+        assert not parse_claimed_report(report).findings
+        result = evaluate_review_evidence(report, diff_truncated=False, target_diff_files=["src/app.py"])
+        assert result.raw_verdict == result.effective_verdict == verdict
+
+    # A declared pass still needs actual reads and per-criterion evidence for a clipped pack.
+    report = filled_report("pass")
+    coverage = dict(diff_truncated=True, omitted_files=["src/app.py"], spec_truncated=True,
+                    ac_delivery_verified=True, ac_catalog=[{"id": "AC-0001"}])
+    assert evaluate_review_evidence(report, **coverage, read_files=["src/app.py"]).effective_verdict == "pass"
+    assert evaluate_review_evidence(report, **coverage, read_files=[]).effective_verdict == "unverified"
+    split_evidence = report.replace(" inspected ", "\ninspected ")
+    assert evaluate_review_evidence(split_evidence, **coverage, read_files=["src/app.py"]).effective_verdict == "unverified"
+
+
+@pytest.mark.parametrize("role,target", [
+    (TaskRole.VERIFY_REVIEW, None), (TaskRole.VERIFY_REVIEW, ""), (TaskRole.VERIFY_REVIEW, "  "),
+    (TaskRole.EXPLORE, None), (TaskRole.IMPLEMENT, "integration"),
+])
+def test_only_targeted_review_requests_a_verdict(role, target):
+    brief = TaskBrief(goal="inspect", role=role, review_target=target, extra_instructions="# Blind Review Pack")
+    prompt = render_worker_prompt(brief, task_id="other", attempt=1, workspace_dir=".")
+    assert "Verdict:" not in prompt
 
 
 @pytest.mark.parametrize("severity", ["high", "blocker"])

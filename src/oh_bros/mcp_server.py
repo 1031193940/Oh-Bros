@@ -1268,6 +1268,8 @@ def oh_bros_prepare(
     unless serialized via `depends_on`, and returns `cross_run_warning` when another run writes the same scope.
     For `role="verify_review"` with `review_target` (`"integration"`, `"workspace_diff"` or `task_id`), builds a
     sanitized blind review pack and excludes implementer families (including the host for `workspace_diff`).
+    For unsharded integration reviews, `override_reason` authorizes an additional round only.
+    Require an independent flagship at high effort or above. Critical reviews retain their native policy.
     `review_mode="auto"` reuses an eligible Delta re-review pack; explicit `"delta"` fails when ineligible.
     `run_objective` binds the run-level objective independently from this task's `goal` (defaults to `goal`);
     an existing non-empty `runs.objective` is never overwritten.
@@ -1559,6 +1561,8 @@ def oh_bros_prepare_dag(
     Validation runs *before* any SQLite mutation, so duplicate / empty / unknown / cyclic /
     overlapping plans never leave partial task rows behind. Stage 0 is prepared first, then
     Stage 1 slices in topological order with their slice dependencies mapped to real task IDs.
+    Both stages reject undeclared fields. Use `oh_bros_prepare` for `non_goals` or `competing_group`.
+    Stage 0 writes `contract_paths`. Stage 1 defaults to write access and alone accepts `frozen_paths`.
 
     The trailing `max_tool_calls` / timeout / `task_profile` / `salvage_on_timeout` arguments are
     DAG-level defaults applied to every slice whose own field is `None` (a slice `0` / `False`

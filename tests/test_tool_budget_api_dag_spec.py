@@ -13,7 +13,7 @@ from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from pydantic import ValidationError
 
 import test_wave2b_integrator_mcp_spec as harness
-from oh_bros import mcp_server, runtime
+from oh_bros import cli, mcp_server, runtime
 from oh_bros.contracts import TaskBrief, TaskState
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import (
@@ -73,6 +73,20 @@ def _brief_of(task_id: str) -> TaskBrief:
     row = _ledger().get_task(task_id)
     assert row is not None
     return TaskBrief.model_validate_json(row["brief_json"])
+
+
+def test_cli_status_exposes_attempt_and_mode_aware_check_evidence(repo: Path, capsys) -> None:
+    run_id = "r-check-evidence"
+    task_id, _ = _seed_task(repo, run_id=run_id)
+    check = {"id": "repro", "mode": "expect_red", "exit_code": 1, "passed": True}
+    result = {"task_id": task_id, "attempt": 2, "observed": {"checks": [check]}}
+    _force_row(task_id, state="succeeded", attempt=2, result_json=json.dumps(result))
+    assert cli.main(["status", "--run-id", run_id, "--json"]) == 0
+    task = json.loads(capsys.readouterr().out)["tasks"][0]
+    observed_result = json.loads(task["result_json"])
+    assert observed_result["task_id"] == task["task_id"] == task_id
+    assert observed_result["attempt"] == task["attempt"] == 2
+    assert observed_result["observed"]["checks"] == [check]
 
 
 def _slice(name: str, *, depends_on: tuple[str, ...] = (), **extra: object) -> dict[str, object]:
@@ -189,7 +203,7 @@ def test_prepare_rejects_invalid_max_tool_calls(tmp_path: Path, bad_budget: bool
 
 def test_prepare_dag_applies_batch_defaults_with_slice_overrides(repo: Path) -> None:
     slices = [_slice("zero", max_tool_calls=0, salvage_on_timeout=True),
-              _slice("inherit", depends_on=("zero",)),
+              _slice("inherit", depends_on=("zero",), frozen_paths=["checks/guard.py"]),
               _slice("explicit", timeout_s=5, tool_idle_timeout_s=6, reasoning_timeout_s=7)]
     stage = {"slice_id": "stage0", "goal": "contract", "contract_paths": ["contract.txt"],
              "acceptance_criteria": [harness.CHECK]}
@@ -200,6 +214,7 @@ def test_prepare_dag_applies_batch_defaults_with_slice_overrides(repo: Path) -> 
     assert reply["ok"] is True, reply
     assert set(reply["slice_task_map"]) == {"stage0", "zero", "inherit", "explicit"}
     briefs = {sid: _brief_of(tid) for sid, tid in reply["slice_task_map"].items()}
+    assert briefs["inherit"].frozen_paths == ["checks/guard.py"]
 
     # Slice-level `0` / `True` / explicit timeouts survive the DAG defaults.
     assert (briefs["zero"].max_tool_calls, briefs["zero"].salvage_on_timeout) == (0, True)
@@ -271,6 +286,47 @@ def test_prepare_dag_rejects_invalid_batch_defaults_before_creating_tasks(
     assert ledger.list_tasks(run_id) == []
     assert ledger.list_scope_leases(run_id) == []
     assert not (resolve_paths().runs_dir / run_id / "dag_plan.json").exists()
+
+
+@pytest.mark.parametrize("stage_zero,field,value", [
+    (False, "non_goals", ["avoid unrelated work"]),
+    (False, "competing_group", "independent"),
+    (False, "write_scpoe", ["only.py"]),
+    (True, "non_goals", ["avoid unrelated work"]),
+    (True, "competing_group", "independent"),
+    (True, "frozen_paths", ["tests/guard.py"]),
+])
+def test_dag_rejects_unsupported_node_fields_before_dispatch(
+    repo: Path, stage_zero: bool, field: str, value: object,
+) -> None:
+    run_id = "r-dag-invalid-field"
+    stage = {"goal": "contract", "contract_paths": ["contract.txt"], "acceptance_criteria": [harness.CHECK]}
+    slices = [_slice("first"), _slice("second")]
+    node = stage if stage_zero else slices[1]
+    node[field] = value
+    reply = json.loads(mcp_server.oh_bros_prepare_dag(run_id, str(repo), "reject", slices, contract_stage=stage))
+    assert reply["ok"] is False, reply
+    assert ("invalid_contract_stage" if stage_zero else "invalid_slice") in reply["error"]
+    assert field in reply["error"]
+    ledger = _ledger()
+    assert ledger.get_run(run_id) is None
+    assert not ledger.list_tasks(run_id) and not ledger.list_scope_leases(run_id)
+    assert not (resolve_paths().runs_dir / run_id / "dag_plan.json").exists()
+
+
+@pytest.mark.parametrize("stage_zero", [True, False])
+def test_cli_rejects_unsupported_dag_constraints_before_runtime(tmp_path, monkeypatch, capsys, stage_zero):
+    plan = {"run_id": "r-bad-plan", "project_root": str(tmp_path), "objective": "check",
+            "stage0_contract": {"goal": "contract", "contract_paths": ["api.py"]},
+            "stage1_slices": [_slice("first")]}
+    node = plan["stage0_contract"] if stage_zero else plan["stage1_slices"][0]
+    node["non_goals"] = ["must not be silently dropped"]
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    monkeypatch.setattr(runtime, "AutonomousDagRuntime", lambda: pytest.fail("invalid plan reached runtime"))
+    assert cli.main(["run", str(plan_file), "--json"]) == 1
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert error["error"] == "invalid_plan" and "non_goals" in error["message"]
 
 
 def test_prepare_dag_rolls_back_only_newly_created_tasks(

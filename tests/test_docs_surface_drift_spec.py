@@ -198,15 +198,28 @@ def test_plugin_docs_concrete_ui_tool_identifiers_registered(rel: str) -> None:
 
 
 def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> None:
-    """Reverting the Item 1 clarification (read-only accept is a no-op) must fail this drift test."""
+    """An interactive final merge needs a full proof even when auto could prune checks."""
     text = (PLUGIN_DIR / "skills/bros-orchestrate/SKILL.md").read_text(encoding="utf-8")
     assert "`integrate_batch` is NOT a standalone interactive MCP tool" in text
+    assert "Skip automatic DAG integration and write-task acceptance" in text
     assert "non-deferred final **write-task**" in text
-    assert 'oh_bros_decide(decision="accept", defer_integration_verify=False)' in text
-    assert (
-        "accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`"
-        in text
-    )
+    assert 'oh_bros_decide(decision="accept", defer_integration_verify=False, verify_scope="full")' in text
+    assert "read-only" in text and "without a new merge runs no checks" in text
+    for field in ("integration_error", "verification_level", "verification_passed", "verification_runs_count"):
+        assert field in text
+
+
+def test_standalone_review_is_report_only_and_authorized_repairs_go_to_writers() -> None:
+    skill = (PLUGIN_DIR / "skills/bros-review/SKILL.md").read_text(encoding="utf-8")
+    rules = (PLUGIN_DIR / "rules/AGENTS.md").read_text(encoding="utf-8")
+    for text in (skill, rules):
+        assert "Standalone `/bros-review` is report-only" in text
+    assert "no edits, write tasks or apply" in skill
+    assert "authorized" in skill and "writer" in skill
+    assert "Resolve failing deterministic checks" not in skill and "Fix every blocker/high" not in skill
+    assert 'access="read_only"' in skill
+    for token in ("Verdict:", "- none", "review_verdict", "review_coverage_ok", "criterion: AC-", "P0/P1"):
+        assert token in skill
 
 
 def test_plugin_skills_dirs_match_plugin_skill_names_without_legacy_dirs() -> None:
@@ -239,6 +252,16 @@ def test_native_dispatch_documents_fencing_credentials(skill: str) -> None:
                 assert field in section, f"{skill} omits {field} from native dispatch"
 
 
+@pytest.mark.parametrize("skill", ["bros-why", "bros-how", "bros-interrogate"])
+def test_read_only_fanout_starts_all_executors_before_waiting(skill: str) -> None:
+    text = (PLUGIN_DIR / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    dispatch = " ".join(text.split())
+    assert re.search(r"Execute every prepared (worker|adversary) before waiting", dispatch)
+    assert "stop calling tools until woken" not in dispatch
+    assert "oh-bros exec <task_id>" in dispatch
+    assert dispatch.index("oh_bros_native_ack") < dispatch.index("[oh-bros task=<task_id>]") < dispatch.index("oh_bros_report_submit(...)")
+
+
 def test_bros_why_documents_record_based_investigation() -> None:
     text = (PLUGIN_DIR / "skills/bros-why/SKILL.md").read_text(encoding="utf-8")
     assert "git log" in text and "gh pr view" in text  # commits & PRs are harvested first
@@ -248,6 +271,59 @@ def test_bros_why_documents_record_based_investigation() -> None:
     assert "**Inferences**" in text
     assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
     assert "`worktree_path` when present" in text  # read-only native:research receipts omit worktree_path
+
+
+def test_bros_why_queries_merged_history_and_distinguishes_missing_access() -> None:
+    text = (PLUGIN_DIR / "skills/bros-why/SKILL.md").read_text(encoding="utf-8")
+    search = re.search(r"`gh pr list ([^`]+)`", text)
+    assert search and "--state merged" in search[1] and '--search "<SHA>"' in search[1]
+    view = re.search(r"gh pr view <n> --json ([A-Za-z,]+)", text)
+    assert view and {"url", "body", "comments", "reviews", "closingIssuesReferences"} <= set(view[1].split(","))
+    assert "gh api --paginate" in text and "/pulls/<n>/comments" in text
+    assert "no match" in text and "unavailable" in text
+
+
+def test_bros_how_reconciles_the_requested_version_across_worker_views() -> None:
+    text = (PLUGIN_DIR / "skills/bros-how/SKILL.md").read_text(encoding="utf-8")
+    for term in ("base_commit", "dirty_workspace_warning", "stale_base_warning", "depends_on",
+                 "git status --short", "git diff HEAD", "untracked", "CLI", "Native", "worktree_path"):
+        assert term in text
+    assert "working tree" in text and "unverified" in text
+
+
+def test_interrogation_keeps_local_changes_out_of_git_history() -> None:
+    text = " ".join((PLUGIN_DIR / "skills/bros-interrogate/SKILL.md").read_text(encoding="utf-8").split())
+    assert 'access="read_only"' in text and "WITHOUT `review_target`" in text
+    assert 'review_target="workspace_diff"' not in text and "or commit to the branch" not in text
+    for term in ("<merge-base>..HEAD", "git diff HEAD", "untracked", "index", "stash", "isolated copy"):
+        assert term in text
+    assert "Remind the user that no files were edited" not in text
+
+
+def test_interrogation_distinguishes_partial_coverage_from_zero_findings() -> None:
+    text = " ".join((PLUGIN_DIR / "skills/bros-interrogate/SKILL.md").read_text(encoding="utf-8").split())
+    for term in ("distinct", "family", "claimed.status", "partial", "next_offset", "exists=false",
+                 "Complete", "Partial", "Blocked", "1/2", "No verified findings"):
+        assert term in text
+    assert "only for Complete" in text
+
+
+def test_orchestrate_distinguishes_single_writers_dag_fields_and_check_results() -> None:
+    text = (PLUGIN_DIR / "skills/bros-orchestrate/SKILL.md").read_text(encoding="utf-8")
+    assert 'access="write"' in text
+    assert any("DAG" in line and all(field in line for field in ("non_goals", "competing_group", "frozen_paths"))
+               for line in text.splitlines())
+    for token in ("oh-bros status --run-id <run_id> --json", "result_json", "attempt", "observed.checks",
+                  "mode", "exit_code", "passed", "expect_red"):
+        assert token in text
+
+
+@pytest.mark.parametrize("skill", ["bros-orchestrate", "bros-review"])
+def test_extra_round_guidance_preserves_independent_routing(skill: str) -> None:
+    text = (PLUGIN_DIR / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    assert "review_convergence_needs_decision" in text and "override_reason" in text
+    assert "2.5x non-test growth" not in text
+    assert all(key in text for key in ("family", "tier", "effort"))
 
 
 def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> None:
@@ -342,7 +418,7 @@ def test_skill_descriptions_gate_activation_on_explicit_invocation(skill: str) -
 
 def test_plugin_manifest_is_explicitly_invoked_and_versioned() -> None:
     manifest = json.loads((PACKAGED_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.10.0"
+    assert manifest["version"] == "0.10.1"
     description = manifest["description"].lower()
     assert "explicitly invoked" in description
     assert "never auto-triggered" in description

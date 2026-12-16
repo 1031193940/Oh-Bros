@@ -325,6 +325,7 @@ def render_worker_prompt(
         f"Assignment: `task_id={task_id}`, `attempt={attempt}`",
         f"Working directory: `{workspace_dir}`",
     ]
+    targeted_review = brief.role == TaskRole.VERIFY_REVIEW and bool((brief.review_target or "").strip())
     finding_kind = "bug"
     if brief.role in (TaskRole.EXPLORE, TaskRole.DESIGN):
         lines.append(
@@ -340,6 +341,17 @@ def render_worker_prompt(
             "extreme edge cases [low]; these do not block a pass."
         )
         finding_kind = "gate"
+        if targeted_review:
+            lines.append(
+                "End Summary with exactly one Verdict line. Replace the placeholder with one word. "
+                "A pass requires an inspected changed path and evidence for the reviewed scope. "
+                "Read all omitted_p0_p1_files from the reviewed tree within your cwd. If that version is "
+                "unavailable, list the gaps and report unverified. Never substitute another checkout. "
+                "For a truncated spec, read the "
+                "full inline criteria or designated file and cite each actual ID and inspected path on the "
+                "same line outside code fences (e.g. criterion: AC-0001 inspected src/app.py:4). "
+                "Use fail for a blocking finding and unverified for insufficient evidence."
+            )
 
     profile_hint = _TASK_PROFILE_HINTS.get(normalize_task_profile(brief.task_profile) or "")
     if profile_hint:
@@ -394,6 +406,13 @@ def render_worker_prompt(
     if brief.extra_instructions.strip():
         lines.append(f"\n## Additional Instructions\n{brief.extra_instructions.strip()}")
 
+    if targeted_review:
+        summary_template = "<Inspected changed path:line, invariants and gaps>\nVerdict: <pass|fail|unverified>"
+        finding_template = "<One - [severity][kind] path:line — evidence per finding, or just '- none' for zero findings>"
+    else:
+        summary_template = "<Concise summary of what you found or changed>"
+        finding_template = f"- [high][{finding_kind}] path/to/file.py:42 — <evidence-backed finding, or 'none'>"
+
     lines.extend(
         [
             "",
@@ -404,10 +423,10 @@ def render_worker_prompt(
             "done | partial | blocked | needs_decision | failed",
             "",
             "## Summary",
-            "<Concise summary of what you found or changed>",
+            summary_template,
             "",
             "## Findings",
-            f"- [high][{finding_kind}] path/to/file.py:42 — <evidence-backed finding, or 'none'>",
+            finding_template,
             "",
             "## Open Questions",
             "- <Any blocking question or assumption taken, or 'none'>",

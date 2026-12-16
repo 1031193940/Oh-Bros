@@ -10,11 +10,9 @@ description: >-
 
 # Oh-Bros orchestration
 
-> **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-orchestrate` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
-> **M3.** `review.threat_model` default: `local_trusted_host`.
-> Decision 3 halts at 2/3 rounds or 2.5x non-test growth (`review_convergence_needs_decision`).
-> Use `override_reason` or `adjudicate_findings`.
-> `review_mode="auto"` Delta only when eligible; `"delta"` errors.
+> Explicit invocation required. Do not use this workflow unless the user invokes `/bros-orchestrate` or explicitly requests Oh-Bros orchestration.
+> `review.threat_model` defaults to `local_trusted_host`. `review_mode="auto"` uses eligible deltas. Explicit `"delta"` fails when ineligible.
+> On `review_convergence_needs_decision`, stop and inspect the trigger. Record adjudications with `oh_bros_decide(adjudicate_findings=...)`. For an approved extra integration round, `override_reason` records why. Verify reviewer family, tier and effort on the receipt.
 
 ## Triage and routing
 
@@ -26,26 +24,27 @@ Call `oh_bros_discover` first. Use its `fam` index to select healthy routes by a
 | `design`, `implement`, `verify_review` | flagship (high) | flagship (high) | flagship (xhigh) |
 | `verify_ui` | workhorse (default) | flagship (default) | flagship (default) |
 
-Size a lean Michelin squad. Assign one writer per disjoint module. Add an `explore` worker only for a specific missing fact that changes the implementation decision. Reserve `competing_group` for independent solutions to high-uncertainty problems. Use one Stage 0 `contract_stage` when parallel writers depend on a shared interface.
+Keep the Michelin squad lean. Use one writer per disjoint module. Explore only facts that affect the decision. Use Stage 0 `contract_stage` for a shared interface.
 
 ## Contract and dispatch
 
 1. Lock executable `acceptance_criteria`, `frozen_paths` and `non_goals`. Assign each writer a `write_scope` and serialize overlaps with `depends_on`. For a bugfix, reproduce with a frozen `expect_red` test, verify the fix with `red_to_green`, then run the repository's `path_gates`.
-2. Start from the compact ContextPack (20 KB default text budget). Use the supplied target files, symbols, callers, checks and baseline excerpts. Read additional source only to fill gaps.
-3. Prepare a single worker with `oh_bros_prepare` or a dependency graph with `oh_bros_prepare_dag`. 调用 `oh_bros_prepare` 时，用 10–30 字的中文短句概括任务要做的事，填入 `summary` 供仪表盘展示。调用 `oh_bros_prepare_dag` 时，为 `contract_stage` 和每个切片分别填写。
+2. Start with the ContextPack (20 KB default). Read extra source only to fill gaps.
+3. For one writer use `oh_bros_prepare(role="implement", access="write")` with `write_scope`. The default is read-only. For a DAG use `oh_bros_prepare_dag`. Stage 0 writes `contract_paths`. Stage 1 defaults to write and alone accepts `frozen_paths`. Both reject unknown fields. Use individual prepares for `non_goals`, `competing_group` alternatives or Stage 0 frozen paths. 每个任务、契约阶段和切片的 `summary` 用 10–30 字中文概括。
 4. For a CLI worker, run the returned `oh-bros exec <task_id>` in the background and wait for completion. For a native worker, pass the `lease_token`, `expected_attempt` and `expected_revision` from its prepare or continue/reroute receipt into `oh_bros_native_ack`. Keep the replacement credentials from the ack receipt for heartbeats and `oh_bros_report_submit`. Pass `[oh-bros task=<task_id>]` and the allocated `worktree_path` when present, then call `oh_bros_report_submit`. Never invoke external agent CLIs directly or dispatch recursively from workers.
 5. Run DAG waves with `oh-bros run <plan_file>` and recover interrupted runs with `oh-bros resume <run_id>`. Autonomous execution operates on isolated branches. Escalate one-way decisions, conflicts and scope or tampering violations before proceeding.
 
 ## Inspect and decide
 
-Inspect `oh_bros_status` for observed diffs, check exits, scope violations, open questions and final effective risk. Use `oh_bros_artifact(ref, offset, limit)` for details. On hosts with 12 KB artifact pages and a 16 KB response budget, request 12 KB at a time. With the 2,800-byte default and 4 KiB response cap, expect smaller pages. Follow `next_offset` until null to cover the requested diff.
+Inspect `oh_bros_status` for risk, issues and refs. Page `oh_bros_artifact` until `next_offset` is null. In `oh-bros status --run-id <run_id> --json`, parse the finished task's `result_json`. Match task ID and attempt. Check `observed.checks` for `mode`, `exit_code` and `passed`. A nonzero exit can pass `expect_red`.
 
-The `max_tool_calls` baseline defaults to 35 for review/UI, 45 for explore/design and 75 for implement; adaptive mode weights parallel `read`/`grep`/`glob` batches into work units and `.oh-bros.yaml` `tool_budget` selects `adaptive`/`shadow`/`legacy`. Enforcement is live for streaming CLI and ACP turns, buffered for buffered CLI, and observation-only for Generic/Native transports. A read-only budget abort runs one zero-tool fenced wrap-up turn and lands in `NEEDS_DECISION`; write aborts stay `INTERRUPTED` and never salvage. DAG/decide can override `max_tool_calls`, `reset_max_tool_calls`, and return `tool_budget_hint`; the `same_root_cause_x2` gate still applies because a budget-only reroute is not a spec revision. Avoid routinely setting `max_tool_calls=0` (disables the guard). Three recognized sandbox failures before any successful tool call abort the attempt early. Diagnose the sandbox before retrying.
+`max_tool_calls` defaults to 35 for review/UI, 45 for explore/design and 75 for implement. In `.oh-bros.yaml`, `tool_budget` selects `adaptive` (weights parallel reads), `shadow` or `legacy`. Enforcement is live for streaming CLI/ACP, buffered for buffered CLI and observational for Generic/Native. Budget aborts give read-only tasks one zero-tool wrap-up and `NEEDS_DECISION`. Writes stay `INTERRUPTED` without salvage. DAG and decide support `max_tool_calls` overrides. Use `reset_max_tool_calls` on decide to restore defaults. Check `tool_budget_hint` before retrying. Budget changes alone cannot clear `same_root_cause_x2`. Avoid `max_tool_calls=0` (guard disabled). Three sandbox failures before any tool success abort early. Diagnose before retrying.
 
 - Use `oh_bros_decide` with `continue` for a scoped fix. Give the failed check and expected change. A supported same-session resume sends a delta only (scope and latest feedback). A fresh session needs the full brief. Stop at `max_continues=2` or after two consecutive identical deterministic failures (`same_cause`).
 - Use `reroute` for a channel outage and `rework_reason` for quality rework. Record reversible in-scope choices as `assumption:` under Open Questions. Escalate irreversible changes to the user.
 - For `/bros-bugfix` local delivery, use one isolated writer. Skip automatic DAG integration and write-task acceptance, which can create internal commits. Return the candidate to the host for review and delivery.
-- For standard integration, accept writes into the integration worktree. The DAG runtime finalizes its batch automatically. `integrate_batch` is NOT a standalone interactive MCP tool. Finalize an interactive deferred wave with a non-deferred final **write-task** `oh_bros_decide(decision="accept", defer_integration_verify=False)` because accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`.
+- For standard integration, DAG batches finalize automatically. `integrate_batch` is NOT a standalone interactive MCP tool. For one interactive write or the last merge of a deferred wave, use a non-deferred final **write-task** `oh_bros_decide(decision="accept", defer_integration_verify=False, verify_scope="full")` with the run ID, task ID and current revision. A read-only accept without a new merge runs no checks.
+- Before integration review, confirm no `integration_error`, the task in `integration.merged`, no conflicts or pending dependencies, `verification_level="full"`, `verification_passed=true` and `verification_runs_count>0` when checks are required. If evidence is missing, stop and inspect the run. Never replay a committed accept.
 
 ## Review and delivery
 

@@ -169,12 +169,25 @@ def test_host_model_effort(paths, key, container):
     assert json.loads(path.read_text("utf-8")) == {"modelName": "host-b"}
 
 
-@pytest.mark.parametrize("state,verdict,family,expected", [
-    ("findings_logged", "pass", "external", True), ("findings_logged", "fail", "external", False),
-    ("findings_logged", "pass", "host", False), ("cancelled", "pass", "external", False),
+@pytest.mark.parametrize("state,verdict,family,observed,brief,expected", [
+    ("findings_logged", "pass", "external", {"review_target": "workspace_diff"}, "{}", True),
+    ("findings_logged", "fail", "external", {"review_target": "workspace_diff"}, "{}", False),
+    ("findings_logged", "pass", "host", {"review_target": "workspace_diff"}, "{}", False),
+    ("cancelled", "pass", "external", {"review_target": "workspace_diff"}, "{}", False),
+    # A passing design interrogation has no code target. A missing or unreadable brief cannot prove one.
+    ("findings_logged", "pass", "external", {}, "{}", False),
+    ("succeeded", "pass", "external", {"review_target": None}, '{"review_target": null}', False),
+    ("accepted", "pass", "external", {}, "broken JSON", False),
+    ("succeeded", "pass", "external", {}, "[]", False),
+    # Legacy reports may omit the target. Only fall back when an observed target is absent or null.
+    ("succeeded", "pass", "external", {}, '{"review_target": "integration"}', True),
+    ("accepted", "pass", "external", {"review_target": None}, '{"review_target": "workspace_diff"}', True),
+    ("succeeded", "pass", "external", {"review_target": "t-123"}, '{"review_target": "integration"}', False),
+    ("accepted", "pass", "external", {"review_target": ""}, '{"review_target": "integration"}', False),
+    ("succeeded", "pass", "external", {"review_target": True}, '{"review_target": "integration"}', False),
 ])
 def test_stop_review_still_checks_freshness_family_and_verdict(
-    paths, tmp_path, monkeypatch, state, verdict, family, expected
+    paths, tmp_path, monkeypatch, state, verdict, family, observed, brief, expected
 ):
     db = paths.db_path
     db.parent.mkdir(parents=True, exist_ok=True)
@@ -183,8 +196,8 @@ def test_stop_review_still_checks_freshness_family_and_verdict(
         conn.execute("CREATE TABLE runs(run_id, project_root)")
         conn.execute("INSERT INTO runs VALUES (1, ?)", (root,))
         conn.execute("CREATE TABLE tasks(run_id, role, state, family, agent_id, created_at, result_json, brief_json)")
-        conn.execute("INSERT INTO tasks VALUES(1, 'verify_review', ?, ?, 'cli', '2026-01-02T00:00:00Z', ?, '{}')",
-                     (state, family, json.dumps({"observed": {"review_verdict": verdict}})))
+        conn.execute("INSERT INTO tasks VALUES(1, 'verify_review', ?, ?, 'cli', '2026-01-02T00:00:00Z', ?, ?)",
+                     (state, family, json.dumps({"observed": {**observed, "review_verdict": verdict}}), brief))
     assert hooks._has_fresh_passing_external_review(db, root, "2026-01-01T00:00:00Z", "host") is expected
     assert not hooks._has_fresh_passing_external_review(db, root, "2026-01-03T00:00:00Z", "host")
     monkeypatch.setattr(hooks, "resolve_host_native_family", lambda _: ("host", None))
