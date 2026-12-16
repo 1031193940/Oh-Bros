@@ -158,7 +158,7 @@ def test_single_letter_identities_preserve_prose():
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_runner_counts_delivered_bodies_and_renders_checks(lab, worker, monkeypatch, legacy):
-    check_cmd = f'"{sys.executable}" -c "print(\'once\')"'
+    check_cmd = f'"{sys.executable}" -c "import core; assert core.answer == 17"'
     kinds = ["full", "ranges", "outline", "omitted", "unavailable"]
     pack = ContextPack(
         pack_id="fixture", base_commit=lab.head, included_files=["core.py", "a.py", "b.py"],
@@ -167,7 +167,7 @@ def test_runner_counts_delivered_bodies_and_renders_checks(lab, worker, monkeypa
     )
     monkeypatch.setattr(runner, "build_context_pack", lambda **kwargs: pack)
     task = phase1.task(lab, "inspect", files=["core.py"], role="explore", acceptance_criteria=[
-        {"id": "AC1", "text": "inline", "check": check_cmd}, {"id": "AC2", "text": "prose"},
+        {"id": "AC1", "text": "inline", "check": check_cmd, "mode": "must_pass"}, {"id": "AC2", "text": "prose"},
     ])
     with patch.object(runner, "compute_context_gap", wraps=runner.compute_context_gap) as gap:
         result = runner.execute_task(task, paths=lab.paths)

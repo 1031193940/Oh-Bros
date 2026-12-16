@@ -2530,7 +2530,7 @@ def _select_arena_pack(
     # The prepared pack pins the judge's rubric and anonymous ordering, not a Git state.
     reviews = run_dir / "reviews"
     bindings = ("review_target", "diff_sha256", "spec_digest", "contract_spec_digest",
-                "review_policy_digest", "contract_sha256")
+                "contract_sha256")
     for ref in reversed(refs):
         if ref.parent != reviews or not ref.name.startswith(f"blind-arena-{group_name}-"):
             continue
@@ -2547,6 +2547,11 @@ def _select_arena_pack(
         except (OSError, RuntimeError, ValueError):
             continue
         if any(not meta.get(key) or manifest.get(key) != meta[key] for key in bindings):
+            continue
+        if not (
+            isinstance(manifest.get("review_policy_digest"), str)
+            and manifest.get("review_policy_digest") == meta.get("review_policy_digest")
+        ):
             continue
         if any(manifest.get(key) != [] for key in ("target_diff_files", "omitted_files", "p0_p1_omitted_files")):
             continue
@@ -4359,7 +4364,7 @@ def _run_claimed_attempt(
                 full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
 
             deliveries = tuple(getattr(ctx_pack, "deliveries", ()) or ())
-            delivery_notice = format_delivery_notice(deliveries)
+            delivery_notice = format_delivery_notice(deliveries) if context_pack_markdown.strip() else ""
             if not _has_blind_pack(effective_brief) and effective_brief.acceptance_criteria:
                 context_pack_markdown = deduplicate_context_pack_checks(
                     context_pack_markdown, {ac.id for ac in effective_brief.acceptance_criteria if ac.id and ac.check},
