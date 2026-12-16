@@ -26,7 +26,7 @@ from pydantic import StrictInt, ValidationError
 from oh_bros import native_verify
 from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
-    TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, CredentialStatus, DecisionKind, ExecutorKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
+    TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, AuthState, CredentialStatus, DecisionKind, ExecutorKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
     TaskBrief, TaskRole, TaskState,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
@@ -1457,6 +1457,15 @@ def channel_health(
         grouped[r.provider_channel or "default"] = []
     out: dict[str, str] = {}
     for channel, opts in grouped.items():
+        if not opts and (r.agent_id == "antigravity" or r.adapter == "antigravity"):
+            if (_cb.channel_breaker_key(channel) in open_keys
+                    or _cb.account_breaker_key(r.vendor, r.account_fingerprint) in open_keys):
+                out[channel] = "open"
+            elif r.auth_state in (AuthState.REQUIRED, AuthState.FAILED):
+                out[channel] = "nocred"
+            else:
+                out[channel] = "down"
+            continue
         if not usable:
             out[channel] = "down"
             continue
@@ -2039,6 +2048,7 @@ def prepare_task_operation(
                 breakers=mission_breakers["breakers"],
                 task_risk_meta=risk_meta_map,
                 disabled_agents=mission_breakers["disabled_agents"],
+                write_recovery=True,
             )
         except OSError:
             pass

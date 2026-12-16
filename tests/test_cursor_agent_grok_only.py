@@ -76,7 +76,7 @@ def isolated_homes(tmp_path, monkeypatch):
 def discovery(monkeypatch):
     for name in (
         "locate_claude_code", "locate_codex", "_quick_windows_codex_candidates", "locate_deepseek_harness",
-        "locate_kimi_code", "locate_omp", "locate_cursor_agent",
+        "locate_kimi_code", "locate_omp", "locate_cursor_agent", "locate_antigravity",
     ):
         monkeypatch.setattr(engine, name, lambda *_: [])
     paths = resolve_paths()

@@ -60,7 +60,7 @@ def test_recovery_round_trip(tmp_path: Path):
         assert "hidden-value" not in text and "private-value" not in text
     assert "spec_digest: abc" in path.read_text(encoding="utf-8")
     with patch.object(mission_view, "write_recovery_view_file", side_effect=OSError) as writer:
-        assert mission_view.update_mission_file(tmp_path, **kwargs) == mission
+        assert mission_view.update_mission_file(tmp_path, **kwargs, write_recovery=True) == mission
         writer.assert_called_once()
 
 

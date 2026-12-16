@@ -667,11 +667,18 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 def compute_task_logged_state_digest(row: Mapping[str, Any] | sqlite3.Row) -> str:
     """Fingerprint task inputs to focus status, excluding independently updated paths and intent flags."""
+    def _col(name: str, default: Any = "") -> Any:
+        try:
+            value = row[name]
+        except (KeyError, IndexError):
+            return default
+        return default if value is None else value
+
     values = (
-        str(row["task_id"] or ""), str(row["run_id"] or ""), str(row["state"] or ""),
-        int(row["revision"] or 0), int(row["attempt"] or 0), int(row["integrated"] or 0),
-        str(row["brief_json"] or ""), str(row["result_json"] or ""), str(row["digest"] or ""),
-        str(row["author_families_json"] or ""),
+        str(_col("task_id")), str(_col("run_id")), str(_col("state")),
+        int(_col("revision", 0)), int(_col("attempt", 0)), int(_col("integrated", 0)),
+        str(_col("brief_json")), str(_col("result_json")), str(_col("digest")),
+        str(_col("author_families_json")),
     )
     canonical = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
@@ -1479,14 +1486,14 @@ class Ledger:
             latest = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) FROM context_changes WHERE run_id = ?", (run_id,),
             ).fetchone()[0]
-            tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at ASC", (run_id,))
+            tasks = self.list_tasks(run_id, _conn=conn)
             # A later logged write refreshes COUNT(*) even if a different task was deleted out of band.
             missing = conn.execute(
                 """SELECT entity_id FROM context_changes WHERE run_id = ? AND entity_kind = 'task'
                    EXCEPT SELECT task_id FROM tasks WHERE run_id = ? ORDER BY 1""",
                 (run_id, run_id),
             )
-            return dict(run) if run else None, int(latest), [dict(row) for row in tasks], [row[0] for row in missing]
+            return dict(run) if run else None, int(latest), tasks, [row[0] for row in missing]
 
     def list_context_changes(self, run_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
         with self._tx() as conn:
@@ -2029,8 +2036,8 @@ class Ledger:
         finally:
             conn.close()
 
-    def list_tasks(self, run_id: str | None = None) -> list[dict[str, Any]]:
-        conn = self._connect()
+    def list_tasks(self, run_id: str | None = None, *, _conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+        conn = _conn if _conn is not None else self._connect()
         try:
             if run_id:
                 rows = conn.execute(
@@ -2040,7 +2047,8 @@ class Ledger:
                 rows = conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 50").fetchall()
             return [dict(r) for r in rows]
         finally:
-            conn.close()
+            if _conn is None:
+                conn.close()
 
     def list_pending_tasks(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Tasks that are prepared/queued (not yet executed) or finished but undecided."""

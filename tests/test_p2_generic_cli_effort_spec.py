@@ -44,7 +44,7 @@ def oh_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
     monkeypatch.setenv("KIMI_CODE_HOME", str(tmp_path / "kimi_home"))
     for name in (
         "locate_claude_code", "locate_codex", "locate_deepseek_harness",
-        "locate_kimi_code", "locate_cursor_agent", "locate_omp",
+        "locate_kimi_code", "locate_cursor_agent", "locate_antigravity", "locate_omp",
     ):
         monkeypatch.setattr(engine_module, name, lambda *_args, **_kwargs: [])
     monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_args, **_kwargs: [], raising=False)

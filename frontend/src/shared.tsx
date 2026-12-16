@@ -258,7 +258,7 @@ export function deriveAgentStatus(agent: Agent): AgentStatusSummary {
     };
   }
   if (!native && (authBreaker || agent.auth_state === "required" || agent.auth_state === "failed")) {
-    const loginSupported = ["claude-code", "codex", "kimi-code", "omp", "cursor-agent"].includes(agent.agent_id);
+    const loginSupported = ["claude-code", "codex", "kimi-code", "omp", "cursor-agent", "antigravity"].includes(agent.agent_id);
     return {
       status: "needs_login",
       severity: "error",
@@ -279,7 +279,9 @@ export function deriveAgentStatus(agent: Agent): AgentStatusSummary {
                 ? "omp login"
                 : agent.agent_id === "cursor-agent"
                   ? "cursor-agent login"
-                  : null,
+                  : agent.agent_id === "antigravity"
+                    ? "agy login"
+                    : null,
       config_guide_zh: "请完成对应工具的登录或凭证配置后重新检测。",
       config_paths: [],
       env_keys: [],

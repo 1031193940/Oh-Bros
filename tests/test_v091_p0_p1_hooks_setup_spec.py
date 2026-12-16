@@ -126,7 +126,7 @@ def test_doctor_malformed_and_missing_configs(paths):
     assert {w.split(":")[0] for w in health["warnings"]} == {"plugin.json", "mcp_config.json", "hooks.json"}
 
 
-@pytest.mark.parametrize("cli", ["codex", "claude", "kimi", "dsh", "omp", "cursor-agent"])
+@pytest.mark.parametrize("cli", ["codex", "claude", "kimi", "dsh", "omp", "cursor-agent", "agy"])
 def test_subagent_follows_only_open_parent_or_task_marker(paths, cli):
     minimal = {"toolCall": {"name": "run_command", "args": {"CommandLine": f"{cli} --version"}}}
     assert hooks.handle_pre_tool(minimal)["decision"] == "deny"

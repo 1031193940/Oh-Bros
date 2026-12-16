@@ -63,7 +63,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture()
 def spec_paths(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
-    for name in ("locate_claude_code", "locate_codex", "locate_deepseek_harness"):
+    for name in ("locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_antigravity"):
         monkeypatch.setattr(engine_module, name, lambda *_args, **_kwargs: [], raising=False)
     if hasattr(engine_module, "_quick_windows_codex_candidates"):
         monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_args, **_kwargs: [], raising=False)

@@ -32,14 +32,16 @@ from pydantic import ValidationError
 from oh_bros import __version__
 from oh_bros import audit as audit_module
 from oh_bros import setup_cmd, task_ops
+from oh_bros.adapters.antigravity import build_antigravity_env
 from oh_bros.adapters.base import ADAPTER_AUTH_ENV_KEYS, apply_safe_env_overrides, env_override_has_value, is_auth_env_key, is_identity_env_key
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind, FailureKind, HealthLevel, ModelOption, RiskLevel, TaskBrief,
     TaskRole, normalize_task_summary, utc_now_iso,
 )
-from oh_bros.discovery.credentials import _DEFAULT_IDENTITY_ENV_KEYS, capture_credential_fingerprint
+from oh_bros.discovery.credentials import _DEFAULT_IDENTITY_ENV_KEYS, antigravity_adc_enabled, capture_credential_fingerprint
 from oh_bros.discovery.engine import (
-    DiscoveryEngine, _configured_env, _credential_paths, resolve_host_native_family,
+    DiscoveryEngine, _apply_antigravity_catalog, _configured_env, _credential_paths, inspect_antigravity_auth,
+    resolve_host_native_family,
 )
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
@@ -107,6 +109,7 @@ _LOGIN_ARGV: dict[str, tuple[list[str], str]] = {
     "codex": (["login"], "codex login"),
     "kimi-code": (["login"], "kimi login"),
     "omp": (["login"], "omp login"),
+    "antigravity": (["login"], "agy login"),
     "cursor-agent": (["login"], "cursor-agent login"),
 }
 _NPM_LOGIN_ENTRIES = {
@@ -742,6 +745,17 @@ def _agent_api_key_mode(env: dict[str, str]) -> bool:
 
 
 def _manual_binding_reason(adapter: str | None, config: dict[str, Any], env: dict[str, str]) -> str | None:
+    if adapter == "antigravity":
+        if _credential_paths(config):
+            return "credential_paths_without_cli_home"
+        # OAuth lives in the OS keyring. A login window cannot repair a bound profile.
+        effective = build_antigravity_env(os.environ, env)
+        if (any(is_identity_env_key(k) for k in env) or antigravity_adc_enabled(effective)
+                or any(k.upper() in ("GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS") for k in env)):
+            return "api_key_or_unsupported"
+        if effective.get("GEMINI_API_KEY") and inspect_antigravity_auth(None, env, bound=False, allow_live=False)[1] == "api_key":
+            return "api_key_or_unsupported"
+        return None
     if _agent_api_key_mode(env):
         return "api_key_or_unsupported"
     home_key = {
@@ -812,6 +826,9 @@ def _breaker_zh(breaker: Any) -> str:
 
 
 def _config_guide_zh(adapter: str | None) -> str:
+    if adapter == "antigravity":
+        return ("请在独立终端运行 agy login 完成登录。也可设置 GEMINI_API_KEY 并在 settings.json 中指定 "
+                "modelProvider: gemini，或设置 AGY_ADC_AUTH=true 并配置应用默认凭证（ADC）。")
     if adapter == "claude-code":
         return ("请在独立终端运行 claude auth login 完成登录；使用 Bedrock 时配置 CLAUDE_CODE_USE_BEDROCK，"
                 "或使用 API Key 时配置 ANTHROPIC_API_KEY。")
@@ -832,7 +849,7 @@ def _agent_status_summary(r: AgentRecord, *, options: list[ModelOption], write_s
                           paths: OhBrosPaths) -> dict[str, Any]:
     """Canonical 8-state agent status projection (labels/config hints only — never secret values)."""
     is_native = r.executor == ExecutorKind.NATIVE or r.agent_id.startswith("native:")
-    adapter = r.adapter if r.adapter else None
+    adapter = r.adapter or ("antigravity" if r.agent_id == "antigravity" else None)
     config = _agent_env_config(r.agent_id, paths)
     env = _configured_env(config)
     login_supported = adapter in _LOGIN_ARGV and not _manual_binding_reason(adapter, config, env)
@@ -841,7 +858,10 @@ def _agent_status_summary(r: AgentRecord, *, options: list[ModelOption], write_s
                       | set(_DEFAULT_IDENTITY_ENV_KEYS.get(adapter or "", ())))
     config_paths = [str(p) for p in (r.credential_fingerprint.paths or [])]
 
-    applicable = _merged_agent_breakers(r, {o.provider_channel for o in options}, breakers)
+    channels = {o.provider_channel for o in options}
+    if adapter == "antigravity" and not options:
+        channels.add(r.provider_channel)
+    applicable = _merged_agent_breakers(r, channels, breakers)
     open_breakers = [b for b in applicable if b.state == BreakerState.OPEN]
     half_open_breakers = [b for b in applicable if b.state == BreakerState.HALF_OPEN]
     blocking = [b for b in applicable if b.state == BreakerState.OPEN or b.failure_kind == FailureKind.AUTH_EXPIRED]
@@ -886,6 +906,14 @@ def _agent_status_summary(r: AgentRecord, *, options: list[ModelOption], write_s
             reason_zh = "登录凭证已过期或缺失，需要重新认证。"
         cooldown_until = primary.cooldown_until if primary is not None else None
         secondary = {_breaker_zh(b) for b in auth_expired[1:]}
+    elif adapter == "antigravity" and not options:
+        status, severity = "degraded", "warning"
+        if r.auth_state == AuthState.VERIFIED:
+            label_zh, action_kind = "能力受限", "refresh"
+            reason_zh = "已登录，但未找到可用的 Gemini 模型。请刷新模型列表。"
+        else:
+            label_zh, action_kind = "待验证", "probe"
+            reason_zh = "尚未确认登录状态和可用的 Gemini 模型，请运行深度检测。"
     elif quota_open:
         status, severity, label_zh, action_kind = "quota_exhausted", "error", "额度已用尽", "reset_breaker"
         cooldown_until = quota_open[0].cooldown_until
@@ -947,10 +975,16 @@ def _agent_status_summary(r: AgentRecord, *, options: list[ModelOption], write_s
 def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dict[str, Any], router: Router | None,
                breakers: list[Any], disabled: set[str]) -> dict[str, Any]:
     options = task_ops.routable_options(router, r, prefs)
+    antigravity = r.agent_id == "antigravity" or r.adapter == "antigravity"
+    if antigravity and not r.model_options:
+        options = []
+    usable = _agent_is_usable(r) and (not antigravity or bool(options))
     open_keys = {b.key for b in breakers if b.state == BreakerState.OPEN}
     exempt = policy.is_native_tier_exempt(r.agent_id, r.executor)
     floor = _TIERS.index(_val(policy.min_tier))
     channels = {o.provider_channel for o in options}
+    if antigravity and not options:
+        channels.add(r.provider_channel)
     write_sandbox = view.machine_mode(r.agent_id)
     tiers = []
     for tier in _TIERS:
@@ -972,7 +1006,7 @@ def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dic
         "sandbox_mode": write_sandbox,
         "capabilities": list(r.capabilities),
         "efforts": list(r.efforts),
-        "channels": task_ops.channel_health(r, open_keys, options, usable=_agent_is_usable(r)),
+        "channels": task_ops.channel_health(r, open_keys, options, usable=usable),
         "tiers": tiers,
         "probes": {mode: {"passed": p.passed, "status": task_ops.compact_probe(p), "sandbox_mode": p.sandbox_mode,
                           "reason": p.reason, "remediation": p.remediation} for mode, p in r.mode_probes.items()},
@@ -2123,7 +2157,7 @@ def _manual_login_guide(r: AgentRecord, adapter: str | None, env: dict[str, str]
                         reason: str) -> dict[str, Any]:
     bound_identity = sorted({key for key in env if key in _DEFAULT_IDENTITY_ENV_KEYS.get(adapter or "", ())})
     guide = _config_guide_zh(adapter)
-    if bound_identity:
+    if bound_identity and adapter != "antigravity":
         guide += f" 当前已绑定独立配置目录：{', '.join(bound_identity)}。"
     return {
         "ok": True,
@@ -2235,7 +2269,7 @@ def launch_agent_login(agent_id: Any, *, paths: OhBrosPaths | None = None) -> di
     login_args, display = _LOGIN_ARGV[adapter]
     credential_paths = _credential_paths(config)
     fingerprint = capture_credential_fingerprint(agent, adapter_kind=adapter, credential_paths=credential_paths,
-                                                 env_overrides=env)
+                                                 env_overrides=env, paths=paths)
     with _LOGIN_JOBS_LOCK:
         _prune_login_jobs()
         for job in _LOGIN_JOBS.values():
@@ -2254,7 +2288,9 @@ def launch_agent_login(agent_id: Any, *, paths: OhBrosPaths | None = None) -> di
         if argv is None:
             return _manual_login_guide(record, adapter, env, paths, "binary_not_trusted")
         isolate = bool(credential_paths) or any(is_identity_env_key(k) for k in env)
-        if adapter == "omp":
+        if adapter == "antigravity":
+            child_env = build_antigravity_env(os.environ, env, strip_inherited_auth=isolate)
+        elif adapter == "omp":
             from oh_bros.adapters.omp import build_omp_env
 
             # Keep the login console interactive (no PI_NO_PTY) while neutralizing an
@@ -2285,6 +2321,11 @@ def launch_agent_login(agent_id: Any, *, paths: OhBrosPaths | None = None) -> di
             "credential_paths": credential_paths, "before_digest": fingerprint.digest,
             "status": "running", "proc": proc, "started_at": utc_now_iso(), "expires_at": time.time() + _LOGIN_JOB_TTL_S,
         }
+        if adapter == "antigravity":
+            _LOGIN_JOBS[job_id].update(
+                binary=record.selected_binary, before_present=record.auth_state == AuthState.VERIFIED,
+                before_identity=record.credential_fingerprint.identity_digest if record.credential_fingerprint else None,
+            )
     return {"ok": True, "mode": "launched", "job_id": job_id, "agent_id": agent, "command_display": display,
             "status": "running", "pid": proc.pid, "message_zh": "已在新窗口打开登录命令，请在其中完成认证。"}
 
@@ -2311,10 +2352,36 @@ def check_agent_login(agent_id: Any, job_id: str | None = None, *, paths: OhBros
         if status != "running":
             return _login_reply(job, status)
         config = _agent_env_config(agent, paths)
-        current = capture_credential_fingerprint(agent, adapter_kind=job["adapter_kind"],
-                                                 credential_paths=_credential_paths(config),
-                                                 env_overrides=_configured_env(config)).digest
-        if current == job["before_digest"]:
+        env = _configured_env(config)
+        current = capture_credential_fingerprint(agent, adapter_kind=job["adapter_kind"], paths=paths,
+                                                 credential_paths=_credential_paths(config), env_overrides=env).digest
+        changed = current != job["before_digest"]
+        check_keyring = not changed and job["adapter_kind"] == "antigravity"
+        if check_keyring:
+            if time.monotonic() < job.get("next_check", 0):
+                return _login_reply(job, "unchanged")
+            job["next_check"] = float("inf")
+    if check_keyring:
+        # Never hold the shared job lock while waiting for a CLI or the OS keyring.
+        try:
+            auth, tag = inspect_antigravity_auth(
+                job.get("binary") or (record.selected_binary if record else None), env,
+                bound=job["account_fingerprint"] != "default", allow_live=True,
+            )
+            if auth == CredentialStatus.PRESENT:
+                identity = capture_credential_fingerprint(
+                    agent, paths=paths, adapter_kind="antigravity", identity_tag=tag, env_overrides=env,
+                ).identity_digest
+                changed = not job.get("before_present") or (identity is not None and identity != job.get("before_identity"))
+        finally:
+            with _LOGIN_JOBS_LOCK:
+                job["next_check"] = time.monotonic() + 2.0
+    if not changed:
+        with _LOGIN_JOBS_LOCK:
+            if (status := _login_status(job)) != "running":
+                return _login_reply(job, status)
+            if check_keyring and auth == CredentialStatus.MISSING:
+                job["before_present"] = False
             proc = job["proc"]
             if proc is None or proc.poll() is None:
                 return _login_reply(job, "unchanged")
@@ -2531,6 +2598,11 @@ def _reclassified(engine: Any, rec: AgentRecord, prefs: dict[str, Any]) -> Agent
         if callable(supplement):
             copy.model_options = [o for o in copy.model_options if o.catalog_src != "user"]
             supplement(copy, prefs, False)
+        if copy.agent_id == "antigravity" or copy.adapter == "antigravity":
+            preferred = copy.default_model if copy.agent_id != "antigravity" and any(
+                o.slug == copy.default_model for o in copy.model_options
+            ) else None
+            _apply_antigravity_catalog(copy, preferred)
         summarize(copy, prefs)
     except Exception:  # fall back to the live classification
         return rec

@@ -91,12 +91,12 @@ def _candidate_worktree_roots(cwd: Path, resolved_cwd: Path | None = None) -> li
     return roots
 
 
-def _cwd_inside_worker_worktree() -> bool:
-    """Defense-in-depth for MCP stdio hosts that strip `OH_BROS_DEPTH` via env whitelists."""
-    if os.environ.get(ALLOW_WORKTREE_HOST_ENV, "").strip() == "1":
+def path_inside_worker_worktree(path: Path | str | None) -> bool:
+    """Check both the supplied path and its real location without write probes."""
+    if not path or os.environ.get(ALLOW_WORKTREE_HOST_ENV, "").strip() == "1":
         return False
     try:
-        cwd = _lexical_abs(Path.cwd())
+        cwd = _lexical_abs(path)
     except (OSError, RuntimeError, ValueError):
         return False
     try:
@@ -128,10 +128,20 @@ def _cwd_inside_worker_worktree() -> bool:
     return False
 
 
+def _cwd_inside_worker_worktree() -> bool:
+    try:
+        return path_inside_worker_worktree(Path.cwd())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def is_worker_depth() -> bool:
+    return os.environ.get(DEPTH_ENV, "").strip() not in ("", "0")
+
+
 def _check_recursion_guard() -> str | None:
     """Fail-closed recursion guard for every mutating / active tool."""
-    depth = os.environ.get(DEPTH_ENV, "0").strip()
-    if depth and depth != "0":
+    if is_worker_depth():
         return _DEPTH_BLOCK_MESSAGE
     if _cwd_inside_worker_worktree():
         return _WORKTREE_BLOCK_MESSAGE

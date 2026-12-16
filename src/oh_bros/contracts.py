@@ -239,6 +239,7 @@ class CredentialFingerprint(BaseModel):
 
     paths: list[str] = Field(default_factory=list)
     digest: str = ""
+    identity_digest: str | None = None
     captured_at: str = Field(default_factory=utc_now_iso)
     legacy_digest: str | None = Field(default=None, exclude=True, repr=False)
 

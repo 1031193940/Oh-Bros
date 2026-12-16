@@ -420,6 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
     resume_wait.add_argument("--no-wait", dest="wait", action="store_false", help="Rejected: background DAG dispatch is not supported.")
     p_resume.add_argument("--max-workers", type=int, default=4, metavar="N")
     p_resume.add_argument("--json", action="store_true", dest="as_json")
+    for command in (p_exec, p_st, p_run, p_resume):
+        command.add_argument("--format", choices=["default", "human"], default="default",
+                             help="Use human for a concise Chinese summary.")
 
     p_audit = sub.add_parser("audit", help="Show task metrics and recurring findings from the ledger.")
     p_audit.add_argument("--repo", type=Path, metavar="PATH", help="Limit the report to this repository.")
@@ -482,6 +485,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
+
+
+def _human_run_summary(
+    run_id: str, ledger: Any, runs_dir: Path, *, state: Any = None,
+) -> str:
+    from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
+    from oh_bros.storage.human_view import format_human_summary
+    from oh_bros.storage.mission_view import build_human_decisions_projection
+
+    run = ledger.get_run(run_id)
+    if run is None and state is None:
+        return "未找到该运行记录。"
+    run = run or {"run_id": run_id}
+    tasks = ledger.list_tasks(run_id)
+    run_dir = runs_dir / run_id
+    checkpoint = state.model_dump(mode="json") if state is not None else load_runtime_checkpoint_readonly(run_dir)
+    # The projection consumes the persisted envelope, while the runtime returns its inner state.
+    projection = build_human_decisions_projection(
+        run=run, tasks=tasks, runtime_checkpoint={"state": checkpoint} if state is not None else checkpoint,
+    )
+    return format_human_summary(
+        run=run, tasks=tasks, pending_decisions=projection["pending_human_decisions"],
+        runtime_checkpoint=checkpoint, next_step=state.next_step if state is not None else None,
+        mission_ref=str(run_dir / "MISSION.md"),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -585,6 +613,9 @@ def main(argv: list[str] | None = None) -> int:
             response = state.model_dump(mode="json")
             response["wait"] = True
             print(json.dumps(response, indent=2, ensure_ascii=False))
+        elif args.format == "human":
+            run_id = plan.run_id if plan is not None else args.run_id
+            print(_human_run_summary(run_id, ledger, paths.runs_dir, state=state))
         else:
             detail = f" ({state.interrupt.reason})" if state.interrupt is not None else ""
             print(
@@ -608,7 +639,22 @@ def main(argv: list[str] | None = None) -> int:
         except KeyError as exc:
             _cli_error("not_found", exc, task_id=args.task_id)
             return 1
-        print(result.digest)
+        if args.format == "human":
+            label = {
+                "succeeded": "已完成", "failed": "失败", "interrupted": "已中断",
+                "cancelled": "已取消", "needs_decision": "待人工决策",
+            }.get(result.state.value, "未完成")
+            failure = getattr(getattr(result, "observed", None), "failure_kind", "none")
+            reason = {
+                "uninstalled": "未安装", "auth_expired": "认证过期", "quota_exhausted": "额度用尽",
+                "rate_limited": "请求受限", "sandbox_broken": "沙箱异常", "tool_degraded": "工具降级",
+                "permission_blocked": "权限不足", "timeout": "执行超时", "idle_timeout": "空闲超时",
+                "lease_timeout": "租约超时", "cancelled": "已取消", "transient_error": "临时错误",
+                "crash": "进程崩溃",
+            }.get(failure)
+            print(f"任务{label}" + (f"（{reason}）" if reason else ""))
+        else:
+            print(result.digest)
         return 0 if result.state.value == "succeeded" else 1
 
     if args.command == "audit":
@@ -668,6 +714,18 @@ def main(argv: list[str] | None = None) -> int:
 
         paths = resolve_paths()
         ledger = Ledger(paths.db_path)
+        if args.format == "human" and not args.as_json:
+            if args.run_id:
+                try:
+                    run_id = _validate_cli_run_id(args.run_id)
+                except ValueError as exc:
+                    _cli_error("invalid_run_id", exc)
+                    return 1
+                print(_human_run_summary(run_id, ledger, paths.runs_dir))
+            else:
+                runs = ledger.list_runs(limit=20)
+                print("\n".join(f"{row['run_id']}: {row['status']}" for row in runs) or "暂无运行记录。")
+            return 0
         if args.run_id:
             data = {
                 "run": ledger.get_run(args.run_id),

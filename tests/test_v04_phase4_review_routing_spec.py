@@ -57,7 +57,7 @@ def test_shipped_review_chain_preserves_workhorse_research() -> None:
     priors = load_priors()
     assert priors["agents"]["native:research"]["default_tier"] == "workhorse"
     assert priors["fallback_chains"]["verify_review"] == [
-        "claude-code", "codex", "cursor-agent", "native:self", "omp@deepseek",
+        "claude-code", "codex", "antigravity", "cursor-agent", "native:self", "omp@deepseek",
         "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan", "omp", "deepseek-harness",
         "native:research", "kimi-code",
     ]

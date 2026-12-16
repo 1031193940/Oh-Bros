@@ -39,6 +39,7 @@ _DEFAULT_IDENTITY_ENV_KEYS = {
     "kimi-code": ("KIMI_CODE_HOME",),
     "omp": ("PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_DIR"),
     "codex": ("CODEX_HOME", "OPENAI_BASE_URL", "CODEX_BASE_URL"),
+    "antigravity": ("GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS"),
     "cursor-agent": ("CURSOR_CONFIG_DIR", "CURSOR_API_ENDPOINT"),
     "deepseek-harness": ("DSH_HOME", "DEEPSEEK_BASE_URL", "DSH_BASE_URL"),
 }
@@ -67,12 +68,21 @@ def credential_metadata_env(
     """Expose non-secret model and identity settings plus markers for credential presence."""
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
     settings = _MODEL_ENV_KEYS | set(_IDENTITY_DIRECTORIES)
-    if adapter == "cursor-agent":
+    if adapter in ("cursor-agent", "antigravity"):
         settings.update(("APPDATA", "XDG_CONFIG_HOME"))
     env = apply_safe_env_overrides(
         {key: os.environ[key] for key in settings if include_defaults and key in os.environ},
         {key: value for key, value in overrides.items() if key in settings},
     )
+    if adapter == "antigravity":
+        effective = apply_safe_env_overrides(
+            os.environ.copy(), overrides, strip_inherited_auth=not include_defaults, adapter_kind=adapter,
+        )
+        for key in ADAPTER_AUTH_ENV_KEYS[adapter]:
+            present = antigravity_adc_enabled(effective) if key == "AGY_ADC_AUTH" else bool(effective.get(key))
+            if present:
+                env[key] = "1"
+        return env
     for key in set(ADAPTER_AUTH_ENV_KEYS.get(adapter, ())) - settings:
         present = env_override_has_value(key, overrides[key]) if key in overrides else include_defaults and bool(os.environ.get(key))
         if present:
@@ -150,7 +160,35 @@ def cursor_auth_file(env: Mapping[str, str] | None = None) -> Path:
     return Path(root).expanduser() / "cursor" / "auth.json"
 
 
+def resolve_antigravity_settings_file() -> Path:
+    return Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+
+
+def antigravity_adc_enabled(env: Mapping[str, str]) -> bool:
+    return env.get("AGY_ADC_AUTH", "").strip().casefold() in ("1", "true", "yes", "on")
+
+
+def resolve_antigravity_adc_file(env: Mapping[str, str] | None = None) -> Path:
+    settings = os.environ if env is None else env
+    if path := settings.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        return Path(path).expanduser()
+    if sys.platform == "win32":
+        root = Path(settings.get("APPDATA") or Path.home() / "AppData/Roaming")
+    else:
+        root = Path.home() / ".config"
+    return root / "gcloud" / "application_default_credentials.json"
+
+
+def _antigravity_auth_files(env: Mapping[str, str]) -> list[Path]:
+    files = [resolve_antigravity_settings_file()]
+    if antigravity_adc_enabled(env):
+        files.append(resolve_antigravity_adc_file(env))
+    return files
+
+
 def _candidate_auth_files(agent_id: str) -> list[Path]:
+    if agent_id == "antigravity":
+        return _antigravity_auth_files(os.environ)
     if agent_id == "cursor-agent":
         return [cursor_auth_file(), resolve_cursor_config_dir() / "cli-config.json"]
     if agent_id == "omp":
@@ -231,6 +269,8 @@ def capture_credential_fingerprint(
     paths: OhBrosPaths | None = None,
     credential_paths: list[str] | None = None,
     env_overrides: dict[str, Any] | None = None,
+    identity_tag: str | None = None,
+    identity_digest: str | None = None,
 ) -> CredentialFingerprint:
     """Fingerprint bound metadata, or use the adapter's default credential locations."""
     secret = _host_key((paths or resolve_paths()).data_dir)
@@ -259,7 +299,12 @@ def capture_credential_fingerprint(
     identity_keys = _identity_keys(overrides)
     bound = bool(credential_paths or identity_keys)
     identity_env: Mapping[str, str]
-    if bound:
+    if kind == "antigravity":
+        identity_env = apply_safe_env_overrides(os.environ.copy(), overrides, strip_inherited_auth=bound, adapter_kind=kind)
+        identity_keys = sorted(key for key in _DEFAULT_IDENTITY_ENV_KEYS[kind] if identity_env.get(key))
+        candidates = [Path(path) for path in credential_paths or []]
+        candidates.extend(_antigravity_auth_files(identity_env))
+    elif bound:
         identity_env = apply_safe_env_overrides({}, {key: overrides[key] for key in identity_keys})
         candidates = [Path(path) for path in credential_paths or []]
         for key in identity_keys:
@@ -310,9 +355,16 @@ def capture_credential_fingerprint(
         field(key.encode())
         field(os.fsencode(effective.get(key, "")))
 
+    if identity_tag:
+        identity_digest = hmac.new(secret, b"auth-identity-v1\0" + identity_tag.encode(), "sha256").hexdigest()
+    if identity_digest:
+        # Runtime AUTH_EXPIRED captures can only observe files/env, without a keyring query.
+        legacy = hasher.copy()
+        hasher.update(framed(b"login-identity") + framed(identity_digest.encode()))
     return CredentialFingerprint(
         paths=existing_paths,
         digest="v2:" + hasher.hexdigest(),
+        identity_digest=identity_digest,
         legacy_digest="v2:" + legacy.hexdigest() if legacy else None,
         captured_at=utc_now_iso(),
     )
@@ -328,5 +380,8 @@ def capture_default_channel_fingerprint(
             record.provider_channel == channel
             or any(option.provider_channel == channel for option in record.model_options)
         ):
-            return capture_credential_fingerprint(record.agent_id, channel=channel, paths=paths)
+            return capture_credential_fingerprint(
+                record.agent_id, channel=channel, paths=paths,
+                identity_digest=record.credential_fingerprint.identity_digest,
+            )
     return None

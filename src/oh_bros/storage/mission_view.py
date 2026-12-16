@@ -20,6 +20,10 @@ from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.host_context import _is_link, read_intent_log, resolve_active_intent_amendments
+from oh_bros.storage.human_view import (
+    assign_unique_refs, canonical_sha256, compute_view_id, derive_finding_key, parse_current_result,
+    render_inline_code, render_literal_block, sanitize_inline_text, summarize_run_state,
+)
 from oh_bros.storage.live_state import redact_sensitive_text
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
@@ -234,7 +238,7 @@ def compute_task_risk_meta(
             raw_events = []
     elif task.get("result_json"):
         try:
-            obs = json.loads(task["result_json"]).get("observed", {})
+            obs, _, _ = parse_current_result(task)
             if isinstance(obs, dict) and isinstance(obs.get("ratchet_events"), list):
                 raw_events = [e for e in obs["ratchet_events"] if isinstance(e, dict)]
         except Exception:
@@ -308,7 +312,7 @@ def compute_task_risk_meta(
             pass
     elif task.get("result_json"):
         try:
-            obs = json.loads(task["result_json"]).get("observed", {})
+            obs, _, _ = parse_current_result(task)
             if isinstance(obs, dict) and obs.get("risk_effective"):
                 eff_val = RiskLevel(str(obs["risk_effective"]).strip().lower())
                 if _RISK_RANK[eff_val] > _RISK_RANK[risk_effective]:
@@ -490,24 +494,14 @@ def split_open_questions(raw: Any) -> tuple[list[str], list[str]]:
 
 
 def _task_claimed(task: Mapping[str, Any]) -> dict[str, Any]:
-    raw = task.get("result_json")
-    if not isinstance(raw, (str, bytes, bytearray)) or not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError, RecursionError):
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-    claimed = parsed.get("claimed")
-    return claimed if isinstance(claimed, dict) else {}
+    return parse_current_result(task)[1]
 
 
 def _task_questions(task: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     claimed = _task_claimed(task)
     raw = claimed.get("open_questions")
     if not isinstance(raw, list):
-        alt = task.get("open_questions")
+        alt = task.get("open_questions") if not task.get("result_json") else None
         raw = alt if isinstance(alt, list) else []
     return split_open_questions(raw)
 
@@ -632,7 +626,7 @@ def _task_concrete_scope(task: Mapping[str, Any]) -> list[str]:
     """Concrete file paths/inspection targets declared by a task (never coarse review metadata)."""
     values: list[str] = []
     brief = _load_task_json(task, "brief_json")
-    observed = _load_task_json(task, "result_json").get("observed")
+    observed, _, _ = parse_current_result(task)
     # Concrete write/observed paths outrank coarse `review_target`: an integration reviewer that
     # reported `diff_files` must show those files, never the literal "integration" target.
     for key in ("write_scope", "files"):
@@ -889,7 +883,7 @@ def _format_projection_scope(scope: Any) -> str:
         # Preserve leading/trailing spaces: `"  notes.md"` and `"notes.md"` are distinct files.
         text = re.sub(r"[\r\n]+", " ", str(item))
         if text.strip():
-            parts.append(f"`{text}`")
+            parts.append(render_inline_code(text) if "`" in text else f"`{text}`")
     return ", ".join(parts) if parts else "*(unspecified)*"
 
 
@@ -906,10 +900,10 @@ def _format_projection_options(options: Any) -> str:
     return "; ".join(parts) if parts else "*(none)*"
 
 
-def _format_projection_task(question: Mapping[str, Any], limit: int | None = 300) -> str:
+def _format_projection_task(question: Mapping[str, Any]) -> str:
     tid = _clean_prose(str(question.get("task_id") or ""), 80)
-    text = _clean_prose(str(question.get("text") or ""), limit)
-    return f"- [`{tid}`] {text}"
+    block = render_literal_block(str(question.get("text") or ""), indent="  ")
+    return f"- [{render_inline_code(tid)}]\n{block}"
 
 
 def _preference_disabled_agents() -> list[str]:
@@ -1053,7 +1047,76 @@ def write_recovery_view_file(
     )
     if any(_is_link(component) for component in components):
         return None
+    try:
+        if path.is_file() and path.read_bytes() == content.encode("utf-8", errors="replace"):
+            return path
+    except OSError:
+        pass
     return write_text_atomic(path, content)
+
+
+def _evidence_index(
+    run_id: str, tasks: list[dict[str, Any]], pending: list[dict[str, Any]],
+    convergence: Mapping[str, Any] | None,
+) -> list[str]:
+    identities: list[tuple[str, Mapping[str, Any]]] = []
+    rows: list[tuple[Any, ...]] = []
+    by_id = {t["task_id"]: t for t in tasks}
+
+    def add(kind: str, identity: dict[str, Any], status: Any, detail: Any, key: str = "-") -> None:
+        identities.append((kind, {"run_id": run_id, **identity}))
+        tid = identity.get("task_id") or "-"
+        task = by_id.get(tid, {})
+        rows.append((kind, tid, task.get("attempt", "-"), identity.get("revision", task.get("revision", "-")),
+                     key, status, detail))
+
+    for decision in pending:
+        identity = {k: decision.get(k) for k in ("task_id", "revision", "reason")}
+        identity["detail_sha256"] = canonical_sha256(decision.get("detail") or "")
+        add("D", identity, "pending", decision.get("reason"))
+    if convergence and convergence.get("should_halt"):
+        identity = {k: convergence.get(k) for k in ("trigger", "round_count")}
+        add("D", identity, "review_convergence", f"{identity['trigger']} (round {identity['round_count']})")
+
+    for task in tasks:
+        observed, claimed, _ = parse_current_result(task)
+        tid = task["task_id"]
+        base = {"task_id": tid, "attempt": task["attempt"]}
+        artifacts = [observed.get(k) for k in ("report_artifact_ref", "diff_artifact_ref")]
+        if any(artifacts):
+            add("T", {**base, "evidence_kind": "report"}, task["state"], " / ".join(str(a) for a in artifacts if a))
+
+        # Count only identical findings so unrelated insertions never renumber a finding key.
+        occurrences: Counter[str] = Counter()
+        findings = claimed.get("findings")
+        for finding in findings if isinstance(findings, list) else []:
+            if not isinstance(finding, dict):
+                continue
+            fields = {k: str(finding.get(k) or "").strip()
+                      for k in ("severity", "kind", "location", "detail", "criterion_id")}
+            fields["severity"] = fields["severity"].lower()
+            fields["kind"] = fields["kind"].lower()
+            fields["detail"] = " ".join(fields["detail"].split())
+            digest = canonical_sha256(fields)
+            index = occurrences[digest]
+            occurrences[digest] += 1
+            key = derive_finding_key(tid, finding, occurrence_index=index)
+            add("F", {**base, **fields, "occurrence_index": index}, fields["severity"],
+                f"{fields['location']} {fields['detail']}", key)
+        checks = observed.get("checks")
+        for check in checks if isinstance(checks, list) else []:
+            if isinstance(check, dict):
+                identity = {k: check.get(k) for k in ("id", "passed", "exit_code")}
+                add("V", {**base, **identity}, "passed" if check.get("passed") is True else "failed",
+                    f"{check.get('id')} (exit {check.get('exit_code')})")
+
+    if not rows:
+        return ["- *(none)*"]
+    lines = ["| Ref | Kind | Task | Attempt | Rev | Finding Key | Status | Detail |", "| --- " * 8 + "|"]
+    for ref, row in zip(assign_unique_refs(identities), rows):
+        cells = [sanitize_inline_text(_clean_cell(str(value))) for value in row]
+        lines.append(f"| {ref} | " + " | ".join(cells) + " |")
+    return lines
 
 
 def render_mission_markdown(
@@ -1063,13 +1126,38 @@ def render_mission_markdown(
     breakers: list[dict[str, Any]] | None = None,
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
     runtime_checkpoint: dict[str, Any] | None = None,
+    review_convergence: Mapping[str, Any] | None = None,
     disabled_agents: Iterable[str] | None = None,
     active_amendments: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
+    projection = build_human_decisions_projection(run=run, tasks=tasks, runtime_checkpoint=runtime_checkpoint)
+    pending_decisions = projection["pending_human_decisions"]
+    summary = summarize_run_state(
+        run=run, tasks=tasks, pending_decisions=pending_decisions,
+        review_convergence=review_convergence, runtime_checkpoint=runtime_checkpoint,
+    )
+    evidence = _evidence_index(run["run_id"], tasks, pending_decisions, review_convergence)
+    view_id = compute_view_id({
+        "run": {k: run.get(k) for k in ("run_id", "status", "applied_state", "integration_branch", "base_commit")},
+        "tasks": [(t["task_id"], t["state"], t["attempt"], t.get("revision")) for t in tasks],
+        "pending_decisions": pending_decisions,
+        "review_convergence": {k: review_convergence.get(k) for k in (
+            "should_halt", "trigger", "round_count", "round_limit", "oscillating_files"
+        )} if review_convergence else None,
+        "summary": summary, "evidence": evidence,
+    })
     lines: list[str] = [
         f"# Oh-Bros Mission: `{run['run_id']}`",
         "",
-        f"- **Objective**: {redact_sensitive_text(run.get('objective') or '(unspecified)')}",
+        "## Overview / 概览", "",
+        f"- 进度：{summary['progress']}",
+        f"- 验证：{summary['verification']}",
+        f"- 待决策：{summary['pending']}",
+        f"- 交付：{summary['delivery']}",
+        "",
+        f"快照 `{view_id}` · 更新于 `{run.get('updated_at')}` · status / runner / report_submit 会覆盖 MISSION.md。",
+        "", "---", "",
+        f"- **Objective**: {sanitize_inline_text(redact_sensitive_text(str(run.get('objective') or '(unspecified)')))}",
         f"- **Project**: `{run.get('project_root')}`",
         f"- **Base Commit**: `{run.get('base_commit') or 'non-git'}`",
     ]
@@ -1100,19 +1188,11 @@ def render_mission_markdown(
         lines.append(
             f"| `{t['task_id']}` | `{t['role']}` | `{t['agent_id']}` (`{t['family']}`) | `{t['state']}` | {t['attempt']} | {digest} |"
         )
-        res_observed: dict[str, Any] | None = None
-        if t.get("result_json"):
-            try:
-                res = json.loads(t["result_json"])
-                obs = res.get("observed", {})
-                if isinstance(obs, dict):
-                    res_observed = obs
-                    for f in obs.get("diff_files", []):
-                        changed_files.add(f)
-                    for f in obs.get("untracked_files", []):
-                        changed_files.add(f)
-            except Exception:
-                pass
+        res_observed, _, _ = parse_current_result(t)
+        for field in ("diff_files", "untracked_files"):
+            files = res_observed.get(field)
+            if isinstance(files, list):
+                changed_files.update(f for f in files if isinstance(f, str))
 
         tid = str(t["task_id"])
         meta: dict[str, Any] = {}
@@ -1121,7 +1201,7 @@ def render_mission_markdown(
         for key in _WHITEBOX_KEYS:
             if key in t and t[key] is not None:
                 meta[key] = t[key]
-        if res_observed is not None:
+        if res_observed:
             if "risk_effective" not in meta and res_observed.get("risk_effective"):
                 meta["risk_effective"] = res_observed["risk_effective"]
             if (
@@ -1160,12 +1240,6 @@ def render_mission_markdown(
     else:
         lines.append("- *(none yet)*")
 
-    projection = build_human_decisions_projection(
-        run=run,
-        tasks=tasks,
-        runtime_checkpoint=runtime_checkpoint,
-    )
-    pending_decisions = projection["pending_human_decisions"]
     assumptions = projection["assumptions"]
     non_blocking_questions = projection["non_blocking_questions"]
 
@@ -1192,21 +1266,21 @@ def render_mission_markdown(
             detail = str(decision.get("detail") or "")
             if detail:
                 # MISSION.md is the full-text source behind `mission_ref`: never clip the door.
-                lines.append(f"  - Detail: {_clean_prose(detail, None)}")
+                lines.extend(["  - Detail:", render_literal_block(detail, indent="    ")])
             if decision.get("scope"):
                 lines.append(f"  - Scope: {_format_projection_scope(decision.get('scope'))}")
             questions = decision.get("questions")
             if isinstance(questions, list) and questions:
                 lines.append("  - Questions:")
                 for question in questions:
-                    lines.append(f"    - {_clean_prose(str(question), None)}")
+                    lines.append(render_literal_block(str(question), indent="    "))
             lines.append(f"  - Options: {_format_projection_options(decision.get('options'))}")
 
     lines.extend(["", "### Worker Assumptions (Reversible / Non-Blocking)", ""])
     if assumptions:
         for assumption in assumptions:
             # MISSION.md is the full-text source: never clip worker assumptions here.
-            lines.append(_format_projection_task(assumption, None))
+            lines.append(_format_projection_task(assumption))
     else:
         lines.append("- *(none)*")
 
@@ -1214,7 +1288,7 @@ def render_mission_markdown(
         lines.extend(["", "### Other Open Questions", ""])
         for question in non_blocking_questions:
             # Non-blocking questions are likewise preserved in full (status only previews them).
-            lines.append(_format_projection_task(question, None))
+            lines.append(_format_projection_task(question))
 
     if breakers:
         active_b, disabled_b = project_breakers_for_display(
@@ -1232,6 +1306,7 @@ def render_mission_markdown(
                 for breaker in disabled_b:
                     lines.append(_format_breaker_alert(breaker))
 
+    lines.extend(["", "## 5. Evidence Index / 证据索引", "", *evidence])
     return "\n".join(lines) + "\n"
 
 
@@ -1246,8 +1321,9 @@ def update_mission_file(
     breakers: list[dict[str, Any]] | None = None,
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
     runtime_checkpoint: Any = _UNSET,
+    review_convergence: Mapping[str, Any] | None = None,
     disabled_agents: Iterable[str] | None = None,
-    write_recovery: bool = True,
+    write_recovery: bool = False,
     decisions: Mapping[str, Any] | None = None,
     active_amendments: Sequence[Mapping[str, Any]] | None = None,
     spec_digest: str | None = None,
@@ -1268,10 +1344,19 @@ def update_mission_file(
         breakers=breakers,
         task_risk_meta=task_risk_meta,
         runtime_checkpoint=checkpoint if isinstance(checkpoint, dict) else None,
+        review_convergence=review_convergence,
         disabled_agents=disabled_agents,
         active_amendments=amendments,
     )
-    mission_path = write_text_atomic(run_dir / "MISSION.md", content)
+    mission_path = run_dir / "MISSION.md"
+    needs_write = True
+    try:
+        if mission_path.is_file() and mission_path.read_bytes() == content.encode("utf-8", errors="replace"):
+            needs_write = False
+    except OSError:
+        pass
+    if needs_write:
+        mission_path = write_text_atomic(mission_path, content)
     if write_recovery:
         try:
             write_recovery_view_file(
@@ -1281,7 +1366,6 @@ def update_mission_file(
         except OSError:
             pass
     return mission_path
-
 
 def _refresh_mission_view(
     run_dir: Path, *, run: dict[str, Any], tasks: list[dict[str, Any]],
@@ -1298,7 +1382,7 @@ def _refresh_mission_view(
     )
     update_mission_file(
         run_dir, run=run, tasks=tasks, breakers=breakers, task_risk_meta=meta,
-        disabled_agents=_preference_disabled_agents(),
+        disabled_agents=_preference_disabled_agents(), write_recovery=True,
     )
 
 

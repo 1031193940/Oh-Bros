@@ -16,6 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from oh_bros.storage.human_view import truncate_utf8_bytes
+
 MCP_MAX_BYTES = 4096
 # Artifact pagination has its own envelope; MCP_MAX_BYTES remains the strict cap for every other tool.
 ARTIFACT_MAX_BYTES = 16_384
@@ -47,12 +49,15 @@ _PRESERVED_REF_KEYS = (
     "task_id",
     "plan_ref",
     "conflict_pack_ref",
+    "mission_artifact_ref",
+    "pending_decision_count",
     "mission_ref",
     "roster_ref",
     "handoff_ref",
     "blind_review_pack",
     "arena_meta_ref",
     "review_pack_mode",
+    "reader_brief",
 )
 
 
@@ -478,6 +483,8 @@ def cap_mcp_json(
                 # `plan_ref` is the authoritative on-disk plan pointer: never truncate it, or the
                 # caller can no longer recover the full DAG from a capped receipt.
                 fallback[key] = val
+            elif key == "reader_brief" and isinstance(val, str):
+                fallback[key] = truncate_utf8_bytes(val, 240)
             else:
                 fallback[key] = val if not isinstance(val, str) else val[:600]
     fallback["summary"] = summary
@@ -500,7 +507,7 @@ def cap_mcp_json(
     if ok:
         return serialized
 
-    # Still too large (huge preserved refs): trim/drop `summary` FIRST, then `run_id`, and only
+    # Still too large (huge preserved refs): drop `summary`, `reader_brief`, `run_id`, and only
     # then the remaining refs. `plan_ref` is the authoritative on-disk pointer and is dropped
     # LAST, only when even `{"ok", "_truncated", "plan_ref"}` cannot fit the byte cap.
     fallback.pop("summary", None)
@@ -508,11 +515,12 @@ def cap_mcp_json(
     if ok:
         return serialized
     drop_order = [
+        "reader_brief",
         "run_id",
         *(
             key
             for key in reversed(_PRESERVED_REF_KEYS)
-            if key not in ("run_id", "plan_ref")
+            if key not in ("reader_brief", "run_id", "plan_ref")
         ),
     ]
     for key in drop_order:

@@ -191,7 +191,7 @@ def test_nested_cursor_attempt_uses_task_config(tmp_path):
 @pytest.fixture
 def discovery(tmp_path, monkeypatch):
     for name in ("locate_claude_code", "locate_codex", "_quick_windows_codex_candidates",
-                 "locate_deepseek_harness", "locate_kimi_code", "locate_omp", "locate_cursor_agent"):
+                 "locate_deepseek_harness", "locate_kimi_code", "locate_omp", "locate_cursor_agent", "locate_antigravity"):
         monkeypatch.setattr(engine, name, lambda *_: [])
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CODEX_HOME"):
         monkeypatch.setenv(key, str(tmp_path / "home"))
