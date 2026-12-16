@@ -1,7 +1,7 @@
 {
   "name": "oh-bros",
   "displayName": "Oh-Bros",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Explicitly invoked multi-agent orchestration workflow for Antigravity. Run /bros-orchestrate, /bros-arena, /bros-review, /bros-how, /bros-why, or /bros-interrogate to discover, route, supervise, and cross-review work across Claude Code, Codex, DeepSeek Harness, and extensible coding agents. Use /bros-bugfix for read-only diagnosis or request a local fix explicitly. Never auto-triggered without an explicit Oh-Bros command.",
   "suggestedPrompts": [
     "/bros-orchestrate Plan and implement this feature using Oh-Bros with cross-family code review",
