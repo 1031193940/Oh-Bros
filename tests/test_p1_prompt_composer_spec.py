@@ -32,7 +32,7 @@ def test_task_ops_reroutes_replace_reason() -> None:
         task_ops._apply_reroute_context(brief, "[Handoff latest]", reason)
         assert brief.extra_instructions == f"keep\n\n[Rework Reason]\n{reason}"
     task_ops._apply_reroute_context(brief, "", "")
-    assert brief.extra_instructions == "keep"
+    assert brief.extra_instructions == "keep\n\n[Rework Reason]\nthree"
 
 
 def test_only_grading_section_checks_are_deduplicated() -> None:
@@ -43,6 +43,9 @@ def test_only_grading_section_checks_are_deduplicated() -> None:
     assert deduplicate_context_pack_checks(pack, ()) == pack
     brief = TaskBrief(goal="verify", acceptance_criteria=[AcceptanceCriterion(id="AC1", text="test", check="check-one")])
     assert expected in compose_worker_prompt(brief, **_PROMPT, context_pack_markdown=pack).prompt_text
+    brief.acceptance_criteria[0].check = None
+    assert pack in compose_worker_prompt(brief, **_PROMPT, context_pack_markdown=pack).prompt_text
+    brief.acceptance_criteria[0].check = "check-one"
     brief.role = TaskRole.VERIFY_REVIEW
     brief.extra_instructions = "# Blind Review Pack"
     assert pack in compose_worker_prompt(brief, **_PROMPT, context_pack_markdown=pack).prompt_text

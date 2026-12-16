@@ -32,6 +32,7 @@ from oh_bros.contracts import (
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.quality.blind_review import parse_competing_group_target
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
@@ -1604,11 +1605,16 @@ def prepare_task_operation(
                 return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=existing["task_id"])
         existing_receipt = _prepare_receipt(existing, created=False)
         if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
-            existing_receipt["review_pack_mode"] = (
-                "delta"
-                if any("blind-delta-" in str(ref) for ref in stored.upstream_refs)
-                else "full"
-            )
+            group_name = parse_competing_group_target(stored.review_target)
+            if group_name is not None and stored.upstream_refs:
+                existing_receipt.update(
+                    review_pack_mode="arena", blind_review_pack=stored.upstream_refs[-1],
+                    arena_meta_ref=str(paths.runs_dir / run_id / "arena" / f"{group_name}.meta.json"),
+                )
+            else:
+                existing_receipt["review_pack_mode"] = (
+                    "delta" if any("blind-delta-" in str(ref) for ref in stored.upstream_refs) else "full"
+                )
         existing_receipt.update(
             compute_task_risk_meta(
                 existing,
@@ -2655,7 +2661,8 @@ def _replace_handoff_background(background: str, summary: str) -> str:
 
 def _apply_reroute_context(brief: TaskBrief, summary: str, rework_reason: str) -> None:
     brief.background = _replace_handoff_background(brief.background, summary)
-    brief.extra_instructions = replace_rework_reason_block(brief.extra_instructions, rework_reason)
+    if rework_reason.strip():
+        brief.extra_instructions = replace_rework_reason_block(brief.extra_instructions, rework_reason)
 
 
 def _prepare_reroute_carry_patch(

@@ -159,7 +159,7 @@ def compose_worker_prompt(
     blind = prompt_mode == "blind_review" or _has_blind_pack(brief)
     pack = context_pack_markdown
     if not blind:
-        pack = deduplicate_context_pack_checks(pack, {ac.id for ac in brief.acceptance_criteria if ac.id})
+        pack = deduplicate_context_pack_checks(pack, {ac.id for ac in brief.acceptance_criteria if ac.id and ac.check})
     notice = format_delivery_notice(deliveries)
     dropped: list[str] = []
 

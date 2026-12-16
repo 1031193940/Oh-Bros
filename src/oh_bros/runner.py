@@ -75,6 +75,7 @@ from oh_bros.adapters.registry import (
     adapter_retained_access_label,
     adapter_uses_text_stdout,
     get_adapter,
+    resolve_adapter_capabilities,
 )
 from oh_bros.contracts import (
     AccessMode,
@@ -131,16 +132,23 @@ from oh_bros.quality.baseline import (
 )
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
+    _arena_rubric,
     build_blind_review_pack,
+    build_competing_group_blind_pack,
     compute_contract_sha256,
     compute_spec_digest,
+    pack_manifest_path,
     parse_blind_review_pack_metadata,
+    parse_competing_group_target,
     render_blind_pack_for_prompt,
     sanitize_blind_review_text,
 )
+from oh_bros.quality.context_projection import deduplicate_context_pack_checks, format_delivery_notice
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
+    _has_blind_pack,
     detect_tool_degraded,
+    extract_review_verdict,
     is_valid_structured_report,
     parse_claimed_report,
     render_worker_prompt,
@@ -1105,6 +1113,8 @@ def _prepare_context_pack_brief(
 ) -> TaskBrief | None:
     if brief.role != TaskRole.VERIFY_REVIEW:
         return brief
+    if parse_competing_group_target(brief.review_target) is not None and not brief.files:
+        return None
     if brief.review_target and _review_pack_has_diff(review_meta):
         return None
     if brief.files or brief.write_scope:
@@ -2015,7 +2025,7 @@ def _round_context(
     events: Sequence[NormalizedEvent], *, cfg: ContextBudgetConfig, brief: TaskBrief,
     adapter_kind: str, agent_transport: str, prompt_bytes: int, use_resume_delta: bool,
     workspace_reused: bool, tracker: ToolBudgetTracker, previous: ContextObservation | None,
-    wrapup: bool = False,
+    wrapup: bool = False, context_signal: str | None = None,
 ) -> ContextObservation | None:
     if cfg.mode == "off":
         return None
@@ -2040,6 +2050,8 @@ def _round_context(
                     output += length
     if peak is None and adapter_kind in ("codex", "cursor-agent", "kimi", "kimi-code") and history:
         source, confidence = "history_bytes", "proxy_bytes"
+    if context_signal == "cumulative_only" and confidence in ("reported_window", "per_step_total"):
+        peak, source, confidence = None, "none", "none"
     resume_full = brief.session_mode == "resume" and not use_resume_delta
     state, action = evaluate_context_pressure(
         cfg, peak_input_tokens=peak, context_size=size, confidence=confidence,
@@ -2512,6 +2524,39 @@ def _prior_integration_pack_state_mismatched(
     return False
 
 
+def _select_arena_pack(
+    refs: Sequence[Path], run_dir: Path, target: str, group_name: str,
+) -> tuple[Path | None, dict[str, str]]:
+    # The prepared pack pins the judge's rubric and anonymous ordering, not a Git state.
+    reviews = run_dir / "reviews"
+    bindings = ("review_target", "diff_sha256", "spec_digest", "contract_spec_digest",
+                "review_policy_digest", "contract_sha256")
+    for ref in reversed(refs):
+        if ref.parent != reviews or not ref.name.startswith(f"blind-arena-{group_name}-"):
+            continue
+        try:
+            if is_reparse_or_symlink(run_dir) or is_reparse_or_symlink(reviews):
+                return None, {}
+            manifest = json.loads(_read_bounded_manifest_bytes(pack_manifest_path(ref)))
+            if not isinstance(manifest, dict) or manifest.get("review_target") != target:
+                continue
+            digest = hashlib.sha256(_read_bounded_manifest_bytes(ref)).hexdigest()
+            if ref.name != f"blind-arena-{group_name}-{digest[:16]}.md":
+                continue
+            meta = parse_blind_review_pack_metadata(ref)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if any(not meta.get(key) or manifest.get(key) != meta[key] for key in bindings):
+            continue
+        if any(manifest.get(key) != [] for key in ("target_diff_files", "omitted_files", "p0_p1_omitted_files")):
+            continue
+        if any(manifest.get(key) != {} for key in ("approved_checks", "approved_check_specs")):
+            continue
+        if manifest.get("integration_state_id") == meta.get("integration_state_id") == "":
+            return ref, meta
+    return None, {}
+
+
 def _select_blind_review_pack(
     refs: Sequence[Path],
     *,
@@ -2525,6 +2570,9 @@ def _select_blind_review_pack(
     if brief.role != TaskRole.VERIFY_REVIEW or not brief.review_target:
         return None, {}
     target = str(brief.review_target)
+    group_name = parse_competing_group_target(target)
+    if group_name is not None:
+        return _select_arena_pack(refs, run_dir, target, group_name)
     try:
         expected_state, expected_spec = _live_review_target_state(
             run_id=run_id, target=target, ledger=ledger, paths=paths
@@ -4092,6 +4140,13 @@ def _run_claimed_attempt(
                 ledger=ledger,
                 paths=paths,
             )
+            group_name = parse_competing_group_target(brief.review_target)
+            if pack_ref is None and group_name is not None:
+                arena_pack, _ = build_competing_group_blind_pack(
+                    task_row["run_id"], group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(brief),
+                )
+                pack_ref = arena_pack.pack_path
+                review_meta = parse_blind_review_pack_metadata(pack_ref)
             if pack_ref is None:
                 expected_state_id = ""
                 if (
@@ -4164,6 +4219,9 @@ def _run_claimed_attempt(
 
         def _make_budget_ctx(pack: ContextPack | None, *, is_delta: bool, prompt_char_len: int) -> ToolBudgetContext:
             included_files = tuple(getattr(pack, "included_files", ()) or ())
+            included_count = len(included_files)
+            if pack is not None and (deliveries := getattr(pack, "deliveries", None)):
+                included_count = sum(1 for delivery in deliveries if delivery.representation in ("full", "ranges"))
             target_paths = build_budget_target_paths(
                 files=brief.files, write_scope=brief.write_scope, review_paths=brief.review_paths,
                 included_files=included_files, review_diff_files=review_diff_files,
@@ -4175,7 +4233,7 @@ def _run_claimed_attempt(
                 role=role_label, access=str(getattr(brief.access, "value", brief.access)),
                 risk_effective=start_effective_risk.value, task_profile=brief.task_profile,
                 target_paths=target_paths, has_context_pack=pack is not None,
-                context_pack_included_count=len(included_files),
+                context_pack_included_count=included_count,
                 context_pack_truncated=bool(getattr(pack, "truncated", False)),
                 review_pack_truncated=review_pack_truncated, use_resume_delta=is_delta,
                 is_read_only=is_read_only, project_root=project_root, base_commit=ws.base_commit,
@@ -4300,6 +4358,13 @@ def _run_claimed_attempt(
                 size = len(effective_feedback.encode("utf-8"))
                 full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
 
+            deliveries = tuple(getattr(ctx_pack, "deliveries", ()) or ())
+            delivery_notice = format_delivery_notice(deliveries)
+            if not _has_blind_pack(effective_brief) and effective_brief.acceptance_criteria:
+                context_pack_markdown = deduplicate_context_pack_checks(
+                    context_pack_markdown, {ac.id for ac in effective_brief.acceptance_criteria if ac.id and ac.check},
+                )
+
             def _render_full(budget_guidance: str) -> str:
                 return render_worker_prompt(
                     effective_brief,
@@ -4310,6 +4375,7 @@ def _run_claimed_attempt(
                     **_supported_kwargs(
                         render_worker_prompt,
                         context_pack_markdown=context_pack_markdown,
+                        delivery_notice=delivery_notice,
                         budget_guidance=budget_guidance,
                     ),
                 )
@@ -5459,8 +5525,11 @@ def _run_claimed_attempt(
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:
                 crash_context[token_key] = common_obs[token_key]
+        caps = resolve_adapter_capabilities(adapter, transport=agent_transport)
+        context_signal = caps.context_signal if caps else None
         context_observation = observe_context(
             events, agent_transport=agent_transport, previous=common_obs.get("context"),
+            context_signal=context_signal,
         )
         if context_observation is not None:
             common_obs["context"] = context_observation
@@ -6002,6 +6071,7 @@ def _run_claimed_attempt(
                 if context_observation is not None:
                     common_obs["context"] = observe_context(
                         wrapup_events, agent_transport=agent_transport, previous=context_observation, wrapup=True,
+                        context_signal=context_signal,
                     )
         assistant_text = final_text
         messages = assistant_text or "\n".join(
@@ -6933,12 +7003,17 @@ def _run_claimed_attempt(
         review_read_files: list[str] = []
         replay_receipts: list[ReviewReplayReceipt] = []
         if brief.role == TaskRole.VERIFY_REVIEW:
+            # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
+            # out-of-tree receipt can never masquerade as a read of the reviewed tree.
+            review_read_files = _absolute_read_paths(extract_cli_read_files(events_file), ws.work_dir)
+        if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
+            review_verdict = extract_review_verdict(final_text)
+            review_coverage_ok = True
+        elif brief.role == TaskRole.VERIFY_REVIEW:
+            cli_reads = review_read_files
             diff_truncated = pack_diff_truncated(review_meta)
             target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
             p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
-            # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
-            # out-of-tree receipt can never masquerade as a read of the reviewed tree.
-            cli_reads = _absolute_read_paths(extract_cli_read_files(events_file), ws.work_dir)
             review_target = str(brief.review_target or "").strip()
             reviewed_row = (
                 ledger.get_task(review_target)
@@ -6987,7 +7062,6 @@ def _run_claimed_attempt(
             review_verdict = review_ev.effective_verdict
             review_coverage_ok = review_ev.coverage_ok
             uncovered_diff_files = list(review_ev.uncovered_diff_files)
-            review_read_files = cli_reads
             if brief.review_target:
                 replay_receipts = replay_cited_frozen_checks(
                     run_id=str(task_row["run_id"]),

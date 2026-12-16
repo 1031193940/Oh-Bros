@@ -47,6 +47,10 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   and note the dropout.
 
 ## Phase C — Cross-judge
+- For read-only design arenas, pass `review_target="competing_group:<group_name>"` to build
+  the anonymous `Candidate A/B/C` pack server-side without relaying reports through `background`.
+  The server saves the mapping and rubric in `runs/<run_id>/arena/<group_name>.meta.json`
+  and returns its path as `arena_meta_ref`.
 - Read candidate diffs/reports via `oh_bros_status(run_id)` and
   `oh_bros_artifact(ref, offset, limit)`, strip model/agent identity into anonymous
   labels (`Candidate A/B/C`), and dispatch ONE independent read-only cross-family

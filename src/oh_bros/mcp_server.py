@@ -131,14 +131,17 @@ from oh_bros.native_verify import prepare_native_write_workspace, verify_native_
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import (
+    _arena_rubric,
     _contract_spec_digest,
     _resolve_git_state_ref,
     _workspace_diff_git,
     build_blind_review_pack,
+    build_competing_group_blind_pack,
     build_git_delta_review_pack_bundle,
     compute_contract_sha256,
     compute_spec_digest,
     parse_blind_review_pack_metadata,
+    parse_competing_group_target,
     plan_review_shards,
 )
 from oh_bros.quality.handoff import build_reroute_handoff
@@ -173,8 +176,10 @@ from oh_bros.storage.artifacts import (
     ARTIFACT_MAX_BYTES,
     MCP_MAX_BYTES,
     cap_mcp_json,
+    index_artifact_file,
     is_sensitive_artifact as _is_sensitive_artifact,
     is_secret_bearing_artifact as _is_secret_bearing_artifact,
+    read_artifact_section,
     read_artifact_slice,
     write_text_atomic,
 )
@@ -1271,7 +1276,7 @@ def oh_bros_prepare(
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
     (`pin_mode="strict"` fails if unavailable, `"prefer"` falls back). Enforces parallel write-scope locks
     unless serialized via `depends_on`, and returns `cross_run_warning` when another run writes the same scope.
-    For `role="verify_review"` with `review_target` (`"integration"`, `"workspace_diff"` or `task_id`), builds a
+    For `role="verify_review"` with `review_target` (integration, workspace_diff, task_id or competing_group:<name>), builds a
     sanitized blind review pack and excludes implementer families (including the host for `workspace_diff`).
     For unsharded integration reviews, `override_reason` authorizes an additional round only.
     Require an independent flagship at high effort or above. Critical reviews retain their native policy.
@@ -1381,6 +1386,12 @@ def oh_bros_prepare(
             return _err(f"Invalid task brief: {exc.errors()[0].get('msg', 'validation error')}")
         return _err(f"Invalid task brief: {exc}")
 
+    group_name = parse_competing_group_target(brief.review_target)
+    if group_name is not None:
+        if brief.role != TaskRole.VERIFY_REVIEW or brief.access != AccessMode.READ_ONLY:
+            return _err("competing_group review_target requires role='verify_review' and access='read_only'.")
+        brief.review_target = f"competing_group:{group_name}"
+
     return task_ops.prepare_task_operation(
         run_id, request_id, project_root, brief, run_objective=run_objective, review_mode=norm_review_mode,
         allow_frozen_path_updates=allow_frozen_path_updates, tool_budget_mode=tool_budget_mode,
@@ -1403,14 +1414,15 @@ def _prepare_targeted_review(
     excl = list(brief.exclude_families)
     upstream_refs = list(brief.upstream_refs)
     safety_override = (brief.safety_override_reason or "").strip()
+    group_name = parse_competing_group_target(review_target)
     # Gate 4a: AC-P2.4 Shift-Left Pre-Gate for task-ID reviews (never bypassed by safety_override_reason)
-    if review_target not in ("integration", "workspace_diff"):
+    if group_name is None and review_target not in ("integration", "workspace_diff"):
         if (shift_block := _check_task_shift_left_gate(run_id, review_target, ledger)) is not None:
             return _err("review_blocked_unverified", detail=shift_block)
 
     # Gate 4b: Verification-Before-Review Lock (blocks unverified or failed review targets)
     verified_state_id: str | None = None
-    if not safety_override:
+    if group_name is None and not safety_override:
         review_block, verified_state_id = _check_review_target_verified_with_state(
             run_id,
             review_target,
@@ -1424,6 +1436,7 @@ def _prepare_targeted_review(
 
     # Auto-build sanitized blind review pack & auto-exclude implementer families
     review_pack_mode = "full"
+    arena_meta_path = None
     delta_escalation_reason = ""
     suggested_shards: list[list[str]] = []
     oversized_single_files: list[str] = []
@@ -1461,7 +1474,12 @@ def _prepare_targeted_review(
             families.add(resolve_host_native_family(paths)[0].strip().casefold())
             excl.extend(sorted(families.difference(excl)))
         pack = None
-        if (
+        if group_name is not None:
+            pack, arena_meta_path = build_competing_group_blind_pack(
+                run_id, group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(brief),
+            )
+            review_pack_mode = "arena"
+        elif (
             review_target == "integration"
             and not brief.review_paths
             and norm_review_mode in ("auto", "delta")
@@ -1513,7 +1531,7 @@ def _prepare_targeted_review(
     upstream_refs.append(blind_pack_ref)
     excl.extend(f for f in pack.implementer_families if f not in excl)
     brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
-    if getattr(pack, "truncated", False):
+    if group_name is None and getattr(pack, "truncated", False):
         shard_plan = plan_review_shards(
             pack.target_diff_files,
             pack.omitted_files,
@@ -1524,6 +1542,8 @@ def _prepare_targeted_review(
         oversized_single_files = shard_plan.oversized_single_files[:6]
 
     info: dict[str, Any] = {"blind_review_pack": blind_pack_ref, "review_pack_mode": review_pack_mode}
+    if arena_meta_path is not None:
+        info["arena_meta_ref"] = str(arena_meta_path)
     if delta_escalation_reason:
         info["delta_escalation_reason"] = _shorten(delta_escalation_reason, 400)
     if suggested_shards:
@@ -2406,11 +2426,14 @@ def oh_bros_artifact(
     offset: int = 0,
     limit: int = 12_000,
     expected_sha256: str | None = None,
+    view: str = "raw",
+    section: str | None = None,
 ) -> str:
     """Paginate an artifact file (`report.md`, `diff.patch`, `blind-*.md`, `MISSION.md`, `_roster_full.json`)
     within the 16 KiB artifact envelope. Only files under the Oh-Bros runs directory are readable
     (ledger DB / overlays are blocked). The default 12 KB page fits most reports in one host turn.
     Supply expected_sha256 to reject stale pages when the whole file digest has changed.
+    Use view="index" for an outline or view="section" with a section ID or title for scoped pages.
     """
     paths = resolve_paths()
     denied = "Access denied: artifact path must reside inside the Oh-Bros runs directory."
@@ -2429,11 +2452,41 @@ def oh_bros_artifact(
             "`.env*` / `.envrc` secret files are not readable artifacts."
         )
 
+    norm_view = (view or "raw").strip().lower()
+    if norm_view not in ("raw", "index", "section"):
+        return _err("view must be one of: raw, index, section.")
     try:
         safe_offset = int(offset)
         safe_limit = int(limit)
     except (TypeError, ValueError):
         return _err("offset and limit must be integers.")
+
+    def emit(data: dict[str, Any]) -> str:
+        out = cap_mcp_json(data, max_bytes=ARTIFACT_MAX_BYTES)
+        parts = target.relative_to(runs_root).parts
+        if len(parts) >= 2:
+            return _projection_output(paths, parts[0], "artifact", out, load_context_budget_config(paths))
+        return out
+
+    if norm_view != "raw":
+        try:
+            if norm_view == "index":
+                result = index_artifact_file(target, expected_sha256=expected_sha256, max_json_bytes=ARTIFACT_MAX_BYTES)
+            else:
+                if not section or not section.strip():
+                    return _err("section is required when view='section'.")
+                result = read_artifact_section(
+                    target, section, offset=safe_offset, limit=safe_limit,
+                    max_json_bytes=ARTIFACT_MAX_BYTES, expected_sha256=expected_sha256,
+                )
+        except OSError as exc:
+            return _err(f"Failed to read artifact: {exc}")
+        if result.get("stale_artifact"):
+            return emit({"ok": False, "error": "stale_artifact", **result})
+        if norm_view == "section" and result.get("error"):
+            return emit({"ok": False, **result})
+        return emit({"ok": True, **result})
+
     slice_kwargs = _supported_kwargs(
         read_artifact_slice, max_json_bytes=ARTIFACT_MAX_BYTES, expected_sha256=expected_sha256,
     )
@@ -2466,11 +2519,7 @@ def oh_bros_artifact(
         payload = {"ok": True, **sliced}
     if sliced.get("stale_artifact"):
         payload = {"ok": False, "error": "stale_artifact", **sliced}
-    out = cap_mcp_json(payload, max_bytes=ARTIFACT_MAX_BYTES)
-    parts = target.relative_to(runs_root).parts
-    if len(parts) >= 2:
-        return _projection_output(paths, parts[0], "artifact", out, load_context_budget_config(paths))
-    return out
+    return emit(payload)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

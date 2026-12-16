@@ -176,7 +176,7 @@ def _scan_artifact_index(path: Path, *, refresh: bool = False) -> tuple[int, str
                     if not fence:
                         fence = delimiter
                         diff_fence = info.strip().lower() == b"diff"
-                    elif delimiter.startswith(fence) and not info.strip():
+                    elif delimiter.startswith(fence) and not info.strip() and not (in_diff and chunk[:1] == b" "):
                         if in_diff:
                             close_sections(1, start)
                         fence = b""

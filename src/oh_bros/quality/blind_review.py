@@ -2826,6 +2826,11 @@ def parse_competing_group_target(target: str | None) -> str | None:
     return None
 
 
+def _arena_rubric(brief: TaskBrief) -> str:
+    criteria = "\n".join(f"- {ac.id}: {ac.text}" for ac in brief.acceptance_criteria)
+    return "\n\n".join(filter(None, (brief.background.strip(), criteria)))
+
+
 def _read_arena_report(run_dir: Path, report_ref: str) -> bytes:
     # Keep the logical components intact so the descriptor-bound reader can reject links.
     try:
@@ -2889,13 +2894,18 @@ def build_competing_group_blind_pack(
             "label": f"Candidate {label}", "report_ref": report_ref,
             **{key: task.get(key) or observed.get(key) for key in keys},
         })
-    tokens = sorted((identities | families) - {""}, key=lambda value: (-len(value), value))
+    tokens = sorted(
+        (value for value in (identities | families) - {""} if len(value) >= 2 or not value.isalnum()),
+        key=lambda value: (-len(value), value),
+    )
     identity_pattern = re.compile("|".join(
         rf"\b{re.escape(value)}\b" if value.isalnum() else re.escape(value) for value in tokens
-    ), re.IGNORECASE)
+    ), re.IGNORECASE) if tokens else None
 
     def anonymize(text: str) -> str:
-        clean = identity_pattern.sub("[redacted-identity]", sanitize_blind_review_text(text))
+        clean = sanitize_blind_review_text(text)
+        if identity_pattern is not None:
+            clean = identity_pattern.sub("[redacted-identity]", clean)
         return _escape_upstream_close(clean)
 
     per_candidate_cap = max(2000, max_total_chars // len(candidates))
@@ -2927,7 +2937,7 @@ def build_competing_group_blind_pack(
         f"review_target: {target}", f"diff_sha256: {diff_sha256}", f"spec_digest: {spec_digest}",
         "integration_state_id: ", f"truncated: {json.dumps(truncated)}", "diff_truncated: false",
         "spec_truncated: false", "omitted_files: []", "target_diff_files: []", "p0_p1_omitted_files: []",
-        "approved_checks: []", "approved_check_specs: []", f"contract_sha256: {contract_sha256}",
+        "approved_checks: {}", "approved_check_specs: {}", f"contract_sha256: {contract_sha256}",
         f"contract_spec_digest: {contract_spec_digest}", f"review_policy_digest: {review_policy_digest}",
         "", spec, "",
     ]
