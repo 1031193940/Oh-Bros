@@ -277,6 +277,12 @@ def _amendment_field(value: object) -> str:
     return _escape_upstream_close(redact_sensitive_text(" ".join(str(value).split())))
 
 
+def _amendment_text(value: object) -> str:
+    normalized = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    safe = _escape_upstream_close(redact_sensitive_text(normalized))
+    return re.sub(r"(?m)^([ \t]*)(?=#{1,6}(?:[ \t]|$)|=== |\[|<upstream|```)", r"\1\\", safe)
+
+
 def detect_tool_degraded(text: str) -> bool:
     return bool(_TOOL_DEGRADED_RE.search(_mask_fenced_blocks(text or "")))
 
@@ -384,7 +390,7 @@ def render_worker_prompt(
             revision = _amendment_field(amendment.get("rev", "?"))
             action = _amendment_field(amendment.get("action", ""))
             target = _amendment_field(amendment.get("target", ""))
-            text = _amendment_field(amendment.get("text", ""))
+            text = _amendment_text(amendment.get("text", ""))
             scope = f" [{target}]" if target and target != "run" else ""
             lines.append(f"- [rev {revision}] ({action}){scope} {text}")
 
