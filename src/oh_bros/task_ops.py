@@ -35,7 +35,7 @@ from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_path
 from oh_bros.quality.blind_review import parse_competing_group_target
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
-    build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
+    _has_link_in_ancestors, build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
     verify_carry_patch_binding, write_carry_patch_binding,
 )
 from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
@@ -2390,18 +2390,21 @@ def _reroute_spec_changed(
     return _spec_view(new_brief) != _spec_view(old_brief)
 
 
-def _discard_handoff(handoff: Any, precomputed_carry_patch_path: Path | None = None) -> None:
+def _discard_handoff(
+    handoff: Any, precomputed_carry_patch_path: Path | None = None, *, prepared_patch: Path | None = None,
+) -> None:
     """Remove un-published handoff artifacts produced by a request that lost the revision CAS."""
     patch = getattr(handoff, "carry_patch_path", None)
     artifacts = [getattr(handoff, "handoff_doc_path", None)]
-    if patch and Path(patch) != precomputed_carry_patch_path:
-        artifacts.extend([patch, carry_patch_meta_path(Path(patch))])
+    for owned in {Path(patch) if patch else None, prepared_patch}:
+        if owned is not None and owned != precomputed_carry_patch_path:
+            artifacts.extend([owned, carry_patch_meta_path(owned)])
     for raw in artifacts:
         if not raw:
             continue
         try:
             path = Path(raw)
-            if path != precomputed_carry_patch_path and not _is_link(path.parent):
+            if path != precomputed_carry_patch_path and not _has_link_in_ancestors(path.parent):
                 path.unlink(missing_ok=True)
         except OSError:
             pass
@@ -2734,6 +2737,11 @@ def _prepare_reroute_carry_patch(
         return None
     safe_token = re.sub(r"[^A-Za-z0-9_-]", "", token)[:32] or uuid.uuid4().hex[:8]
     patch_path = paths.runs_dir / run_id / "handoffs" / f"{task_id}-a{attempt}-{safe_token}-carry.patch"
+    try:
+        if _has_link_in_ancestors(patch_path, boundary=paths.runs_dir):
+            return None
+    except OSError:
+        return None
     if verified_bytes is not None:
         if not verified_bytes.strip():
             return None
@@ -2952,6 +2960,11 @@ def decide_task_operation(
     handoff: Any = None
     handoff_unique = False
     prepared_patch: Path | None = None
+
+    def discard_unpublished_handoff() -> None:
+        # The preflight patch belongs to this request even when a legacy builder has no unique doc.
+        _discard_handoff(handoff if handoff_unique else None, prepared_patch=prepared_patch)
+
     escalated_from: str | None = None
     diversity_warning: str | None = None
     explicit_override = str(override_reason or "").strip()
@@ -3165,6 +3178,7 @@ def decide_task_operation(
                 **precomputed_kwargs,
             )
         except (OSError, ValueError, RuntimeError) as exc:
+            discard_unpublished_handoff()
             return _err(f"Failed to build reroute handoff: {exc}")
         if final_handoff_mode == "carry_diff":
             if prepared_patch is not None and (norm_handoff == "auto" or not handoff.carry_patch_path):
@@ -3195,6 +3209,7 @@ def decide_task_operation(
                         **handoff_kwargs,
                     )
                 except (OSError, ValueError, RuntimeError) as exc:
+                    discard_unpublished_handoff()
                     return _err(f"Failed to build reroute handoff: {exc}")
         if final_handoff_mode == "clean_base":
             handoff.carry_patch_path = None
@@ -3321,8 +3336,7 @@ def decide_task_operation(
                         and sel_tier is not None
                         and _TIER_RANK.get(sel_tier, 99) > _TIER_RANK.get(orig_tier, 99)
                     ):
-                        if handoff_unique:
-                            _discard_handoff(handoff, prepared_patch)
+                        discard_unpublished_handoff()
                         return _err(
                             f"No healthy candidate at tier '{orig_tier}' after {prev_kind}; "
                             "pass escalate_tier=True to upgrade."
@@ -3358,23 +3372,20 @@ def decide_task_operation(
             if (is_review and (sel_family == "unknown" or sel_family in brief.exclude_families)) or (
                 sel_family in caller_excluded
             ):
-                if handoff_unique:
-                    _discard_handoff(handoff, prepared_patch)
+                discard_unpublished_handoff()
                 return _err(
                     f"No independent agent available for reroute (selected family '{sel_family}' is excluded).",
                     exclude_families=brief.exclude_families[:6],
                 )
         if routed.selected_agent is None:
-            if handoff_unique:
-                _discard_handoff(handoff, prepared_patch)
+            discard_unpublished_handoff()
             return _err(_route_failure(routed, reroute_brief, "No alternate agent available for reroute."))
         new_meta = _route_meta(routed)
         if effective_reroute_risk == RiskLevel.CRITICAL or brief.risk == RiskLevel.CRITICAL:
             if error := _critical_route_error(
                 routed.selected_agent, routed.selected_model, routed.selected_effort, new_meta, policy,
             ):
-                if handoff_unique:
-                    _discard_handoff(handoff, prepared_patch)
+                discard_unpublished_handoff()
                 return _err(error)
         new_brief = brief
         new_agent_id = routed.selected_agent.agent_id
@@ -3461,8 +3472,7 @@ def decide_task_operation(
             **extra_kwargs,
         )
     except (ConflictError, KeyError, ValueError) as exc:
-        if handoff is not None and handoff_unique:
-            _discard_handoff(handoff, prepared_patch)
+        discard_unpublished_handoff()
         return _err(str(exc))
     invalidate_quick_discovery_cache()
 

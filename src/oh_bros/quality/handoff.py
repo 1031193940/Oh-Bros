@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import sys
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -38,18 +39,42 @@ def carry_patch_consumed_path(patch_path: Path) -> Path:
     return patch_path.with_name(patch_path.name + ".consumed.json")
 
 
-def _read_patch_bytes_nofollow(patch_path: Path) -> bytes:
+def _has_link_in_ancestors(path: Path, *, boundary: Path | None = None) -> bool:
+    """Check the inclusive lexical boundary, or just the file and two enclosing directories."""
+    if boundary is None:
+        boundary = path.parent.parent
+    if ".." in path.parts or not path.is_relative_to(boundary):
+        return True
+    current = boundary
+    if _is_link(current):
+        return True
+    for part in path.relative_to(boundary).parts:
+        current /= part
+        if _is_link(current):
+            return True
+    return False
+
+
+def _read_patch_bytes_nofollow(patch_path: Path, *, boundary: Path | None = None) -> bytes:
     """Read a patch or its binding without following links or translating newlines."""
-    if _is_link(patch_path.parent) or _is_link(patch_path):
+    if _has_link_in_ancestors(patch_path, boundary=boundary):
         raise OSError("Refusing symlink/reparse carry patch.")
     # Reject FIFOs before a blocking open, then check the opened descriptor too.
     if not stat.S_ISREG(patch_path.lstat().st_mode):
         raise OSError("Expected a regular carry patch file.")
+    expected_path = patch_path.parent.resolve(strict=True) / patch_path.name if sys.platform == "win32" else None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(patch_path, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("Expected a regular carry patch file.")
+        if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, patch_path.lstat())
+                or _has_link_in_ancestors(patch_path, boundary=boundary)):
+            raise OSError("Carry patch file changed during open.")
+        if sys.platform == "win32":
+            from oh_bros.storage.checkpoint import _win32_final_path_for_fd
+
+            final = _win32_final_path_for_fd(stream.fileno())
+            if final is None or Path(final) != expected_path:
+                raise OSError("Carry patch descriptor path mismatch.")
         if info.st_size > _MAX_PATCH_BYTES:
             raise ValueError("Carry patch exceeds size limit.")
         raw = stream.read(info.st_size + 1)
@@ -59,9 +84,10 @@ def _read_patch_bytes_nofollow(patch_path: Path) -> bytes:
 
 
 def write_carry_patch_binding(
-    patch_path: Path, *, task_id: str, attempt: int, author_families: Sequence[str] = ()
+    patch_path: Path, *, task_id: str, attempt: int, author_families: Sequence[str] = (),
+    boundary: Path | None = None,
 ) -> dict[str, Any]:
-    raw = _read_patch_bytes_nofollow(patch_path)
+    raw = _read_patch_bytes_nofollow(patch_path, boundary=boundary)
     meta_path = carry_patch_meta_path(patch_path)
     if _is_link(meta_path) or _is_link(carry_patch_consumed_path(patch_path)):
         raise OSError("Refusing symlink/reparse carry patch sidecar.")
@@ -75,7 +101,7 @@ def write_carry_patch_binding(
     }
     canonical = json.dumps(meta, sort_keys=True, separators=(",", ":")) + "\n"
     try:
-        if _read_patch_bytes_nofollow(meta_path) == canonical.encode("utf-8"):
+        if _read_patch_bytes_nofollow(meta_path, boundary=boundary) == canonical.encode("utf-8"):
             return meta
     except FileNotFoundError:
         pass
@@ -84,12 +110,12 @@ def write_carry_patch_binding(
 
 
 def verify_carry_patch_binding(
-    patch_path: Path, *, task_id: str, require_meta: bool = False
+    patch_path: Path, *, task_id: str, require_meta: bool = False, boundary: Path | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     meta_path = carry_patch_meta_path(patch_path)
     consumed_path = carry_patch_consumed_path(patch_path)
     try:
-        if any(_is_link(path) for path in (patch_path.parent, patch_path, meta_path, consumed_path)):
+        if _has_link_in_ancestors(patch_path, boundary=boundary) or _is_link(meta_path) or _is_link(consumed_path):
             return False, "carry_patch_symlink_rejected", None
         try:
             consumed_path.lstat()
@@ -97,7 +123,7 @@ def verify_carry_patch_binding(
             pass
         else:
             return False, "carry_patch_already_consumed", None
-        raw = _read_patch_bytes_nofollow(patch_path)
+        raw = _read_patch_bytes_nofollow(patch_path, boundary=boundary)
     except FileNotFoundError:
         return False, "carry_patch_missing", None
     except (OSError, ValueError) as exc:
@@ -106,7 +132,7 @@ def verify_carry_patch_binding(
     actual_sha = hashlib.sha256(raw).hexdigest()
     actual_bytes = len(raw)
     try:
-        meta = json.loads(_read_patch_bytes_nofollow(meta_path))
+        meta = json.loads(_read_patch_bytes_nofollow(meta_path, boundary=boundary))
     except FileNotFoundError:
         if require_meta:
             return False, "carry_patch_meta_missing", None
@@ -134,10 +160,12 @@ def verify_carry_patch_binding(
     return True, "", meta
 
 
-def mark_carry_patch_consumed(patch_path: Path, *, task_id: str, attempt: int, patch_sha256: str) -> bool:
+def mark_carry_patch_consumed(
+    patch_path: Path, *, task_id: str, attempt: int, patch_sha256: str, boundary: Path | None = None,
+) -> bool:
     """Claim the patch once. Even a failed marker write must leave the claim in place."""
     consumed_path = carry_patch_consumed_path(patch_path)
-    if any(_is_link(path) for path in (patch_path.parent, patch_path, consumed_path)):
+    if _has_link_in_ancestors(patch_path, boundary=boundary) or _is_link(consumed_path):
         raise OSError("Refusing symlink/reparse carry patch consumed marker.")
     marker = {
         "version": 1,
@@ -155,6 +183,28 @@ def mark_carry_patch_consumed(patch_path: Path, *, task_id: str, attempt: int, p
         stream.flush()
         os.fsync(stream.fileno())
     return True
+
+
+def consume_carry_patch_bytes(
+    patch_path: Path, *, task_id: str, attempt: int, require_meta: bool = True, boundary: Path | None = None,
+) -> tuple[bool, str, bytes | None, dict[str, Any] | None]:
+    """Claim once, then return only the exact bytes verified against the original binding."""
+    ok, reason, meta = verify_carry_patch_binding(
+        patch_path, task_id=task_id, require_meta=require_meta, boundary=boundary,
+    )
+    if not ok or meta is None:
+        return False, reason, None, None
+    try:
+        if not mark_carry_patch_consumed(
+            patch_path, task_id=task_id, attempt=attempt, patch_sha256=meta["patch_sha256"], boundary=boundary,
+        ):
+            return False, "carry_patch_already_consumed", None, None
+        raw = _read_patch_bytes_nofollow(patch_path, boundary=boundary)
+    except (OSError, ValueError):
+        return False, "carry_patch_consume_failed", None, None
+    if hashlib.sha256(raw).hexdigest() != meta["patch_sha256"]:
+        return False, "carry_patch_hash_mismatch", None, None
+    return True, "", raw, meta
 
 
 def build_reroute_handoff(
@@ -185,6 +235,8 @@ def build_reroute_handoff(
     attempt = int(task_row.get("attempt") or 0)
     run_dir = paths.runs_dir / run_id
     handoff_dir = run_dir / "handoffs"
+    if _has_link_in_ancestors(handoff_dir, boundary=paths.runs_dir):
+        raise OSError("Refusing symlink/reparse handoff directory.")
     token = _TOKEN_RE.sub("", unique_token or "")[:32] or uuid.uuid4().hex[:8]
     stem = f"{task_id}-a{attempt}-{token}"
 
@@ -257,8 +309,10 @@ def build_reroute_handoff(
         except (KeyError, TypeError, ValueError):
             author_families = [str(task_row.get("family") or "")]
         try:
+            patch = Path(carry_patch_path)
             meta = write_carry_patch_binding(
-                Path(carry_patch_path), task_id=task_id, attempt=attempt, author_families=author_families
+                patch, task_id=task_id, attempt=attempt, author_families=author_families,
+                boundary=paths.runs_dir if patch.is_relative_to(paths.runs_dir) else None,
             )
             carry_patch_sha256 = meta["patch_sha256"]
         except (OSError, ValueError) as exc:

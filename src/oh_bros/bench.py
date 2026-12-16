@@ -3671,6 +3671,83 @@ def _paired_success_deltas(report: Mapping[str, Any], count: int) -> list[int]:
     return deltas
 
 
+_GOVERNANCE_METRICS = (
+    "host_status_bytes", "peak_input_tokens", "wall_clock_s", "security_gate_regressions", "blocker_critical_leaks",
+)
+
+
+def _governance_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Never compare different subsets of the paired sample."""
+    totals: dict[str, Any] = {}
+    for key in _GOVERNANCE_METRICS:
+        values = [row[key] for row in rows if key in row]
+        if not values or len(values) != len(rows) or any(_finite_number(value) is None or value < 0 for value in values):
+            continue
+        if key == "peak_input_tokens":
+            totals["peak_input_tokens_p90"] = _quantile(sorted(values), .90)
+            totals[key] = max(values)
+        elif key in ("security_gate_regressions", "blocker_critical_leaks"):
+            if all(type(value) is int for value in values):
+                totals[key] = sum(values)
+        else:
+            totals[key] = sum(values)
+    return totals
+
+
+def extract_context_governance_report(paired_report: Mapping[str, Any], *, arm: str = "E") -> dict[str, Any]:
+    """Convert paired delivery evidence to the promotion gate's per-pair outcomes and deltas."""
+    pairs_raw = paired_report.get("pairs")
+    pairs = pairs_raw if isinstance(pairs_raw, list) else []
+    trials = paired_report.get("trials")
+
+    def arm_totals(name: str) -> dict[str, Any]:
+        totals = paired_report.get(name)
+        if not isinstance(totals, Mapping):
+            return {}
+        sample = trials if isinstance(trials, list) and len(trials) == len(pairs) else pairs
+        rows = [pair[name] for pair in sample if isinstance(pair, Mapping) and isinstance(pair.get(name), Mapping)]
+        metrics = _governance_totals(rows) if len(rows) == len(pairs) else {}
+        return {**metrics, **totals}
+
+    def outcome(pair: Any, name: str) -> bool | None:
+        row = pair.get(name) if isinstance(pair, Mapping) else None
+        if not isinstance(row, Mapping):
+            return None
+        for key in ("delivery_succeeded", "succeeded"):
+            if key in row:
+                return row[key] if isinstance(row[key], bool) else None
+        count = row.get("accepted_reports" if pair.get("kind") == "report" else "unique_successes")
+        return count > 0 if type(count) is int and count >= 0 else None
+
+    baseline, candidate = arm_totals("baseline"), arm_totals("candidate")
+
+    def ratio(key: str, *, overhead: bool = False) -> float | None:
+        before, after = _finite_number(baseline.get(key)), _finite_number(candidate.get(key))
+        if before is None or before <= 0 or after is None or after < 0:
+            return None
+        return ((after - before) if overhead else (before - after)) / before
+
+    def delta(key: str) -> int | None:
+        before, after = baseline.get(key), candidate.get(key)
+        if type(before) is int and type(after) is int and min(before, after) >= 0:
+            return after - before
+        return None
+
+    return {
+        "arm": arm, "pair_count": paired_report.get("pair_count", len(pairs)),
+        "pair_outcomes": [{"baseline_ok": outcome(pair, "baseline"), "candidate_ok": outcome(pair, "candidate")}
+                          for pair in pairs],
+        "strict_end_to_end_complete": all(
+            totals.get("strict_end_to_end_complete") is True for totals in (baseline, candidate)
+        ),
+        "host_status_bytes_reduction": ratio("host_status_bytes"),
+        "peak_input_tokens_p90_reduction": ratio("peak_input_tokens_p90"),
+        "wall_time_overhead_ratio": ratio("wall_clock_s", overhead=True),
+        "security_gate_regressions": delta("security_gate_regressions"),
+        "blocker_critical_leak_delta": delta("blocker_critical_leaks"),
+    }
+
+
 def evaluate_context_governance_promotion(
     paired_report: Mapping[str, Any], *, arm: str = "E", min_pairs: int = 20,
     min_host_bytes_reduction: float = 0.70, min_peak_p90_reduction: float = 0.25,
@@ -3680,6 +3757,9 @@ def evaluate_context_governance_promotion(
     """Require complete paired evidence, including a one-sided success non-inferiority bound."""
     if arm not in CONTEXT_GOVERNANCE_ARMS:
         raise ValueError(f"unknown context governance arm: {arm}")
+    if ("host_status_bytes_reduction" not in paired_report and "pair_outcomes" not in paired_report
+            and all(isinstance(paired_report.get(name), Mapping) for name in _PAIR_ARMS)):
+        paired_report = extract_context_governance_report(paired_report, arm=arm)
     pairs = paired_report.get("pairs")
     count = paired_report.get("pair_count", len(pairs) if isinstance(pairs, list) else 0)
     pair_count = count if type(count) is int and count > 0 else 0
@@ -3787,6 +3867,7 @@ def _trial_metrics(pair: Mapping[str, Any], arm_name: str) -> dict[str, Any]:
         "host_usage_rows": host_usage_rows,
         "wall_s": wall, "orchestration_ratio": orch / wall if orch is not None and wall else None,
         "errors": errors, "quality_regressed": trial.get("quality_regressed", False),
+        **{key: trial[key] for key in _GOVERNANCE_METRICS if key in trial},
     }
 
 
@@ -3796,6 +3877,7 @@ def _arm_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "agent_only_total_tokens", "end_to_end_total_tokens", "rounds_missing_usage", "host_calls_missing",
         "host_usage_rows",
     )}
+    totals.update(_governance_totals(rows))
     n = totals["unique_successes"]
     agent_complete = bool(rows) and totals["rounds_missing_usage"] == 0
     end_complete = agent_complete and totals["host_calls_missing"] == 0
@@ -4099,6 +4181,7 @@ __all__ = [
     "calibrate_context_budget_thresholds",
     "create_isolated_arm_workspace",
     "evaluate_context_governance_promotion",
+    "extract_context_governance_report",
     "evaluate_delivery_unit_success",
     "observe_paired_apply",
     "run_bench",

@@ -67,7 +67,9 @@ context_budget:
 | D | 只读任务的高置信度 `fresh_epoch` 和 inner-heal 门禁 |
 | E | 写任务新会话接管 `reuse_verified` 和 `carry_diff` 单次绑定 |
 
-`evaluate_context_governance_promotion(report, arm="E")` 要求至少 20 对，`strict_end_to_end_complete` 严格为 `True`，每对都有布尔型基线和候选结果。以下条件必须全部满足。
+`evaluate_context_governance_promotion(report, arm="E")` 可以直接接收 `summarize_paired_experiment` 或 `run_paired_experiment` 的报告。也可以用 `extract_context_governance_report(report, arm="E")` 查看转换后的逐对结果和门禁指标。代码任务按 `unique_successes`、报告任务按 `accepted_reports` 判断成功。两组的 `strict_end_to_end_complete` 均须严格为 `True`，至少有 20 对，每对都有布尔型基线和候选结果。
+
+在每对的 `baseline` 和 `candidate` 中分别记录 `host_status_bytes`、`peak_input_tokens`、`wall_clock_s`、`security_gate_regressions` 和 `blocker_critical_leaks`。输入峰值按组取 p90，其余指标按组求和。字节、峰值与耗时以基线为分母，后两项计数取候选减基线。缺测不能用零补齐，缺少治理指标的离线对照保持 `shadow`。以下条件必须全部满足。
 
 - Host 状态字节减少 ≥ 70%，输入 token 峰值的 p90 减少 ≥ 25%，墙钟耗时增幅 ≤ 3%。
 - 安全门禁回归数为 0，blocker/critical 漏检增量 ≤ 0。
@@ -77,9 +79,14 @@ context_budget:
 
 ## E 组启用前检查
 
-`worker.allow_write_fresh_reuse: false` 默认禁止写任务在新会话接管旧工作区。显式开启前，须逐项验证以下安全条件。任何一项无法确认都应拒绝接管。
+`worker.allow_write_fresh_reuse: false` 默认禁止因压力或意图变化主动切换写任务会话并接管旧工作区。CLI 写任务 `continue` 若因适配器不支持恢复或缺少会话 ID 而进入 `resume_unavailable`，只要新会话要复用旧工作区，也必须通过 `_verify_write_fresh_reuse_takeover`、池租约归属和水合后的工作区检查。检查失败时中断并要求人工决策。
 
 - 排除测试篡改（tampering）、SelfCheckPortal 被篡改或遗留异常、symlink/reparse 路径替换。
 - 校验 `worktree_path` 与已登记工作区一致，基线与预期 upstream tip 一致。只读任务也必须绑定获准的只读工作区。
-- Epoch Card 记录已验证的进度和保留的改动，明确禁止 `git reset`、`git checkout`、`git stash`。
-- 对 `carry_diff`，应用前须验证旁车 `.meta.json` 的补丁 SHA-256、`task_id` 和 `author_families`，再以 `O_EXCL` 独占创建 `.consumed.json` 作为单次消费锁。缺失绑定、校验失败或已消费均不得应用。仅开启偏好开关无法证明这些保护已生效。
+- 切换 epoch 时清空旧会话 ID。Epoch Card 记录已验证的进度和保留的改动，明确禁止 `git reset`、`git checkout`、`git stash`。接管时必须把 `workspace_binding` 写入 `context_summary.json`。必需的摘要写入失败时返回 `INTERRUPTED` 和 `requires_context_decision=true`，不启动 worker。
+
+## 补丁交接
+
+CLI 和 `native:self` 在新建 Git 工作区时共用 `consume_carry_patch_bytes`。对现存的 `carry_diff` 补丁，旁车 `.meta.json` 缺失或损坏、补丁或受检祖先含符号链接或 reparse point、SHA-256 或 `task_id` 不匹配、已有 `.consumed.json`，均拒绝应用。运行目录内检查到 `runs_dir` 本身，外部路径检查文件及上两级目录。验证绑定后以 `O_EXCL` 独占创建消费标记，重新读取并核对哈希，经 stdin 将同一份字节交给 Git。即使应用失败也保留标记，历史作者族参与后续盲审隔离。
+
+为兼容旧任务，CLI 跳过确实不存在的普通补丁文件，悬空链接仍会被拒绝。`native_verify.py` 对缺失补丁也拒绝并清理新工作区。`native:self` 的写任务 `continue` 能否复用既有工作区由 `task_ops.py` 单独判断，复用时不会再次应用补丁。

@@ -162,7 +162,7 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
-from oh_bros.quality.handoff import _read_patch_bytes_nofollow, mark_carry_patch_consumed, verify_carry_patch_binding
+from oh_bros.quality.handoff import consume_carry_patch_bytes
 from oh_bros.quality.review_pack_meta import (
     AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_diff_truncated, remove_staged_ac,
     stage_ac_sidecar, verified_ac_body,
@@ -2100,28 +2100,17 @@ def _write_context_summary(attempt_dir: Path, payload: Mapping[str, Any]) -> str
         return None
 
 
-def _consume_carry_patch(cpath: Path, *, task_id: str, attempt: int) -> tuple[list[str] | None, str]:
-    """Return author families on success, or None for an absent legacy patch."""
-    try:
-        if is_reparse_or_symlink(cpath.parent) or is_reparse_or_symlink(cpath):
-            return None, "carry_patch_symlink_rejected"
-        if not cpath.exists():
-            return None, ""
-    except OSError:
-        return None, "carry_patch_unreadable"
-    ok, reason, meta = verify_carry_patch_binding(cpath, task_id=task_id, require_meta=False)
+def _consume_carry_patch(
+    cpath: Path, *, task_id: str, attempt: int, paths: OhBrosPaths,
+) -> tuple[bytes | None, list[str], str]:
+    ok, reason, raw, meta = consume_carry_patch_bytes(
+        cpath, task_id=task_id, attempt=attempt, require_meta=True,
+        boundary=paths.runs_dir if cpath.is_relative_to(paths.runs_dir) else None,
+    )
     if not ok or meta is None:
-        return None, reason or "carry_patch_meta_missing"
-    try:
-        if not mark_carry_patch_consumed(
-            cpath, task_id=task_id, attempt=attempt, patch_sha256=meta["patch_sha256"],
-        ):
-            return None, "carry_patch_already_consumed"
-        if hashlib.sha256(_read_patch_bytes_nofollow(cpath)).hexdigest() != meta["patch_sha256"]:
-            return None, "carry_patch_hash_mismatch"
-    except (OSError, ValueError):
-        return None, "carry_patch_consume_failed"
-    return list(meta.get("author_families") or []), ""
+        # Legacy CLI briefs can point to a patch that was never exported.
+        return None, [], "" if reason == "carry_patch_missing" else reason
+    return raw, meta["author_families"], ""
 
 
 def _previous_attempt_context(
@@ -3772,6 +3761,28 @@ def _run_claimed_attempt(
         if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))
         else None
     )
+    adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
+    adapter_kind = (
+        "generic_cli"
+        if isinstance(adapter, GenericCLIAdapter)
+        else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
+    )
+    resume_sid = (
+        brief.resume_session_id or task_row.get("session_id")
+        if brief.session_mode == "resume"
+        else None
+    )
+    supports_resume = _adapter_supports_resume(adapter, agent, resume_sid)
+    continuation_plan = decide_continuation(
+        ctx_cfg, session_mode=brief.session_mode, is_read_only=is_read_only,
+        is_blind_review=brief.role == TaskRole.VERIFY_REVIEW, adapter_supports_resume=supports_resume,
+        resume_sid=resume_sid, delta_fits=True, previous_pressure_state=prev_pressure_state,
+        previous_confidence=prev_confidence, previous_epoch_id=prev_epoch_id,
+        intent_changed=intent_changed, intent_substantial=intent_substantial,
+        # Verify registered paths before reuse, including dangling links and stale leases.
+        worktree_exists=reuse_dir is not None,
+        allow_write_fresh_reuse=ctx_cfg.worker.allow_write_fresh_reuse,
+    )
     pressure_wants_write_fresh = bool(
         ctx_cfg.mode == "enforce" and prev_pressure_state in ("high", "critical")
         and prev_confidence in HIGH_CONFIDENCE_SOURCES and not fresh_epoch_exhausted(prev_epoch_id, ctx_cfg)
@@ -3781,6 +3792,13 @@ def _run_claimed_attempt(
         not is_read_only and brief.session_mode == "resume" and ctx_cfg.worker.allow_write_fresh_reuse
         and (intent_wants_write_fresh or pressure_wants_write_fresh)
     )
+
+    # Decide before discarding a busy SelfCheck workspace or hydrating a retained slot.
+    fresh_write_reuse = (
+        continuation_plan.session_action == "fresh" and continuation_plan.workspace_action == "reuse_verified"
+        and not is_read_only and reuse_dir is not None
+    )
+    requires_write_takeover = write_fresh_reuse_requested or fresh_write_reuse
 
     def block_write_takeover(reason: str) -> TaskExecutionResult:
         return finish_attempt(state=TaskState.INTERRUPTED, obs=_observed(
@@ -3795,8 +3813,9 @@ def _run_claimed_attempt(
         ))
 
     if reuse_dir is not None:
-        if prev_observed.get("cwd") == str(reuse_dir) and str(prev_observed.get("failure_detail", "")).startswith(
-            _HOST_TAMPERING_DETAIL
+        if (
+            not requires_write_takeover and prev_observed.get("cwd") == str(reuse_dir)
+            and str(prev_observed.get("failure_detail", "")).startswith(_HOST_TAMPERING_DETAIL)
         ):
             obs = _observed(
                 agent_id=agent.agent_id, family=agent.family, cwd=str(reuse_dir), exit_code=-1,
@@ -3822,7 +3841,7 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-    if write_fresh_reuse_requested:
+    if requires_write_takeover:
         try:
             verified, rejection = _verify_write_fresh_reuse_takeover(
                 task_row.get("worktree_path"), is_read_only=is_read_only, prev_observed=prev_observed,
@@ -4032,7 +4051,7 @@ def _run_claimed_attempt(
             baseline_dir=None if is_git else resume_baseline,
             baseline_hashes={} if is_git else reused_resume_hashes,
         )
-    elif write_fresh_reuse_requested:
+    elif requires_write_takeover:
         return block_write_takeover("workspace_not_reused")
     elif is_git and toplevel and base_commit:
         upstream_tip = _integrated_upstream_tip(ledger, run_row, brief, toplevel)
@@ -4163,7 +4182,7 @@ def _run_claimed_attempt(
     worktree_s = _non_neg_s(wt_end - wt_start)
     phase_state["worktree_s"] = worktree_s
 
-    if write_fresh_reuse_requested:
+    if requires_write_takeover:
         if reuse_dir is None or ws.disposable or ws.work_dir != reuse_dir or not reuse_dir.is_dir():
             return block_write_takeover("workspace_not_reused")
         pooled = _resolve_pool_bucket_for_slot(reuse_dir, paths=paths)
@@ -4407,7 +4426,7 @@ def _run_claimed_attempt(
                 if staging is not None and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
 
-        if write_fresh_reuse_requested:
+        if requires_write_takeover:
             try:
                 takeover_obs = _observe_workspace()
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
@@ -4459,8 +4478,8 @@ def _run_claimed_attempt(
         carried_binding_families: list[str] | None = None
         if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree" and reuse_dir is None:
             cpath = Path(brief.carry_patch_path)
-            carried_binding_families, patch_rejection = _consume_carry_patch(
-                cpath, task_id=task_id, attempt=attempt,
+            patch_bytes, carried_binding_families, patch_rejection = _consume_carry_patch(
+                cpath, task_id=task_id, attempt=attempt, paths=paths,
             )
             if patch_rejection:
                 poisoned_workspace = True
@@ -4469,16 +4488,18 @@ def _run_claimed_attempt(
                     duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.PERMISSION_BLOCKED,
                     failure_detail=f"carry_diff patch rejected ({patch_rejection}): {cpath}", **common_obs,
                 ))
-            if carried_binding_families is not None:
-                apply_r = _run_git(ws.work_dir, ["apply", "--3way", "--whitespace=nowarn", str(cpath)])
-                if apply_r.returncode != 0:
+            if patch_bytes is not None:
+                try:
+                    snapshot_evidence._git(ws.work_dir, "apply", "--3way", "--whitespace=nowarn", "-", stdin=patch_bytes)
+                    del patch_bytes
+                except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     poisoned_workspace = True
-                    detail = " ".join((apply_r.stderr or apply_r.stdout or "").split())[:400]
+                    detail = " ".join(str(exc).split())[:400]
                     obs = _observed(
                         agent_id=agent.agent_id,
                         family=agent.family,
                         cwd=str(ws.work_dir),
-                        exit_code=apply_r.returncode,
+                        exit_code=-1,
                         duration_s=round(time.monotonic() - start_ts, 2),
                         failure_kind=FailureKind.CRASH,
                         failure_detail=f"carry_diff patch failed to apply ({cpath}): {detail}",
@@ -4486,27 +4507,6 @@ def _run_claimed_attempt(
                     )
                     return finish_attempt(state=TaskState.FAILED, obs=obs)
 
-        adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
-        adapter_kind = (
-            "generic_cli"
-            if isinstance(adapter, GenericCLIAdapter)
-            else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
-        )
-        resume_sid = (
-            brief.resume_session_id or task_row.get("session_id")
-            if brief.session_mode == "resume"
-            else None
-        )
-        supports_resume = _adapter_supports_resume(adapter, agent, resume_sid)
-        continuation_plan = decide_continuation(
-            ctx_cfg, session_mode=brief.session_mode, is_read_only=is_read_only,
-            is_blind_review=brief.role == TaskRole.VERIFY_REVIEW, adapter_supports_resume=supports_resume,
-            resume_sid=resume_sid, delta_fits=True, previous_pressure_state=prev_pressure_state,
-            previous_confidence=prev_confidence, previous_epoch_id=prev_epoch_id,
-            intent_changed=intent_changed, intent_substantial=intent_substantial,
-            worktree_exists=bool(reuse_dir is not None and reuse_dir.exists()),
-            allow_write_fresh_reuse=ctx_cfg.worker.allow_write_fresh_reuse,
-        )
         if continuation_plan.epoch_fuse_tripped:
             obs = _observed(
                 agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
@@ -4527,8 +4527,10 @@ def _run_claimed_attempt(
         epoch_reason: str | None = None
         epoch_card_text = ""
         use_resume_delta = continuation_plan.prompt_mode == "resume_delta"
-        forced_fresh_epoch = continuation_plan.session_action == "fresh" and continuation_plan.prompt_mode == "fresh_epoch"
-        if forced_fresh_epoch:
+        requires_takeover_bundle = requires_write_takeover or (
+            continuation_plan.session_action == "fresh" and continuation_plan.prompt_mode == "fresh_epoch"
+        )
+        if requires_takeover_bundle:
             active_epoch_id += 1
             resume_sid = None
             epoch_reason = continuation_plan.reason
@@ -4635,13 +4637,13 @@ def _run_claimed_attempt(
         )
         workspace_reused = bool(reuse_dir is not None and ws is not None and not ws.disposable)
         workspace_binding: dict[str, str] = {}
-        if forced_fresh_epoch and workspace_reused:
+        if requires_takeover_bundle and workspace_reused:
             workspace_binding = _compute_workspace_binding(ws.work_dir, ws_mode=ws.mode)
             if ws.mode == "git_worktree" and (
                 not workspace_binding["head"] or workspace_binding["head"] != ws.base_commit
             ):
                 return block_write_takeover("workspace_observation_failed")
-        if forced_fresh_epoch and brief.role != TaskRole.VERIFY_REVIEW:
+        if requires_takeover_bundle and brief.role != TaskRole.VERIFY_REVIEW:
             epoch_card_text = render_epoch_card(
                 task_id=task_id, attempt=attempt, epoch_id=active_epoch_id, intent_revision=current_intent_rev,
                 access=brief.access.value, write_scope=brief.write_scope, goal=brief.goal,
@@ -4843,13 +4845,24 @@ def _run_claimed_attempt(
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
         summary_ref = None
-        if forced_fresh_epoch:
+        if requires_takeover_bundle:
             summary_ref = _write_context_summary(attempt_dir, {
                 "task_id": task_id, "attempt": attempt, "intent_revision": current_intent_rev,
                 "epoch_id": active_epoch_id, "epoch_reason": epoch_reason, "epoch_card": epoch_card_text,
-                "prompt_mode": continuation_plan.prompt_mode, "workspace_action": continuation_plan.workspace_action,
+                "prompt_mode": "fresh_epoch", "workspace_action": continuation_plan.workspace_action,
                 "workspace_reused": workspace_reused, "workspace_binding": workspace_binding,
             })
+            if summary_ref is None:
+                return finish_attempt(state=TaskState.INTERRUPTED, obs=_observed(
+                    agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CANCELLED,
+                    failure_detail="Failed to write required context_summary.json (symlink/reparse or I/O error).",
+                    context=ContextObservation(
+                        epoch_id=active_epoch_id, epoch_reason="context_summary_write_failed",
+                        workspace_reused=workspace_reused, requires_context_decision=True,
+                    ),
+                    **common_obs,
+                ))
         budget_tracker.seed_initial_prompt(
             prompt_text,
             adapter_kind=adapter_kind,
@@ -4927,7 +4940,7 @@ def _run_claimed_attempt(
         adapter_kind=adapter_kind, prompt_bytes=len(initial_prompt_text.encode("utf-8")),
         use_resume_delta=use_resume_delta, workspace_reused=workspace_reused,
         budget_machine=ctx_machine, is_read_only=is_read_only, epoch_id=active_epoch_id,
-        epoch_reason=epoch_reason, prompt_mode_override="fresh_epoch" if forced_fresh_epoch else None,
+        epoch_reason=epoch_reason, prompt_mode_override="fresh_epoch" if requires_takeover_bundle else None,
         summary_ref=summary_ref,
     )
 

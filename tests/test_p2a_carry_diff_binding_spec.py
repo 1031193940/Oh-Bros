@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -16,6 +18,7 @@ from oh_bros.quality.handoff import (
     build_reroute_handoff,
     carry_patch_consumed_path,
     carry_patch_meta_path,
+    consume_carry_patch_bytes,
     mark_carry_patch_consumed,
     verify_carry_patch_binding,
     write_carry_patch_binding,
@@ -61,6 +64,44 @@ def test_legacy_and_missing(patch_path: Path) -> None:
     )
     patch_path.unlink()
     assert verify_carry_patch_binding(patch_path, task_id="t") == (False, "carry_patch_missing", None)
+
+
+def test_consume_requires_binding_and_returns_exact_bytes(patch_path: Path) -> None:
+    assert consume_carry_patch_bytes(patch_path, task_id="t", attempt=2) == (
+        False, "carry_patch_meta_missing", None, None,
+    )
+    assert not carry_patch_consumed_path(patch_path).exists()
+    meta = write_carry_patch_binding(patch_path, task_id="t", attempt=1)
+    assert consume_carry_patch_bytes(patch_path, task_id="t", attempt=2) == (True, "", RAW, meta)
+    assert consume_carry_patch_bytes(patch_path, task_id="t", attempt=3) == (
+        False, "carry_patch_already_consumed", None, None,
+    )
+
+
+def test_inclusive_ancestor_boundary(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    path = runs / "run" / "handoffs" / "carry.patch"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(RAW)
+    with patch.object(handoff, "_is_link", side_effect=lambda component: component == tmp_path):
+        write_carry_patch_binding(path, task_id="t", attempt=1, boundary=runs)
+        assert verify_carry_patch_binding(path, task_id="t", boundary=runs)[0]
+    for linked in (runs, runs / "run"):
+        with patch.object(handoff, "_is_link", side_effect=lambda component: component == linked):
+            assert consume_carry_patch_bytes(path, task_id="t", attempt=2, boundary=runs) == (
+                False, "carry_patch_symlink_rejected", None, None,
+            )
+            with pytest.raises(OSError):
+                mark_carry_patch_consumed(path, task_id="t", attempt=2, patch_sha256=DIGEST, boundary=runs)
+    assert not carry_patch_consumed_path(path).exists()
+
+
+def test_reject_descriptor_swap(patch_path: Path) -> None:
+    with patch.object(os.path, "samestat", return_value=False), pytest.raises(OSError):
+        handoff._read_patch_bytes_nofollow(patch_path)
+    if sys.platform == "win32":
+        with patch("oh_bros.storage.checkpoint._win32_final_path_for_fd", return_value="other"), pytest.raises(OSError):
+            handoff._read_patch_bytes_nofollow(patch_path)
 
 
 def test_tampering_and_task_mismatch(patch_path: Path) -> None:

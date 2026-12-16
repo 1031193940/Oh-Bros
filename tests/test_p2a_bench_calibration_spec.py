@@ -13,7 +13,9 @@ from oh_bros.bench import (
     CONTEXT_GOVERNANCE_ARM_DESCRIPTIONS,
     calibrate_context_budget_thresholds,
     evaluate_context_governance_promotion,
+    extract_context_governance_report,
     summarize_context_governance_ablation,
+    summarize_paired_experiment,
 )
 
 
@@ -116,6 +118,44 @@ class PromotionTests(unittest.TestCase):
             "blocker_critical_leak_delta": 0,
             "pair_outcomes": [{"baseline_ok": True, "candidate_ok": True}] * 20,
         }
+
+    def test_paired_summary_drives_promotion(self):
+        pairs = []
+        for index in range(20):
+            unit = str(index)
+            trial = {
+                "attempts": [{"delivery_unit_id": unit, "agent_tokens": 5, "host_tokens": 1,
+                              "access": "read_only", "report_state": "accepted"}],
+                "wall_s": 10, "orchestration_s": 1, "wall_clock_s": 10, "host_status_bytes": 100,
+                "peak_input_tokens": 100, "security_gate_regressions": 0, "blocker_critical_leaks": 1,
+            }
+            pairs.append({
+                "pair_id": unit, "delivery_unit_id": unit, "kind": "report", "stratum": "cold",
+                "baseline": trial, "candidate": dict(trial, host_status_bytes=30, blocker_critical_leaks=0,
+                                                    peak_input_tokens=500 if index == 0 else 75),
+            })
+        summary = summarize_paired_experiment(pairs, bootstrap_samples=2)
+        report = extract_context_governance_report(summary)
+        self.assertEqual(report["pair_outcomes"], self.report["pair_outcomes"])
+        self.assertEqual(report["peak_input_tokens_p90_reduction"], .25)
+        self.assertEqual(report["blocker_critical_leak_delta"], -20)
+        self.assertEqual(evaluate_context_governance_promotion(summary)["recommended_mode"], "enforce")
+        first = summary["pairs"][0]
+        first["kind"] = "code"
+        first["baseline"]["unique_successes"] = 1
+        first["candidate"]["unique_successes"] = 0
+        self.assertEqual(evaluate_context_governance_promotion(summary)["recommended_mode"], "shadow")
+        del pairs[0]["candidate"]["wall_clock_s"]
+        incomplete = summarize_paired_experiment(pairs, bootstrap_samples=2)
+        self.assertEqual(evaluate_context_governance_promotion(incomplete)["blocking_reasons"], [
+            "wall_time_overhead_ratio",
+        ])
+        for pair in pairs:
+            for name in ("baseline", "candidate"):
+                pair[name] = {"attempts": pair[name]["attempts"]}
+        offline = summarize_paired_experiment(pairs, bootstrap_samples=2)
+        self.assertNotIn("host_status_bytes", offline["candidate"])
+        self.assertEqual(evaluate_context_governance_promotion(offline)["recommended_mode"], "shadow")
 
     def test_passing_boundaries_and_nested_pairs(self):
         result = evaluate_context_governance_promotion(self.report)

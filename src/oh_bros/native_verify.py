@@ -30,6 +30,7 @@ from oh_bros.workspace.snapshot_evidence import (
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
+from oh_bros.quality.handoff import consume_carry_patch_bytes
 from oh_bros.quality.verifier import (
     detect_test_tampering, freeze_test_paths, merge_effective_checks, resolve_freeze_dir, verify_with_frozen_overlay,
 )
@@ -1934,8 +1935,6 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             ensure_baseline(ledger=ledger, project_root=project, base_commit=base, baseline_cwd=work,
                             checks=checks, contract=contract, extra_env=hydration.extra_env,
                             frozen_digest=compute_frozen_dir_digest(freeze_dir))
-        if base and brief.handoff_mode == "carry_diff" and brief.carry_patch_path:
-            _git(work, "apply", "--3way", "--whitespace=nowarn", brief.carry_patch_path)
         hints: dict[str, object] = dict(
             mode=ws.mode,
             base_commit=base,
@@ -1943,6 +1942,16 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             allowed_reparse=sorted(hydration.allowed_reparse),
             allowed_reparse_targets=ws.allowed_reparse_targets,
         )
+        if base and brief.handoff_mode == "carry_diff" and brief.carry_patch_path:
+            cpath = Path(brief.carry_patch_path)
+            ok, reason, raw, binding = consume_carry_patch_bytes(
+                cpath, task_id=tid, attempt=attempt, require_meta=True,
+                boundary=paths.runs_dir if cpath.is_relative_to(paths.runs_dir) else None,
+            )
+            if not ok or raw is None or binding is None:
+                raise RuntimeError(f"carry_diff patch rejected ({reason}): {cpath}")
+            _git(work, "apply", "--3way", "--whitespace=nowarn", "-", stdin=raw)
+            hints["carried_author_families"] = binding["author_families"]
         if base:
             hints["hydrated_file_hashes"] = hydrated_file_hashes
         if int_snap_digest is not None:
@@ -3275,10 +3284,11 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         hints = json.loads(meta.read_text("utf-8"))
         if not isinstance(hints, dict):
             raise ValueError("Expected an object in native workspace metadata.")
-        for field in ("copied_env_files", "allowed_reparse"):
+        for field in ("copied_env_files", "allowed_reparse", "carried_author_families"):
             entries = hints.get(field, [])
             if not isinstance(entries, list) or not all(isinstance(path, str) for path in entries):
                 raise ValueError(f"Invalid native workspace hint: {field}")
+        obs.author_families = sorted(set(brief.carried_author_families).union(hints.get("carried_author_families", [])))
         work = Path(task_row["worktree_path"])
         if not work.is_dir() or work.resolve() != work or work.is_relative_to(project.resolve()):
             raise ValueError("Invalid native workspace path.")
