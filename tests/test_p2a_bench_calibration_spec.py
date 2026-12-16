@@ -19,7 +19,7 @@ from oh_bros.bench import (
 
 class CalibrationTests(unittest.TestCase):
     def test_missing_ledger(self):
-        path = Path("tests/nonexistent-context-ledger.sqlite")
+        path = Path(__file__).resolve().with_name("nonexistent-context-ledger.sqlite")
         self.assertEqual(calibrate_context_budget_thresholds(path), {
             "ok": True, "total_observations": 0, "adapters": {},
             "recommended_default_mode": "shadow", "note": "ledger_missing",
@@ -27,14 +27,20 @@ class CalibrationTests(unittest.TestCase):
         self.assertFalse(path.exists())
 
     def test_invalid_ledger_and_parameters(self):
-        path = Path("src/oh_bros/bench.py")
+        path = Path(__file__).resolve()
         report = calibrate_context_budget_thresholds(path)
         self.assertFalse(report["ok"])
         self.assertEqual(report["recommended_default_mode"], "shadow")
         for kwargs in ({"min_samples_per_adapter": 0}, {"shadow_cut_rate_warn": 1.01},
+                       {"target_quantiles": True}, {"target_quantiles": float("nan")},
                        {"target_quantiles": (0, .5, .7, .9)}, {"target_quantiles": (.4, .8, .7, .9)}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 calibrate_context_budget_thresholds(path, **kwargs)
+        for value in (True, False, float("nan"), float("inf"), float("-inf"), "1"):
+            with self.subTest(rate=value), self.assertRaises(ValueError):
+                calibrate_context_budget_thresholds(path, shadow_cut_rate_warn=value)
+            with self.subTest(quantile=value), self.assertRaises(ValueError):
+                calibrate_context_budget_thresholds(path, target_quantiles=(.4, .5, .7, value))
 
     def test_confidence_isolation_and_read_only_query(self):
         database = sqlite3.connect(":memory:")
@@ -62,13 +68,13 @@ class CalibrationTests(unittest.TestCase):
         record("second", "reported_window", "host_transcript", peak_input_tokens=4, context_size=0)
         record("  ", "none", "none", peak_ratio=.5)
 
-        path = Path("fixture/ledger.sqlite")
+        path = Path("fixture/ledger #1?.sqlite")
         with (
             patch.object(Path, "is_file", return_value=True),
             patch.object(sqlite3, "connect", return_value=database) as connect,
         ):
             report = calibrate_context_budget_thresholds(path, min_samples_per_adapter=10)
-        connect.assert_called_once_with("file:fixture/ledger.sqlite?mode=ro", uri=True)
+        connect.assert_called_once_with(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         self.assertTrue(report["ok"])
         self.assertEqual(report["recommended_default_mode"], "shadow")
         self.assertEqual(report["total_observations"], 34)
@@ -185,7 +191,8 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(result["overall_recommended_mode"], "shadow")
 
     def test_bench_cold_start(self):
-        subprocess.run([sys.executable, "-B", "-"], check=True, text=True, input="""
+        subprocess.run([sys.executable, "-B", "-"], check=True, text=True,
+                       cwd=str(Path(__file__).resolve().parents[1]), input="""
 import sys
 sys.path.insert(0, "src")
 import oh_bros.bench

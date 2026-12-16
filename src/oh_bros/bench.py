@@ -3573,9 +3573,14 @@ def calibrate_context_budget_thresholds(
     """Estimate advisory thresholds independently for each adapter and confidence level."""
     if type(min_samples_per_adapter) is not int or min_samples_per_adapter < 1:
         raise ValueError("min_samples_per_adapter must be a positive integer")
-    if not 0 <= shadow_cut_rate_warn <= 1:
+    if _finite_number(shadow_cut_rate_warn) is None or not 0 <= shadow_cut_rate_warn <= 1:
         raise ValueError("shadow_cut_rate_warn must be in [0, 1]")
-    recovery, soft, high, critical = target_quantiles
+    try:
+        recovery, soft, high, critical = target_quantiles
+    except TypeError as error:
+        raise ValueError("target quantiles must contain four numbers") from error
+    if any(_finite_number(value) is None for value in (recovery, soft, high, critical)):
+        raise ValueError("target quantiles must be finite numbers")
     if not 0 < recovery <= soft <= high <= critical <= 1:
         raise ValueError("target quantiles must be ordered in (0, 1]")
 
@@ -3586,7 +3591,7 @@ def calibrate_context_budget_thresholds(
     counts: Counter[tuple[str, str]] = Counter()
     cuts: Counter[tuple[str, str]] = Counter()
     try:
-        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)) as database:
+        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as database:
             for agent_id, raw in database.execute("SELECT agent_id, result_json FROM tasks WHERE result_json IS NOT NULL"):
                 try:
                     result = json.loads(raw)
