@@ -51,6 +51,7 @@ def test_resume_delta_hydration(lab, worker, tmp_path, monkeypatch, case, covera
     assert budget.replay_bytes_limit == budget.step_limit * 256 * 1024 + 2 * len(prompt)
     assert gap.call_args.kwargs["use_resume_delta"] is (coverage == "resume_delta")
     assert compute_context_gap(**gap.call_args.kwargs) == int(coverage == "truncated")
+    assert (result.observed.context_pack_ref is None) is (coverage == "resume_delta")
     if coverage == "resume_delta":
         build.assert_not_called()
         escape.assert_not_called()
