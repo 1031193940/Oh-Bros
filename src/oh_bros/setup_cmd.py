@@ -18,6 +18,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn
 
+from oh_bros import __version__
 from oh_bros.ports import parse_utc_iso as _parse_utc_iso
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
@@ -709,6 +710,27 @@ def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
     return mcp_cmd, mcp_args, cli_path, py_exe
 
 
+def _shim_python(py_exe: str) -> str:
+    """Keep the launcher independent of project activation and uv tool upgrades."""
+    def stable(path: str) -> bool:
+        normalized = path.replace("\\", "/").casefold()
+        parts = normalized.split("/")
+        return (
+            not {"windowsapps", ".venv", "venv", ".conda"}.intersection(parts)
+            and "/conda/envs/" not in normalized
+        )
+
+    base = getattr(sys, "_base_executable", None)
+    if base and stable(base) and Path(base).is_file():
+        return str(base)
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found and stable(found):
+            return found
+    # The installed runtime is still usable on machines without a separate Python.
+    return py_exe
+
+
 def _copy_plugin_assets(
     dest_dir: Path,
     *,
@@ -822,14 +844,9 @@ def _copy_plugin_assets_locked(
         dest_real=dest_real, dest_fd=root_fd,
     )
 
-    # Prefer a system interpreter so the shim can run during upgrades.
-    shim_python = py_exe
-    for executable in ("python3", "python"):
-        found = shutil.which(executable)
-        if found and "windowsapps" not in found.casefold():
-            shim_python = found
-            break
-    shim_args = [shim_python, str(dest_real / "hook_shim.py"), py_exe]
+    from oh_bros.hooks_cmd import READ_TOOL_NAMES, WRITE_TOOL_NAMES
+
+    shim_args = [_shim_python(py_exe), str(dest_real / "hook_shim.py"), py_exe]
     if sys.platform == "win32":
         shim_cmd = " ".join(f'"{arg}"' for arg in shim_args)
     else:
@@ -857,7 +874,7 @@ def _copy_plugin_assets_locked(
             ],
             "PostToolUse": [
                 {
-                    "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+                    "matcher": "|".join((*WRITE_TOOL_NAMES, *READ_TOOL_NAMES)),
                     "hooks": [
                         {
                             "type": "command",
@@ -943,6 +960,8 @@ def run_setup(
 
     # Run doctor automatically as part of setup
     doctor_res = run_doctor(probe=probe, paths=paths)
+    if host == "antigravity" and scope == "project":
+        doctor_res["install_health"] = _install_health(installed_dir)
     result["doctor"] = doctor_res
     return result
 
@@ -953,6 +972,67 @@ def _agent_is_usable(record: AgentRecord) -> bool:
         and record.auth_state not in (AuthState.FAILED, AuthState.REQUIRED)
         and not (record.breaker and record.breaker.state == BreakerState.OPEN)
     )
+
+
+def _hook_command_paths(group: dict[str, Any]) -> Iterator[str]:
+    """Yield launcher, shim and runtime paths from direct and matcher-wrapped hooks."""
+    if not isinstance(group, dict) or not group:
+        raise ValueError("missing lifecycle events")
+    for event, entries in group.items():
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"missing entries for {event}")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid entry for {event}")
+            commands = entry.get("hooks", [entry])
+            if not isinstance(commands, list) or not commands:
+                raise ValueError(f"missing commands for {event}")
+            for hook in commands:
+                command = hook["command"]
+                if not isinstance(command, str) or not command.strip():
+                    raise ValueError(f"invalid command for {event}")
+                argv = shlex.split(command, posix=os.name != "nt")
+                if os.name == "nt":
+                    argv = [arg.removeprefix('"').removesuffix('"') for arg in argv]
+                yield argv[0]
+                if len(argv) > 1 and Path(argv[1]).name == "hook_shim.py":
+                    if len(argv) < 3:
+                        raise ValueError(f"missing runtime for {event}")
+                    yield argv[1]
+                    yield argv[2]
+
+
+def _install_health(plugin_dir: Path) -> dict[str, Any]:
+    """Inspect generated configuration without executing any configured commands."""
+    warnings: list[str] = []
+    version = None
+
+    def check_file(source: str, command: str) -> None:
+        if not isinstance(command, str) or not command or not Path(command).is_file():
+            warning = f"{source}: missing file {command!r}"
+            if warning not in warnings:
+                warnings.append(warning)
+
+    for name in ("plugin.json", "mcp_config.json", "hooks.json"):
+        try:
+            config = json.loads((plugin_dir / name).read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                raise ValueError("expected a JSON object")
+            if name == "plugin.json":
+                version = config.get("version")
+                if version != __version__:
+                    warnings.append(f"{name}: version {version!r} differs from oh_bros {__version__}")
+            elif name == "mcp_config.json":
+                check_file(name, config["mcpServers"][APP_NAME]["command"])
+            else:
+                for path in _hook_command_paths(config["oh-bros-lifecycle"]):
+                    check_file(name, path)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            warnings.append(f"{name}: {exc}")
+    return {
+        "ok": not warnings, "plugin_dir": str(plugin_dir), "plugin_version": version,
+        "package_version": __version__, "warnings": warnings,
+    }
 
 
 def run_doctor(
@@ -1025,6 +1105,7 @@ def run_doctor(
             if decision.selected_agent is None:
                 warnings.append(f"{role.value}: {decision.degraded_reason}")
     return {
+        "install_health": _install_health(paths.global_plugin_dir),
         "routing_policy": policy.model_dump(mode="json"),
         "routing_policy_compact": policy.compact_dict(),
         "routing_policy_error": policy_err,
@@ -1178,11 +1259,14 @@ def _collect_db_clean_state(db_path: Path) -> tuple[set[Path], set[str], set[str
                     is_write = access == "write"
                     is_integrated = bool(row["integrated"])
 
-                    # Protect active leases, running tasks, and ALL write tasks unless accepted & integrated.
+                    # Discarded writes need no integration, but a live lease still wins.
                     should_protect = (
                         tid in active_lease_task_ids
                         or state == "running"
-                        or (is_write and not (state == "accepted" and is_integrated))
+                        or (
+                            is_write and state not in ("cancelled", "superseded", "findings_logged")
+                            and not (state == "accepted" and is_integrated)
+                        )
                     )
                     if should_protect:
                         _add_path_forms(protected, wt)
@@ -1402,7 +1486,7 @@ def clean_safe_worktrees(
     project_dir: Path | None = None,
     remove_empty_default_root: bool = True,
 ) -> dict[str, Any]:
-    """Safely remove stale Oh-Bros worktrees while protecting active, unaccepted, unintegrated, and foreign dirs."""
+    """Safely remove stale Oh-Bros worktrees while protecting live tasks, pending writes and foreign dirs."""
     removed: list[str] = []
     skipped: list[str] = []
     bytes_freed = 0

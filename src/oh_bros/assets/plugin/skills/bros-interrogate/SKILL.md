@@ -13,7 +13,7 @@ description: >-
   `bros-review`) or for implementing fixes (use `bros-orchestrate`).
 ---
 
-# bros-interrogate — Adversarial Falsification, Report-Only (v0.5)
+# bros-interrogate — Adversarial Falsification, Report-Only
 
 > **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-interrogate` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
@@ -60,8 +60,10 @@ description: >-
   result.
 - Execute every prepared adversary before waiting: if `executor == "cli"`, run
   background `oh-bros exec <task_id>` for every adversary in parallel and stop calling
-  tools until woken; if `executor == "native"`, call `oh_bros_native_ack(run_id,
-  task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the
+  tools until woken; if `executor == "native"`, pass the latest prepare or continue/reroute receipt’s
+  `lease_token`, `expected_attempt` and `expected_revision` to `oh_bros_native_ack`.
+  Keep the replacement credentials from the ack receipt for heartbeats and
+  `oh_bros_report_submit`. Invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the
   allocated `worktree_path` when present), then submit its output via
   `oh_bros_report_submit(...)`.
 - Wait for ALL adversaries — no early-stop. Collect via `oh_bros_status(run_id)` and

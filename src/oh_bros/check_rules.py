@@ -26,7 +26,7 @@ _INTAKE = {"intake", "host_intake", "host", "host_prepare", "host/prepare", "pre
 _DELIVERY = {"delivery", "deliver", "host_delivery", "final_delivery", "apply"}
 _INTEGRATE = {"integrate", "integration"}
 _ORCHESTRATION = _INTAKE | _DELIVERY | _INTEGRATE | {
-    "orchestration", "snapshot", "hydrate", "worktree", "check", "checks", "verify", "review",
+    "orchestration", "snapshot", "hydrate", "worktree", "check", "checks", "verify", "review", "decide",
 }
 
 
@@ -39,6 +39,8 @@ def _span_category(phase: str) -> str:
         return "agent_exec"
     if phase in {"tool", "tool_call", "tool_exec"}:
         return "tool"
+    if phase in {"agent_wrapup", "agent_model_only", "native_exec"}:
+        return "model_wait"
     if phase in {"model_wait", "human_wait"}:
         return phase
     return "unknown"
@@ -83,7 +85,7 @@ def compute_critical_path_breakdown(spans: Sequence[Mapping[str, Any]]) -> dict[
     def latest(keys: Sequence[str]) -> str:
         return max(keys, key=lambda k: (intervals[k][1], k))
 
-    deliveries = [key for key in intervals if rows[key]["phase"] in _DELIVERY]
+    deliveries = [key for key in intervals if rows[key]["phase"] in _DELIVERY and rows[key].get("outcome") == "ok"]
     integrations = [key for key in intervals if rows[key]["phase"] in _INTEGRATE]
     tip = latest(deliveries or integrations or list(intervals))
     path: set[str] = set()

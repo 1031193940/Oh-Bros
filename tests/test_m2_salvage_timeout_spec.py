@@ -160,10 +160,16 @@ def _arm_timeout(
     monkeypatch: pytest.MonkeyPatch, marker: Path, *, max_wait_s: float = 8.0, reason: str = "timeout"
 ) -> None:
     """Make the watchdog fire as soon as the worker signals, with a hard safety deadline."""
-    started = time.monotonic()
+    # The safety window belongs to the worker. Worktree setup and the pre-spawn
+    # baseline can consume it before the worker gets to write its marker.
+    started: float | None = None
 
     def _check(self: Any) -> tuple[bool, str]:
-        if marker.exists() or time.monotonic() - started >= max_wait_s:
+        nonlocal started
+        now = time.monotonic()
+        if started is None:
+            started = now
+        if marker.exists() or now - started >= max_wait_s:
             return True, reason
         return False, ""
 
@@ -214,6 +220,7 @@ def test_timed_out_clean_diff_green_checks_is_salvaged_and_acceptable(
     assert res.state == TaskState.NEEDS_DECISION
     assert res.observed.salvaged_from_timeout is True
     assert res.observed.failure_kind == expected_kind
+    assert not any(b.key.startswith(("liveness:", "mode:")) for b in lab.db.list_breakers())
     assert res.observed.diff_files == ["core.py"]
     assert res.observed.checks and all(c.passed for c in res.observed.checks)
     assert res.observed.diff_artifact_ref
@@ -408,6 +415,7 @@ def test_timed_out_unsafe_cases_are_never_salvaged(
         fields["salvage_on_timeout"] = False
     if case == "tool_budget":
         fields["max_tool_calls"] = 2
+        fields["tool_budget_mode"] = "strict"
     tid = _salvage_write_task(lab, f"unsafe-{case}", **fields)
     marker = _attempt_dir(lab, tid) / "TIMEOUT_NOW"
 

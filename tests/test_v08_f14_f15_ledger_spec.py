@@ -61,7 +61,7 @@ def test_span_roundtrip_and_worked_example(db):
     db.record_span("other-run", "human_wait", 0, end_s=99)
     rows = db.list_spans("run")
     assert len(rows) == 6
-    assert all(row["clock_domain"] == "host_mono" for row in rows)
+    assert all(row["clock_domain"].startswith("host_mono") for row in rows)
     assert compute_critical_path_breakdown(rows) == dict(
         wall_clock_s=15, orchestration_s=4, queue_wait_s=3, model_wait_s=6, tool_s=2, unknown_s=0, human_wait_s=0,
         orchestration_ratio=4/15, queue_ratio=3/15, orchestration_plus_queue_ratio=7/15,

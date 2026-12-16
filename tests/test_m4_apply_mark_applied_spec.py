@@ -66,6 +66,15 @@ def _make_integration(env: _Env) -> str:
     return tip
 
 
+def _verified_integration(env: _Env) -> str:
+    """Supply current full proof for the taskless (non-strict) reconciliation fixture."""
+    tip = _make_integration(env)
+    env.ledger.record_integration_verification(
+        RUN, integration_state_id=f"git:{tip}", spec_digest=integrator.compute_spec_digest([]), passed=True, checks=[],
+    )
+    return tip
+
+
 def _merge_no_ff(env: _Env) -> str:
     _git(env.repo, "merge", "--no-ff", BRANCH, "-m", "merge integration")
     return _git(env.repo, "rev-parse", "HEAD")
@@ -96,7 +105,7 @@ def test_mark_applied_verifies_ancestor_and_leaves_working_tree_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _init_env(tmp_path, monkeypatch)
-    tip = _make_integration(env)
+    tip = _verified_integration(env)
     head = _merge_no_ff(env)
     before = _main_state(env)
 
@@ -106,7 +115,7 @@ def test_mark_applied_verifies_ancestor_and_leaves_working_tree_untouched(
     assert (result["head_commit"], result["integration_tip"], result["ancestor_verified"]) == (head, tip, True)
     run = env.ledger.get_run(RUN)
     assert run is not None and run["applied_state"] == "applied"
-    assert run["rollback_ref"] == f"manual:{head}"
+    assert run["rollback_ref"] == f"manual-verified:{head}"
     assert _main_state(env) == before
 
 
@@ -114,7 +123,7 @@ def test_mark_applied_refuses_unmerged_integration_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _init_env(tmp_path, monkeypatch)
-    tip = _make_integration(env)
+    tip = _verified_integration(env)
     head = _git(env.repo, "rev-parse", "HEAD")
 
     result = _mark(env)
@@ -130,7 +139,7 @@ def test_mark_applied_squash_merge_requires_and_audits_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _init_env(tmp_path, monkeypatch)
-    tip = _make_integration(env)
+    tip = _verified_integration(env)
     head = _squash_merge(env)
 
     denied = _mark(env)
@@ -154,7 +163,7 @@ def test_mark_applied_is_idempotent_and_preserves_original_rollback_ref(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _init_env(tmp_path, monkeypatch)
-    _make_integration(env)
+    _verified_integration(env)
     _merge_no_ff(env)
     first = _mark(env)
     assert first["ok"] is True and not first.get("already_applied")
@@ -194,7 +203,7 @@ def test_cli_apply_mark_applied_parser_and_main(
     assert parser.parse_args(["apply", RUN]).mark_applied is False
 
     env = _init_env(tmp_path, monkeypatch)
-    tip = _make_integration(env)
+    tip = _verified_integration(env)
     head = _merge_no_ff(env)
     rc = cli.main(["apply", RUN, "--mark-applied"])
     output = json.loads(capsys.readouterr().out)

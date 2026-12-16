@@ -246,9 +246,10 @@ def _is_reparse_or_symlink(path: Path) -> bool:
 def _managed_cursor_config_dir(attempt_dir: Path) -> Path:
     if re.fullmatch(r"a\d+", attempt_dir.name):
         return attempt_dir.parent / "cursor_config"
-    parent = attempt_dir.parent
-    if attempt_dir.name == "wrapup" and re.fullmatch(r"a\d+", parent.name):
-        return parent.parent / "cursor_config"
+    # A wrap-up retry can run up to two levels below the shared wrapup directory.
+    for directory in (attempt_dir, *attempt_dir.parents[:2]):
+        if directory.name == "wrapup" and re.fullmatch(r"a\d+", directory.parent.name):
+            return directory.parent.parent / "cursor_config"
     return attempt_dir / "cursor_config"
 
 

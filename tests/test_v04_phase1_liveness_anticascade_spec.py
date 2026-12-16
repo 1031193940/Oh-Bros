@@ -273,8 +273,9 @@ def test_runner_counts_distinct_tasks_without_poisoning_channel(tmp_path, monkey
         assert all(r.state == BreakerState.CLOSED and r.retry_count == 0 for r in records
                    if r.key.startswith(("channel:", "mode:", "account:")))
         opened = [r for r in records if r.key == f"liveness:{agent_id}:1.2.3:test-model:high" and r.state == BreakerState.OPEN]
-        assert len(opened) == int(index == 4)
-    assert _cooldown(opened[0]) == pytest.approx(300, abs=2)
+        assert len(opened) == int(verdict != "total_deadline" and index == 4)
+    if verdict != "total_deadline":
+        assert _cooldown(opened[0]) == pytest.approx(300, abs=2)
 
 
 def _cooldown(record):

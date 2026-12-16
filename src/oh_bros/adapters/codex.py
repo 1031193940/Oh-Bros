@@ -429,8 +429,13 @@ class CodexAdapter:
         if tid and ev_type in ("thread.started", "session.started", ""):
             return NormalizedEvent(kind="session_started", session_id=str(tid), raw=obj)
 
+        item = obj.get("item", {})
+        # Codex 0.178 emits a separate exec envelope around each command_execution.
+        if (ev_type in ("item.started", "item.completed") and isinstance(item, dict)
+                and item.get("type") == "tool_call" and str(item.get("tool") or "").strip().lower() == "exec"):
+            return NormalizedEvent(kind="other", session_id=str(tid) if tid else None, raw=obj)
+
         if ev_type == "item.started":
-            item = obj.get("item", {})
             if isinstance(item, dict) and item.get("type") in _TOOL_ITEM_TYPES:
                 return NormalizedEvent(
                     kind="tool_start",
@@ -441,7 +446,6 @@ class CodexAdapter:
                 )
 
         if ev_type == "item.completed":
-            item = obj.get("item", {})
             if isinstance(item, dict):
                 itype = str(item.get("type", ""))
                 if itype in _TOOL_ITEM_TYPES:

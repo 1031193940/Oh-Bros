@@ -47,6 +47,7 @@ class RoutingPolicy(RoleRoutingOverride):
     on_tier_floor_unmet: TierAction = "fail"
     on_effort_floor_unmet: EffortAction = "clamp_max"
     native_policy: Literal["exempt_specialized", "exempt_all", "enforce"] = "exempt_specialized"
+    native_critical_eligible: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     per_role: dict[TaskRole, RoleRoutingOverride] = Field(default_factory=dict)
     denied_models: list[str] = Field(default_factory=list)
     role_risk_tier_matrix: dict[str, dict[str, str]] = Field(default_factory=dict)
@@ -101,7 +102,8 @@ class RoutingPolicy(RoleRoutingOverride):
 
     def compact_dict(self) -> dict[str, Any]:
         summary = self.model_dump(
-            mode="json", include={"min_tier", "min_effort", "on_tier_floor_unmet", "on_effort_floor_unmet", "native_policy"},
+            mode="json", include={"min_tier", "min_effort", "on_tier_floor_unmet", "on_effort_floor_unmet",
+                                  "native_policy", "native_critical_eligible"},
             exclude_defaults=True, exclude_none=True,
         )
         roles = {}

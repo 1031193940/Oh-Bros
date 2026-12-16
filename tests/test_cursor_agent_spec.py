@@ -525,7 +525,7 @@ def test_auth_file_locations(tmp_path, monkeypatch, platform, key, override, def
     assert credentials.cursor_auth_file({key: str(tmp_path / "custom")}) == tmp_path / override
 
 
-def test_credential_fingerprint_uses_only_file_metadata(tmp_path, monkeypatch):
+def test_cursor_credential_fingerprint_detects_content_rotation(tmp_path, monkeypatch):
     monkeypatch.setenv("CURSOR_CONFIG_DIR", str(tmp_path / "profile"))
     directory = credentials.resolve_cursor_config_dir()
     directory.mkdir()
@@ -536,6 +536,12 @@ def test_credential_fingerprint_uses_only_file_metadata(tmp_path, monkeypatch):
     assert list(map(Path, bound.paths)) == [config.resolve()]
     auth = credentials.cursor_auth_file()
     auth.parent.mkdir(parents=True)
+
+    def checked_open(path, mode):
+        assert Path(path).resolve() in {auth.resolve(), config.resolve()} and mode == "rb"
+        return open(path, mode)
+
+    monkeypatch.setattr(credentials, "open", checked_open, raising=False)
 
     def capture(content, timestamp):
         auth.write_bytes(content)
@@ -552,6 +558,7 @@ def test_credential_fingerprint_uses_only_file_metadata(tmp_path, monkeypatch):
     assert capture(b"test-A", later) == original
     rotated = capture(b"test-B", fixed)
     assert rotated != original
+    assert capture(b"test-B", later) == rotated
     assert capture(b"longer-test-B", later) != rotated
 
 
@@ -935,6 +942,12 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
         resume_session_id="s1", resume_access=AccessMode.WRITE,
     )
     assert Path(spec2.env["CURSOR_CONFIG_DIR"]) == expected_dir
+    wrapup = invoke(
+        AccessMode.WRITE, attempt_dir=task_dir / "a2" / "wrapup", disable_shell_tools=True,
+        sandbox_mode=SANDBOX_WORKTREE_UNCONFINED, resume_session_id="s1", resume_access=AccessMode.WRITE,
+    )
+    assert Path(wrapup.env["CURSOR_CONFIG_DIR"]) == expected_dir
+    assert not (task_dir / "a2" / "wrapup" / "cursor_config").exists()
     assert chat_db.read_bytes() == b"sqlite-session-state"
     assert json.loads((expected_dir / "cli-config.json").read_text(encoding="utf-8"))["permissions"] == {
         "allow": [], "deny": ["Mcp(*)", "Shell(*)"],
@@ -1018,6 +1031,12 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
         [cursor_only],
     )
     assert explore.selected_agent is not None and explore.selected_model == GROK_MODEL
+    needs_shell = router.route(
+        TaskBrief(goal="explore", role=TaskRole.EXPLORE, risk="low", access=AccessMode.READ_ONLY, requires_shell=True),
+        [cursor_only],
+    )
+    assert needs_shell.selected_agent is None
+    assert any("denies Shell(*)" in reason for reason in needs_shell.filtered_out.values())
 
     native_opt = ModelOption(
         slug="native-flagship", provider="google", provider_channel="google:default", family="google",

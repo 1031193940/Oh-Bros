@@ -140,6 +140,12 @@ where.exe uv.exe >nul 2>&1
 if errorlevel 1 (
     echo [WARN] 未找到 uv，跳过 uv 全局工具卸载。
 ) else (
+    set "PS_SECTION=stop_tool"
+    powershell.exe -NoProfile -NonInteractive -Command "%PS_RUNNER%"
+    if errorlevel 1 (
+        echo [ERROR] 无法确认 Oh-Bros 文件锁已释放，请关闭 Antigravity 后重试。
+        goto :fail
+    )
     set "PS_SECTION=uninstall_uv"
     powershell.exe -NoProfile -NonInteractive -Command "%PS_RUNNER%"
     if errorlevel 1 (
@@ -294,3 +300,25 @@ if ($installedTools -match '^oh-bros(?:\s|\z)') {
     exit $LASTEXITCODE
 }
 Write-Output 'Oh-Bros is absent from the uv tool list.'
+
+:ps_stop_tool
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$tools = & uv.exe tool dir
+if ($LASTEXITCODE -ne 0 -or -not $tools -or -not [IO.Path]::IsPathRooted($tools)) {
+    throw 'Unable to locate the uv tool directory.'
+}
+$prefix = [IO.Path]::GetFullPath((Join-Path $tools 'oh-bros')) + '\'
+# Include oh-bros-mcp.exe, oh-bros.exe, python.exe, pythonw.exe and any other
+# tool-local launchers. Never stop other installations by process name.
+for ($attempt = 0; $attempt -le 3; $attempt++) {
+    $holders = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if (!$holders.Count) { return }
+    if ($attempt -eq 3) { throw 'Oh-Bros files still in use. Close Antigravity and retry.' }
+    foreach ($holder in $holders) {
+        Stop-Process -Id $holder.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 350
+}

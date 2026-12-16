@@ -340,7 +340,40 @@ def _cursor_auth_present(path: Path) -> bool:
 
 def _infer_cursor_model_efforts(slug: str, fallback: list[str]) -> list[str]:
     effort = _cursor_model_effort(slug)
-    return [effort] if effort else list(fallback)
+    if effort:
+        return [effort]
+    return ["default"] if is_grok_model(slug) else list(fallback)
+
+
+def _native_self_tier(name: str, preferences: dict[str, Any], priors: dict[str, Any]) -> tuple[ModelTier, str]:
+    tier, source = classify_model_tier(name, preferences=preferences, priors=priors)
+    # A host effort suffix is not evidence of a flagship model. Honor explicit slug overrides.
+    if source != "explicit" and name.casefold().endswith("-max"):
+        return classify_model_tier(name[:-4], preferences=preferences, priors=priors)
+    return tier, source
+
+
+def _native_self_model(
+    paths: OhBrosPaths, family: str, preferences: dict[str, Any], priors: dict[str, Any],
+) -> tuple[str, list[str]]:
+    observed = _read_json_dict(paths.data_dir / "host_model.json")
+    name = observed.get("modelName")
+    override = os.environ.get("OH_BROS_HOST_MODEL", "").strip().casefold()
+    if (not isinstance(name, str) or name.strip().casefold() in ("", "auto", "default")
+            or observed.get("verified", True) is not True
+            or override not in ("", "auto", name.strip().casefold())
+            or family == "unknown" or infer_model_family(name) != family):
+        return "host-default", ["default"]
+    name = name.strip()
+    key = next((k for k in ("effort", "reasoningEffort", "reasoning_effort") if k in observed), None)
+    base, _, suffix = name.rpartition("-")
+    effort = observed[key] if key else (suffix if base else None)
+    efforts = ["default"]
+    if isinstance(effort, str) and effort.strip().casefold() in ("low", "medium", "high", "xhigh", "max"):
+        tier, _ = _native_self_tier(name, preferences, priors)
+        if tier == ModelTier.FLAGSHIP:
+            efforts.append(effort.strip().casefold())
+    return name, efforts
 
 
 _GROK_VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
@@ -752,6 +785,8 @@ def _effort_map_keys(config: dict[str, Any]) -> list[str]:
 
 def _custom_efforts(config: dict[str, Any], metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Parse declared effort names defensively and fold in a valid ``default_effort``."""
+    if config.get("adapter") == "cursor-agent":
+        return ["default"], []  # Cursor only encodes effort in individual model slugs.
     raw_efforts: Any = config.get("efforts")
     if not raw_efforts:
         # A map-only declaration still names the efforts the adapter will accept.
@@ -1155,6 +1190,9 @@ class DiscoveryEngine:
                     rec.default_model = select_grok_default(slugs, preferred) or "default"
                 if rec.model_options:
                     rec.family = "xai"
+                    for option in rec.model_options:
+                        option.efforts = _infer_cursor_model_efforts(option.slug, efforts)
+                    rec.efforts = _infer_cursor_model_efforts(rec.default_model or "", efforts)
             cached_cursor_missing = False
             if cached_same is not None and not version_changed and not credentials_changed:
                 verified_channels = {
@@ -1229,6 +1267,9 @@ class DiscoveryEngine:
         for agent_id in ("native:research", "native:browser", "native:self"):
             metadata = prior_agents.get(agent_id, {})
             channel = resolve_channel_key("google")
+            model, efforts = "host-default", ["default"]
+            if agent_id == "native:self":
+                model, efforts = _native_self_model(self.paths, host_family, preferences, self.priors)
             rec = AgentRecord(
                 agent_id=agent_id,
                 display_name=str(metadata.get("display_name", agent_id)),
@@ -1243,14 +1284,14 @@ class DiscoveryEngine:
                 health=HealthLevel.L3,
                 auth_state=AuthState.VERIFIED,
                 models_source="antigravity_host",
-                default_model="host-default",
+                default_model=model,
                 model_options=[
                     ModelOption(
-                        slug="host-default", provider="google", provider_channel=channel, family=host_family,
-                        efforts=["default"], credential=CredentialStatus.VERIFIED,
+                        slug=model, provider="google", provider_channel=channel, family=host_family,
+                        efforts=efforts, credential=CredentialStatus.VERIFIED,
                     )
                 ],
-                efforts=["default"],
+                efforts=efforts,
                 mode_probes={"read_only": ModeProbeResult(mode="read_only", passed=True, reason="native host")},
                 scorecard=self.ledger.get_scorecard(agent_id),
             )
@@ -1309,13 +1350,16 @@ class DiscoveryEngine:
                         CredentialStatus.MISSING if missing_binding else
                         template.credential if template else credential
                     ),
-                    efforts=rec.efforts,
+                    efforts=["default"] if rec.agent_id == "native:self" else rec.efforts,
                     catalog_src="user",
                 ))
 
     def _summarize(self, rec: AgentRecord, preferences: dict[str, Any]) -> None:
         metadata = self.priors.get("agents", {}).get(rec.agent_id, {}) if rec.executor == ExecutorKind.NATIVE else {}
         for option in rec.model_options:
+            if rec.agent_id == "native:self" and option.slug == rec.default_model and option.slug != "host-default":
+                option.tier, option.tier_src = _native_self_tier(option.slug, preferences, self.priors)
+                continue
             option.tier, option.tier_src = classify_model_tier(
                 option.slug, preferences=preferences, priors=self.priors,
                 default_tier=metadata.get("default_tier") if option.slug == rec.default_model else None,
@@ -1337,10 +1381,12 @@ class DiscoveryEngine:
             if breaker.state == BreakerState.OPEN and breaker.failure_kind == FailureKind.AUTH_EXPIRED:
                 option.credential = CredentialStatus.INVALID
         rec.breaker = channel_breakers.get(rec.provider_channel)
-        if len(channel_breakers) <= 1 and (rec.breaker is None or rec.breaker.state == BreakerState.CLOSED):
-            rec.breaker = self.breakers.evaluate(
+        if len(channel_breakers) <= 1:
+            account = self.breakers.evaluate(
                 account_breaker_key(rec.vendor, rec.account_fingerprint), current_cred_fingerprint=fp,
             )
+            if rec.breaker is None or rec.breaker.state == BreakerState.CLOSED:
+                rec.breaker = account
         version = rec.version or "unknown"
         for mode_name in ("read_only", "write"):
             for sandbox_mode in (SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED):
@@ -1484,6 +1530,7 @@ class DiscoveryEngine:
         except CursorSandboxPolicyError as exc:
             return ModeProbeResult(
                 mode=mode.value, passed=False, sandbox_mode=sandbox_mode, reason=str(exc),
+                sandbox_error_tag="cursor_sandbox_policy",
                 remediation=exc.remediation.replace("<config_dir>/machine.yaml", str(self.paths.config_dir / "machine.yaml")),
             )
         if adapter_id == "codex" and isinstance(spec.argv, list):
@@ -1544,7 +1591,7 @@ class DiscoveryEngine:
             mp = spawn_managed_process(argv, cwd=cwd, env=env, stdin_bytes=stdin_bytes)
         except OSError as error:
             return ModeProbeResult(
-                mode=mode, passed=False, llm_passed=False, shell_passed=False if shell_probe else None,
+                mode=mode, passed=False, llm_passed=False, shell_passed=None,
                 sandbox_mode=sandbox_mode, reason=f"Could not start probe: {error}",
             )
 
@@ -1800,7 +1847,7 @@ class DiscoveryEngine:
                 pass  # The native file tools remain routable with shell tools disabled.
             elif res.tool_degraded and res.shell_passed is not False:
                 self.breakers.record_failure(key=mode_key, failure_kind=FailureKind.TOOL_DEGRADED, reason=reason)
-            else:
+            elif res.sandbox_error_tag or reason.startswith("sandbox_broken:") or detect_sandbox_error_signature(reason):
                 self.breakers.record_failure(
                     key=mode_key, failure_kind=FailureKind.SANDBOX_BROKEN, reason=reason,
                     remediation=res.remediation,

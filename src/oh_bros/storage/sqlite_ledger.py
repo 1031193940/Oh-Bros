@@ -22,10 +22,12 @@ import re
 import secrets
 import sqlite3
 import sys
+import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -33,6 +35,7 @@ from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
     AttemptPhaseTimings,
+    BreakerState,
     CircuitBreakerRecord,
     DecisionKind,
     FailureKind,
@@ -196,6 +199,12 @@ CREATE TABLE IF NOT EXISTS circuit_breakers (
     breaker_key TEXT PRIMARY KEY,
     record_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS half_open_probes (
+    breaker_key TEXT PRIMARY KEY REFERENCES circuit_breakers(breaker_key) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    expires_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS decisions (
@@ -581,6 +590,27 @@ def pid_is_alive(pid: int) -> bool:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@cache
+def host_monotonic_clock_domain() -> str:
+    """Keep monotonic spans comparable across processes, but separate across boots."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            # SystemTimeOfDayInformation begins with BootTime (a LARGE_INTEGER).
+            info = (ctypes.c_longlong * 6)()
+            query = ctypes.windll.ntdll.NtQuerySystemInformation
+            if query(3, ctypes.byref(info), ctypes.sizeof(info), None) == 0 and info[0] > 0:
+                return f"host_mono:{info[0]}"
+        elif sys.platform.startswith("linux"):
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+            if boot_id:
+                return f"host_mono:{boot_id}"
+    except (AttributeError, OSError, UnicodeError):
+        pass
+    return "host_mono"
 
 
 def _iso(dt: datetime) -> str:
@@ -1708,6 +1738,7 @@ class Ledger:
                 JOIN runs r ON r.run_id = sl.run_id
                 WHERE sl.run_id != ?
                   AND r.norm_project_root = ?
+                  AND r.status != 'cancelled' AND r.applied_state != 'applied'
                   AND t.state IN ({placeholders})
                 ORDER BY sl.id ASC
                 """,
@@ -1868,6 +1899,11 @@ class Ledger:
         )
         if changed.rowcount:
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            conn.execute(
+                """UPDATE execution_spans SET end_s = ?, outcome = 'interrupted'
+                   WHERE task_id = ? AND (attempt = ? OR attempt IS NULL) AND end_s IS NULL""",
+                (time.monotonic(), task_id, attempt),
+            )
 
     @staticmethod
     def _reap_stale_leases_and_zombies(conn: sqlite3.Connection, now_iso: str) -> None:
@@ -3114,19 +3150,28 @@ class Ledger:
         finally:
             conn.close()
 
+    @staticmethod
+    def _save_breaker_in_tx(conn: sqlite3.Connection, record: CircuitBreakerRecord) -> None:
+        conn.execute(
+            """INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(breaker_key) DO UPDATE SET
+                   record_json = excluded.record_json, updated_at = excluded.updated_at""",
+            (record.key, record.model_dump_json(), utc_now_iso()),
+        )
+        if record.state != BreakerState.HALF_OPEN:
+            conn.execute("DELETE FROM half_open_probes WHERE breaker_key = ?", (record.key,))
+
     def save_breaker(self, record: CircuitBreakerRecord) -> None:
-        now = utc_now_iso()
         with self._tx(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(breaker_key) DO UPDATE SET
-                    record_json = excluded.record_json,
-                    updated_at = excluded.updated_at
-                """,
-                (record.key, record.model_dump_json(), now),
-            )
+            self._save_breaker_in_tx(conn, record)
+
+    @staticmethod
+    def _get_breaker_in_tx(conn: sqlite3.Connection, breaker_key: str) -> CircuitBreakerRecord | None:
+        row = conn.execute(
+            "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (breaker_key,)
+        ).fetchone()
+        return CircuitBreakerRecord.model_validate_json(row["record_json"]) if row else None
 
     def breaker_snapshot(self, keys: Sequence[str]) -> dict[str, str]:
         """Capture existing records in one read, preserving the exact JSON for comparison."""
@@ -3142,21 +3187,19 @@ class Ledger:
             return
         with self._tx(immediate=True) as conn:
             now = utc_now_iso()
-            conn.executemany(
-                """UPDATE circuit_breakers SET record_json = ?, updated_at = ?
-                   WHERE breaker_key = ? AND record_json = ?""",
-                [(CircuitBreakerRecord(key=k).model_dump_json(), now, k, raw) for k, raw in snapshot.items()],
-            )
+            for key, raw in snapshot.items():
+                changed = conn.execute(
+                    """UPDATE circuit_breakers SET record_json = ?, updated_at = ?
+                       WHERE breaker_key = ? AND record_json = ?""",
+                    (CircuitBreakerRecord(key=key).model_dump_json(), now, key, raw),
+                )
+                if changed.rowcount:
+                    conn.execute("DELETE FROM half_open_probes WHERE breaker_key = ?", (key,))
 
     def get_breaker(self, breaker_key: str) -> CircuitBreakerRecord | None:
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (breaker_key,)
-            ).fetchone()
-            if not row:
-                return None
-            return CircuitBreakerRecord.model_validate_json(row["record_json"])
+            return self._get_breaker_in_tx(conn, breaker_key)
         finally:
             conn.close()
 
@@ -3228,11 +3271,13 @@ class Ledger:
     def record_span(
         self, run_id: str, phase: str, start_s: float, *, span_id: str | None = None,
         task_id: str | None = None, attempt: int | None = None, parent_id: str | None = None,
-        waits_on: Sequence[str] = (), clock_domain: str = "host_mono", end_s: float | None = None, outcome: str = "ok",
+        waits_on: Sequence[str] = (), clock_domain: str | None = None, end_s: float | None = None, outcome: str = "ok",
     ) -> str:
         if end_s is not None and end_s < start_s:
             raise ValueError("end_s precedes start_s")
         key = span_id or uuid.uuid4().hex
+        if clock_domain is None:
+            clock_domain = host_monotonic_clock_domain()
         with self._tx(immediate=True) as conn:
             conn.execute(
                 """INSERT INTO execution_spans(span_id,run_id,task_id,attempt,parent_id,waits_on_json,phase,
@@ -3514,6 +3559,8 @@ class Ledger:
                 """,
                 (applied_state, rollback_ref, now, run_id),
             )
+            if applied_state == "applied":
+                conn.execute("DELETE FROM scope_leases WHERE run_id = ?", (run_id,))
 
     def mark_task_integrated(
         self,
@@ -3916,10 +3963,13 @@ class Ledger:
             return None
 
     def ack_native_task(
-        self, run_id: str, task_id: str, *, pid: int | None = None, lease_ttl_s: int = 300,
+        self, run_id: str, task_id: str, *, pid: int | None = None, lease_ttl_s: int | None = None,
+        grant_ttl_s: int | None = None,
         max_parallel_writers: int | None = None, expected_integration_seq: int | None = None,
         expected_attempt: int | None = None, expected_revision: int | None = None, lease_token: str | None = None,
     ) -> dict[str, Any]:
+        # Reaping must survive a refused ack, including a heartbeat for a reaped attempt.
+        self.recover_zombie_tasks()
         with self._tx(immediate=True) as conn:
             now = _now()
             task = conn.execute(
@@ -3933,16 +3983,20 @@ class Ledger:
             grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, None)
             if expected_integration_seq is not None and expected_integration_seq != self._merged_seq(conn, run_id):
                 raise ConflictError("stale_readonly_view: integration advanced during ack; re-prepare the task")
-            self._reap_stale_leases_and_zombies(conn, _iso(now))
+            brief = _brief_from_json(task["brief_json"])
+            default_ttl = max((brief.timeout_s if brief else 900) * 2, 3600)
+            effective_lease_ttl = lease_ttl_s if lease_ttl_s is not None else default_ttl
+            # A short worker lease alone must not shorten the dispatch credential.
+            effective_grant_ttl = grant_ttl_s if grant_ttl_s is not None else max(effective_lease_ttl, default_ttl)
             if task["state"] == TaskState.RUNNING.value:
                 refreshed = conn.execute(
                     "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE slot_id = ?",
-                    (_iso(now), _iso(now + timedelta(seconds=lease_ttl_s)), f"native-{task_id}-{task['attempt']}"),
+                    (_iso(now), _iso(now + timedelta(seconds=effective_lease_ttl)), f"native-{task_id}-{task['attempt']}"),
                 )
                 if not refreshed.rowcount:
                     raise ConflictError("native lease is no longer active for this attempt")
                 conn.execute("UPDATE native_dispatch_grants SET expires_at = ? WHERE token_sha256 = ?",
-                             (_iso(now + timedelta(seconds=lease_ttl_s)), grant["token_sha256"]))
+                             (_iso(now + timedelta(seconds=effective_grant_ttl)), grant["token_sha256"]))
                 credentials = {"lease_token": lease_token, "expected_attempt": task["attempt"],
                                "expected_revision": task["revision"]}
             elif task["state"] == TaskState.PREPARED.value:
@@ -3955,7 +4009,7 @@ class Ledger:
                     raise ConflictError("writer_cap_reached")
                 self._insert_claim(
                     conn, task, account_key=task["agent_id"], pid=os.getpid() if pid is None else pid,
-                    now_dt=now, lease_ttl_s=lease_ttl_s, slot_prefix="native",
+                    now_dt=now, lease_ttl_s=effective_lease_ttl, slot_prefix="native",
                 )
                 conn.execute("UPDATE native_dispatch_grants SET consumed_at = ? WHERE token_sha256 = ?",
                              (_iso(now), grant["token_sha256"]))
@@ -3963,7 +4017,7 @@ class Ledger:
                 raise ConflictError(f"Cannot ack native task in state '{task['state']}'")
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task["state"] == TaskState.PREPARED.value:
-                credentials = self._issue_native_grant(conn, row, "running", lease_ttl_s)
+                credentials = self._issue_native_grant(conn, row, "running", effective_grant_ttl)
             return {**dict(row), **credentials}
 
     def release_native_ack_claim(self, run_id: str, task_id: str, claimed: dict[str, Any]) -> dict[str, Any]:

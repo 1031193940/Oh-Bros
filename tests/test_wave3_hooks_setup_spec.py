@@ -135,7 +135,9 @@ def test_hook_cold_import_and_generated_matchers(plugin):
     subprocess.run([sys.executable, "-B", "-c", cold], check=True, timeout=10)
     cfg = read(plugin / "hooks.json")["oh-bros-lifecycle"]
     assert set(cfg["PreToolUse"][0]["matcher"].split("|")) == {"run_command", "invoke_subagent"}
-    assert set(cfg["PostToolUse"][0]["matcher"].split("|")) == {
+    post_tools = set(cfg["PostToolUse"][0]["matcher"].split("|"))
+    assert hooks._READ_TOOL_NAMES <= post_tools
+    assert post_tools == hooks._READ_TOOL_NAMES | {
         "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
 
 
@@ -184,7 +186,7 @@ def test_cached_roster_is_read_only_and_announced_once(paths, monkeypatch):
     ("sh -c 'claude'", "deny"), (r'echo ok | "C:\Program Files\agents\deepseek-harness.cmd"', "deny"),
     (r'echo ok; & "C:\Program Files\tools\claude.ps1"', "deny"), ("echo codex", "ask")])
 def test_shell_segments(command, decision):
-    assert hooks.handle_pre_tool({"toolCall": {"name": "run_command", "args": {"CommandLine": command}}})["decision"] == decision
+    assert hooks.handle_pre_tool({**SESSION, "toolCall": {"name": "run_command", "args": {"CommandLine": command}}})["decision"] == decision
 
 
 def invoke(args, root):
@@ -353,7 +355,8 @@ def clean(paths, **options):
     return getattr(setup, "clean_safe_worktrees")(paths, **options)
 
 
-def test_clean_preserves_lease_pending_write_integration_and_foreign_dirs(paths, db, tmp_path):
+@pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "linked"])
+def test_clean_preserves_lease_pending_write_integration_and_foreign_dirs(paths, db, tmp_path, linked):
     root = paths.default_worktree_root
     leased, pending, integration, foreign, stale = [root / name for name in (
         "oh-bros--t-0000000001", "oh-bros--t-0000000002", "oh-bros--t-0000000003", "personal", "oh-bros--t-0000000004")]
@@ -361,10 +364,13 @@ def test_clean_preserves_lease_pending_write_integration_and_foreign_dirs(paths,
         path.mkdir(parents=True)
         (path / "content").write_bytes(b"keep")
     link = root / "oh-bros--t-0123456789"
-    if sys.platform == "win32":
+    if linked and sys.platform == "win32":
         import _winapi
-        _winapi.CreateJunction(str(foreign), str(link))
-    else:
+        try:
+            _winapi.CreateJunction(str(foreign), str(link))
+        except PermissionError as exc:
+            pytest.skip(f"Windows denied junction creation: {exc}")
+    elif linked:
         link.symlink_to(foreign, target_is_directory=True)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -378,6 +384,8 @@ def test_clean_preserves_lease_pending_write_integration_and_foreign_dirs(paths,
     assert clean(paths, project_dir=repo)["ok"] and not stale.exists()
     setup.run_clean(paths=paths, project_dir=repo)
     assert all((p / "content").read_bytes() == b"keep" for p in (leased, pending, integration, foreign))
+    if linked:
+        assert link.samefile(foreign)
 
 
 @pytest.mark.parametrize("registered,nested", [(True, True), (True, False), (False, True), (False, False)])

@@ -363,6 +363,9 @@ def _assert_project_plugin(project_dir: Path, venv: Path) -> None:
         raise VerifyError("unexpected or missing managed hook groups/events")
     # The shim may start with a system Python; its third argument must select this venv.
     launchers = {python}
+    base = getattr(sys, "_base_executable", None)
+    if base:
+        launchers.add(Path(base))
     for name in ("python3", "python"):
         found = shutil.which(name)
         if found:
@@ -372,6 +375,11 @@ def _assert_project_plugin(project_dir: Path, venv: Path) -> None:
         if event in ("PreToolUse", "PostToolUse"):
             if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
                 raise VerifyError(f"expected one managed hook matcher for {event}")
+            if event == "PostToolUse":
+                matcher = entries[0].get("matcher")
+                required = {"read_file", "Read", "view_file", "view_file_outline", "view_code_item"}
+                if not isinstance(matcher, str) or not required.issubset(matcher.split("|")):
+                    raise VerifyError("managed PostToolUse matcher missing read tools")
             entries = entries[0].get("hooks")
         if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
             raise VerifyError(f"expected one managed hook command for {event}")

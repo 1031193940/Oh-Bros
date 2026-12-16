@@ -72,7 +72,9 @@ def test_resolve_precedence_and_invalid_env(caplog):
     contract = ProjectContract(tool_budget=ToolBudgetConfig(by_role={TaskRole.IMPLEMENT: 11}, max_tool_calls=9))
     plan = resolve_tool_budget(_brief(max_tool_calls=0), contract=contract)
     assert (plan.mode, plan.source, plan.enabled) == ("disabled", "brief", False)
-    assert resolve_tool_budget(_brief(max_tool_calls=5), contract=contract).strict_limit == 5
+    plan = resolve_tool_budget(_brief(max_tool_calls=5), contract=contract)
+    assert (plan.mode, plan.source, plan.step_limit, plan.raw_limit) == ("adaptive", "brief_adaptive", 5, 10)
+    assert resolve_tool_budget(_brief(max_tool_calls=5, tool_budget_mode="strict"), contract=contract).strict_limit == 5
     plan = resolve_tool_budget(_brief(), environ={"OH_BROS_MAX_TOOL_CALLS": "7"}, contract=contract)
     assert (plan.mode, plan.source, plan.strict_limit) == ("strict", "env", 7)
     assert resolve_tool_budget(_brief(), environ={"OH_BROS_MAX_TOOL_CALLS": "0"}).mode == "disabled"
@@ -94,13 +96,14 @@ def test_resolve_adaptive_complexity_probe_shadow_and_legacy(monkeypatch, tmp_pa
     plan = resolve_tool_budget(_brief(), environ={})
     assert (plan.mode, plan.source, plan.base_limit) == ("adaptive", "role_adaptive", 75)
     assert (plan.step_limit, plan.work_limit_quarters, plan.raw_limit) == (75, 300, 150)
-    assert plan.replay_limit_quarter_bytes == 4 * 75 * 128 * 1024 and plan.drain_window_s == 20.0
+    assert plan.replay_limit_quarter_bytes == 4 * 75 * 256 * 1024 and plan.drain_window_s == 20.0
     context = ToolBudgetContext(
         role="implement", access="write", risk_effective="high", target_paths=tuple(f"src/f{i}.py" for i in range(8)),
-        is_read_only=False,
+        is_read_only=False, prompt_char_len=10000,
     )
     plan = resolve_tool_budget(_brief(task_profile="refactor", risk="high"), environ={}, context=context)
     assert plan.complexity_score == 3 and plan.step_limit == (75 * 7 + 3) // 4
+    assert plan.replay_limit_quarter_bytes == 4 * (plan.step_limit * 256 * 1024 + 20000)
     assert plan.drain_window_s == 10.0 and plan.context_coverage == "full"
     calls = []
     monkeypatch.setattr(
@@ -131,7 +134,7 @@ def test_resolve_adaptive_complexity_probe_shadow_and_legacy(monkeypatch, tmp_pa
 
 def test_prompt_guidance_contract_round_trip_and_observation():
     assert "disabled" in resolve_tool_budget(_brief(max_tool_calls=0), environ={}).render_prompt_guidance(remaining_wall_s=12)
-    strict = resolve_tool_budget(_brief(max_tool_calls=5), environ={})
+    strict = resolve_tool_budget(_brief(max_tool_calls=5, tool_budget_mode="strict"), environ={})
     text = strict.render_prompt_guidance(used_raw_calls=2, remaining_wall_s=30)
     assert "hard limit" in text and "5 calls" in text and "3 remaining" in text
     adaptive = resolve_tool_budget(_brief(), environ={})

@@ -2809,7 +2809,7 @@ def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
         )
         dead_air_ratio = float(finish_state.dead_air_ratio)
         finish_ok = bool(
-            finish_state.status == "completed_ready_for_apply"
+            finish_state.status == "completed_needs_review"
             and finish_state.batch_verified
             and not finish_state.applied_to_main
             and not (repo_finish / "first.txt").exists()

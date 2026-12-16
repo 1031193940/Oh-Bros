@@ -102,16 +102,22 @@ if not defined INSTALL_SPEC (
 )
 echo [2/5] 升级源: !INSTALL_SPEC!
 
-echo [3/5] 正在释放现有 MCP 进程的文件锁...
-taskkill.exe /F /IM oh-bros-mcp.exe >nul 2>&1
-ping.exe -n 2 127.0.0.1 >nul
+echo [3/5] 正在释放 Oh-Bros 工具环境的文件锁...
+set "PS_SECTION=stop_tool"
+powershell.exe -NoProfile -NonInteractive -Command "%PS_RUNNER%"
+if errorlevel 1 (
+    echo [ERROR] 无法确认 Oh-Bros 文件锁已释放，请关闭 Antigravity 后重试。
+    goto :fail
+)
 
 echo [4/5] 正在安装目标版本...
 uv.exe tool install --force "!INSTALL_SPEC!"
 if errorlevel 1 (
     echo [ERROR] uv tool install 失败，请检查上方错误信息。
-    where.exe oh-bros.exe >nul 2>&1
-    if not errorlevel 1 (
+    oh-bros.exe --version >nul 2>&1
+    if errorlevel 1 (
+        echo [ERROR] oh_bros 缺失或无法启动。请关闭 Antigravity，重新运行 install.bat 或 upgrade.bat --force 修复安装。
+    ) else (
         echo [INFO] 正在通过现有 oh-bros 恢复插件与 Hooks 注册...
         oh-bros.exe setup
         if errorlevel 1 echo [WARN] 恢复插件与 Hooks 注册失败。
@@ -285,3 +291,25 @@ foreach ($asset in $wheels) {
 }
 [Console]::Error.WriteLine('[ERROR] GitHub Release wheel URL failed validation.')
 exit 1
+
+:ps_stop_tool
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$tools = & uv.exe tool dir
+if ($LASTEXITCODE -ne 0 -or -not $tools -or -not [IO.Path]::IsPathRooted($tools)) {
+    throw 'Unable to locate the uv tool directory.'
+}
+$prefix = [IO.Path]::GetFullPath((Join-Path $tools 'oh-bros')) + '\'
+# Include oh-bros-mcp.exe, oh-bros.exe, python.exe, pythonw.exe and any other
+# tool-local launchers. Never stop other installations by process name.
+for ($attempt = 0; $attempt -le 3; $attempt++) {
+    $holders = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if (!$holders.Count) { return }
+    if ($attempt -eq 3) { throw 'Oh-Bros files still in use. Close Antigravity and retry.' }
+    foreach ($holder in $holders) {
+        Stop-Process -Id $holder.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 350
+}

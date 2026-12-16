@@ -379,6 +379,7 @@ def test_setup_routes_new_hooks_through_shim_with_graceful_fallback(paths: OhBro
     post_tool = hooks["PostToolUse"][0]
     assert set(post_tool["matcher"].split("|")) == {
         "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+        "read_file", "Read", "view_file", "view_file_outline", "view_code_item",
     }
     post_hook = post_tool["hooks"][0]
     pre_hook = hooks["PreInvocation"][0]

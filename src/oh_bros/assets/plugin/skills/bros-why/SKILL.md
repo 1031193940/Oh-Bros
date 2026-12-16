@@ -12,7 +12,7 @@ description: >-
   review (use `bros-review`), or any change to code (use `bros-orchestrate`).
 ---
 
-# bros-why — Historical Record Investigation (v0.5)
+# bros-why — Historical Record Investigation
 
 > **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-why` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
@@ -44,8 +44,10 @@ state, each entry with SHA, date, author, and PR link.
    `oh_bros_prepare(role="explore", task_profile="investigation", access="read_only",
    files=[...], background="<harvested commit/PR record>")`. If `executor == "cli"`,
    run background `oh-bros exec <task_id>` and stop calling tools until woken; if
-   `executor == "native"` (e.g. `native:research`), call `oh_bros_native_ack(run_id,
-   task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the
+   `executor == "native"` (e.g. `native:research`), pass the latest prepare or continue/reroute receipt’s
+   `lease_token`, `expected_attempt` and `expected_revision` to `oh_bros_native_ack`.
+   Keep the replacement credentials from the ack receipt for heartbeats and
+   `oh_bros_report_submit`. Invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the
    allocated `worktree_path` when present), then submit its findings via `oh_bros_report_submit(...)`.
 3. When woken, inspect `oh_bros_status(run_id)` and pull detailed reports with
    `oh_bros_artifact(ref, offset, limit)`; close out the read-only tasks with

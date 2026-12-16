@@ -1,11 +1,14 @@
 """Persist circuit breaker transitions and resolve credential changes."""
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
+
 from oh_bros.adapters.base import ADAPTER_AUTH_ENV_KEYS
-from oh_bros.contracts import BreakerState, CircuitBreakerRecord, CredentialFingerprint, FailureKind, utc_now_iso
+from oh_bros.contracts import BreakerState, CircuitBreakerRecord, CredentialFingerprint, FailureKind
 from oh_bros.discovery.credentials import EMPTY_CREDENTIAL_DIGEST, capture_default_channel_fingerprint
 from oh_bros.runtime_primitives import _next_liveness_record, _try_half_open_record, failure_breaker_record
-from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.storage.sqlite_ledger import Ledger, _parse_iso
 
 
 class CircuitBreakerManager:
@@ -37,37 +40,67 @@ class CircuitBreakerManager:
         tx = getattr(self.ledger, "_tx", None)
         if callable(tx):
             with tx(immediate=True) as conn:
-                row = conn.execute(
-                    "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (key,)
-                ).fetchone()
-                if not row:
+                fresh = Ledger._get_breaker_in_tx(conn, key)
+                if fresh is None:
                     return CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
-                fresh = CircuitBreakerRecord.model_validate_json(row["record_json"])
                 if fresh.state != BreakerState.OPEN:
                     return fresh
                 transitioned = self._try_half_open_record(fresh, current_cred_fingerprint=current_cred_fingerprint)
                 if transitioned is None:
                     # A concurrent writer already recorded a fresh non-expired OPEN; never clobber it.
                     return fresh
-                conn.execute(
-                    """
-                    INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(breaker_key) DO UPDATE SET
-                        record_json = excluded.record_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (transitioned.key, transitioned.model_dump_json(), utc_now_iso()),
-                )
+                Ledger._save_breaker_in_tx(conn, transitioned)
                 return transitioned
 
         self.ledger.save_breaker(candidate)
         return candidate
 
-    def record_success(self, key: str) -> CircuitBreakerRecord:
-        rec = CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
-        self.ledger.save_breaker(rec)
+    def _update(
+        self, key: str, transition: Callable[[CircuitBreakerRecord | None], CircuitBreakerRecord],
+    ) -> CircuitBreakerRecord:
+        """Read and write under one lock. Returning the current record skips the write."""
+        tx = getattr(self.ledger, "_tx", None)
+        if callable(tx):
+            with tx(immediate=True) as conn:
+                prev = Ledger._get_breaker_in_tx(conn, key)
+                rec = transition(prev)
+                if rec is not prev:
+                    Ledger._save_breaker_in_tx(conn, rec)
+                return rec
+        prev = self.ledger.get_breaker(key)
+        rec = transition(prev)
+        if rec is not prev:
+            self.ledger.save_breaker(rec)
         return rec
+
+    def record_success(self, key: str, *, expected_opened_at: str | None = None) -> CircuitBreakerRecord:
+        def close(prev: CircuitBreakerRecord | None) -> CircuitBreakerRecord:
+            if expected_opened_at is not None and prev and prev.state == BreakerState.OPEN and prev.opened_at:
+                opened, expected = _parse_iso(prev.opened_at), _parse_iso(expected_opened_at)
+                if opened is None or expected is None or opened > expected:
+                    return prev
+            return CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
+
+        return self._update(key, close)
+
+    def try_acquire_half_open_probe(self, key: str, owner: str, ttl_s: float = 120.0) -> bool:
+        """Allow only one live probe for a breaker that is still HALF_OPEN."""
+        with self.ledger._tx(immediate=True) as conn:
+            rec = Ledger._get_breaker_in_tx(conn, key)
+            if rec is None or rec.state != BreakerState.HALF_OPEN:
+                return False
+            now = time.time()
+            claimed = conn.execute(
+                """INSERT INTO half_open_probes(breaker_key, owner, expires_at) VALUES (?, ?, ?)
+                   ON CONFLICT(breaker_key) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+                   WHERE half_open_probes.expires_at <= ?""",
+                (key, owner, now + ttl_s, now),
+            )
+            return claimed.rowcount == 1
+
+    def release_half_open_probe(self, key: str, owner: str) -> None:
+        with self.ledger._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM half_open_probes WHERE breaker_key = ? AND owner = ?", (key, owner))
 
     def record_failure(
         self,
@@ -85,7 +118,6 @@ class CircuitBreakerManager:
         ):
             return self.evaluate(key, current_cred_fingerprint=cred_fingerprint)
 
-        prev = self.ledger.get_breaker(key)
         if failure_kind == FailureKind.AUTH_EXPIRED:
             # A runtime capture by custom agent ID alone can have no credential sources.
             if key.startswith("channel:") and cred_fingerprint and cred_fingerprint.digest == EMPTY_CREDENTIAL_DIGEST:
@@ -93,10 +125,10 @@ class CircuitBreakerManager:
                     key.removeprefix("channel:"),
                     (self.ledger.get_agent_record(adapter) for adapter in ADAPTER_AUTH_ENV_KEYS),
                 ) or cred_fingerprint
-        rec = failure_breaker_record(prev, key=key, failure_kind=failure_kind, reason=reason,
-                                    remediation=remediation, cred_fingerprint=cred_fingerprint)
-        self.ledger.save_breaker(rec)
-        return rec
+        return self._update(key, lambda prev: failure_breaker_record(
+            prev, key=key, failure_kind=failure_kind, reason=reason,
+            remediation=remediation, cred_fingerprint=cred_fingerprint,
+        ))
 
     _next_liveness_record = staticmethod(_next_liveness_record)
 
@@ -113,10 +145,7 @@ class CircuitBreakerManager:
         tx = getattr(self.ledger, "_tx", None)
         if callable(tx):
             with tx(immediate=True) as conn:
-                row = conn.execute(
-                    "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (key,)
-                ).fetchone()
-                prev = CircuitBreakerRecord.model_validate_json(row["record_json"]) if row else None
+                prev = Ledger._get_breaker_in_tx(conn, key)
                 rec, should_save = self._next_liveness_record(
                     prev,
                     key=key,
@@ -126,16 +155,7 @@ class CircuitBreakerManager:
                     cooldown_s=cooldown_s,
                 )
                 if should_save:
-                    conn.execute(
-                        """
-                        INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(breaker_key) DO UPDATE SET
-                            record_json = excluded.record_json,
-                            updated_at = excluded.updated_at
-                        """,
-                        (rec.key, rec.model_dump_json(), utc_now_iso()),
-                    )
+                    Ledger._save_breaker_in_tx(conn, rec)
                 return rec
 
         prev = self.evaluate(key)
