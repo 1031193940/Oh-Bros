@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -2313,6 +2313,12 @@ def _previous_failure_kind(task_row: dict[str, Any]) -> str:
         return FailureKind.NONE.value
 
 
+def _run_retry_budget(ledger: Ledger, run_id: str) -> dict[str, int | None] | None:
+    with suppress(KeyError, sqlite3.Error, AttributeError):
+        return ledger.get_run_retry_budget(run_id)
+    return None
+
+
 def _decision_tool_budget_hint(task_row: dict[str, Any]) -> dict[str, Any] | None:
     """Compact read-only advisory when the stored attempt hit its tool-call budget.
 
@@ -3488,6 +3494,11 @@ def decide_task_operation(
         )
     except (ConflictError, KeyError, ValueError) as exc:
         discard_unpublished_handoff()
+        if isinstance(exc, ConflictError) and str(exc).startswith("run_retry_budget_exhausted"):
+            budget = _run_retry_budget(ledger, run_id)
+            if budget is not None:
+                return _err(str(exc), error_code="run_retry_budget_exhausted", run_retry_budget=budget)
+            return _err(str(exc), error_code="run_retry_budget_exhausted")
         return _err(str(exc))
     invalidate_quick_discovery_cache()
 
@@ -3661,6 +3672,10 @@ def decide_task_operation(
     }
     if adjudications_recorded:
         response["adjudications_recorded"] = adjudications_recorded
+    if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+        budget = _run_retry_budget(ledger, run_id)
+        if budget and int(budget.get("max_run_retries") or 0) > 0:
+            response["run_retry_budget"] = budget
     tool_budget_hint = _decision_tool_budget_hint(task_row)
     if tool_budget_hint is not None:
         response["tool_budget_hint"] = tool_budget_hint

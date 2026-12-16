@@ -59,6 +59,7 @@ from oh_bros.storage.checkpoint import (
 )
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import (
+    ConflictError,
     Ledger,
     _row_requires_budget_decision,
     _row_requires_context_decision,
@@ -294,11 +295,31 @@ class DagRunState(BaseModel):
     review_tasks: list[str] = Field(default_factory=list)
     interrupt: OneWayDoorInterrupt | None = None
     batch_verified: bool = False
+    verification_passed: bool = False
+    review_passed: bool = False
     wall_clock_s: float = 0.0
     active_worker_s: float = 0.0
     dead_air_s: float = 0.0
     dead_air_ratio: float = 0.0
     applied_to_main: bool = False
+
+
+def _validate_review_rounds(max_review_rounds: int) -> None:
+    if type(max_review_rounds) is not int or max_review_rounds < 1:
+        raise ValueError("max_review_rounds must be a positive integer")
+
+
+def _review_task_ids(returned: Any) -> list[str]:
+    if returned is None:
+        return []
+    if isinstance(returned, str):
+        returned = [returned]
+    if not isinstance(returned, (list, tuple, set)) or not all(
+        isinstance(task_id, str) and task_id.strip() for task_id in returned
+    ):
+        raise TypeError("serial_review_hook must return None, a task_id str, or a collection of task_id strs")
+    task_ids = [task_id.strip() for task_id in returned]
+    return sorted(task_ids) if isinstance(returned, set) else task_ids
 
 
 def _validate_run_id(run_id: Any) -> str:
@@ -2775,7 +2796,10 @@ class AutonomousDagRuntime:
         max_workers: int = 4,
         auto_apply: bool = False,
         parallel_review_hook: Callable[[Path, str, str], Any] | None = None,
+        serial_review_hook: Callable[[str, Path | None, list[str], int], Any] | None = None,
+        max_review_rounds: int = 1,
     ) -> DagRunState:
+        _validate_review_rounds(max_review_rounds)
         if auto_apply:
             raise ValueError("one_way_door_forbidden: main apply requires explicit user confirmation")
 
@@ -2800,6 +2824,8 @@ class AutonomousDagRuntime:
             executor_fn=executor_fn,
             max_workers=max_workers,
             parallel_review_hook=parallel_review_hook,
+            serial_review_hook=serial_review_hook,
+            max_review_rounds=max_review_rounds,
             clock=clock,
             initial_rows=initial_rows,
             verified_checkpoint=verified_cp,
@@ -2814,7 +2840,10 @@ class AutonomousDagRuntime:
         executor_fn: Callable[[str], TaskExecutionResult] | None = None,
         max_workers: int = 4,
         parallel_review_hook: Callable[[Path, str, str], Any] | None = None,
+        serial_review_hook: Callable[[str, Path | None, list[str], int], Any] | None = None,
+        max_review_rounds: int = 1,
     ) -> DagRunState:
+        _validate_review_rounds(max_review_rounds)
         resume_started = perf_counter()
         paths = paths or resolve_paths()
         checkpoint = _checkpoint_path(paths, run_id)
@@ -2867,6 +2896,8 @@ class AutonomousDagRuntime:
             order = self._ordered_slices(plan)
             has_write_tasks = self._plan_has_write_tasks(plan)
             if not order:
+                state.verification_passed = False
+                state.review_passed = False
                 return self._interrupt(
                     state,
                     plan,
@@ -2886,6 +2917,8 @@ class AutonomousDagRuntime:
                 prefetched_rows=initial_rows,
             )
             if missing_slices:
+                state.verification_passed = False
+                state.review_passed = False
                 return self._interrupt(
                     state,
                     plan,
@@ -2936,6 +2969,8 @@ class AutonomousDagRuntime:
                         require_writers=has_write_tasks,
                     )
                     if not state.batch_verified or not proof_valid:
+                        state.verification_passed = False
+                        state.review_passed = False
                         preserved_proof_meta = dict(prior_proof_meta)
                         for key in ("proof_created_at", "proof_fingerprint"):
                             val = stale_proof_meta.get(key)
@@ -2963,11 +2998,15 @@ class AutonomousDagRuntime:
                     return self._finish_verified(
                         state, plan, persisted_task_map, paths, clock, ledger, prior_proof_meta,
                         verified_checkpoint=None,
+                        serial_review_hook=serial_review_hook,
+                        max_review_rounds=max_review_rounds,
                     )
                 return state
             # At least one mapped task was reset out of `accepted` (e.g. prepared/running/needs_decision):
             # invalidate stale completion and fall through to resume/re-evaluate.
             state.batch_verified = False
+            state.verification_passed = False
+            state.review_passed = False
             state.status = "running"
             state.next_step = None
             state.interrupt = None
@@ -3021,10 +3060,14 @@ class AutonomousDagRuntime:
                         return self._finish_verified(
                             state, plan, resolved_map, paths, clock, ledger, proof_meta,
                             verified_checkpoint=verified_cp,
+                            serial_review_hook=serial_review_hook,
+                            max_review_rounds=max_review_rounds,
                         )
             state.status = "running"
             state.interrupt = None
             state.batch_verified = False
+            state.verification_passed = False
+            state.review_passed = False
 
         verified_cp = _assert_no_checkpoint_collision(paths, run_id, checkpoint=checkpoint)
         if any(str(row.get("state") or "") == TaskState.RUNNING.value for row in initial_rows):
@@ -3049,6 +3092,8 @@ class AutonomousDagRuntime:
             executor_fn=executor_fn,
             max_workers=max_workers,
             parallel_review_hook=parallel_review_hook,
+            serial_review_hook=serial_review_hook,
+            max_review_rounds=max_review_rounds,
             clock=clock,
             initial_rows=initial_rows,
             verified_checkpoint=verified_cp,
@@ -3629,6 +3674,8 @@ class AutonomousDagRuntime:
         max_workers: int,
         parallel_review_hook: Callable[[Path, str, str], Any] | None,
         clock: _RuntimeClock,
+        serial_review_hook: Callable[[str, Path | None, list[str], int], Any] | None = None,
+        max_review_rounds: int = 1,
         initial_rows: Sequence[Mapping[str, Any]] | None = None,
         verified_checkpoint: Path | None = None,
     ) -> DagRunState:
@@ -4166,6 +4213,8 @@ class AutonomousDagRuntime:
                 )
             state.status = "completed_ready_for_apply"
             state.batch_verified = bool(outcome.verification_passed and outcome.verification_runs_count >= 1)
+            state.verification_passed = state.batch_verified
+            state.review_passed = False
             state.interrupt = None
             state.applied_to_main = False
             self._stamp_and_save(
@@ -4267,6 +4316,8 @@ class AutonomousDagRuntime:
         return self._finish_verified(
             state, plan, task_map, paths, clock, ledger, proof_meta,
             verified_checkpoint=verified_checkpoint,
+            serial_review_hook=serial_review_hook,
+            max_review_rounds=max_review_rounds,
         )
 
     def _finish_verified(
@@ -4280,26 +4331,79 @@ class AutonomousDagRuntime:
         proof_meta: Mapping[str, Any],
         *,
         verified_checkpoint: Path | None,
+        serial_review_hook: Callable[[str, Path | None, list[str], int], Any] | None = None,
+        max_review_rounds: int = 1,
     ) -> DagRunState:
         """A valid batch proof may still need a current independent review."""
-        previous = state.status, state.next_step
+        _validate_review_rounds(max_review_rounds)
+        prev_persisted = (state.status, state.next_step, tuple(state.review_tasks), state.batch_verified)
+        prev_flags = (state.verification_passed, state.review_passed)
         state.next_step = None
+        state.verification_passed = True
+        state.review_passed = False
         if self._plan_has_write_tasks(plan):
+            run_dir = paths.runs_dir / plan.run_id
             phase = clock.mark()
             run = ledger.get_run(plan.run_id)
             if run is None:
                 raise ValueError(f"Missing run for release gate: {plan.run_id}")
-            decision = _evaluate_release_gate(run, paths.runs_dir / plan.run_id, ledger)["release_gate"]
+            gate = _evaluate_release_gate(run, run_dir, ledger)
+            decision = gate["release_gate"]
             clock.add(phase)
-            if not decision["allowed"]:
-                reasons = decision["blocking_reasons"]
+            reasons = [] if decision["allowed"] else list(decision["blocking_reasons"])
+            round_idx = 0
+            if serial_review_hook is not None and reasons and _REVIEW_BLOCKERS.issuperset(reasons):
+                for round_idx in range(1, max_review_rounds + 1):
+                    phase = clock.mark()
+                    try:
+                        iw_raw = str(run.get("integration_worktree") or "").strip()
+                        iw_path = Path(iw_raw) if iw_raw else None
+                        returned = serial_review_hook(plan.run_id, iw_path, list(reasons), round_idx)
+                        for task_id in _review_task_ids(returned):
+                            if task_id not in state.review_tasks:
+                                state.review_tasks.append(task_id)
+                        run = ledger.get_run(plan.run_id)
+                        if run is None:
+                            raise ValueError(f"Missing run for release gate: {plan.run_id}")
+                        gate = _evaluate_release_gate(run, run_dir, ledger)
+                        decision = gate["release_gate"]
+                    except Exception as exc:
+                        clock.add(phase)
+                        payload: dict[str, Any] = {"blocking_reasons": list(reasons), "round": round_idx}
+                        if isinstance(exc, ConflictError) and "run_retry_budget_exhausted" in str(exc):
+                            payload["run_retry_budget_exhausted"] = True
+                            detail = str(exc)
+                        else:
+                            detail = f"Serial review hook failed (round {round_idx}): {type(exc).__name__}: {exc}"[:600]
+                        return self._interrupt(
+                            state, plan, task_map, paths, clock,
+                            OneWayDoorInterrupt(
+                                reason="delivery_gate_unmet", detail=detail, escalation_payload=payload,
+                            ),
+                            proof_meta=proof_meta,
+                        )
+                    clock.add(phase)
+                    if decision["allowed"]:
+                        break
+                    reasons = list(decision["blocking_reasons"])
+                    if not reasons or not _REVIEW_BLOCKERS.issuperset(reasons):
+                        break
+
+            state.review_passed = bool(decision["allowed"])
+            if not state.review_passed:
                 if not reasons or not _REVIEW_BLOCKERS.issuperset(reasons):
+                    if not decision.get("proof_ok", gate.get("proof_ok", True)):
+                        state.verification_passed = False
+                        state.batch_verified = False
+                    blockers: dict[str, Any] = {"blocking_reasons": reasons}
+                    if round_idx:
+                        blockers["round"] = round_idx
                     return self._interrupt(
                         state, plan, task_map, paths, clock,
                         OneWayDoorInterrupt(
                             reason="delivery_gate_unmet",
                             detail=f"Release gate blocked: {', '.join(reasons)}",
-                            escalation_payload={"blocking_reasons": reasons},
+                            escalation_payload=blockers,
                         ),
                         proof_meta=proof_meta,
                     )
@@ -4308,11 +4412,14 @@ class AutonomousDagRuntime:
                     f"Release gate blockers: {', '.join(reasons)}."
                 )
         state.status = "completed_needs_review" if state.next_step else "completed_ready_for_apply"
-        if previous == (state.status, state.next_step):
-            return state
         state.batch_verified = True
         state.interrupt = None
         state.applied_to_main = False
+        if (
+            prev_persisted == (state.status, state.next_step, tuple(state.review_tasks), state.batch_verified)
+            and prev_flags == (state.verification_passed, state.review_passed)
+        ):
+            return state
         self._stamp_and_save(
             state,
             plan,
