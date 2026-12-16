@@ -133,7 +133,10 @@ to true on direct authority.
 2. Only on `deliver` with explicit repair authority, rerun the same input with
    `--deliver`. Git needs a fresh named branch and an unused absolute worktree
    path outside the project. For P4 use a permitted client and an independent
-   numbered pending CL. Confirm separately before writing the original workspace.
+   numbered pending CL. By default, get separate confirmation before writing the
+   original workspace. Skip it only if the user explicitly pre-authorized that
+   write by name and all checks, blind reviews and delivery gates pass cleanly
+   under Rule 3. Stop and escalate failures, anomalies or uncontracted impacts.
    Do not take files from other CLs. Preserve partial failure receipts. Verify
    content and ownership. After successful handoff record the receipt outside the
    worker, close the disposable writer with `cancel` and explanatory feedback,

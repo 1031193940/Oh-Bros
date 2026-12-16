@@ -54,24 +54,24 @@ MODEL_VISIBLE_TOOLS = SERVER_TOOLS | {DASHBOARD_TOOL}
 CONCRETE_UI_TOOLS = set(UI_TOOL_NAMES)
 
 
-def _arena_skill_text() -> str:
-    return (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
+def _arena_skill_text(base: Path = PLUGIN_DIR) -> str:
+    return (base / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
 
 
-def _arena_phase_section(heading: str) -> str:
+def _arena_phase_section(heading: str, base: Path = PLUGIN_DIR) -> str:
     """Extract exactly one `## Phase X` section body (up to the next `## ` heading)."""
     match = re.search(
         rf"^{re.escape(heading)}\b[^\n]*\n(?P<body>.*?)(?=^## |\Z)",
-        _arena_skill_text(),
+        _arena_skill_text(base),
         re.MULTILINE | re.DOTALL,
     )
     assert match is not None, f"bros-arena SKILL.md is missing the `{heading}` section"
     return match.group("body")
 
 
-def _arena_phase_f_bullet(marker: str) -> str:
+def _arena_phase_f_bullet(marker: str, base: Path) -> str:
     """Extract one Phase F bullet body (from `marker` up to the next `- ` bullet line)."""
-    phase_f = _arena_phase_section("## Phase F")
+    phase_f = _arena_phase_section("## Phase F", base)
     assert marker in phase_f, f"Phase F is missing the bullet: {marker}"
     return phase_f.split(marker, 1)[1].split("\n- ", 1)[0]
 
@@ -160,7 +160,7 @@ def test_packaged_plugin_files_stay_byte_identical(rel: str) -> None:
 @pytest.mark.parametrize(
     ("relative_path", "max_bytes"),
     [
-        ("rules/AGENTS.md", 2400),
+        ("rules/AGENTS.md", 2600),
         ("skills/bros-orchestrate/SKILL.md", 7200),
         ("skills/bros-review/SKILL.md", 3200),
     ],
@@ -350,13 +350,84 @@ def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rub
     assert "oh_bros_native_ack" in phase_c and "oh_bros_report_submit" in phase_c
 
 
-def test_bros_arena_phase_f_splits_code_and_design_arena_verification() -> None:
+def _assert_delivery_gates(text: str) -> None:
+    assert "0 open blocker/high" in text
+    assert "`allowed=true`, no `override_reason`" in text
+    escalation = text.split("Stop and escalate ", 1)[1].split(".", 1)[0]
+    for trigger in (
+        "failures", "conflicts", "scope/tampering", "halts", "risk ratchets",
+        "anomalies", "uncontracted impacts",
+    ):
+        assert trigger in escalation
+
+
+def _assert_skill_delivery(text: str) -> None:
+    _assert_delivery_gates(text)
+    assert "passing checks, intact frozen paths, blind reviews (`pass`, full coverage" in text
+    assert "release gates" in text
+    assert "By default, show diff, checks" in text and "open questions" in text
+    assert "explicit user confirmation before `oh-bros apply` or other one-way acts" in text
+    assert "Run only explicitly pre-authorized named acts without reconfirming. Then report" in text
+    assert "Then report full results per Rule 3" in text
+
+
+@pytest.mark.parametrize("base", (PLUGIN_DIR, PACKAGED_PLUGIN_DIR))
+def test_rule_3_limits_pre_authorization_to_clean_named_acts(base: Path) -> None:
+    rules = (base / "rules/AGENTS.md").read_text(encoding="utf-8")
+    assert re.findall(r"^(\d+)\.\s", rules, re.MULTILINE) == list("12345")
+    assert "\n3. **Two-way and one-way doors.** " in rules
+    policy, convergence, hookless = rules.split("\n3. ", 1)[1].splitlines()
+    assert "Log reversible in-scope choices as `assumption:` in Open Questions" in policy
+    assert "Isolate autonomous runs on branches off main" in policy
+    assert "Require checks/frozen paths OK, covered blind pass (0 open blocker/high)" in policy
+    assert "release `allowed=true`" in policy
+    _assert_delivery_gates(policy)
+    assert "Show diff/checks/open questions for explicit user confirmation" in policy
+    assert "confirmation before `oh-bros apply`/one-way acts" in policy
+    assert "Only explicitly pre-authorized named acts skip reconfirmation" in policy
+    assert "Then report diff/checks/blind verdict, apply/commit SHA, questions/deferrals" in policy
+    assert "two identical consecutive failures (`same_cause`) or `max_continues=2`" in convergence
+    assert "full integration diff, cross-family review and frozen checks before applying" in hookless
+    assert "apply confirmation" not in hookless
+
+
+@pytest.mark.parametrize("base", (PLUGIN_DIR, PACKAGED_PLUGIN_DIR))
+def test_skills_follow_rule_3_without_expanding_repair_authority(base: Path) -> None:
+    skills = base / "skills"
+    orchestrate = (skills / "bros-orchestrate/SKILL.md").read_text(encoding="utf-8")
+    assert "Escalate irreversible or uncontracted changes per Rule 3" in orchestrate
+    assert "On `review_convergence_needs_decision`, stop, inspect and escalate" in orchestrate
+    delivery = orchestrate.split("## Review and delivery", 1)[1]
+    _assert_skill_delivery(delivery)
+    assert "open questions and apply status" in delivery
+
+    review = (skills / "bros-review/SKILL.md").read_text(encoding="utf-8")
+    assert "Standalone `/bros-review` is report-only" in review
+    repair = review.split("5. **Rule 11", 1)[1]
+    assert "Verify checks and reviews before `oh-bros apply`" in repair
+    assert "Require confirmation unless explicitly pre-authorized by name with clean Rule 3 gates" in repair
+
+    bugfix = (skills / "bros-bugfix/SKILL.md").read_text(encoding="utf-8")
+    intent = " ".join(bugfix.split("## S0", 1)[1].split("## S1", 1)[0].split())
+    assert "Never infer permission to commit, submit, shelve, push, merge or run `oh-bros apply`" in intent
+    handoff = " ".join(bugfix.split("## Host checks and delivery", 1)[1].split())
+    assert "fresh named branch and an unused absolute worktree path outside the project" in handoff
+    assert "independent numbered pending CL" in handoff
+    assert "By default, get separate confirmation before writing the original workspace" in handoff
+    assert "only if the user explicitly pre-authorized that write by name" in handoff
+    assert "all checks, blind reviews and delivery gates pass cleanly under Rule 3" in handoff
+    assert "Stop and escalate failures, anomalies or uncontracted impacts" in handoff
+
+
+@pytest.mark.parametrize("base", (PLUGIN_DIR, PACKAGED_PLUGIN_DIR))
+def test_bros_arena_phase_f_splits_code_and_design_arena_verification(base: Path) -> None:
     """Phase F must separate code arenas (`bros-review` + `oh-bros apply`) from read-only
     design arenas; each bullet is checked in isolation so deletions cannot be masked."""
-    code = _arena_phase_f_bullet('**Code arenas (`access="write"`)**')
+    code = _arena_phase_f_bullet('**Code arenas (`access="write"`)**', base)
+    _assert_skill_delivery(" ".join(code.split()))
     assert "bros-review" in code and "before `oh-bros apply`" in code
     assert "explicit user confirmation" in code
-    design = _arena_phase_f_bullet('**Design / architecture arenas (`role="design", access="read_only"`)**')
+    design = _arena_phase_f_bullet('**Design / architecture arenas (`role="design", access="read_only"`)**', base)
     assert "`bros-interrogate`" in design
     assert "no `oh-bros apply`" in design
     assert "no code-diff" in design
