@@ -116,6 +116,8 @@ _LINE_COUNT_FIRST_CHUNK = 8192
 _LINE_COUNT_CHUNK = 65536
 _LINE_COUNT_SCAN_CAP = 1_048_576
 _RO_SQLITE_TIMEOUT_S = 0.25
+_TRANSCRIPT_POLL_CHUNK_BYTES = 4 * 1024 * 1024
+_TRANSCRIPT_POLL_SKIP_LIMIT_BYTES = 64 * 1024 * 1024
 
 
 def _utc_now_iso() -> str:
@@ -3599,9 +3601,11 @@ def _poll_host_transcript(
             )
             if rotated:
                 offset = 0
+                skipping = False
                 last_step = previous_checkpoint = checkpoint = injected = -1
                 last_input = 0
             else:
+                skipping = cursor.get("skipping_oversized_line") is True
                 last_step = _int_field(cursor.get("last_step_index"), -1)
                 previous_checkpoint = checkpoint = _int_field(cursor.get("last_checkpoint_step"), -1)
                 injected = _int_field(cursor.get("last_injected_checkpoint_step"), -1)
@@ -3611,8 +3615,35 @@ def _poll_host_transcript(
                     allow_inject and bound_run_ids and checkpoint >= 0 and checkpoint > injected
                 ):
                     return None
-            stream.seek(offset)
-            chunk = stream.read(min(info.st_size - offset, 4 * 1024 * 1024))
+            scan_budget = _TRANSCRIPT_POLL_SKIP_LIMIT_BYTES
+            chunk = b""
+            while offset < info.st_size:
+                if skipping:
+                    if scan_budget <= 0:
+                        break
+                    stream.seek(offset)
+                    buffer = stream.read(min(info.st_size - offset, scan_budget, 65536))
+                    if not buffer:
+                        break
+                    scan_budget -= len(buffer)
+                    newline = buffer.find(b"\n")
+                    if newline != -1:
+                        offset += newline + 1
+                        skipping = False
+                    else:
+                        offset += len(buffer)
+                    continue
+                stream.seek(offset)
+                chunk = stream.read(min(info.st_size - offset, _TRANSCRIPT_POLL_CHUNK_BYTES))
+                if not chunk:
+                    break
+                if b"\n" not in chunk and len(chunk) == _TRANSCRIPT_POLL_CHUNK_BYTES:
+                    offset += len(chunk)
+                    scan_budget = max(0, scan_budget - len(chunk))
+                    skipping = True
+                    chunk = b""
+                    continue
+                break
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -3690,6 +3721,7 @@ def _poll_host_transcript(
         "path_sha256": path_sha256, "file_ino": info.st_ino, "file_size": info.st_size,
         "byte_offset": offset + complete_bytes, "last_step_index": last_step, "last_checkpoint_step": checkpoint,
         "last_injected_checkpoint_step": injected, "last_input_total": last_input,
+        **({"skipping_oversized_line": True} if skipping else {}),
     })
     return message
 

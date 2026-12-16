@@ -52,7 +52,7 @@ def test_budget_defaults() -> None:
 
 
 @pytest.mark.parametrize("section", [
-    {"mode": "invalid"}, {"shadow_cut_rate_warn": True},
+    {"mode": "invalid"}, {"mode": False}, {"shadow_cut_rate_warn": True},
     {"pressure_ratio": {"critical": True}}, {"pressure_ratio": {"recovery": 0}},
     {"pressure_ratio": {"critical": 1.1}}, {"pressure_ratio": {"soft": 0.8}},
     {"proxy_history_bytes": {"soft": True}}, {"proxy_history_bytes": {"high": 2}},
@@ -80,6 +80,9 @@ def test_preferences(paths: OhBrosPaths, monkeypatch: pytest.MonkeyPatch) -> Non
     partial = load_context_budget_config(paths)
     assert partial.host.high_ratio == 1 and partial.host.soft_ratio == 0.6
     assert partial.worker == ContextBudgetConfig().worker
+    for mode in ("off", '"off"'):
+        preferences.write_text(f"context_budget:\n  mode: {mode}\n", encoding="utf-8")
+        assert load_context_budget_config(paths).mode == "off"
 
 
 @pytest.mark.parametrize("contents", [

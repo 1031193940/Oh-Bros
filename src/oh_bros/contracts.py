@@ -836,7 +836,10 @@ def load_context_budget_config(paths: Any = None) -> ContextBudgetConfig:
         preferences = load_yaml_file((paths or resolve_paths()).config_dir / "preferences.yaml")
         section = preferences.get("context_budget")
         if isinstance(section, Mapping):
-            return ContextBudgetConfig.model_validate(section)
+            data = dict(section)
+            if data.get("mode") is False:  # YAML 1.1 parses unquoted off as False.
+                data["mode"] = "off"
+            return ContextBudgetConfig.model_validate(data)
     except (OSError, ValueError, RuntimeError):
         pass
     return ContextBudgetConfig()

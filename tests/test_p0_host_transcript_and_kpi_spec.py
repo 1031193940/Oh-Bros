@@ -86,6 +86,55 @@ def test_incremental_tail_and_single_checkpoint(paths, ledger):
     assert cursor["last_injected_checkpoint_step"] == cursor["last_checkpoint_step"] == cursor["last_step_index"] == 3
 
 
+def test_oversized_transcript_line_skips_without_wedging(paths, ledger, monkeypatch):
+    monkeypatch.setattr(hooks, "_TRANSCRIPT_POLL_CHUNK_BYTES", 128)
+    monkeypatch.setattr(hooks, "_TRANSCRIPT_POLL_SKIP_LIMIT_BYTES", 256)
+    path = paths.data_dir / "transcript.jsonl"
+
+    def poll(conversation_id):
+        return hooks._poll_host_transcript(
+            paths, conversation_id=conversation_id, transcript_path=path, ledger=ledger,
+            bound_run_ids=["r1"], allow_inject=True,
+        )
+
+    oversized = b'{"type":"OTHER","pad":"' + b"x" * 160
+    path.write_bytes(oversized)
+    assert poll("conv") is None
+    cursor = load_conversation_cursor(paths, "conv")
+    assert cursor["skipping_oversized_line"] is True and cursor["byte_offset"] == len(oversized)
+    with path.open("ab") as stream:
+        stream.write(b'{"type":"CHECKPOINT","step_index":99}')
+    assert poll("conv") is None
+    assert get_run_checkpoint_epoch(paths, "r1") == 0
+    with path.open("ab") as stream:
+        stream.write(b'"}\n' + _line(5, "CHECKPOINT", output_tokens=2))
+    assert "checkpoint step 5" in poll("conv")
+    cursor = load_conversation_cursor(paths, "conv")
+    assert "skipping_oversized_line" not in cursor and cursor["byte_offset"] == path.stat().st_size
+    assert get_run_checkpoint_epoch(paths, "r1") == 1
+
+    first = _line(1, input_tokens=7)
+    path.write_bytes(first + b'{"pad":"' + b"y" * 600 + b'"}\n' + _line(2, "CHECKPOINT"))
+    assert poll("conv2") is None
+    assert any(row["input_tokens"] == 7 for row in ledger.list_host_usage("r1"))
+    assert poll("conv2") is None
+    assert load_conversation_cursor(paths, "conv2")["byte_offset"] == len(first) + 256
+    for _ in range(3):
+        message = poll("conv2")
+        if message is not None:
+            break
+    assert "checkpoint step 2" in message
+    cursor = load_conversation_cursor(paths, "conv2")
+    assert "skipping_oversized_line" not in cursor and cursor["byte_offset"] == path.stat().st_size
+
+    path.write_bytes(oversized)
+    assert poll("conv3") is None
+    assert load_conversation_cursor(paths, "conv3")["skipping_oversized_line"] is True
+    path.write_bytes(_line(0, "CHECKPOINT"))
+    assert "checkpoint step 0" in poll("conv3")
+    assert "skipping_oversized_line" not in load_conversation_cursor(paths, "conv3")
+
+
 @pytest.mark.parametrize("append_response", [False, True])
 def test_stop_leaves_checkpoint_for_next_invocation(paths, append_response):
     path = paths.data_dir / "transcript.jsonl"
