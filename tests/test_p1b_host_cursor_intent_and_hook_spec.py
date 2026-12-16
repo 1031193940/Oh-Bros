@@ -152,6 +152,66 @@ def test_single_slot_does_not_starve_behind_existing_blocker(ledger):
     assert _focus(cursor=page["cursor"], limit=1)["changed"] is False
 
 
+def _ack_native(ledger):
+    prepared, _ = ledger.prepare_task(
+        run_id=RUN, request_id="native", project_root=str(Path.cwd()), brief=TaskBrief(goal="inspect"),
+        agent_id="native:research", family="native", model=None, effort=None,
+    )
+    keys = ("expected_attempt", "expected_revision", "lease_token")
+    task_id = prepared["task_id"]
+    claimed = ledger.ack_native_task(RUN, task_id, **{key: prepared[key] for key in keys})
+    return task_id, {key: claimed[key] for key in keys}
+
+
+def test_focus_single_slot_delivers_native_completion(ledger):
+    blocker = _task(ledger, "decision", "needs_decision")
+    task_id, credentials = _ack_native(ledger)
+    first = _focus(limit=1)
+    assert first["tasks"][0]["id"] == blocker
+    receipt = json.loads(mcp_server.oh_bros_report_submit(RUN, task_id, "done", **credentials))
+    assert receipt["state"] == "succeeded"
+    page = _focus(cursor=first["cursor"], limit=1)
+    assert page["pending_human_decisions"]
+    assert [(row["id"], row["state"]) for row in page["tasks"]] == [(task_id, "succeeded")]
+    assert int(page["cursor"].split(":")[3]) > int(first["cursor"].split(":")[3])
+    assert _focus(cursor=page["cursor"], limit=1)["changed"] is False
+
+
+@pytest.mark.parametrize(("actions", "expected"), [
+    (["tighten"], "needs_decision"), (["tighten", "add"], "needs_decision"), (["add"], "succeeded"),
+])
+def test_native_submission_respects_stopping_intent(ledger, actions, expected):
+    task_id, credentials = _ack_native(ledger)
+    for action in actions:
+        assert _amend(ledger, f"amend {action}", action)["ok"]
+    report = "## Status\ndone\n## Summary\nkeep evidence"
+    for replay in (False, True):
+        receipt = json.loads(mcp_server.oh_bros_report_submit(RUN, task_id, report, succeeded=True, **credentials))
+        assert receipt["state"] == expected and receipt.get("idempotent_replay", False) == replay
+    row = ledger.get_task(task_id)
+    result = json.loads(row["result_json"])
+    assert row["state"] == result["state"] == expected
+    assert result["claimed"]["summary"] == "keep evidence" and result["observed"]["exit_code"] == 0
+    if expected == "needs_decision":
+        assert "review before accepting" in row["digest"] and "tighten/supersede" in result["observed"]["failure_detail"]
+    changes = ledger.list_context_changes(RUN)
+    assert [row["change_kind"] for row in changes if row["change_kind"].startswith("native_")] == [f"native_{expected}"]
+    run_dir = resolve_paths().runs_dir / RUN
+    for path in (run_dir / "MISSION.md", recovery_view_path(run_dir)):
+        markdown = path.read_text(encoding="utf-8")
+        assert expected in markdown and f"amend {actions[-1]}" in markdown
+
+
+def test_focus_reset_on_unlogged_change_only(ledger):
+    task_id = _task(ledger, "tracked")
+    cursor = _focus()["cursor"]
+    assert not _focus(cursor=cursor, limit=1).get("reset")
+    assert not _focus(cursor=cursor, task_id=task_id).get("reset")
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET state='succeeded' WHERE task_id=?", (task_id,))
+    assert _focus(cursor=cursor)["reset"]
+
+
 def test_focus_reset_bindings(ledger):
     task_id = _task(ledger, "tracked")
     cursor = _focus()["cursor"]

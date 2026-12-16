@@ -40,16 +40,32 @@ def intent_log_path(run_dir: Path) -> Path:
     return run_dir / "context" / "intent_log.jsonl"
 
 
+def _is_valid_intent_entry(entry: Mapping[str, Any]) -> bool:
+    if type(entry.get("rev")) is not int or entry["rev"] <= 0:
+        return False
+    if any(not isinstance(entry.get(key), str) for key in ("source", "action", "target", "text")):
+        return False
+    if entry.get("old_ref") is not None and not isinstance(entry["old_ref"], str):
+        return False
+    try:
+        validate_intent_amendment(
+            entry["source"], entry["action"], entry["target"], entry["text"], entry.get("old_ref"),
+        )
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return True
+
+
 def resolve_intent_state(
     entries: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     revisions: dict[int, Mapping[str, Any]] = {}
     superseded_revisions: set[int] = set()
     for entry in entries:
-        revision = entry.get("rev")
-        if type(revision) is not int or revision <= 0 or revision in revisions:
-            continue
-        revisions[revision] = entry
+        if _is_valid_intent_entry(entry):
+            revisions[entry["rev"]] = entry
+    # A rolled-back append can share a revision with a later committed retry.
+    for revision, entry in revisions.items():
         if entry.get("action") == "supersede":
             reference = str(entry.get("old_ref") or "").strip().removeprefix("rev:").strip()
             try:
@@ -108,13 +124,11 @@ def read_intent_log(
                     entry = json.loads(line.decode("utf-8"))
                 except (ValueError, RecursionError):
                     continue
-                if not isinstance(entry, dict):
+                if not isinstance(entry, dict) or not _is_valid_intent_entry(entry):
                     continue
-                revision = entry.get("rev")
-                if type(revision) is not int or revision <= 0 or revision <= after_rev:
-                    continue
-                if max_rev is None or revision <= max_rev:
-                    revisions.setdefault(revision, entry)
+                revision = entry["rev"]
+                if revision > after_rev and (max_rev is None or revision <= max_rev):
+                    revisions[revision] = entry
     except OSError:
         return []
     return [revisions[revision] for revision in sorted(revisions)]

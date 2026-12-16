@@ -3023,6 +3023,10 @@ def _refresh_run_mission(
     policy, _, _ = load_routing_policy_safe(paths)
     root = project_root if project_root.is_dir() else None
     disabled_agents = _load_disabled_agents(paths)
+    get_run = getattr(ledger, "get_run", None)
+    fresh_run = get_run(run["run_id"]) if callable(get_run) else None
+    if isinstance(fresh_run, dict):
+        run = fresh_run
     if ports.refresh_mission_view is not None:
         ports.refresh_mission_view(
             run_dir, run=run, tasks=tasks, breakers=breakers, ledger=ledger,
@@ -3039,6 +3043,21 @@ def _refresh_run_mission(
         [sys.executable, "-m", "oh_bros.storage.mission_view"],
         input=json.dumps(snapshot).encode("utf-8"), check=True,
     )
+
+
+def _refresh_early_exit(
+    ledger: Ledger, paths: OhBrosPaths, run: dict[str, Any], project_root: Path,
+    contract: ProjectContract | None = None,
+) -> None:
+    if ports.refresh_mission_view is None:
+        return
+    try:
+        _refresh_run_mission(
+            ledger, paths, paths.runs_dir / run["run_id"], run, project_root,
+            contract or load_project_contract(project_root),
+        )
+    except Exception:
+        logger.warning("Could not refresh mission after early exit for %s", run["run_id"], exc_info=True)
 
 
 def execute_task(
@@ -3166,7 +3185,8 @@ def execute_task(
             observed=obs,
         )
         res.digest = _build_digest(res)
-        ledger.commit_queue_timeout(res, queue_waited_s=waited_s)  # never trips a circuit breaker
+        if ledger.commit_queue_timeout(res, queue_waited_s=waited_s):
+            _refresh_early_exit(ledger, paths, run_row, project_root)
         return res
 
     attempt, slot_id = claim
@@ -3240,7 +3260,7 @@ def execute_task(
                 ),
                 phase_timings=_build_phase_timings(start_ts=start_ts),
             )
-            return _finish(
+            result = _finish(
                 ledger,
                 task_row=task_row,
                 attempt=attempt,
@@ -3248,6 +3268,8 @@ def execute_task(
                 obs=obs,
                 slot_id=slot_id,
             )
+            _refresh_early_exit(ledger, paths, run_row, project_root)
+            return result
         return _run_claimed_attempt(
             ledger=ledger,
             breakers=breakers,
@@ -3324,6 +3346,7 @@ def execute_task(
                 _finish(
                     ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
                 )
+                _refresh_early_exit(ledger, paths, run_row, project_root)
         except Exception:  # surfacing the original error matters more
             pass
         raise
@@ -3538,6 +3561,7 @@ def _run_claimed_attempt(
         obs: ObservedReport,
         claimed: ClaimedReport | None = None,
         cache_hits: dict[str, bool] | None = None,
+        defer_refresh: bool = False,
     ) -> TaskExecutionResult:
         if _selfcheck_is_alive():
             _clear_active_selfcheck_worktree_path()
@@ -3546,7 +3570,7 @@ def _run_claimed_attempt(
         _close_open_spans(
             ledger, phase_state, outcome="incomplete" if state == TaskState.INTERRUPTED else "error",
         )
-        return _finish(
+        result = _finish(
             ledger,
             task_row=task_row,
             attempt=attempt,
@@ -3557,6 +3581,9 @@ def _run_claimed_attempt(
             tracker=tracker,
             cache_hits=cache_hits,
         )
+        if not defer_refresh and state in (TaskState.INTERRUPTED, TaskState.NEEDS_DECISION, TaskState.FAILED):
+            _refresh_early_exit(ledger, paths, run_row, project_root, contract)
+        return result
     contract = load_project_contract(project_root)
     attempt_dir.mkdir(parents=True, exist_ok=True)
     events_file = attempt_dir / "events.ndjson"
@@ -3604,7 +3631,7 @@ def _run_claimed_attempt(
     prev_observed, prev_claimed, prev_pressure_state, prev_confidence, prev_epoch_id = _previous_attempt_context(task_row)
     (
         current_intent_rev, last_intent_rev, intent_changed, intent_substantial,
-        active_amendments, _superseded_amendments,
+        active_amendments, superseded_amendments,
     ) = _load_run_intent_context(run_row, task_row, run_dir)
     reuse_dir = (
         Path(task_row["worktree_path"])
@@ -4372,6 +4399,7 @@ def _run_claimed_attempt(
                 access=brief.access.value, write_scope=brief.write_scope, goal=brief.goal,
                 frozen_ac_ids=[ac.id for ac in brief.acceptance_criteria if ac.id],
                 observed=prev_observed, claimed=_sanitize_prev_claimed_for_epoch_card(prev_claimed),
+                superseded_amendments=superseded_amendments,
                 workspace_action=continuation_plan.workspace_action, workspace_reused=workspace_reused,
                 feedback=effective_feedback, rework_reason=brief.extra_instructions,
                 max_chars=ctx_cfg.worker.epoch_card_max_chars,
@@ -6675,7 +6703,7 @@ def _run_claimed_attempt(
                 author_families=observed_author_families,
                 **common_obs,
             )
-            result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
+            result = finish_attempt(state=final_state, obs=observed, claimed=claimed, defer_refresh=True)
             _refresh_run_mission(ledger, paths, run_dir, run_row, project_root, contract)
             return result
 
@@ -7370,6 +7398,7 @@ def _run_claimed_attempt(
             state=final_state,
             obs=observed,
             claimed=claimed,
+            defer_refresh=True,
             cache_hits=(
                 dict(ver_summary.cache_hits)
                 if ver_summary is not None and getattr(ver_summary, "cache_hits", None)

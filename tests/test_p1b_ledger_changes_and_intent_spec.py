@@ -17,6 +17,7 @@ from oh_bros.contracts import (
     TaskState,
 )
 from oh_bros.paths import resolve_paths
+from oh_bros.quality.blind_review import _contract_spec_digest
 from oh_bros.storage.host_context import (
     append_intent_log_entry,
     compute_effective_objective_sha256,
@@ -72,12 +73,15 @@ def test_existing_v6_database_upgrades_in_place(ledger):
         conn.execute("DROP TABLE context_changes")
         conn.execute("ALTER TABLE runs DROP COLUMN intent_revision")
         conn.execute("ALTER TABLE runs DROP COLUMN effective_objective_sha256")
+        conn.execute("ALTER TABLE runs DROP COLUMN active_amendments_json")
         conn.execute("ALTER TABLE tasks DROP COLUMN intent_stale")
+        conn.execute("ALTER TABLE tasks DROP COLUMN intent_stale_stopping")
         conn.execute("ALTER TABLE tasks DROP COLUMN last_intent_revision")
     upgraded = Ledger(ledger.db_path)
     run, task = upgraded.get_run("r1"), upgraded.get_task(task_id)
     assert run["intent_revision"] == 0 and run["effective_objective_sha256"] == ""
-    assert task["intent_stale"] == task["last_intent_revision"] == 0
+    assert run["active_amendments_json"] == "[]"
+    assert task["intent_stale"] == task["intent_stale_stopping"] == task["last_intent_revision"] == 0
     assert upgraded.latest_context_change_seq("r1") == 0
     assert _claim(upgraded, task_id) == 1
     assert Ledger(ledger.db_path).list_context_changes("r1")[0]["change_kind"] == "task_claimed"
@@ -96,12 +100,13 @@ def test_context_changes_order_paging_and_rollback(ledger):
     )
     ledger.append_intent_amendment("r1", source="user_explicit", action="add", text="first")
     ledger.mark_task_integrated(run_id="r1", task_id=task_id, status="merged", commit_sha="abc")
+    ledger.set_run_integration_info("r1", branch="integration")
     ledger.set_run_applied("r1", applied_state="applied")
     ledger.ensure_run("r2", ".")
     changes = ledger.list_context_changes("r1")
     assert [row["change_kind"] for row in changes] == [
         "run_created", "run_objective_set", "run_objective_set", "task_prepared", "task_claimed",
-        "attempt_succeeded", "decision_continue", "intent_add", "task_integrated", "run_applied",
+        "attempt_succeeded", "decision_continue", "intent_add", "task_integrated", "run_integration_info", "run_applied",
     ]
     assert [(row["revision"], row["attempt"]) for row in changes[3:7]] == [(1, 0), (2, 1), (3, 1), (4, 1)]
     sequences = [row["seq"] for row in changes]
@@ -117,6 +122,27 @@ def test_context_changes_order_paging_and_rollback(ledger):
     assert ledger.list_context_changes("r1") == changes
 
 
+def test_queue_timeout_and_unleased_changes(ledger):
+    task_id = _prepare(ledger)["task_id"]
+    for _ in range(2):
+        ledger.enqueue_task_wait(task_id=task_id, bucket_key="shared", pid=os.getpid())
+    timeout = TaskExecutionResult(
+        run_id="r1", task_id=task_id, attempt=0, state=TaskState.INTERRUPTED, claimed=ClaimedReport(),
+        observed=ObservedReport(agent_id="worker", family="family", cwd=".", exit_code=-1, duration_s=1),
+    )
+    assert ledger.commit_queue_timeout(timeout)
+    assert not ledger.commit_queue_timeout(timeout)
+    attempt, slot = ledger.claim_task_attempt(task_id=task_id, account_key="account", pid=os.getpid())
+    assert ledger.append_risk_ratchet("r1", task_id, "scope", "medium", "high", attempt=attempt)
+    ledger.release_lease(slot)
+    ledger.recover_zombie_tasks()
+    ledger.recover_zombie_tasks()
+    assert [(row["change_kind"], row["revision"], row["attempt"]) for row in ledger.list_context_changes("r1")[2:]] == [
+        ("task_queued", 1, 0), ("queue_timeout", 2, 0), ("task_claimed", 3, 1),
+        ("risk_ratchet", 3, 1), ("task_interrupted_unleased", 4, 2),
+    ]
+
+
 def test_native_claim_and_heartbeat(ledger):
     task = _prepare(ledger, agent="native:worker")
     for _ in range(2):
@@ -125,6 +151,9 @@ def test_native_claim_and_heartbeat(ledger):
     assert [row["change_kind"] for row in ledger.list_context_changes("r1")] == [
         "run_created", "task_prepared", "task_claimed",
     ]
+    assert ledger.release_native_ack_claim("r1", task["task_id"], task)
+    assert not ledger.release_native_ack_claim("r1", task["task_id"], task)
+    assert [row["change_kind"] for row in ledger.list_context_changes("r1")[3:]] == ["native_claim_released"]
 
 
 @pytest.mark.parametrize("decision", [DecisionKind.CONTINUE, DecisionKind.REROUTE])
@@ -211,18 +240,56 @@ def test_intent_amendments_sync_and_digest(ledger, tmp_path):
     assert read_intent_log(run_dir, after_rev=1) == [second["entry"]]
     assert read_intent_log(run_dir, max_rev=1) == [first["entry"]]
     assert "更新".encode() in intent_log_path(run_dir).read_bytes()
+    assert ledger.get_task(running[0])["intent_stale_stopping"] == 1
+    ledger.mark_task_intent_synced(running[0], intent_revision=2)
+    assert ledger.get_task(running[0])["intent_stale_stopping"] == 0
+    assert ledger.list_context_changes("r1")[-1]["change_kind"] == "task_intent_synced"
+
+
+@pytest.mark.parametrize("backfill", [True, False])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_objective_refreshes_intent_digest(ledger, tmp_path, backfill, legacy):
+    ledger.ensure_run("r1", ".")
+    run_dir = tmp_path if legacy else None
+    entries = [
+        ledger.append_intent_amendment("r1", run_dir=run_dir, source="user_explicit", action="add", text=text)["entry"]
+        for text in ("first", "second")
+    ]
+    before = ledger.get_run("r1")["effective_objective_sha256"]
+    assert before == compute_effective_objective_sha256("", entries)
+    if legacy:
+        with ledger._tx(immediate=True) as conn:
+            conn.execute("UPDATE runs SET active_amendments_json = '[]'")
+    if backfill:
+        ledger.ensure_run("r1", ".", "new", run_dir=run_dir)
+    else:
+        ledger.set_run_objective("r1", "new", overwrite=True, run_dir=run_dir)
+    row = ledger.get_run("r1")
+    after = row["effective_objective_sha256"]
+    assert after == compute_effective_objective_sha256("new", entries)
+    assert json.loads(row["active_amendments_json"]) == entries
+    assert ledger.list_context_changes("r1")[-1]["revision"] == 2
+    assert _contract_spec_digest("s", "c", "p", intent_revision=2, effective_objective_sha256=before) != (
+        _contract_spec_digest("s", "c", "p", intent_revision=2, effective_objective_sha256=after)
+    )
 
 
 def test_intent_resolution_and_bounded_reads(tmp_path):
     path = intent_log_path(tmp_path)
     path.parent.mkdir()
-    first = b'{"rev":3,"action":"supersede","old_ref":" 1 "}\n'
+    base = dict(source="user_explicit", action="add", target="run", text="valid")
+    original = dict(base, rev=1)
+    second = dict(base, rev=2, action="supersede", old_ref="rev:3")
+    third = dict(base, rev=3, action="supersede", old_ref=" 1 ")
+    first = (json.dumps(third) + "\n").encode()
+    incomplete = dict(base, rev=4, action="supersede")
     path.write_bytes(
         first + b'\n\xff\nbad\n[]\n{"rev":true}\n{"rev":0}\n{"rev":1.5}\n{"rev":1}\n'
-        b'{"rev":2,"action":"supersede","old_ref":"rev:3"}\n{"rev":3}\n'
+        + b"".join((json.dumps(row) + "\n").encode() for row in (second, incomplete, original, {"rev": 1}))
     )
     entries = read_intent_log(tmp_path)
-    assert [entry["rev"] for entry in entries] == [1, 2, 3]
+    assert entries == [original, second, third]
+    assert resolve_intent_state([{"rev": 1}, incomplete, dict(base, rev=True)]) == ([], [])
     assert read_intent_log(tmp_path, max_bytes=len(first)) == [json.loads(first)]
     assert read_intent_log(tmp_path, max_bytes=4) == []
     active, superseded = resolve_intent_state([
@@ -230,6 +297,8 @@ def test_intent_resolution_and_bounded_reads(tmp_path):
     ])
     assert active == entries[1:] == resolve_active_intent_amendments(entries)
     assert superseded == entries[:1] and superseded[0] is not entries[0]
+    replacement = dict(base, rev=3)
+    assert resolve_intent_state([*entries, replacement]) == ([original, second, replacement], [])
     assert compute_effective_objective_sha256("", active) == compute_effective_objective_sha256("", active[::-1])
 
 
@@ -279,9 +348,15 @@ def test_intent_log_rollback_fenced_by_committed_revision(ledger, tmp_path):
         conn.execute("""CREATE TRIGGER reject_intent BEFORE UPDATE OF intent_revision ON runs
                         BEGIN SELECT RAISE(ABORT, 'reject intent'); END""")
     with pytest.raises(sqlite3.IntegrityError, match="reject intent"):
-        ledger.append_intent_amendment("r1", run_dir=tmp_path, source="user_explicit", action="add", text="new")
+        ledger.append_intent_amendment("r1", run_dir=tmp_path, source="user_explicit", action="add", text="rejected-text")
     assert read_intent_log(tmp_path, max_rev=ledger.get_run_intent_revision("r1")) == []
     assert len(ledger.list_context_changes("r1")) == 1
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("DROP TRIGGER reject_intent")
+    ledger.append_intent_amendment("r1", run_dir=tmp_path, source="user_explicit", action="add", text="accepted-text")
+    entries = read_intent_log(tmp_path, max_rev=1)
+    assert [entry["text"] for entry in entries] == ["accepted-text"]
+    assert compute_effective_objective_sha256("", entries) == ledger.get_run("r1")["effective_objective_sha256"]
 
 
 def test_intent_log_does_not_change_cursor_or_checkpoint(ledger):

@@ -16,6 +16,7 @@ from oh_bros.contracts import (
     TaskRole,
     normalize_task_profile,
 )
+from oh_bros.storage.live_state import redact_sensitive_text
 
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
 # Minimal evidence expectations for canonical profiles; custom/unknown profiles emit NO extra hint.
@@ -272,6 +273,10 @@ def _escape_upstream_close(value: str) -> str:
     return _UPSTREAM_CLOSE_RE.sub("&lt;/upstream&gt;", value)
 
 
+def _amendment_field(value: object) -> str:
+    return _escape_upstream_close(redact_sensitive_text(" ".join(str(value).split())))
+
+
 def detect_tool_degraded(text: str) -> bool:
     return bool(_TOOL_DEGRADED_RE.search(_mask_fenced_blocks(text or "")))
 
@@ -376,7 +381,12 @@ def render_worker_prompt(
     if active_amendments:
         lines.append(f"\n## Active Intent Amendments (intent_revision={intent_revision})")
         for amendment in active_amendments:
-            lines.append(f"- [rev {amendment['rev']}] ({amendment['action']}) {amendment['text']}")
+            revision = _amendment_field(amendment.get("rev", "?"))
+            action = _amendment_field(amendment.get("action", ""))
+            target = _amendment_field(amendment.get("target", ""))
+            text = _amendment_field(amendment.get("text", ""))
+            scope = f" [{target}]" if target and target != "run" else ""
+            lines.append(f"- [rev {revision}] ({action}){scope} {text}")
 
     if delivery_notice.strip():
         lines.append(

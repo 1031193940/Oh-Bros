@@ -488,7 +488,9 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("decisions", "expanded_write_scope_json", "TEXT"),
     ("runs", "intent_revision", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "effective_objective_sha256", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "active_amendments_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("tasks", "intent_stale", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "intent_stale_stopping", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "last_intent_revision", "INTEGER NOT NULL DEFAULT 0"),
 )
 
@@ -1448,6 +1450,17 @@ class Ledger:
         )
         return int(cursor.lastrowid or 0)
 
+    @staticmethod
+    def _record_task_change(conn: sqlite3.Connection, task_id: str, change_kind: str, now: str) -> None:
+        task = conn.execute(
+            "SELECT run_id, revision, attempt FROM tasks WHERE task_id = ?", (task_id,),
+        ).fetchone()
+        if task is not None:
+            Ledger._record_context_change(
+                conn, run_id=task["run_id"], entity_kind="task", entity_id=task_id,
+                revision=task["revision"], attempt=task["attempt"], change_kind=change_kind, created_at=now,
+            )
+
     def list_context_changes(self, run_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
         with self._tx() as conn:
             rows = conn.execute(
@@ -1462,19 +1475,32 @@ class Ledger:
                 "SELECT COALESCE(MAX(seq), 0) FROM context_changes WHERE run_id = ?", (run_id,)
             ).fetchone()[0])
 
+    @staticmethod
+    def _cached_amendments(row: sqlite3.Row) -> list[dict[str, Any]]:
+        try:
+            entries = json.loads(row["active_amendments_json"])
+        except (ValueError, TypeError, RecursionError):
+            return []
+        if not isinstance(entries, list):
+            return []
+        return resolve_intent_state([entry for entry in entries if isinstance(entry, dict)])[0]
+
     def append_intent_amendment(
         self, run_id: str, *, run_dir: Path | None = None, source: str, action: str, text: str,
         target: str = "run", old_ref: str | None = None, reason: str = "", created_at: str | None = None,
     ) -> dict[str, Any]:
         validate_intent_amendment(source, action, target, text, old_ref)
         with self._tx(immediate=True) as conn:
-            row = conn.execute("SELECT objective, intent_revision FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Run '{run_id}' not found")
             now = created_at or utc_now_iso()
             previous_revision = int(row["intent_revision"] or 0)
             revision = previous_revision + 1
-            prior = read_intent_log(run_dir, max_rev=previous_revision) if run_dir is not None else []
+            prior = (
+                read_intent_log(run_dir, max_rev=previous_revision)
+                if run_dir is not None else self._cached_amendments(row)
+            )
             entry: dict[str, Any] = {
                 "rev": revision, "source": source, "target": target.strip(), "action": action,
                 "text": text.strip(), "reason": (reason or "").strip(), "created_at": now,
@@ -1486,8 +1512,9 @@ class Ledger:
             if run_dir is not None:
                 append_intent_log_entry(run_dir, entry)
             conn.execute(
-                "UPDATE runs SET intent_revision = ?, effective_objective_sha256 = ?, updated_at = ? WHERE run_id = ?",
-                (revision, digest, now, run_id),
+                """UPDATE runs SET intent_revision = ?, effective_objective_sha256 = ?,
+                   active_amendments_json = ?, updated_at = ? WHERE run_id = ?""",
+                (revision, digest, json.dumps(active, ensure_ascii=False, separators=(",", ":")), now, run_id),
             )
             self._record_context_change(
                 conn, run_id=run_id, entity_kind="run", entity_id=run_id,
@@ -1499,7 +1526,9 @@ class Ledger:
             ).fetchall()
             for task in running:
                 conn.execute(
-                    "UPDATE tasks SET intent_stale = 1, updated_at = ? WHERE task_id = ?", (now, task["task_id"]),
+                    """UPDATE tasks SET intent_stale = 1, intent_stale_stopping = MAX(intent_stale_stopping, ?),
+                       updated_at = ? WHERE task_id = ?""",
+                    (int(action in STOPPING_INTENT_ACTIONS), now, task["task_id"]),
                 )
                 self._record_context_change(
                     conn, run_id=run_id, entity_kind="task", entity_id=task["task_id"],
@@ -1525,15 +1554,40 @@ class Ledger:
 
     def mark_task_intent_synced(self, task_id: str, *, intent_revision: int) -> None:
         with self._tx(immediate=True) as conn:
-            conn.execute(
-                "UPDATE tasks SET last_intent_revision = ?, intent_stale = 0, updated_at = ? WHERE task_id = ?",
-                (intent_revision, utc_now_iso(), task_id),
+            now = utc_now_iso()
+            updated = conn.execute(
+                """UPDATE tasks SET last_intent_revision = ?, intent_stale = 0, intent_stale_stopping = 0,
+                   updated_at = ? WHERE task_id = ?
+                   AND (last_intent_revision != ? OR intent_stale != 0 OR intent_stale_stopping != 0)""",
+                (intent_revision, now, task_id, intent_revision),
             )
+            if updated.rowcount:
+                self._record_task_change(conn, task_id, "task_intent_synced", now)
 
     def is_task_intent_stale(self, task_id: str) -> bool:
         with self._tx() as conn:
             row = conn.execute("SELECT intent_stale FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return bool(row and row["intent_stale"])
+
+    def _update_run_objective(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, objective: str, now: str, run_dir: Path | None,
+    ) -> None:
+        revision = int(row["intent_revision"] or 0)
+        digest = str(row["effective_objective_sha256"] or "")
+        active = self._cached_amendments(row)
+        if revision > 0 or digest:
+            if not active and run_dir is not None:
+                active, _ = resolve_intent_state(read_intent_log(run_dir, max_rev=revision))
+            digest = compute_effective_objective_sha256(objective, active)
+        conn.execute(
+            """UPDATE runs SET objective = ?, effective_objective_sha256 = ?, active_amendments_json = ?,
+               updated_at = ? WHERE run_id = ?""",
+            (objective, digest, json.dumps(active, ensure_ascii=False, separators=(",", ":")), now, row["run_id"]),
+        )
+        self._record_context_change(
+            conn, run_id=row["run_id"], entity_kind="run", entity_id=row["run_id"],
+            revision=revision, change_kind="run_objective_set", created_at=now,
+        )
 
     def ensure_run(
         self,
@@ -1541,6 +1595,7 @@ class Ledger:
         project_root: str,
         objective: str = "",
         base_commit: str | None = None,
+        *, run_dir: Path | None = None,
     ) -> dict[str, Any]:
         validate_run_id(run_id)
         now = utc_now_iso()
@@ -1551,14 +1606,7 @@ class Ledger:
                 self._assert_run_project_root(row, norm_root)
                 # Preserve an existing objective; only fill it when it is still blank.
                 if objective.strip() and not str(row["objective"] or "").strip():
-                    conn.execute(
-                        "UPDATE runs SET objective = ?, updated_at = ? WHERE run_id = ?",
-                        (objective, now, run_id),
-                    )
-                    self._record_context_change(
-                        conn, run_id=run_id, entity_kind="run", entity_id=run_id,
-                        change_kind="run_objective_set", created_at=now,
-                    )
+                    self._update_run_objective(conn, row, objective, now, run_dir)
                     row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
                 return dict(row)
             self._assert_no_case_collision(conn, run_id)
@@ -1576,22 +1624,17 @@ class Ledger:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row)
 
-    def set_run_objective(self, run_id: str, objective: str, *, overwrite: bool = False) -> None:
+    def set_run_objective(
+        self, run_id: str, objective: str, *, overwrite: bool = False, run_dir: Path | None = None,
+    ) -> None:
         """Bind a run-level objective, preserving a non-empty one unless `overwrite=True`."""
         with self._tx(immediate=True) as conn:
-            row = conn.execute("SELECT objective FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Run '{run_id}' not found")
             if not overwrite and str(row["objective"] or "").strip():
                 return
-            now = utc_now_iso()
-            conn.execute(
-                "UPDATE runs SET objective = ?, updated_at = ? WHERE run_id = ?",
-                (objective, now, run_id),
-            )
-            self._record_context_change(
-                conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_objective_set", created_at=now,
-            )
+            self._update_run_objective(conn, row, objective, utc_now_iso(), run_dir)
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -2069,6 +2112,7 @@ class Ledger:
             (TaskState.INTERRUPTED.value, now_iso, task_id, attempt, TaskState.RUNNING.value),
         )
         if changed.rowcount:
+            Ledger._record_task_change(conn, task_id, "task_interrupted_unleased", now_iso)
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
             conn.execute(
                 """UPDATE execution_spans SET end_s = ?, outcome = 'interrupted'
@@ -2447,6 +2491,7 @@ class Ledger:
                     """,
                     (TaskState.QUEUED.value, now_iso, bucket_key, now_iso, task_id),
                 )
+                self._record_task_change(conn, task_id, "task_queued", now_iso)
             elif not task["queued_at"]:
                 conn.execute(
                     "UPDATE tasks SET queued_at = ?, queue_bucket = ? WHERE task_id = ?",
@@ -2614,6 +2659,7 @@ class Ledger:
                     result.attempt,
                 ),
             )
+            self._record_task_change(conn, result.task_id, "queue_timeout", now)
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
             return True
 
@@ -3756,7 +3802,7 @@ class Ledger:
     ) -> None:
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE runs
                 SET integration_branch = COALESCE(?, integration_branch),
@@ -3766,6 +3812,11 @@ class Ledger:
                 """,
                 (branch, worktree, now, run_id),
             )
+            if updated.rowcount:
+                self._record_context_change(
+                    conn, run_id=run_id, entity_kind="run", entity_id=run_id,
+                    change_kind="run_integration_info", created_at=now,
+                )
 
     def set_run_applied(self, run_id: str, *, applied_state: str, rollback_ref: str | None = None) -> None:
         now = utc_now_iso()
@@ -4242,6 +4293,12 @@ class Ledger:
                     conn, task, account_key=task["agent_id"], pid=os.getpid() if pid is None else pid,
                     now_dt=now, lease_ttl_s=effective_lease_ttl, slot_prefix="native",
                 )
+                # An ack cannot certify delivery of changes made after preparation.
+                conn.execute(
+                    """UPDATE tasks SET intent_stale = 0, intent_stale_stopping = 0 WHERE task_id = ?
+                       AND last_intent_revision = (SELECT intent_revision FROM runs WHERE run_id = ?)""",
+                    (task_id, run_id),
+                )
                 conn.execute("UPDATE native_dispatch_grants SET consumed_at = ? WHERE token_sha256 = ?",
                              (_iso(now), grant["token_sha256"]))
             else:
@@ -4266,6 +4323,7 @@ class Ledger:
             )
             if not cur.rowcount:
                 return {}
+            self._record_task_change(conn, task_id, "native_claim_released", now)
             conn.execute("DELETE FROM leases WHERE task_id = ? AND attempt = ?", (task_id, claimed["attempt"]))
             conn.execute(
                 """UPDATE native_dispatch_grants SET invalidated_at = ?
@@ -4423,6 +4481,15 @@ class Ledger:
             update: dict[str, Any] = {"attempt": next_attempt}
             if result.digest:
                 update["digest"] = re.sub(r"attempt=\d+", f"attempt={next_attempt}", result.digest, count=1)
+            if (task["state"] == TaskState.RUNNING.value and task["intent_stale_stopping"]
+                    and result.state == TaskState.SUCCEEDED):
+                note = "Intent revision changed with tighten/supersede during native attempt; review before accepting."
+                update["state"] = TaskState.NEEDS_DECISION
+                digest = update.get("digest", "").replace("state=succeeded", "state=needs_decision", 1)
+                update["digest"] = f"{digest} {note}".strip()
+                update["observed"] = result.observed.model_copy(update={
+                    "failure_detail": f"{result.observed.failure_detail or ''} {note}".strip(),
+                })
             result_fixed = result.model_copy(update=update)
             stored_brief = _brief_from_json(task["brief_json"])
             author_families = _merge_author_families(
@@ -4458,6 +4525,7 @@ class Ledger:
             )
             if cur.rowcount != 1:
                 raise ConflictError(f"Task '{result.task_id}' changed concurrently; retry report_submit.")
+            self._record_task_change(conn, result.task_id, f"native_{result_fixed.state.value}", now)
             conn.execute("DELETE FROM leases WHERE task_id = ?", (result.task_id,))
             conn.execute("INSERT OR IGNORE INTO issued_attempts VALUES(?,?)", (result.task_id, next_attempt))
             _upsert_telemetry(conn, _result_telemetry(result_fixed, task["role"], now), authoritative=True)
@@ -4484,7 +4552,10 @@ class Ledger:
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (result.task_id,)).fetchone()
             receipt = dict(row)
             if _report_receipt is not None:
-                receipt["report_receipt"] = _report_receipt
+                report_receipt = {**_report_receipt, "state": result_fixed.state.value}
+                if "digest" in report_receipt:
+                    report_receipt["digest"] = result_fixed.digest
+                receipt["report_receipt"] = report_receipt
             conn.execute(
                 """UPDATE native_dispatch_grants SET consumed_at = ?, consumed_payload_sha256 = ?,
                    consumed_response_json = ? WHERE token_sha256 = ?""",
@@ -4676,6 +4747,7 @@ class Ledger:
                 """,
                 (run_id, task_id, str(trigger_id), old_norm, new_norm, str(evidence_ref), str(detail), now),
             )
+            self._record_task_change(conn, task_id, "risk_ratchet", now)
             return raised
 
     def get_risk_ratchet(self, task_id: str) -> list[dict[str, Any]]:

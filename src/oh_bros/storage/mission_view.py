@@ -1288,6 +1288,10 @@ def _refresh_mission_view(
     breakers: list[dict[str, Any]], ledger: Any, project_root: Path | None,
     contract: ProjectContract, min_lane: str | None,
 ) -> None:
+    get_run = getattr(ledger, "get_run", None)
+    fresh_run = get_run(run["run_id"]) if callable(get_run) else None
+    if isinstance(fresh_run, dict):
+        run = fresh_run
     meta = build_run_task_risk_meta(
         tasks, ledger=ledger, project_root=project_root, contract=contract,
         min_lane=min_lane, run_dir=run_dir,
@@ -1302,7 +1306,7 @@ ports.refresh_mission_view = _refresh_mission_view
 
 
 if __name__ == "__main__":
-    # A standalone runner has no composition root. Render its original snapshot in a helper.
+    # A standalone runner has no composition root. Refresh its snapshot in a helper.
     import sys
     from oh_bros.storage.sqlite_ledger import Ledger
 

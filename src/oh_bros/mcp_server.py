@@ -2183,13 +2183,14 @@ def oh_bros_status(
              risk_meta_map[t["task_id"]]["risk_effective"])
             for t in tasks
         )
-        full_digest = _snapshot_digest((
-            run_id, epoch, intent_rev, eff_obj_sha, run_row.get("status"), run_row.get("applied_state"),
-            task_versions, _snapshot_digest(pending), breaker_digest, len(active_breakers), task_id or "", limit or 0,
+        data_digest = _snapshot_digest((
+            task_versions, pending, run_row.get("status"), run_row.get("applied_state"),
         ))[:12]
+        filter_digest = _snapshot_digest((task_id or "", limit or 0))[:8]
 
         def cursor_at(seq: int) -> str:
-            return f"v2:{epoch}:{intent_rev}:{seq}:{ext_digest}:{full_digest}"
+            # Keep the v2 field count. Only the data prefix detects unlogged mutations.
+            return f"v2:{epoch}:{intent_rev}:{seq}:{ext_digest}:{data_digest}{filter_digest}"
 
         snapshot_cursor = cursor_at(latest_seq)
         if view == "focus" and cursor == snapshot_cursor:
@@ -2201,6 +2202,7 @@ def oh_bros_status(
             reset = (
                 int(previous[1]) < epoch or int(previous[2]) != intent_rev
                 or previous[4] != ext_digest or prev_seq > latest_seq
+                or (prev_seq == latest_seq and previous[5][:len(data_digest)] != data_digest)
             )
             if view == "focus" and not reset and not task_id and prev_seq < latest_seq:
                 for change in ledger.list_context_changes(run_id, after_seq=prev_seq, limit=200):
@@ -3077,6 +3079,8 @@ def oh_bros_report_submit(
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
 
     # Only committed submissions close execution. Replay and failed CAS paths exit above.
+    state = TaskState(updated["state"])
+    response = updated.get("report_receipt") or {**response, "state": state.value}
     now = time.monotonic()
     outcome = "ok" if state == TaskState.SUCCEEDED else "error"
     try:
@@ -3129,7 +3133,7 @@ def oh_bros_report_submit(
         mission_breakers = _mission_breaker_kwargs(ledger, paths)
         update_mission_file(
             run_dir,
-            run=run_row,
+            run=ledger.get_run(run_id) or run_row,
             tasks=submit_tasks,
             breakers=mission_breakers["breakers"],
             disabled_agents=mission_breakers["disabled_agents"],

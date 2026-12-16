@@ -15,9 +15,10 @@ from oh_bros.storage.host_context import intent_log_path, resolve_intent_state
 
 RUN = {"run_id": "run-1", "objective": "ship", "intent_revision": 3, "effective_objective_sha256": "a" * 64}
 ENTRIES = [
-    {"rev": 1, "action": "add", "text": "retired clause"},
-    {"rev": 2, "action": "supersede", "old_ref": "rev:1", "text": "new clause password=hidden-value"},
-    {"rev": 3, "action": "add", "target": "bot-one", "text": "lease_token=private-value"},
+    {"rev": 1, "source": "user_explicit", "action": "add", "target": "run", "text": "retired clause"},
+    {"rev": 2, "source": "user_explicit", "action": "supersede", "target": "run",
+     "old_ref": "rev:1", "text": "new clause password=hidden-value"},
+    {"rev": 3, "source": "user_explicit", "action": "add", "target": "bot-one", "text": "lease_token=private-value"},
 ]
 
 
@@ -50,7 +51,7 @@ def test_recovery_round_trip(tmp_path: Path):
     assert mission.is_file() and not path.exists()
     assert mission_view.write_recovery_view_file(tmp_path, **kwargs, max_chars=120) == path
     assert len(path.read_text(encoding="utf-8")) <= 120
-    entries = [*ENTRIES, {"rev": 4, "action": "add", "text": "future clause"}]
+    entries = [*ENTRIES, dict(ENTRIES[0], rev=4, text="future clause")]
     intent_log_path(tmp_path).write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
     mission_view.update_mission_file(tmp_path, **kwargs, write_recovery=True, spec_digest="abc")
     for artifact in (path, mission):
@@ -61,6 +62,24 @@ def test_recovery_round_trip(tmp_path: Path):
     with patch.object(mission_view, "write_recovery_view_file", side_effect=OSError) as writer:
         assert mission_view.update_mission_file(tmp_path, **kwargs) == mission
         writer.assert_called_once()
+
+
+def test_refresh_reloads_run_after_snapshot(tmp_path: Path):
+    stale = dict(RUN, intent_revision=0, effective_objective_sha256="")
+    ledger = Mock()
+    ledger.get_run.return_value = RUN
+    with (
+        patch.object(mission_view, "read_intent_log", return_value=ENTRIES),
+        patch.object(mission_view, "_preference_disabled_agents", return_value=[]),
+    ):
+        mission_view._refresh_mission_view(
+            tmp_path, run=stale, tasks=[], breakers=[], ledger=ledger, project_root=None,
+            contract=mission_view.ProjectContract(), min_lane=None,
+        )
+    ledger.get_run.assert_called_once_with(RUN["run_id"])
+    recovery = mission_view.recovery_view_path(tmp_path).read_text(encoding="utf-8")
+    assert "intent_revision: v3" in recovery and "new clause" in recovery
+    assert "new clause" in (tmp_path / "MISSION.md").read_text(encoding="utf-8")
 
 
 def test_recovery_refuses_links_and_reparse_points():
