@@ -183,6 +183,7 @@ from oh_bros.storage.artifacts import (
     read_artifact_slice,
     write_text_atomic,
 )
+from oh_bros.storage.human_view import build_reader_brief, parse_current_result, runs_relative_ref, safe_file_uri
 from oh_bros.storage.mission_view import (
     build_human_decisions_projection,
     build_run_task_risk_meta,
@@ -1864,9 +1865,10 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return _truncate_utf8_bytes(text, max_bytes)[0]
 
 
-# Keys `cap_mcp_json` may shed entirely before it ever trims `pending_human_decisions`.
+# Scalars must be removed explicitly before cap_mcp_json starts trimming lists.
+_STATUS_OPTIONAL_KEYS = ("mission_uri", "mission_uri_omitted", "reader_brief")
 _STATUS_SHEDDABLE_KEYS: frozenset[str] = frozenset(
-    {"disabled_breakers", "assumptions", "tasks", "ready_tasks", "review_pending", "active_breakers"}
+    {*_STATUS_OPTIONAL_KEYS, "disabled_breakers", "assumptions", "tasks", "ready_tasks", "review_pending", "active_breakers"}
 )
 
 
@@ -1878,6 +1880,10 @@ def _fit_first_pending_decision(payload: dict[str, Any], *, max_bytes: int = MCP
     options, refs) plus the first door with a trim-metadata margin; only if that is still
     oversized, drop previews in priority order: questions, scope, then detail (binary-searched).
     """
+    if _json_bytes(payload) > max_bytes:
+        for key in payload.keys() & _STATUS_OPTIONAL_KEYS:
+            payload.pop(key)
+            payload["_truncated"] = True
     pending = payload.get("pending_human_decisions")
     if not isinstance(pending, list) or not pending or not isinstance(pending[0], dict):
         return
@@ -1980,6 +1986,10 @@ def _fit_first_pending_decision(payload: dict[str, Any], *, max_bytes: int = MCP
         payload.pop("mission_ref")
         payload["mission_ref_omitted"] = True
         payload["_truncated"] = True
+    for key in ("mission_artifact_ref", "pending_decision_count"):
+        if fits():
+            return
+        payload.pop(key, None)
 
 
 _MISSION_REFRESH_SIG: dict[Path, str] = {}
@@ -2150,13 +2160,20 @@ def oh_bros_status(
          t["role"], t["agent_id"], t["family"], t.get("digest"), hash(t.get("result_json") or ""))
         for t in tasks
     ]
+    review = _evaluate_run_review_convergence(run_id, ledger, status_contract)
+    convergence_dict = None
+    if review.round_count > 0 and review.should_halt:
+        convergence_dict = {
+            "should_halt": True, "trigger": review.trigger, "round_count": review.round_count,
+            "round_limit": review.round_limit, "oscillating_files": review.oscillating_files[:4],
+        }
     signature = _snapshot_digest((
-        run_row, task_stamps, checkpoint_stamp, decisions, risk_meta_map, active_breakers, disabled_breakers,
+        run_row, task_stamps, checkpoint_stamp, decisions, convergence_dict, risk_meta_map, active_breakers, disabled_breakers,
     ))
     if _MISSION_REFRESH_SIG.get(mission_path) != signature or not mission_path.is_file():
         update_mission_file(
             run_dir, run=run_row, tasks=tasks, breakers=raw_breakers, disabled_agents=disabled_agents,
-            task_risk_meta=risk_meta_map, runtime_checkpoint=runtime_checkpoint,
+            task_risk_meta=risk_meta_map, runtime_checkpoint=runtime_checkpoint, review_convergence=convergence_dict,
         )
         if mission_path not in _MISSION_REFRESH_SIG and len(_MISSION_REFRESH_SIG) >= 256:
             _MISSION_REFRESH_SIG.pop(next(iter(_MISSION_REFRESH_SIG)))
@@ -2218,19 +2235,19 @@ def oh_bros_status(
         if t.get("provider_channel"):
             entry["ch"] = t["provider_channel"]
         if t.get("result_json"):
-            try:
-                res = json.loads(t["result_json"])
-                obs = res.get("observed", {})
+            obs, claimed, _ = parse_current_result(t)
+            if obs:
                 entry["refs"] = {
                     "report": obs.get("report_artifact_ref"),
                     "diff": obs.get("diff_artifact_ref"),
                 }
                 if obs.get("test_tampering_detected"):
                     entry["test_tampering"] = obs.get("tampered_files", [])
-                if obs.get("reverted_violations"):
+                if isinstance(obs.get("reverted_violations"), list) and obs["reverted_violations"]:
                     entry["reverted"] = obs["reverted_violations"][:5]
-                if res.get("claimed", {}).get("open_questions"):
-                    questions, _ = split_open_questions(res["claimed"]["open_questions"])
+            if claimed:
+                if claimed.get("open_questions"):
+                    questions, _ = split_open_questions(claimed["open_questions"])
                     if questions:
                         # Bound count + per-item/total UTF-8 bytes: verbose CJK prose must never
                         # blow the 4 KiB envelope (the full text stays in MISSION.md).
@@ -2243,11 +2260,9 @@ def oh_bros_status(
                         entry["open_questions"] = preview
                         if questions_truncated:
                             entry["open_questions_truncated"] = True
-                claimed_status = str(res.get("claimed", {}).get("status") or "")[:24]
+                claimed_status = str(claimed.get("status") or "")[:24]
                 if claimed_status not in ("done", "unknown", ""):
                     entry["cs"] = claimed_status
-            except Exception:
-                pass
         try:
             if int(t.get("failure_streak") or 0) >= 2:
                 entry["halt"] = "same_cause"
@@ -2262,8 +2277,18 @@ def oh_bros_status(
         "integration_branch": run_row.get("integration_branch"),
         "applied_state": run_row.get("applied_state", "unapplied"),
         "mission_ref": str(mission_path),
+        "pending_decision_count": len(pending),
+        "reader_brief": build_reader_brief(
+            run=run_row, tasks=tasks, pending_decisions=pending, review_convergence=convergence_dict,
+            runtime_checkpoint=runtime_checkpoint, max_bytes=500),
         "ready_tasks": _compute_ready_tasks(tasks),
     }
+    if mission_uri := safe_file_uri(mission_path):
+        payload["mission_uri"] = mission_uri
+    else:
+        payload["mission_uri_omitted"] = True
+    if artifact_ref := runs_relative_ref(mission_path, paths.runs_dir):
+        payload["mission_artifact_ref"] = artifact_ref
     pending_review = _review_pending(tasks)
     if pending_review:
         payload["review_pending"] = pending_review
@@ -2323,15 +2348,8 @@ def oh_bros_status(
             {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
             for b in disabled_breakers
         ]
-    review_convergence = _evaluate_run_review_convergence(run_id, ledger, status_contract)
-    if review_convergence.round_count > 0 and review_convergence.should_halt:
-        payload["review_convergence"] = {
-            "should_halt": True,
-            "trigger": review_convergence.trigger,
-            "round_count": review_convergence.round_count,
-            "round_limit": review_convergence.round_limit,
-            "oscillating_files": review_convergence.oscillating_files[:4],
-        }
+    if convergence_dict is not None:
+        payload["review_convergence"] = convergence_dict
     _fit_first_pending_decision(payload)
     return _projection_output(paths, run_id, "status", cap_mcp_json(payload), cfg)
 
@@ -2437,9 +2455,13 @@ def oh_bros_artifact(
     """
     paths = resolve_paths()
     denied = "Access denied: artifact path must reside inside the Oh-Bros runs directory."
+    raw_ref = str(ref)
+    if raw_ref.replace("\\", "/").startswith("//"):
+        return _err(denied)
     try:
-        target = Path(str(ref)).expanduser().resolve()
         runs_root = paths.runs_dir.resolve()
+        path = Path(raw_ref).expanduser()
+        target = (path if path.is_absolute() else runs_root / raw_ref).resolve()
     except (OSError, RuntimeError, ValueError):
         return _err(denied)
     if not (target == runs_root or runs_root in target.parents):
@@ -2614,6 +2636,8 @@ def _native_replay_receipt(row: dict[str, Any]) -> str:
         "ok": True, "task_id": row["task_id"], "state": row["state"],
         "revision": row["revision"], "attempt": row["attempt"],
     }
+    if receipt.get("report_write_error"):
+        receipt = {**receipt, "report_ref_written": False}
     return cap_mcp_json({**receipt, "idempotent_replay": True})
 
 
@@ -3044,12 +3068,14 @@ def oh_bros_report_submit(
             disabled_agents=mission_breakers["disabled_agents"],
             task_risk_meta=submit_risk_meta,
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        response["mission_write_error"] = str(exc)[:200]
 
-    if report_error and lease_token:
+    if report_error:
         response["report_write_error"] = report_error
-        ledger.record_native_report_write_error(task_id, lease_token, report_error)
+        response["report_ref_written"] = False
+        if lease_token:
+            ledger.record_native_report_write_error(task_id, lease_token, report_error)
     return cap_mcp_json(response)
 
 
