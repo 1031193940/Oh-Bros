@@ -101,6 +101,12 @@ from oh_bros.contracts import (
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.execution.acp_bridge import ACPTurnResult, run_acp_turn
+from oh_bros.execution.context_budget import (
+    HIGH_CONFIDENCE_SOURCES,
+    ContextBudgetMachine,
+    can_inner_heal_same_session,
+    decide_continuation,
+)
 from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
 from oh_bros.execution.tool_budget import (
@@ -143,7 +149,7 @@ from oh_bros.quality.blind_review import (
     render_blind_pack_for_prompt,
     sanitize_blind_review_text,
 )
-from oh_bros.quality.context_projection import deduplicate_context_pack_checks, format_delivery_notice
+from oh_bros.quality.context_projection import deduplicate_context_pack_checks, format_delivery_notice, render_epoch_card
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
     _has_blind_pack,
@@ -178,6 +184,12 @@ from oh_bros.routing.ratchet import (
 )
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
+from oh_bros.storage.host_context import (
+    STOPPING_INTENT_ACTIONS,
+    SUBSTANTIAL_INTENT_ACTIONS,
+    read_intent_log,
+    resolve_intent_state,
+)
 from oh_bros import ports
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
 from oh_bros.storage.live_state import LiveActivityTracker
@@ -2021,17 +2033,78 @@ def _extract_context_peak_usage(
     return None, context_size, "none", "none", requests or None
 
 
+def _previous_attempt_context(
+    task_row: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], str, str, int]:
+    try:
+        result = json.loads(task_row.get("result_json") or "{}")
+    except (TypeError, ValueError, RecursionError):
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    observed = result.get("observed")
+    claimed = result.get("claimed")
+    if not isinstance(observed, dict):
+        observed = {}
+    if not isinstance(claimed, dict):
+        claimed = {}
+    context = observed.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    pressure = context.get("pressure_state")
+    confidence = context.get("confidence")
+    epoch_id = context.get("epoch_id")
+    return (
+        observed, claimed,
+        str(pressure) if pressure in ("normal", "soft", "high", "critical") else "unknown",
+        str(confidence) if confidence in ("reported_window", "per_step_total", "proxy_bytes") else "none",
+        epoch_id if type(epoch_id) is int and epoch_id > 0 else 0,
+    )
+
+
+def _load_run_intent_context(
+    run_row: Mapping[str, Any], task_row: Mapping[str, Any], run_dir: Path,
+) -> tuple[int, int, bool, bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    current_rev = int(run_row.get("intent_revision") or 0)
+    last_rev = int(task_row.get("last_intent_revision") or 0)
+    if current_rev <= 0:
+        return 0, last_rev, False, False, [], []
+    intent_changed = current_rev > last_rev
+    entries = read_intent_log(run_dir, max_rev=current_rev)
+    active, superseded = resolve_intent_state(entries)
+    new_entries = [entry for entry in entries if int(entry.get("rev") or 0) > last_rev]
+    substantial = (
+        any(entry.get("action") in SUBSTANTIAL_INTENT_ACTIONS for entry in new_entries)
+        if new_entries else intent_changed
+    )
+    return current_rev, last_rev, intent_changed, substantial, active, superseded
+
+
+def _has_stopping_intent_since(run_dir: Path, *, after_rev: int, current_rev: int) -> bool:
+    entries = read_intent_log(run_dir, after_rev=after_rev, max_rev=current_rev)
+    if not entries:
+        return current_rev > after_rev
+    return any(entry.get("action") in STOPPING_INTENT_ACTIONS for entry in entries)
+
+
+def _sanitize_prev_claimed_for_epoch_card(claimed: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: claimed[key] for key in ("parse_mode", "open_questions", "findings") if key in claimed}
+
+
 def _round_context(
     events: Sequence[NormalizedEvent], *, cfg: ContextBudgetConfig, brief: TaskBrief,
     adapter_kind: str, agent_transport: str, prompt_bytes: int, use_resume_delta: bool,
     workspace_reused: bool, tracker: ToolBudgetTracker, previous: ContextObservation | None,
     wrapup: bool = False, context_signal: str | None = None,
+    budget_machine: ContextBudgetMachine | None = None, is_read_only: bool = True,
+    epoch_id: int = 0, epoch_reason: str | None = None, prompt_mode_override: str | None = None,
 ) -> ContextObservation | None:
     if cfg.mode == "off":
         return None
     peak, size, source, confidence, requests = _extract_context_peak_usage(
         events, adapter_kind=adapter_kind, agent_transport=agent_transport,
     )
+    round_peak, round_confidence = peak, confidence
     if previous is not None:
         size = size or previous.context_size
         if previous.peak_input_tokens is not None and (peak is None or previous.peak_input_tokens > peak):
@@ -2052,12 +2125,28 @@ def _round_context(
         source, confidence = "history_bytes", "proxy_bytes"
     if context_signal == "cumulative_only" and confidence in ("reported_window", "per_step_total"):
         peak, source, confidence = None, "none", "none"
-    resume_full = brief.session_mode == "resume" and not use_resume_delta
-    state, action = evaluate_context_pressure(
-        cfg, peak_input_tokens=peak, context_size=size, confidence=confidence,
-        visible_history_bytes=history, is_resume_delta=use_resume_delta, is_resume_full=resume_full,
-    )
-    if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
+    resume_full = brief.session_mode == "resume" and not use_resume_delta and prompt_mode_override != "fresh_epoch"
+    requires_decision = False
+    if budget_machine is None:
+        state, action = evaluate_context_pressure(
+            cfg, peak_input_tokens=peak, context_size=size, confidence=confidence,
+            visible_history_bytes=history, is_resume_delta=use_resume_delta, is_resume_full=resume_full,
+        )
+    else:
+        # Keep the attempt peak for reporting, but let a new measured window show recovery.
+        has_window = round_peak is not None and context_signal != "cumulative_only"
+        decision = budget_machine.observe(
+            peak_input_tokens=round_peak if has_window else peak, context_size=size,
+            confidence=round_confidence if has_window else confidence, visible_history_bytes=history,
+            is_read_only=is_read_only, is_resume_delta=use_resume_delta, is_resume_full=resume_full,
+        )
+        state, action = decision.pressure_state, decision.epoch_action
+        requires_decision = decision.requires_context_decision and confidence != "proxy_bytes"
+        if prompt_mode_override == "fresh_epoch" and action == "none":
+            action = "fresh_epoch"
+    if prompt_mode_override in ("fresh_full", "resume_delta", "resume_full_brief", "fresh_epoch", "blind_review"):
+        prompt_mode = prompt_mode_override
+    elif brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
         prompt_mode = "blind_review"
     elif use_resume_delta:
         prompt_mode = "resume_delta"
@@ -2068,6 +2157,7 @@ def _round_context(
         "peak_input_tokens": peak, "context_size": size, "peak_ratio": round(peak / size, 4) if peak and size else None,
         "peak_source": source, "confidence": confidence, "model_requests_observed": requests,
         "visible_history_bytes": history, "tool_output_bytes": output, "pressure_state": state, "epoch_action": action,
+        "epoch_id": epoch_id, "epoch_reason": epoch_reason, "requires_context_decision": requires_decision,
     })
 
 
@@ -3510,23 +3600,45 @@ def _run_claimed_attempt(
     agent_exec_s = 0.0
     checks_s = 0.0
     is_read_only = brief.access == AccessMode.READ_ONLY
+    ctx_cfg = load_context_budget_config(paths)
+    prev_observed, prev_claimed, prev_pressure_state, prev_confidence, prev_epoch_id = _previous_attempt_context(task_row)
+    (
+        current_intent_rev, last_intent_rev, intent_changed, intent_substantial,
+        active_amendments, _superseded_amendments,
+    ) = _load_run_intent_context(run_row, task_row, run_dir)
     reuse_dir = (
         Path(task_row["worktree_path"])
         if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))
         else None
     )
-    if reuse_dir and task_row.get("result_json"):
-        previous = json.loads(task_row["result_json"]).get("observed", {})
-        if previous.get("cwd") == str(reuse_dir) and str(previous.get("failure_detail", "")).startswith(
+    if reuse_dir is not None:
+        if prev_observed.get("cwd") == str(reuse_dir) and str(prev_observed.get("failure_detail", "")).startswith(
             _HOST_TAMPERING_DETAIL
         ):
             obs = _observed(
                 agent_id=agent.agent_id, family=agent.family, cwd=str(reuse_dir), exit_code=-1,
                 duration_s=round(time.monotonic() - start_ts, 2),
-                failure_kind=FailureKind.PERMISSION_BLOCKED, failure_detail=previous["failure_detail"],
+                failure_kind=FailureKind.PERMISSION_BLOCKED, failure_detail=prev_observed["failure_detail"],
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
+        # Only write resumes have a reuse_dir. Preserve it until the operator chooses a handoff.
+        if intent_changed and intent_substantial and not ctx_cfg.worker.allow_write_fresh_reuse:
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(reuse_dir), exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CANCELLED,
+                failure_detail=(
+                    f"Run intent_revision advanced ({last_intent_rev} -> {current_intent_rev}) while a write "
+                    "worktree exists and allow_write_fresh_reuse is disabled. Reroute with clean_base or "
+                    "carry_diff, or enable allow_write_fresh_reuse."
+                ),
+                context=ContextObservation(
+                    epoch_id=prev_epoch_id, epoch_reason="intent_revision_changed_write_worktree",
+                    requires_context_decision=True,
+                ),
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
     if reuse_dir is not None and _is_selfcheck_worktree_active(reuse_dir, paths=paths):
         # Never reuse a worktree while an older attempt's background SelfCheckPortal thread is still running on it.
         reuse_dir = None
@@ -4118,11 +4230,43 @@ def _run_claimed_attempt(
             if brief.session_mode == "resume"
             else None
         )
-        use_resume_delta = bool(
-            brief.session_mode == "resume"
-            and brief.role != TaskRole.VERIFY_REVIEW
-            and _adapter_supports_resume(adapter, agent, resume_sid)
+        supports_resume = _adapter_supports_resume(adapter, agent, resume_sid)
+        continuation_plan = decide_continuation(
+            ctx_cfg, session_mode=brief.session_mode, is_read_only=is_read_only,
+            is_blind_review=brief.role == TaskRole.VERIFY_REVIEW, adapter_supports_resume=supports_resume,
+            resume_sid=resume_sid, delta_fits=True, previous_pressure_state=prev_pressure_state,
+            previous_confidence=prev_confidence, previous_epoch_id=prev_epoch_id,
+            intent_changed=intent_changed, intent_substantial=intent_substantial,
+            worktree_exists=reuse_dir is not None and reuse_dir.exists(),
         )
+        if continuation_plan.epoch_fuse_tripped:
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.NONE,
+                failure_detail=(
+                    f"Context budget reached max_epochs_per_task={ctx_cfg.worker.max_epochs_per_task}. "
+                    "Choose how to proceed before starting another worker."
+                ),
+                context=ContextObservation.model_validate({
+                    "epoch_id": prev_epoch_id, "epoch_reason": "epoch_fuse_exhausted",
+                    "pressure_state": prev_pressure_state, "requires_context_decision": True,
+                }),
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.NEEDS_DECISION, obs=obs)
+
+        active_epoch_id = prev_epoch_id
+        epoch_reason: str | None = None
+        epoch_card_text = ""
+        use_resume_delta = continuation_plan.prompt_mode == "resume_delta"
+        forced_fresh_epoch = continuation_plan.session_action == "fresh" and continuation_plan.prompt_mode == "fresh_epoch"
+        if forced_fresh_epoch:
+            active_epoch_id += 1
+            resume_sid = None
+            epoch_reason = continuation_plan.reason
+        elif brief.role == TaskRole.VERIFY_REVIEW and continuation_plan.session_action == "fresh" and intent_changed:
+            resume_sid = None
+            epoch_reason = continuation_plan.reason
 
         # Render worker prompt (injecting blind review pack content if `review_target` set)
         extra_inst = brief.extra_instructions
@@ -4221,6 +4365,17 @@ def _run_claimed_attempt(
             )
             if brief.session_mode == "resume" else feedback
         )
+        workspace_reused = bool(reuse_dir is not None and ws is not None and not ws.disposable)
+        if forced_fresh_epoch and brief.role != TaskRole.VERIFY_REVIEW:
+            epoch_card_text = render_epoch_card(
+                task_id=task_id, attempt=attempt, epoch_id=active_epoch_id, intent_revision=current_intent_rev,
+                access=brief.access.value, write_scope=brief.write_scope, goal=brief.goal,
+                frozen_ac_ids=[ac.id for ac in brief.acceptance_criteria if ac.id],
+                observed=prev_observed, claimed=_sanitize_prev_claimed_for_epoch_card(prev_claimed),
+                workspace_action=continuation_plan.workspace_action, workspace_reused=workspace_reused,
+                feedback=effective_feedback, rework_reason=brief.extra_instructions,
+                max_chars=ctx_cfg.worker.epoch_card_max_chars,
+            )
 
         def _make_budget_ctx(pack: ContextPack | None, *, is_delta: bool, prompt_char_len: int) -> ToolBudgetContext:
             included_files = tuple(getattr(pack, "included_files", ()) or ())
@@ -4381,6 +4536,9 @@ def _run_claimed_attempt(
                         render_worker_prompt,
                         context_pack_markdown=context_pack_markdown,
                         delivery_notice=delivery_notice,
+                        epoch_card=epoch_card_text,
+                        active_amendments=active_amendments,
+                        intent_revision=current_intent_rev,
                         budget_guidance=budget_guidance,
                     ),
                 )
@@ -4401,6 +4559,16 @@ def _run_claimed_attempt(
         budget_tracker = _RunnerBudgetTracker(budget_plan, role=role_label)
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
+        stale_during_sync = False
+        if current_intent_rev > 0 and current_intent_rev != last_intent_rev:
+            mark_synced = getattr(ledger, "mark_task_intent_synced", None)
+            if callable(mark_synced):
+                mark_synced(task_id, intent_revision=current_intent_rev)
+                # Sync clears intent_stale, including changes that raced prompt preparation.
+                get_run = getattr(ledger, "get_run", None)
+                if callable(get_run):
+                    synced_run = get_run(run_id) or {}
+                    stale_during_sync = int(synced_run.get("intent_revision") or 0) > current_intent_rev
         budget_tracker.seed_initial_prompt(
             prompt_text,
             adapter_kind=adapter_kind,
@@ -4470,12 +4638,24 @@ def _run_claimed_attempt(
         if isinstance(adapter, GenericCLIAdapter)
         else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
     )
+    ctx_machine = ContextBudgetMachine(ctx_cfg, epoch_id=active_epoch_id)
     observe_context = partial(
-        _round_context, cfg=load_context_budget_config(paths), brief=brief, tracker=budget_tracker,
+        _round_context, cfg=ctx_cfg, brief=brief, tracker=budget_tracker,
         adapter_kind=adapter_kind, prompt_bytes=len(initial_prompt_text.encode("utf-8")),
-        use_resume_delta=use_resume_delta,
-        workspace_reused=bool(reuse_dir is not None and ws is not None and not ws.disposable),
+        use_resume_delta=use_resume_delta, workspace_reused=workspace_reused,
+        budget_machine=ctx_machine, is_read_only=is_read_only, epoch_id=active_epoch_id,
+        epoch_reason=epoch_reason, prompt_mode_override="fresh_epoch" if forced_fresh_epoch else None,
     )
+
+    def _context_allows_same_session_resume(ctx_obs: ContextObservation | None) -> bool:
+        return ctx_obs is None or can_inner_heal_same_session(ctx_cfg, ctx_obs.pressure_state, ctx_obs.confidence)
+
+    def _task_is_intent_stale_now() -> bool:
+        if stale_during_sync:
+            return True
+        checker = getattr(ledger, "is_task_intent_stale", None)
+        return bool(checker(task_id)) if callable(checker) else False
+
     output_buffered = adapter_kind == "generic_cli"
     phase_state["output_buffered"] = output_buffered
     resume_access = brief.access
@@ -5612,6 +5792,8 @@ def _run_claimed_attempt(
             and auto_resume_count == 0
             and not tool_budget_aborted
             and budget_tracker.remaining_work_units() >= 8.0
+            and _context_allows_same_session_resume(context_observation)
+            and not _task_is_intent_stale_now()
         ):
             if agent_span is not None:
                 _span_finish(ledger, agent_span, agent_span_end, outcome="timeout")
@@ -6074,10 +6256,21 @@ def _run_claimed_attempt(
                     if common_obs.get(token_key) is not None:
                         crash_context[token_key] = common_obs[token_key]
                 if context_observation is not None:
-                    common_obs["context"] = observe_context(
+                    context_observation = observe_context(
                         wrapup_events, agent_transport=agent_transport, previous=context_observation, wrapup=True,
                         context_signal=context_signal,
                     )
+                    common_obs["context"] = context_observation
+            if (
+                reason and context_observation is not None and ctx_cfg.mode == "enforce"
+                and context_observation.pressure_state in ("high", "critical")
+                and (context_observation.confidence in HIGH_CONFIDENCE_SOURCES or reason == "timeout")
+            ):
+                context_observation = context_observation.model_copy(update={
+                    "requires_context_decision": True,
+                    "epoch_reason": context_observation.epoch_reason or f"wrapup_failed_{reason}",
+                })
+                common_obs["context"] = context_observation
         assistant_text = final_text
         messages = assistant_text or "\n".join(
             ev.text for ev in events if ev.kind in ("final", "message") and ev.text
@@ -6277,6 +6470,7 @@ def _run_claimed_attempt(
                 # never the broken round's counters or an auto-resume/inner-heal shim.
                 tool_use_count = 0
                 budget_tracker.reset_for_clean_fallback()
+                ctx_machine.reset_for_fresh_epoch(next_epoch_id=active_epoch_id)
                 common_obs.pop("context", None)
                 prompt_text = initial_prompt_text
                 if budget_plan.enabled:
@@ -6955,6 +7149,16 @@ def _run_claimed_attempt(
             )
         )
 
+        if (
+            not is_read_only and context_observation is not None and context_observation.requires_context_decision
+            and final_state in (TaskState.FAILED, TaskState.INTERRUPTED)
+            and failure_kind in (FailureKind.NONE, FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
+            and not (effective_tampering or has_overlay_integrity_error or budget_violations
+                     or observed_scope_violations or revert_failures or revert_res.reverted_files
+                     or pre_obs.reparse_violations or ws_obs.reparse_violations or pre_obs.head_moved or ws_obs.head_moved)
+        ):
+            final_state = TaskState.INTERRUPTED
+
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
                 and failure_kind not in (FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
@@ -6970,6 +7174,8 @@ def _run_claimed_attempt(
                                          or revert_res.reverted_files)
                 and not round_same_cause
                 and not critical_inner_heal_blocked
+                and _context_allows_same_session_resume(context_observation)
+                and not _task_is_intent_stale_now()
                 and claimed.status != "needs_decision"):
             inner_heal_rounds += 1
             prev_round_failure_sig = failure_signature
@@ -7085,6 +7291,16 @@ def _run_claimed_attempt(
                         review_verdict = "fail"
                     elif any(receipt.verdict == "inconclusive" for receipt in replay_receipts):
                         review_verdict = "unverified"
+        if final_state not in (TaskState.CANCELLED, TaskState.NEEDS_DECISION) and _task_is_intent_stale_now():
+            run_now = ledger.get_run(run_id) if callable(getattr(ledger, "get_run", None)) else None
+            now_rev = int((run_now or {}).get("intent_revision") or current_intent_rev)
+            if _has_stopping_intent_since(run_dir, after_rev=current_intent_rev, current_rev=now_rev):
+                final_state = TaskState.NEEDS_DECISION
+                failure_detail = (
+                    f"Run intent_revision changed ({current_intent_rev} -> {now_rev}) "
+                    f"with tighten/supersede during attempt; {failure_detail}"
+                )[:400]
+                record_failure = None
         observed = _observed(
             agent_id=agent.agent_id,
             family=routed_family,

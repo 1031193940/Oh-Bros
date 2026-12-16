@@ -58,7 +58,12 @@ from oh_bros.storage.checkpoint import (
     _reject_json_constant as _reject_json_constant,
 )
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.storage.sqlite_ledger import Ledger, _row_requires_budget_decision, normalize_project_root
+from oh_bros.storage.sqlite_ledger import (
+    Ledger,
+    _row_requires_budget_decision,
+    _row_requires_context_decision,
+    normalize_project_root,
+)
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.workspace.feature_partitioner import PartitionPlan, validate_and_partition_feature
 from oh_bros.workspace.integrator import (
@@ -3904,6 +3909,7 @@ class AutonomousDagRuntime:
                         or stored_res is not None
                         or stored_obs is not None
                         or _row_requires_budget_decision(row)
+                        or _row_requires_context_decision(row)
                         or _is_same_cause_halt(row, stored_obs)
                         or _extract_claimed_status(row, stored_claimed) == "needs_decision"
                         or bool(_extract_raw_observed_violations(row)[0])
@@ -4419,6 +4425,22 @@ class AutonomousDagRuntime:
                 escalation_payload={
                     "state": TaskState.INTERRUPTED.value,
                     "requires_budget_decision": True,
+                },
+            )
+        if (
+            str(row.get("state") or "") == TaskState.INTERRUPTED.value
+            and _row_requires_context_decision(row)
+        ):
+            return OneWayDoorInterrupt(
+                reason="execution_failed",
+                task_id=task_id,
+                detail=(
+                    "Task paused due to context budget exhaustion and requires an explicit "
+                    "continue/reroute/cancel decision before it can run again."
+                ),
+                escalation_payload={
+                    "state": TaskState.INTERRUPTED.value,
+                    "requires_context_decision": True,
                 },
             )
         try:

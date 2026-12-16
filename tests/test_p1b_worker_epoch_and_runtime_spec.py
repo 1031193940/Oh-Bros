@@ -1,0 +1,240 @@
+"""Continuation policy at the worker and DAG recovery boundaries."""
+
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from functools import partial
+from unittest.mock import Mock, patch
+
+import pytest
+
+import test_v05_phase1_fpy_pool_spec as phase1
+from oh_bros import runner
+from oh_bros.contracts import (
+    ContextBudgetConfig,
+    ContextObservation,
+    FailureKind,
+    NormalizedEvent,
+    TaskBrief,
+    TaskState,
+)
+from oh_bros.execution.context_budget import ContextBudgetMachine
+from oh_bros.runtime import AutonomousDagRuntime
+from oh_bros.storage.host_context import append_intent_log_entry
+
+isolated = phase1.isolated
+lab = phase1.lab
+worker = phase1.worker
+
+
+def test_context_interrupt_released_by_prepared_state():
+    row = {
+        "state": "interrupted",
+        "brief_json": TaskBrief(goal="inspect").model_dump_json(),
+        "result_json": json.dumps({"observed": {"context": {"requires_context_decision": True}}}),
+    }
+    inspect = partial(
+        AutonomousDagRuntime._inspect_row_for_interrupt, task_id="task", row=row, observed=None, contract_paths=[],
+    )
+    interrupt = inspect()
+    assert interrupt.reason == "execution_failed"
+    assert interrupt.escalation_payload["requires_context_decision"] is True
+    row["state"] = "prepared"
+    assert inspect() is None
+
+
+def test_previous_context_defaults_and_claimed_allowlist():
+    for raw in (None, "{", "[]", '{"observed": [], "claimed": 10}'):
+        assert runner._previous_attempt_context({"result_json": raw}) == ({}, {}, "unknown", "none", 0)
+    data = {"observed": {"context": {"pressure_state": [], "confidence": {}, "epoch_id": -2}}}
+    assert runner._previous_attempt_context({"result_json": json.dumps(data)})[2:] == ("unknown", "none", 0)
+    safe = {"parse_mode": "structured", "open_questions": ["Which branch?"], "findings": []}
+    claimed = dict(safe, summary="untrusted", family="vendor", model="engine", agent_id="writer")
+    assert runner._sanitize_prev_claimed_for_epoch_card(claimed) == safe
+
+
+def test_round_machine_hysteresis_and_fresh_epoch_reporting():
+    cfg = ContextBudgetConfig(mode="enforce")
+    machine = ContextBudgetMachine(cfg, epoch_id=1)
+    tracker = Mock()
+    tracker.context_byte_counters.return_value = (42, 0, 0)
+    observe = partial(
+        runner._round_context, cfg=cfg, brief=TaskBrief(goal="review", session_mode="resume"),
+        tracker=tracker, adapter_kind="kimi-code", agent_transport="kimi-acp",
+        prompt_bytes=42, use_resume_delta=False, workspace_reused=False, previous=None,
+    )
+
+    def window(used):
+        return [NormalizedEvent(kind="other", raw={"sessionUpdate": "usage_update", "used": used, "size": 100})]
+
+    legacy = observe(window(65))
+    assert (legacy.pressure_state, legacy.prompt_mode, legacy.epoch_action) == ("soft", "resume_full_brief", "resume_full")
+    assert legacy.epoch_id == 0 and not legacy.requires_context_decision
+    fresh = partial(
+        observe, budget_machine=machine, epoch_id=1, epoch_reason="context_pressure_high",
+        prompt_mode_override="fresh_epoch",
+    )
+    high = fresh(window(80))
+    assert high.pressure_state == "high"
+    latched = fresh(window(65), previous=high)
+    assert latched.pressure_state == "high" and latched.peak_input_tokens == 80
+    recovered = fresh(window(40), previous=latched)
+    assert recovered.pressure_state == "normal"
+    assert recovered.epoch_action == recovered.prompt_mode == "fresh_epoch"
+    assert (recovered.epoch_id, recovered.epoch_reason) == (1, "context_pressure_high")
+    assert fresh(window(90), is_read_only=False).requires_context_decision
+
+    tracker.context_byte_counters.return_value = (cfg.proxy_history_bytes.high, 0, 0)
+    exhausted = ContextBudgetMachine(cfg, epoch_id=cfg.worker.max_epochs_per_task)
+    for read_only in (True, False):
+        proxy = observe([], budget_machine=exhausted, is_read_only=read_only)
+        assert (proxy.pressure_state, proxy.confidence) == ("high", "proxy_bytes")
+        assert not proxy.requires_context_decision
+
+
+def test_intent_context_replays_only_committed_revisions(tmp_path):
+    load = partial(runner._load_run_intent_context, run_dir=tmp_path)
+    stopping = partial(runner._has_stopping_intent_since, tmp_path)
+    assert load({}, {}) == (0, 0, False, False, [], [])
+    assert load({"intent_revision": 1}, {}) == (1, 0, True, True, [], [])
+    assert stopping(after_rev=0, current_rev=1)
+    for revision, action in enumerate(("add", "relax", "supersede", "tighten"), start=1):
+        entry = {"rev": revision, "action": action, "source": "user_explicit", "target": "run", "text": action}
+        if action == "supersede":
+            entry["old_ref"] = "rev:1"
+        append_intent_log_entry(tmp_path, entry)
+    run = {"intent_revision": 3}
+    current, last, changed, substantial, active, superseded = load(run, {"last_intent_revision": 2})
+    assert (current, last, changed, substantial) == (3, 2, True, True)
+    assert [entry["rev"] for entry in active] == [2, 3]
+    assert [entry["rev"] for entry in superseded] == [1]
+    assert load(run, {"last_intent_revision": 3})[2:4] == (False, False)
+    assert not stopping(after_rev=0, current_rev=2)
+    assert stopping(after_rev=2, current_rev=3)
+    assert stopping(after_rev=3, current_rev=4)
+    assert not stopping(after_rev=4, current_rev=4)
+
+
+def _amend(lab, action):
+    lab.db.append_intent_amendment(
+        "phase1", run_dir=lab.paths.runs_dir / "phase1", source="user_explicit",
+        action=action, text="Keep the public interface stable",
+    )
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_read_only_pressure_starts_fresh_or_stops_before_spawn(lab, worker, monkeypatch, exhausted):
+    cfg = ContextBudgetConfig(mode="enforce")
+    monkeypatch.setattr(runner, "load_context_budget_config", lambda paths: cfg)
+    task_id = phase1.task(lab, "inspect", role="explore", session_mode="resume", resume_session_id="prior")
+    previous = {
+        "observed": {"context": {"pressure_state": "high", "confidence": "reported_window",
+                                 "epoch_id": cfg.worker.max_epochs_per_task if exhausted else 0}},
+        "claimed": {"summary": "untrusted-summary", "open_questions": ["Was the cache warm?"]},
+    }
+    with closing(sqlite3.connect(lab.db.db_path)) as connection, connection:
+        connection.execute("UPDATE tasks SET result_json=? WHERE task_id=?", (json.dumps(previous), task_id))
+    adapter = runner.get_adapter("codex", paths=lab.paths)
+    with patch.object(type(adapter), "build_invocation", wraps=adapter.build_invocation) as invocation:
+        result = runner.execute_task(task_id, paths=lab.paths)
+    context = result.observed.context
+    assert result.observed.failure_kind == FailureKind.NONE, result.observed.failure_detail
+    if exhausted:
+        invocation.assert_not_called()
+        assert not worker.turns and result.state == TaskState.NEEDS_DECISION
+        assert context.requires_context_decision and context.epoch_reason == "epoch_fuse_exhausted"
+        assert context.epoch_id == cfg.worker.max_epochs_per_task and context.pressure_state == "high"
+        assert "max_epochs_per_task" in result.observed.failure_detail
+    else:
+        assert result.state == TaskState.SUCCEEDED
+        assert invocation.call_args.kwargs["resume_session_id"] is None
+        assert context.epoch_id == 1 and context.prompt_mode == context.epoch_action == "fresh_epoch"
+        assert context.epoch_reason == "context_pressure_high"
+        prompt = worker.turns[0][1]
+        assert "Epoch Card" in prompt and "Was the cache warm?" in prompt
+        assert "untrusted-summary" not in prompt and "## Resume Delta" not in prompt
+
+
+@pytest.mark.parametrize("retained", [True, False])
+def test_revised_write_resume_preserves_worktree_or_starts_clean(lab, worker, tmp_path, retained):
+    task_id = phase1.task(
+        lab, "writer", access="write", write_scope=["core.py"], session_mode="resume", resume_session_id="prior",
+    )
+    if retained:
+        marker = phase1.put(tmp_path, "retained/core.py", "uncommitted")
+        lab.db.set_task_paths(task_id, worktree_path=str(marker.parent))
+    _amend(lab, "add")
+    result = runner.execute_task(task_id, paths=lab.paths)
+    context = result.observed.context
+    row = lab.db.get_task(task_id)
+    if retained:
+        assert not worker.turns and result.state == TaskState.INTERRUPTED
+        assert result.observed.failure_kind == FailureKind.CANCELLED
+        assert context.epoch_reason == "intent_revision_changed_write_worktree" and context.requires_context_decision
+        assert row["worktree_path"] == str(marker.parent) and marker.read_text() == "uncommitted"
+        assert row["last_intent_revision"] == 0
+    else:
+        assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
+        assert row["last_intent_revision"] == 1
+        assert context.epoch_reason == "intent_revision_changed" and not context.workspace_reused
+        assert "workspace_action=new_clean" in worker.turns[0][1]
+        assert "Keep the public interface stable" in worker.turns[0][1]
+
+
+@pytest.mark.parametrize(("mode", "pressure", "confidence", "heals"), [
+    ("enforce", "high", "reported_window", 0),
+    ("enforce", "critical", "per_step_total", 0),
+    ("enforce", "high", "proxy_bytes", 1),
+    ("shadow", "high", "reported_window", 1),
+])
+def test_inner_heal_context_gate(lab, worker, monkeypatch, mode, pressure, confidence, heals):
+    monkeypatch.setattr(runner, "load_context_budget_config", lambda paths: ContextBudgetConfig(mode=mode))
+    critical = pressure == "critical"
+    context = ContextObservation(pressure_state=pressure, confidence=confidence, requires_context_decision=critical)
+    monkeypatch.setattr(runner, "_round_context", lambda *args, **kwargs: context)
+    check = phase1.criterion("broken", f'"{sys.executable}" tests/check.py')
+    task_id = phase1.task(
+        lab, "heal", access="write", write_scope=["core.py", "tests/check.py"], max_inner_heal=1,
+        frozen_paths=["tests/check.py"], max_changed_lines=1, acceptance_criteria=[check],
+    )
+    result = runner.execute_task(task_id, paths=lab.paths)
+    assert result.state == (TaskState.INTERRUPTED if critical else TaskState.FAILED)
+    assert result.observed.inner_heal_rounds == heals and len(worker.turns) == 1 + heals
+
+
+@pytest.mark.parametrize("action", ["tighten", "relax"])
+def test_mid_attempt_stopping_intent_requires_decision(lab, worker, monkeypatch, action):
+    task_id = phase1.task(lab, "inspect", role="explore")
+    observe = runner._round_context
+
+    def amend_during_attempt(*args, **kwargs):
+        _amend(lab, action)
+        return observe(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_round_context", amend_during_attempt)
+    with patch.object(runner.CircuitBreakerManager, "record_failure") as failure:
+        result = runner.execute_task(task_id, paths=lab.paths)
+    failure.assert_not_called()
+    assert result.observed.failure_kind == FailureKind.NONE
+    if action == "tighten":
+        assert result.state == TaskState.NEEDS_DECISION
+        assert "intent_revision changed (0 -> 1)" in result.observed.failure_detail
+    else:
+        assert result.state == TaskState.SUCCEEDED
+
+
+def test_intent_arriving_during_prompt_sync_is_not_lost(lab, worker, monkeypatch):
+    task_id = phase1.task(lab, "inspect", role="explore")
+    _amend(lab, "add")
+    mark_synced = runner.Ledger.mark_task_intent_synced
+
+    def amend_then_sync(ledger, task_id, *, intent_revision):
+        _amend(lab, "tighten")
+        mark_synced(ledger, task_id, intent_revision=intent_revision)
+
+    monkeypatch.setattr(runner.Ledger, "mark_task_intent_synced", amend_then_sync)
+    result = runner.execute_task(task_id, paths=lab.paths)
+    assert lab.db.get_task(task_id)["last_intent_revision"] == 1
+    assert result.state == TaskState.NEEDS_DECISION
+    assert "intent_revision changed (1 -> 2)" in result.observed.failure_detail
