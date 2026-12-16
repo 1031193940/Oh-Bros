@@ -8,13 +8,16 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from oh_bros.paths import OhBrosPaths
 
 _CHANNELS = ("status", "artifact", "hook_inject")
+INTENT_ACTIONS = ("add", "supersede", "tighten", "relax")
+SUBSTANTIAL_INTENT_ACTIONS = frozenset(INTENT_ACTIONS)
+STOPPING_INTENT_ACTIONS = frozenset({"supersede", "tighten"})
 
 
 def host_context_dir(paths: OhBrosPaths) -> Path:
@@ -31,6 +34,123 @@ def _is_link(path: Path) -> bool:
     except FileNotFoundError:
         return False
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def intent_log_path(run_dir: Path) -> Path:
+    return run_dir / "context" / "intent_log.jsonl"
+
+
+def resolve_intent_state(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    revisions: dict[int, Mapping[str, Any]] = {}
+    superseded_revisions: set[int] = set()
+    for entry in entries:
+        revision = entry.get("rev")
+        if type(revision) is not int or revision <= 0 or revision in revisions:
+            continue
+        revisions[revision] = entry
+        if entry.get("action") == "supersede":
+            reference = str(entry.get("old_ref") or "").strip().removeprefix("rev:").strip()
+            try:
+                old_revision = int(reference)
+            except ValueError:
+                continue
+            if reference.isdecimal() and old_revision < revision:
+                superseded_revisions.add(old_revision)
+    active: list[dict[str, Any]] = []
+    superseded: list[dict[str, Any]] = []
+    for revision, entry in sorted(revisions.items()):
+        (superseded if revision in superseded_revisions else active).append(dict(entry))
+    return active, superseded
+
+
+def resolve_active_intent_amendments(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return resolve_intent_state(entries)[0]
+
+
+def compute_effective_objective_sha256(objective: str, active_amendments: Sequence[Mapping[str, Any]]) -> str:
+    amendments = [
+        {
+            "rev": int(entry["rev"]),
+            "target": str(entry.get("target") or "run"),
+            "action": str(entry.get("action") or ""),
+            "text": str(entry.get("text") or ""),
+        }
+        for entry in sorted(active_amendments, key=lambda item: int(item["rev"]))
+    ]
+    canonical = json.dumps(
+        {"objective": objective or "", "amendments": amendments},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def read_intent_log(
+    run_dir: Path, *, after_rev: int = 0, max_rev: int | None = None, max_bytes: int = 2_097_152,
+) -> list[dict[str, Any]]:
+    path = intent_log_path(run_dir)
+    revisions: dict[int, dict[str, Any]] = {}
+    try:
+        if _is_link(run_dir) or _is_link(path.parent) or _is_link(path) or not path.is_file():
+            return []
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            remaining = max_bytes
+            while remaining > 0:
+                line = stream.readline(remaining)
+                if not line:
+                    break
+                remaining -= len(line)
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                revision = entry.get("rev")
+                if type(revision) is not int or revision <= 0 or revision <= after_rev:
+                    continue
+                if max_rev is None or revision <= max_rev:
+                    revisions.setdefault(revision, entry)
+    except OSError:
+        return []
+    return [revisions[revision] for revision in sorted(revisions)]
+
+
+def validate_intent_amendment(source: str, action: str, target: str, text: str, old_ref: str | None) -> None:
+    if source != "user_explicit":
+        raise ValueError("Only user_explicit intent amendments are allowed.")
+    if action not in INTENT_ACTIONS:
+        raise ValueError("Invalid intent action.")
+    for name, value in (("target", target), ("text", text)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Intent {name} must be a non-empty string.")
+    if action == "supersede" and (not isinstance(old_ref, str) or not old_ref.strip()):
+        raise ValueError("Intent supersede requires a non-empty old_ref.")
+
+
+def append_intent_log_entry(run_dir: Path, entry: Mapping[str, Any]) -> Path:
+    validate_intent_amendment(
+        entry.get("source", ""), entry.get("action", ""), entry.get("target", ""), entry.get("text", ""),
+        entry.get("old_ref"),
+    )
+    revision = entry.get("rev")
+    if type(revision) is not int or revision < 1:
+        raise ValueError("Intent rev must be a positive integer.")
+    line = json.dumps(dict(entry), ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+    path = intent_log_path(run_dir)
+    if _is_link(run_dir) or _is_link(path.parent) or _is_link(path):
+        raise OSError("Refusing to append to a linked intent log path.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "ab") as stream:
+        stream.write(line.encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
 
 
 def _read(path: Path) -> dict[str, Any]:

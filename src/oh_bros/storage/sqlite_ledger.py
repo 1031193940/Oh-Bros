@@ -56,6 +56,15 @@ from oh_bros.check_rules import (
     path_matches_any, resolve_check_mode, scopes_overlap,
 )
 
+from oh_bros.storage.host_context import (
+    STOPPING_INTENT_ACTIONS,
+    append_intent_log_entry,
+    compute_effective_objective_sha256,
+    read_intent_log,
+    resolve_intent_state,
+    validate_intent_amendment,
+)
+
 SCHEMA_VERSION = 6
 
 MAX_CONTINUES = 2
@@ -131,6 +140,19 @@ CREATE TABLE IF NOT EXISTS runs (
     updated_at TEXT NOT NULL,
     integration_verify_gen INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS context_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    change_kind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_context_changes_run_seq ON context_changes(run_id, seq);
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
@@ -464,6 +486,10 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # M4 Wave 1A: native phase attribution on the existing v6 attempt_phases table.
     ("attempt_phases", "agent_id", "TEXT NOT NULL DEFAULT ''"),
     ("decisions", "expanded_write_scope_json", "TEXT"),
+    ("runs", "intent_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "effective_objective_sha256", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "intent_stale", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "last_intent_revision", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -499,6 +525,10 @@ def _normalize_risk(risk: str | RiskLevel) -> str:
 
 class ConflictError(RuntimeError):
     """Raised on idempotency mismatch or revision CAS failure."""
+
+
+class _ContextDecisionRequired(ConflictError):
+    """Pre-claim refusal that must retain the queue ticket deletion."""
 
 
 class ScopeConflictError(ConflictError):
@@ -651,6 +681,28 @@ def _budget_decision_msg(task_id: str) -> str:
         f"Task '{task_id}' hit its tool-call budget and requires an explicit continue/reroute/cancel "
         "decision before re-claiming."
     )
+
+
+def _context_decision_msg(task_id: str) -> str:
+    return (
+        f"Task '{task_id}' requires an explicit context decision (requires_context_decision) "
+        "before re-claiming: continue, reroute or cancel."
+    )
+
+
+def _row_requires_context_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+    try:
+        if row["state"] != TaskState.INTERRUPTED.value:
+            return False
+        raw = row["result_json"]
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        result = json.loads(raw)
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        return False
+    observed = result.get("observed") if isinstance(result, dict) else None
+    context = observed.get("context") if isinstance(observed, dict) else None
+    return isinstance(context, dict) and context.get("requires_context_decision") is True
 
 
 def _row_requires_budget_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
@@ -1384,6 +1436,105 @@ class Ledger:
                 f"{run_row['project_root']!r}, not the requested project root."
             )
 
+    @staticmethod
+    def _record_context_change(
+        conn: sqlite3.Connection, *, run_id: str, entity_kind: str, entity_id: str,
+        revision: int = 0, attempt: int = 0, change_kind: str, created_at: str | None = None,
+    ) -> int:
+        cursor = conn.execute(
+            """INSERT INTO context_changes(run_id, entity_kind, entity_id, revision, attempt, change_kind, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, entity_kind, entity_id, revision, attempt, change_kind, created_at or utc_now_iso()),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def list_context_changes(self, run_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM context_changes WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (run_id, after_seq, max(1, min(int(limit), 2000))),
+            )
+            return [dict(row) for row in rows]
+
+    def latest_context_change_seq(self, run_id: str) -> int:
+        with self._tx() as conn:
+            return int(conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM context_changes WHERE run_id = ?", (run_id,)
+            ).fetchone()[0])
+
+    def append_intent_amendment(
+        self, run_id: str, *, run_dir: Path | None = None, source: str, action: str, text: str,
+        target: str = "run", old_ref: str | None = None, reason: str = "", created_at: str | None = None,
+    ) -> dict[str, Any]:
+        validate_intent_amendment(source, action, target, text, old_ref)
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT objective, intent_revision FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            now = created_at or utc_now_iso()
+            previous_revision = int(row["intent_revision"] or 0)
+            revision = previous_revision + 1
+            prior = read_intent_log(run_dir, max_rev=previous_revision) if run_dir is not None else []
+            entry: dict[str, Any] = {
+                "rev": revision, "source": source, "target": target.strip(), "action": action,
+                "text": text.strip(), "reason": (reason or "").strip(), "created_at": now,
+            }
+            if old_ref and old_ref.strip():
+                entry["old_ref"] = old_ref.strip()
+            active, superseded = resolve_intent_state([*prior, entry])
+            digest = compute_effective_objective_sha256(str(row["objective"] or ""), active)
+            if run_dir is not None:
+                append_intent_log_entry(run_dir, entry)
+            conn.execute(
+                "UPDATE runs SET intent_revision = ?, effective_objective_sha256 = ?, updated_at = ? WHERE run_id = ?",
+                (revision, digest, now, run_id),
+            )
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="run", entity_id=run_id,
+                revision=revision, change_kind=f"intent_{action}", created_at=now,
+            )
+            running = conn.execute(
+                "SELECT task_id, revision, attempt FROM tasks WHERE run_id = ? AND state = 'running' ORDER BY task_id",
+                (run_id,),
+            ).fetchall()
+            for task in running:
+                conn.execute(
+                    "UPDATE tasks SET intent_stale = 1, updated_at = ? WHERE task_id = ?", (now, task["task_id"]),
+                )
+                self._record_context_change(
+                    conn, run_id=run_id, entity_kind="task", entity_id=task["task_id"],
+                    revision=task["revision"], attempt=task["attempt"], change_kind="task_intent_stale", created_at=now,
+                )
+            return {
+                "ok": True, "run_id": run_id, "previous_revision": previous_revision, "intent_revision": revision,
+                "effective_objective_sha256": digest, "entry": entry, "active_amendments": active,
+                "superseded_amendments": superseded, "stale_running_task_ids": [task["task_id"] for task in running],
+                "stopping_action": action in STOPPING_INTENT_ACTIONS,
+            }
+
+    def get_run_intent_revision(self, run_id: str) -> int:
+        return self.list_runs_intent_revisions([run_id]).get(run_id, 0)
+
+    def list_runs_intent_revisions(self, run_ids: Sequence[str]) -> dict[str, int]:
+        if not run_ids:
+            return {}
+        placeholders = ",".join("?" for _ in run_ids)
+        with self._tx() as conn:
+            rows = conn.execute(f"SELECT run_id, intent_revision FROM runs WHERE run_id IN ({placeholders})", run_ids)
+            return {row["run_id"]: int(row["intent_revision"]) for row in rows}
+
+    def mark_task_intent_synced(self, task_id: str, *, intent_revision: int) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                "UPDATE tasks SET last_intent_revision = ?, intent_stale = 0, updated_at = ? WHERE task_id = ?",
+                (intent_revision, utc_now_iso(), task_id),
+            )
+
+    def is_task_intent_stale(self, task_id: str) -> bool:
+        with self._tx() as conn:
+            row = conn.execute("SELECT intent_stale FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return bool(row and row["intent_stale"])
+
     def ensure_run(
         self,
         run_id: str,
@@ -1404,6 +1555,10 @@ class Ledger:
                         "UPDATE runs SET objective = ?, updated_at = ? WHERE run_id = ?",
                         (objective, now, run_id),
                     )
+                    self._record_context_change(
+                        conn, run_id=run_id, entity_kind="run", entity_id=run_id,
+                        change_kind="run_objective_set", created_at=now,
+                    )
                     row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
                 return dict(row)
             self._assert_no_case_collision(conn, run_id)
@@ -1414,6 +1569,9 @@ class Ledger:
                 VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
                 """,
                 (run_id, project_root, objective, base_commit, now, now, norm_root),
+            )
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_created", created_at=now,
             )
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row)
@@ -1426,9 +1584,13 @@ class Ledger:
                 raise KeyError(f"Run '{run_id}' not found")
             if not overwrite and str(row["objective"] or "").strip():
                 return
+            now = utc_now_iso()
             conn.execute(
                 "UPDATE runs SET objective = ?, updated_at = ? WHERE run_id = ?",
-                (objective, utc_now_iso(), run_id),
+                (objective, now, run_id),
+            )
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_objective_set", created_at=now,
             )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -1638,6 +1800,9 @@ class Ledger:
                     """,
                     (run_id, project_root, objective or brief.goal, base_commit, now, now, norm_root),
                 )
+                self._record_context_change(
+                    conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_created", created_at=now,
+                )
             else:
                 self._assert_run_project_root(run_row, norm_root)
 
@@ -1676,8 +1841,8 @@ class Ledger:
                     task_id, run_id, request_id, role, agent_id, family, model, effort,
                     state, revision, attempt, brief_json, depends_on_json, created_at, updated_at,
                     provider, provider_channel, account_fingerprint, tier, competing_group, access,
-                    author_families_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    author_families_json, last_intent_revision
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -1700,7 +1865,12 @@ class Ledger:
                     competing_group,
                     brief.access.value,
                     json.dumps(author_families),
+                    run_row["intent_revision"] if run_row is not None else 0,
                 ),
+            )
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="task", entity_id=task_id,
+                revision=1, change_kind="task_prepared", created_at=now,
             )
             if _native_tasks_dir is not None:
                 conn.execute("UPDATE tasks SET prompt_path = ? WHERE task_id = ?",
@@ -1939,12 +2109,23 @@ class Ledger:
                 self._interrupt_if_unleased(conn, task["task_id"], task["attempt"], now_iso)
 
     @contextmanager
+    def _claim_or_enqueue_tx(self) -> Iterator[sqlite3.Connection]:
+        # Only the preflight ticket cleanup may commit on a context refusal.
+        with self._tx(immediate=True) as conn:
+            try:
+                yield conn
+                return
+            except _ContextDecisionRequired as exc:
+                refusal = exc
+        raise refusal
+
+    @contextmanager
     def _claim_tx(
         self, task_id: str,
     ) -> Iterator[tuple[sqlite3.Connection, datetime, sqlite3.Row]]:
         """Fence abandoned attempts even when the subsequent claim is refused."""
         refusal: ConflictError | LeaseUnavailableError | None = None
-        with self._tx(immediate=True) as conn:
+        with self._claim_or_enqueue_tx() as conn:
             task = conn.execute(
                 """SELECT t.*, r.status AS run_status FROM tasks t JOIN runs r ON r.run_id = t.run_id
                    WHERE t.task_id = ?""", (task_id,),
@@ -2007,6 +2188,9 @@ class Ledger:
         if _row_requires_budget_decision(task):
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
             raise ConflictError(_budget_decision_msg(task_id))
+        if _row_requires_context_decision(task):
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            raise _ContextDecisionRequired(_context_decision_msg(task_id))
         if task["state"] not in CLAIMABLE_STATES:
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
             raise ConflictError(
@@ -2049,6 +2233,10 @@ class Ledger:
             (TaskState.RUNNING.value, next_attempt, waited_s, now_iso, task_id),
         )
         conn.execute("INSERT INTO issued_attempts VALUES(?,?)", (task_id, next_attempt))
+        Ledger._record_context_change(
+            conn, run_id=task["run_id"], entity_kind="task", entity_id=task_id,
+            revision=task["revision"] + 1, attempt=next_attempt, change_kind="task_claimed", created_at=now_iso,
+        )
         return next_attempt, slot_id
 
     def claim_task_attempt(
@@ -2228,7 +2416,7 @@ class Ledger:
         now_dt = _now()
         now_iso = _iso(now_dt)
         exp_iso = _iso(now_dt + timedelta(seconds=ttl_s))
-        with self._tx(immediate=True) as conn:
+        with self._claim_or_enqueue_tx() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task is None:
                 raise KeyError(f"Task '{task_id}' not found")
@@ -2245,6 +2433,9 @@ class Ledger:
             if _row_requires_budget_decision(task):
                 conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
                 raise ConflictError(_budget_decision_msg(task_id))
+            if _row_requires_context_decision(task):
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                raise _ContextDecisionRequired(_context_decision_msg(task_id))
             if state == TaskState.RUNNING.value:
                 raise ConflictError(f"Task '{task_id}' is already running.")
             if state in (TaskState.PREPARED.value, TaskState.INTERRUPTED.value, TaskState.FAILED.value):
@@ -2487,7 +2678,7 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             task = conn.execute(
                 """
-                SELECT task_id, run_id, attempt, state, role, brief_json, family, access, result_json,
+                SELECT task_id, run_id, revision, attempt, state, role, brief_json, family, access, result_json,
                        author_families_json, last_failure_sig, failure_streak, last_counted_attempt
                 FROM tasks WHERE task_id = ?
                 """,
@@ -2589,6 +2780,11 @@ class Ledger:
                 _record_review_finding_patterns_in_tx(conn, task_row=task, result=result, now=now)
             conn.execute(
                 "UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id)
+            )
+            self._record_context_change(
+                conn, run_id=result.run_id, entity_kind="task", entity_id=result.task_id,
+                revision=task["revision"] + 1, attempt=result.attempt,
+                change_kind=f"attempt_{result.state.value}", created_at=now,
             )
             return True
 
@@ -2813,6 +3009,10 @@ class Ledger:
                     json.dumps(list(expanded_write_scope))
                     if decision == DecisionKind.CONTINUE and expanded_write_scope else None,
                 ),
+            )
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="task", entity_id=task_id, revision=expected_revision + 1,
+                attempt=next_attempt, change_kind=f"decision_{decision.value}", created_at=now,
             )
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
@@ -3570,7 +3770,7 @@ class Ledger:
     def set_run_applied(self, run_id: str, *, applied_state: str, rollback_ref: str | None = None) -> None:
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE runs
                 SET applied_state = ?,
@@ -3580,6 +3780,10 @@ class Ledger:
                 """,
                 (applied_state, rollback_ref, now, run_id),
             )
+            if updated.rowcount:
+                self._record_context_change(
+                    conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_applied", created_at=now,
+                )
             if applied_state == "applied":
                 conn.execute("DELETE FROM scope_leases WHERE run_id = ?", (run_id,))
 
@@ -3614,6 +3818,12 @@ class Ledger:
                     """,
                     (commit_sha, now, task_id),
                 )
+                task = conn.execute("SELECT revision, attempt FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+                if task is not None:
+                    self._record_context_change(
+                        conn, run_id=run_id, entity_kind="task", entity_id=task_id, revision=task["revision"],
+                        attempt=task["attempt"], change_kind="task_integrated", created_at=now,
+                    )
 
     def integrated_read_generation(self, run_id: str, deps: list[str]) -> int | None:
         """Return the current merged generation only for readers of a transitive integrated write."""
