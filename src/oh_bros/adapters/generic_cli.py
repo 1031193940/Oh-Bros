@@ -54,6 +54,7 @@ class GenericCLIAdapter:
             direct_read_only=has_valid_ro_args,
             resume=False,
             text_stdout=True,
+            context_signal="none",
         )
 
     def _resolve_effort(self, effort: str | None, agent: AgentRecord) -> tuple[str | None, list[str]]:

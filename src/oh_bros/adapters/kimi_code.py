@@ -286,6 +286,7 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
     buffers_tool_start = True
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=True, text_stdout=True, retained_access_label="A Kimi",
+        context_signal="none",
     )
 
     def build_env(

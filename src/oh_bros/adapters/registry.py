@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from typing import Any
 
@@ -37,6 +38,15 @@ def adapter_capabilities(adapter: Any) -> AdapterCapabilities | None:
     """Return declared capabilities only when the adapter exposes a real AdapterCapabilities value."""
     caps = getattr(adapter, "capabilities", None)
     return caps if isinstance(caps, AdapterCapabilities) else None
+
+
+def resolve_adapter_capabilities(adapter: Any, *, transport: str | None = None) -> AdapterCapabilities | None:
+    caps = adapter_capabilities(adapter)
+    if caps is None:
+        return None
+    if (transport or "").strip().lower() in ("acp", "kimi-acp"):
+        return dataclasses.replace(caps, context_signal="reported_window", fresh_session_supported=True)
+    return caps
 
 
 def adapter_declares_direct_read_only(adapter: Any) -> bool:

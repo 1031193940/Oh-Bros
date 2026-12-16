@@ -49,7 +49,7 @@ def _claude_usage(raw: Any) -> tuple[int | None, int | None, int | None, int | N
 
 class ClaudeCodeAdapter:
     agent_id = "claude-code"
-    capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
+    capabilities = AdapterCapabilities(direct_read_only=True, resume=True, context_signal="per_step_total")
 
     def __init__(self) -> None:
         # Stateless by design: `runner._extract_round_usage` deduplicates per round, so no

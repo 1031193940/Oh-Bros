@@ -299,6 +299,7 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     buffers_tool_start = False
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=True, retained_access_label="A cursor-agent",
+        context_signal="cumulative_only",
     )
 
     def build_invocation(

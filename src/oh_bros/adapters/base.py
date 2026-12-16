@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NotRequired, Protocol, TypedDict, Unpack
+from typing import Any, Literal, NotRequired, Protocol, TypedDict, Unpack
 
 from oh_bros.contracts import AccessMode, AgentRecord, NormalizedEvent as NormalizedEvent, TaskBrief
 
@@ -124,6 +124,8 @@ class AdapterCapabilities:
     resume: bool
     text_stdout: bool = False
     retained_access_label: str | None = None
+    context_signal: Literal["reported_window", "per_step_total", "cumulative_only", "none"] = "none"
+    fresh_session_supported: bool = True
 
 
 @dataclass

@@ -371,7 +371,7 @@ def _error_info(event: dict[str, Any]) -> tuple[str, bool]:
 
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
-    capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
+    capabilities = AdapterCapabilities(direct_read_only=True, resume=True, context_signal="per_step_total")
 
     def build_invocation(
         self,

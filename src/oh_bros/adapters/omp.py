@@ -90,6 +90,7 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
     buffers_tool_start = False
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=False, retained_access_label="An omp",
+        context_signal="per_step_total",
     )
 
     def build_env(

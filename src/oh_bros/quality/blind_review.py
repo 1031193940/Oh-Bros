@@ -7,13 +7,14 @@ import codecs
 import hashlib
 import json
 import os
+import random
 import re
 import stat
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -27,6 +28,7 @@ from oh_bros.contracts import (
     load_context_budget_config,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
+from oh_bros.quality.report_parser import _escape_upstream_close
 from oh_bros.quality.review_pack_meta import (
     AC_INLINE_BYTES, _sanitize_spec_text, _sanitize_text, ac_metadata,
     blinded_criteria, build_delta_rereview_pack, verified_ac_body, write_ac_sidecar,
@@ -2505,7 +2507,10 @@ def _render_spec(objective: str, goals: list[str], criteria: list[str], non_goal
     return "\n\n".join(f"{title}\n{body}" for title, body in sections.items())
 
 
-def _integration_evidence(ledger: Ledger, run_id: str, state_id: str | None, spec_digest: str | None) -> str:
+def _integration_evidence(
+    ledger: Ledger, run_id: str, state_id: str | None, spec_digest: str | None,
+    *, omit_cmds_for_ids: Collection[str] | None = None,
+) -> str:
     rows = ledger.list_integration_verifications(run_id)
     if not rows:
         return ""
@@ -2517,11 +2522,19 @@ def _integration_evidence(ledger: Ledger, run_id: str, state_id: str | None, spe
         f"passed={json.dumps(bool(latest['passed']))}, state={latest['integration_state_id']}, "
         f"spec_digest={latest['spec_digest']}"
     ]
+    seen_cmds: dict[str, str] = {}
     for check in json.loads(latest["checks_json"]):
+        check_id = str(check.get("id", ""))
+        cmd = _sanitize_text(str(check.get("cmd", "")))
+        if omit_cmds_for_ids and check_id in omit_cmds_for_ids:
+            cmd = "(see check spec)"
+        elif cmd in seen_cmds:
+            cmd = f"(same as {seen_cmds[cmd]})"
+        elif cmd:
+            seen_cmds[cmd] = check_id
         excerpt = _sanitize_text(str(check.get("excerpt", "")))[:240]
         lines.append(
-            f"  - {_sanitize_text(str(check.get('id', '')))}: "
-            f"cmd={_sanitize_text(str(check.get('cmd', '')))}, exit_code={check.get('exit_code')}, "
+            f"  - {_sanitize_text(check_id)}: cmd={cmd}, exit_code={check.get('exit_code')}, "
             f"output={excerpt}"
         )
     return _sanitize_text("\n".join(lines))
@@ -2807,6 +2820,142 @@ def build_git_delta_review_pack_bundle(
     return _persist_delta_pack(content, pack, approved_checks, approved_specs)
 
 
+def parse_competing_group_target(target: str | None) -> str | None:
+    if target and target.startswith("competing_group:"):
+        return target.removeprefix("competing_group:").strip()
+    return None
+
+
+def _read_arena_report(run_dir: Path, report_ref: str) -> bytes:
+    # Keep the logical components intact so the descriptor-bound reader can reject links.
+    try:
+        relative = Path(report_ref).absolute().relative_to(run_dir.absolute())
+        data = _read_file_bytes_safe(run_dir, run_dir.resolve(), relative.as_posix())
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("Invalid candidate report_artifact_ref under the run directory.") from exc
+    if data is None:
+        raise ValueError("Missing, unreadable or unsafe candidate report_artifact_ref.")
+    return data
+
+
+def build_competing_group_blind_pack(
+    run_id: str, *, group_name: str, ledger: Ledger, paths: OhBrosPaths | None = None,
+    rubric: str = "", seed: str | None = None, max_total_chars: int = BLIND_REVIEW_MAX_DIFF_CHARS,
+) -> tuple[BlindReviewPack, Path]:
+    """Publish anonymous read-only reports, keeping the label mapping in host-only arena metadata."""
+    group_name = group_name.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", group_name):
+        raise ValueError("Invalid competing_group name.")
+    validate_run_id(run_id)
+    run = ledger.get_run(run_id)
+    if run is None:
+        raise KeyError(f"Run '{run_id}' not found.")
+    candidates = sorted(
+        (task for task in ledger.list_tasks(run_id)
+         if str(task.get("competing_group") or "").strip() == group_name and task.get("state") == "succeeded"),
+        key=lambda task: task["task_id"],
+    )
+    if len(candidates) < 2:
+        raise ValueError(
+            f"Competing group '{group_name}' requires at least 2 succeeded candidates (found {len(candidates)})."
+        )
+    if any(str(task.get("access") or "").strip() != "read_only" for task in candidates):
+        raise ValueError("competing_group blind packs are only supported for read_only design/explore candidates.")
+    run_dir = (paths or resolve_paths()).runs_dir / run_id
+    if any(_is_link_fail_closed(path) for path in (run_dir, run_dir / "reviews", run_dir / "arena")):
+        raise ValueError("Unsafe competing_group artifact directory.")
+    task_ids = ",".join(task["task_id"] for task in candidates)
+    entropy = hashlib.sha256(f"{run_id}:{group_name}:{task_ids}:{seed or ''}".encode()).digest()
+    random.Random(entropy).shuffle(candidates)
+
+    # Collect all identities first: a report can name a different candidate.
+    families: set[str] = set()
+    identities: set[str] = set()
+    mapping: list[dict[str, Any]] = []
+    keys = ("task_id", "agent_id", "family", "model", "provider_channel")
+    for index, task in enumerate(candidates):
+        result = task.get("result_json")
+        if isinstance(result, str):
+            result = json.loads(result)
+        observed = result.get("observed") if isinstance(result, dict) else None
+        report_ref = observed.get("report_artifact_ref") if isinstance(observed, dict) else None
+        if not isinstance(observed, dict) or not isinstance(report_ref, str) or not report_ref.strip():
+            raise ValueError("Missing candidate report_artifact_ref.")
+        families.update(extract_task_author_families(task))
+        for source in (task, observed):
+            identities.update(str(source.get(key) or "").strip() for key in (*keys, "provider"))
+        label = chr(ord("A") + index) if index < 26 else str(index + 1)
+        mapping.append({
+            "label": f"Candidate {label}", "report_ref": report_ref,
+            **{key: task.get(key) or observed.get(key) for key in keys},
+        })
+    tokens = sorted((identities | families) - {""}, key=lambda value: (-len(value), value))
+    identity_pattern = re.compile("|".join(
+        rf"\b{re.escape(value)}\b" if value.isalnum() else re.escape(value) for value in tokens
+    ), re.IGNORECASE)
+
+    def anonymize(text: str) -> str:
+        clean = identity_pattern.sub("[redacted-identity]", sanitize_blind_review_text(text))
+        return _escape_upstream_close(clean)
+
+    per_candidate_cap = max(2000, max_total_chars // len(candidates))
+    marker = "\n... [truncated]"
+    bodies: list[str] = []
+    for entry in mapping:
+        data = _read_arena_report(run_dir, entry["report_ref"])
+        body = anonymize(data.decode("utf-8", errors="replace"))
+        entry["report_sha256"] = hashlib.sha256(data).hexdigest()
+        entry["truncated"] = len(body) > per_candidate_cap
+        if entry["truncated"]:
+            body = body[:per_candidate_cap - len(marker)] + marker
+        bodies.append(body)
+    truncated = any(entry["truncated"] for entry in mapping)
+    target = f"competing_group:{group_name}"
+    spec = "## Objective\n" + anonymize(str(run.get("objective") or "").strip())
+    if rubric.strip():
+        spec += "\n\n## Evaluation Rubric\n" + anonymize(rubric.strip())
+    spec_digest = hashlib.sha256(spec.encode()).hexdigest()[:12]
+    diff_sha256 = hashlib.sha256("\n\n".join(bodies).encode()).hexdigest()
+    root = Path(run["project_root"]) if run.get("project_root") else None
+    contract = load_project_contract(root) if root else ProjectContract()
+    contract_sha256 = (compute_contract_sha256(root) or "none") if root else "none"
+    adjudications = _finding_adjudications(ledger, run_id) if hasattr(ledger, "list_finding_adjudications") else []
+    review_policy_digest = compute_review_policy_digest(contract, adjudications)
+    contract_spec_digest = _contract_spec_digest(spec_digest, contract_sha256, review_policy_digest)
+    sections = [
+        f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
+        f"review_target: {target}", f"diff_sha256: {diff_sha256}", f"spec_digest: {spec_digest}",
+        "integration_state_id: ", f"truncated: {json.dumps(truncated)}", "diff_truncated: false",
+        "spec_truncated: false", "omitted_files: []", "target_diff_files: []", "p0_p1_omitted_files: []",
+        "approved_checks: []", "approved_check_specs: []", f"contract_sha256: {contract_sha256}",
+        f"contract_spec_digest: {contract_spec_digest}", f"review_policy_digest: {review_policy_digest}",
+        "", spec, "",
+    ]
+    for entry, body in zip(mapping, bodies, strict=True):
+        sections.extend([f"## {entry['label']}", body, ""])
+    content = "\n".join(sections)
+    pack_sha256 = hashlib.sha256(content.encode()).hexdigest()
+    pack_path = run_dir / "reviews" / f"blind-arena-{group_name}-{pack_sha256[:16]}.md"
+    write_text_atomic(pack_path, content)
+    manifest_path = _write_pack_manifest(
+        pack_path, review_target=target, diff_sha256=diff_sha256, spec_digest=spec_digest,
+        contract_spec_digest=contract_spec_digest, review_policy_digest=review_policy_digest,
+        integration_state_id=None, contract_sha256=contract_sha256, target_diff_files=[],
+        omitted_files=[], p0_p1_omitted_files=[], approved_checks={}, approved_check_specs={},
+    )
+    meta_path = run_dir / "arena" / f"{group_name}.meta.json"
+    write_text_atomic(meta_path, json.dumps({
+        "schema_version": "v1", "run_id": run_id, "competing_group": group_name, "pack_path": str(pack_path),
+        "pack_sha256": pack_sha256, "rubric": rubric, "candidates": mapping,
+    }, ensure_ascii=False, indent=2))
+    return BlindReviewPack(
+        pack_path=pack_path, implementer_families=sorted(families), truncated=truncated,
+        diff_sha256=diff_sha256, spec_digest=spec_digest, manifest_path=manifest_path,
+        contract_sha256=contract_sha256, contract_spec_digest=contract_spec_digest,
+        review_policy_digest=review_policy_digest,
+    ), meta_path
+
+
 def build_blind_review_pack(
     run_id: str,
     *,
@@ -2826,6 +2975,9 @@ def build_blind_review_pack(
     window is closed on BOTH sides of diff generation: a moved HEAD before or during the diff raises
     `ValueError` instead of silently reviewing bytes the host never verified.
     """
+    group_name = parse_competing_group_target(target)
+    if group_name is not None:
+        return build_competing_group_blind_pack(run_id, group_name=group_name, ledger=ledger, paths=paths)[0]
     paths = paths or resolve_paths()
     validate_run_id(run_id)
     run_row = ledger.get_run(run_id)

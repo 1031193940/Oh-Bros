@@ -286,7 +286,7 @@ def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) ->
 
 class CodexAdapter:
     agent_id = "codex"
-    capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
+    capabilities = AdapterCapabilities(direct_read_only=True, resume=True, context_signal="cumulative_only")
 
     def build_invocation(
         self,
