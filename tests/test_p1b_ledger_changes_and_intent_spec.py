@@ -72,6 +72,7 @@ def test_existing_v6_database_upgrades_in_place(ledger):
     with ledger._tx(immediate=True) as conn:
         conn.execute("DROP TABLE context_changes")
         conn.execute("ALTER TABLE runs DROP COLUMN intent_revision")
+        conn.execute("ALTER TABLE runs DROP COLUMN last_stopping_intent_revision")
         conn.execute("ALTER TABLE runs DROP COLUMN effective_objective_sha256")
         conn.execute("ALTER TABLE runs DROP COLUMN active_amendments_json")
         conn.execute("ALTER TABLE tasks DROP COLUMN intent_stale")
@@ -80,6 +81,7 @@ def test_existing_v6_database_upgrades_in_place(ledger):
     upgraded = Ledger(ledger.db_path)
     run, task = upgraded.get_run("r1"), upgraded.get_task(task_id)
     assert run["intent_revision"] == 0 and run["effective_objective_sha256"] == ""
+    assert run["last_stopping_intent_revision"] == 0
     assert run["active_amendments_json"] == "[]"
     assert task["intent_stale"] == task["intent_stale_stopping"] == task["last_intent_revision"] == 0
     assert upgraded.latest_context_change_seq("r1") == 0
@@ -156,6 +158,68 @@ def test_native_claim_and_heartbeat(ledger):
     assert [row["change_kind"] for row in ledger.list_context_changes("r1")[3:]] == ["native_claim_released"]
 
 
+def _native_credentials(task):
+    return {key: task[key] for key in ("expected_attempt", "expected_revision", "lease_token")}
+
+
+def _submit_success(ledger, task):
+    result = TaskExecutionResult(
+        run_id="r1", task_id=task["task_id"], attempt=task["expected_attempt"],
+        state=TaskState.SUCCEEDED, claimed=ClaimedReport(),
+        observed=ObservedReport(agent_id=task["agent_id"], family="family", cwd=".", exit_code=0, duration_s=1),
+    )
+    return ledger.submit_native_result(result, **_native_credentials(task))
+
+
+@pytest.mark.parametrize(("actions", "ack", "expected"), [
+    (["tighten"], False, "needs_decision"),
+    (["tighten", "add"], True, "needs_decision"),
+    (["add"], False, "succeeded"),
+])
+def test_native_prepared_before_amendment(ledger, actions, ack, expected):
+    task = _prepare(ledger, agent="native:worker")
+    for action in actions:
+        amendment = ledger.append_intent_amendment("r1", source="user_explicit", action=action, text=action)
+        assert amendment["stale_running_task_ids"] == []
+    if ack:
+        task = ledger.ack_native_task("r1", task["task_id"], **_native_credentials(task))
+        assert task["last_intent_revision"] == 0
+    assert _submit_success(ledger, task)["state"] == expected
+
+
+@pytest.mark.parametrize(("decision", "amend_again"), [
+    (DecisionKind.CONTINUE, False), (DecisionKind.REROUTE, False), (DecisionKind.CONTINUE, True),
+])
+def test_native_redispatch_syncs_only_known_intent(ledger, decision, amend_again):
+    task = _prepare(ledger, agent="native:worker")
+    task_id = task["task_id"]
+    claimed = ledger.ack_native_task("r1", task_id, **_native_credentials(task))
+    ledger.append_intent_amendment("r1", source="user_explicit", action="tighten", text="first")
+    submitted = _submit_success(ledger, claimed)
+    assert submitted["state"] == "needs_decision"
+    prepared = ledger.record_decision(
+        run_id="r1", task_id=task_id, expected_revision=submitted["revision"], decision=decision,
+        new_agent_id="native:other" if decision == DecisionKind.REROUTE else None,
+    )
+    assert prepared["intent_stale"] == prepared["intent_stale_stopping"] == 0
+    assert prepared["last_intent_revision"] == 1
+    if amend_again:
+        ledger.append_intent_amendment("r1", source="user_explicit", action="tighten", text="second")
+    claimed = ledger.ack_native_task("r1", task_id, **_native_credentials(prepared))
+    assert _submit_success(ledger, claimed)["state"] == ("needs_decision" if amend_again else "succeeded")
+
+
+def test_cli_continue_preserves_unseen_intent(ledger):
+    task_id = _prepare(ledger)["task_id"]
+    _complete(ledger, task_id, TaskState.NEEDS_DECISION)
+    ledger.append_intent_amendment("r1", source="user_explicit", action="tighten", text="limit changes")
+    prepared = ledger.record_decision(
+        run_id="r1", task_id=task_id, expected_revision=ledger.get_task(task_id)["revision"],
+        decision=DecisionKind.CONTINUE,
+    )
+    assert prepared["last_intent_revision"] == 0 < ledger.get_run_intent_revision("r1")
+
+
 @pytest.mark.parametrize("decision", [DecisionKind.CONTINUE, DecisionKind.REROUTE])
 def test_interrupted_context_requires_decision_before_claim_or_queue(ledger, decision):
     task_id = _prepare(ledger)["task_id"]
@@ -229,6 +293,7 @@ def test_intent_amendments_sync_and_digest(ledger, tmp_path):
         "r1", run_dir=run_dir, source="user_explicit", action="supersede", old_ref=" rev:1 ", text=" 更新 ",
     )
     assert second["stopping_action"] and second["previous_revision"] == 1
+    assert ledger.get_run("r1")["last_stopping_intent_revision"] == 2
     assert second["active_amendments"] == [second["entry"]]
     assert second["superseded_amendments"] == [first["entry"]]
     expected = '{"amendments":[{"action":"supersede","rev":2,"target":"run","text":"更新"}],"objective":"goal"}'

@@ -4835,11 +4835,14 @@ class AutonomousDagRuntime:
                 ).fetchone():
                     continue
                 if row["attempt"] == attempt:
-                    conn.execute(
+                    now = utc_now_iso()
+                    updated = conn.execute(
                         "UPDATE tasks SET state='interrupted', revision=revision+1, updated_at=? "
                         "WHERE task_id=? AND attempt=? AND state='running'",
-                        (utc_now_iso(), tid, attempt),
+                        (now, tid, attempt),
                     )
+                    if updated.rowcount:
+                        ledger._record_task_change(conn, tid, "wave_interrupted", now)
                     conn.execute("DELETE FROM leases WHERE task_id=? AND attempt=?", (tid, attempt))
                 conn.execute("DELETE FROM lease_queue WHERE task_id=? AND pid=?", (tid, os.getpid()))
                 # The initial queue_wait span precedes the claim and has no attempt number.

@@ -1141,7 +1141,12 @@ def _live_contract_spec_digest(
     adjudications = [dict(row) for row in rows] if isinstance(rows, list) else []
     contract_sha = compute_contract_sha256(contract_root) or "none"
     policy_digest = compute_review_policy_digest(contract, adjudications)
-    return spec_digest, _contract_spec_digest(spec_digest, contract_sha, policy_digest)
+    run_row = ledger.get_run(run_id) or {}
+    return spec_digest, _contract_spec_digest(
+        spec_digest, contract_sha, policy_digest,
+        intent_revision=int(run_row.get("intent_revision") or 0),
+        effective_objective_sha256=str(run_row.get("effective_objective_sha256") or ""),
+    )
 
 
 def _build_eligible_delta_pack(run_id: str, ledger: Ledger, paths: OhBrosPaths, contract: ProjectContract, contract_root: Path, run_row: dict[str, Any], verified_state_id: str | None) -> tuple[Any | None, str]:

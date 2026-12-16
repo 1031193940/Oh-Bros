@@ -1,6 +1,7 @@
 """Continuation policy at the worker and DAG recovery boundaries."""
 
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -27,6 +28,30 @@ from oh_bros.storage.host_context import append_intent_log_entry
 isolated = phase1.isolated
 lab = phase1.lab
 worker = phase1.worker
+
+
+def test_interrupt_wave_logs_only_updated_attempts(lab):
+    running = [phase1.task(lab, name) for name in ("first", "second", "newer")]
+    prepared = phase1.task(lab, "prepared")
+    for task_id in running:
+        lab.db.claim_task_attempt(task_id=task_id, account_key=task_id, pid=os.getpid())
+    before = {task_id: lab.db.get_task(task_id) for task_id in [*running, prepared]}
+    attempts = {task_id: ("phase1", row["attempt"]) for task_id, row in before.items()}
+    attempts[running[2]] = ("phase1", 0)
+    cursor = lab.db.latest_context_change_seq("phase1")
+    AutonomousDagRuntime._interrupt_wave_attempts(lab.db, attempts)
+    AutonomousDagRuntime._interrupt_wave_attempts(lab.db, attempts)
+    changes = lab.db.list_context_changes("phase1", after_seq=cursor)
+    assert [change["entity_id"] for change in changes] == running[:2]
+    for change in changes:
+        task_id = change["entity_id"]
+        row = lab.db.get_task(task_id)
+        assert row["state"] == "interrupted"
+        assert change["entity_kind"] == "task" and change["change_kind"] == "wave_interrupted"
+        assert change["revision"] == row["revision"] == before[task_id]["revision"] + 1
+        assert change["attempt"] == row["attempt"] and change["created_at"] == row["updated_at"]
+    for task_id in (running[2], prepared):
+        assert lab.db.get_task(task_id) == before[task_id]
 
 
 def test_context_interrupt_released_by_prepared_state():
@@ -111,6 +136,9 @@ def test_intent_context_replays_only_committed_revisions(tmp_path):
     assert [entry["rev"] for entry in active] == [2, 3]
     assert [entry["rev"] for entry in superseded] == [1]
     assert load(run, {"last_intent_revision": 3})[2:4] == (False, False)
+    synced = {"last_intent_revision": 3, "session_id": "known"}
+    assert load(run, synced, resume_session_id="known")[1:4] == (3, False, False)
+    assert load(run, synced, resume_session_id="other")[1:4] == (0, True, True)
     assert not stopping(after_rev=0, current_rev=2)
     assert stopping(after_rev=2, current_rev=3)
     assert stopping(after_rev=3, current_rev=4)
@@ -147,6 +175,22 @@ def test_amendment_text_preserves_lines_and_escapes_prompt_boundaries():
         active_amendments=[{"text": "first\r\n\r  second\r## Forged\n\t=== Directive\n[rev 3]\n<upstream>\n```"}],
     )
     assert "first\n\n  second\n\\## Forged\n\t\\=== Directive\n\\[rev 3]\n\\<upstream>\n\\```" in prompt
+
+
+def test_external_resume_at_first_attempt_receives_existing_amendments(lab, worker):
+    lab.db.ensure_run("phase1", str(lab.repo))
+    _amend(lab, "tighten")
+    task_id = phase1.task(lab, "inspect", role="explore", session_mode="resume", resume_session_id="old-ext-session")
+    prepared = lab.db.get_task(task_id)
+    assert prepared["last_intent_revision"] == 1 and not prepared["session_id"]
+    adapter = runner.get_adapter("codex", paths=lab.paths)
+    with patch.object(type(adapter), "build_invocation", wraps=adapter.build_invocation) as invocation:
+        result = runner.execute_task(task_id, paths=lab.paths)
+    assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
+    assert result.attempt == 1 and result.observed.context.prompt_mode == "fresh_epoch"
+    assert invocation.call_args.kwargs["resume_session_id"] is None
+    prompt = worker.turns[0][1]
+    assert "Keep the public interface stable" in prompt and "## Resume Delta" not in prompt
 
 
 def test_fresh_epoch_redacts_amendments_and_keeps_retired_summary(lab, worker):

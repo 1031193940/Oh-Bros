@@ -2064,11 +2064,16 @@ def _previous_attempt_context(
 
 def _load_run_intent_context(
     run_row: Mapping[str, Any], task_row: Mapping[str, Any], run_dir: Path,
+    *, resume_session_id: str | None = None,
 ) -> tuple[int, int, bool, bool, list[dict[str, Any]], list[dict[str, Any]]]:
     current_rev = int(run_row.get("intent_revision") or 0)
     last_rev = int(task_row.get("last_intent_revision") or 0)
     if current_rev <= 0:
         return 0, last_rev, False, False, [], []
+    # Preparation records the run revision, but an external session has no delivery history.
+    recorded_session_id = str(task_row.get("session_id") or "").strip()
+    if resume_session_id and (not recorded_session_id or resume_session_id.strip() != recorded_session_id):
+        last_rev = 0
     intent_changed = current_rev > last_rev
     entries = read_intent_log(run_dir, max_rev=current_rev)
     active, superseded = resolve_intent_state(entries)
@@ -3632,7 +3637,10 @@ def _run_claimed_attempt(
     (
         current_intent_rev, last_intent_rev, intent_changed, intent_substantial,
         active_amendments, superseded_amendments,
-    ) = _load_run_intent_context(run_row, task_row, run_dir)
+    ) = _load_run_intent_context(
+        run_row, task_row, run_dir,
+        resume_session_id=brief.resume_session_id if brief.session_mode == "resume" else None,
+    )
     reuse_dir = (
         Path(task_row["worktree_path"])
         if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))

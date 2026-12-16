@@ -10,6 +10,7 @@ from oh_bros import hooks_cmd as hooks
 from oh_bros import mcp_server, task_ops
 from oh_bros.contracts import BreakerState, CircuitBreakerRecord, TaskBrief
 from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.storage.host_context import (
     get_host_projection_bytes,
     load_conversation_cursor,
@@ -17,6 +18,7 @@ from oh_bros.storage.host_context import (
 )
 from oh_bros.storage.mission_view import recovery_view_path
 from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.project_contract import load_project_contract
 
 RUN = "r-p1b"
 
@@ -45,6 +47,18 @@ def _amend(ledger, text, action="add", old_ref=None):
     return task_ops.record_intent_amendment_operation(
         ledger, paths=resolve_paths(), run_id=RUN, source="user_explicit", action=action, text=text, old_ref=old_ref,
     )
+
+
+def test_live_digest_matches_only_packs_at_current_intent(ledger):
+    root = Path.cwd()
+    contract = load_project_contract(root)
+    original = build_blind_review_pack(RUN, ledger=ledger, include_context_pack=False)
+    assert _amend(ledger, "Preserve the existing API", "tighten")["intent_revision"] == 1
+    revised = build_blind_review_pack(RUN, ledger=ledger, include_context_pack=False)
+    spec, live = mcp_server._live_contract_spec_digest(ledger, RUN, contract, root, ledger.list_tasks(RUN))
+    assert spec == original.spec_digest == revised.spec_digest
+    assert live != original.contract_spec_digest
+    assert live == revised.contract_spec_digest
 
 
 @pytest.mark.parametrize(("source", "action", "text"), [

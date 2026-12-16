@@ -487,6 +487,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("attempt_phases", "agent_id", "TEXT NOT NULL DEFAULT ''"),
     ("decisions", "expanded_write_scope_json", "TEXT"),
     ("runs", "intent_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "last_stopping_intent_revision", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "effective_objective_sha256", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "active_amendments_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("tasks", "intent_stale", "INTEGER NOT NULL DEFAULT 0"),
@@ -1511,10 +1512,13 @@ class Ledger:
             digest = compute_effective_objective_sha256(str(row["objective"] or ""), active)
             if run_dir is not None:
                 append_intent_log_entry(run_dir, entry)
+            stopping = action in STOPPING_INTENT_ACTIONS
             conn.execute(
                 """UPDATE runs SET intent_revision = ?, effective_objective_sha256 = ?,
+                   last_stopping_intent_revision = MAX(last_stopping_intent_revision, ?),
                    active_amendments_json = ?, updated_at = ? WHERE run_id = ?""",
-                (revision, digest, json.dumps(active, ensure_ascii=False, separators=(",", ":")), now, run_id),
+                (revision, digest, revision if stopping else 0,
+                 json.dumps(active, ensure_ascii=False, separators=(",", ":")), now, run_id),
             )
             self._record_context_change(
                 conn, run_id=run_id, entity_kind="run", entity_id=run_id,
@@ -1528,7 +1532,7 @@ class Ledger:
                 conn.execute(
                     """UPDATE tasks SET intent_stale = 1, intent_stale_stopping = MAX(intent_stale_stopping, ?),
                        updated_at = ? WHERE task_id = ?""",
-                    (int(action in STOPPING_INTENT_ACTIONS), now, task["task_id"]),
+                    (int(stopping), now, task["task_id"]),
                 )
                 self._record_context_change(
                     conn, run_id=run_id, entity_kind="task", entity_id=task["task_id"],
@@ -1538,7 +1542,7 @@ class Ledger:
                 "ok": True, "run_id": run_id, "previous_revision": previous_revision, "intent_revision": revision,
                 "effective_objective_sha256": digest, "entry": entry, "active_amendments": active,
                 "superseded_amendments": superseded, "stale_running_task_ids": [task["task_id"] for task in running],
-                "stopping_action": action in STOPPING_INTENT_ACTIONS,
+                "stopping_action": stopping,
             }
 
     def get_run_intent_revision(self, run_id: str) -> int:
@@ -3036,6 +3040,13 @@ class Ledger:
                     task_id,
                 ),
             )
+            # Only a new native dispatch grant acknowledges current intent. CLI resumes need the old revision.
+            if next_state == TaskState.PREPARED.value and str(new_agent_id or task["agent_id"]).startswith("native:"):
+                conn.execute(
+                    """UPDATE tasks SET last_intent_revision = (SELECT intent_revision FROM runs WHERE run_id = ?),
+                       intent_stale = 0, intent_stale_stopping = 0 WHERE task_id = ?""",
+                    (run_id, task_id),
+                )
             audit_feedback = feedback if (decision == DecisionKind.CONTINUE or feedback.strip() or not override) else f"[override_reason] {override}"
             conn.execute(
                 """
@@ -4296,7 +4307,7 @@ class Ledger:
                 # An ack cannot certify delivery of changes made after preparation.
                 conn.execute(
                     """UPDATE tasks SET intent_stale = 0, intent_stale_stopping = 0 WHERE task_id = ?
-                       AND last_intent_revision = (SELECT intent_revision FROM runs WHERE run_id = ?)""",
+                       AND last_intent_revision >= (SELECT intent_revision FROM runs WHERE run_id = ?)""",
                     (task_id, run_id),
                 )
                 conn.execute("UPDATE native_dispatch_grants SET consumed_at = ? WHERE token_sha256 = ?",
@@ -4393,7 +4404,10 @@ class Ledger:
                     f"Task '{result.task_id}' is in state '{task['state']}'; "
                     "report_submit requires a prepared or running native task."
                 )
-            run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
+            run = conn.execute(
+                "SELECT status, intent_revision, last_stopping_intent_revision FROM runs WHERE run_id = ?",
+                (task["run_id"],),
+            ).fetchone()
             if run is not None and run["status"] == "cancelled":
                 raise ConflictError(f"Run '{task['run_id']}' was cancelled")
             unmet = self._unmet_dependencies_in_tx(conn, result.task_id)
@@ -4481,8 +4495,11 @@ class Ledger:
             update: dict[str, Any] = {"attempt": next_attempt}
             if result.digest:
                 update["digest"] = re.sub(r"attempt=\d+", f"attempt={next_attempt}", result.digest, count=1)
-            if (task["state"] == TaskState.RUNNING.value and task["intent_stale_stopping"]
-                    and result.state == TaskState.SUCCEEDED):
+            # A stopping amendment can predate the ACK or a direct submission from PREPARED.
+            stopping_intent_stale = bool(task["intent_stale_stopping"]) or (
+                run is not None and int(run["last_stopping_intent_revision"] or 0) > int(task["last_intent_revision"] or 0)
+            )
+            if stopping_intent_stale and result.state == TaskState.SUCCEEDED:
                 note = "Intent revision changed with tighten/supersede during native attempt; review before accepting."
                 update["state"] = TaskState.NEEDS_DECISION
                 digest = update.get("digest", "").replace("state=succeeded", "state=needs_decision", 1)
