@@ -94,6 +94,7 @@ def render_epoch_card(
     observed: Mapping[str, Any] | None = None, claimed: Mapping[str, Any] | None = None,
     workspace_action: str = "new_clean", workspace_reused: bool = False, feedback: str = "",
     rework_reason: str = "", diff_excerpt: str = "", max_chars: int = 4000,
+    superseded_amendments: Sequence[Mapping[str, Any] | str] = (),
 ) -> str:
     observed = observed or {}
     digest = sha256(goal.encode()).hexdigest()[:16]
@@ -123,10 +124,13 @@ def render_epoch_card(
 
     checks = observed.get("checks") or []
     failures = [check for check in checks if not check.get("passed")]
-    latest = max(
-        (match for pattern in (_REWORK_MARKED, _REWORK) for match in pattern.finditer(rework_reason)),
-        key=lambda match: match.end(), default=None,
+    marked_matches = list(_REWORK_MARKED.finditer(rework_reason))
+    marked_spans = [match.span() for match in marked_matches]
+    legacy_matches = (
+        match for match in _REWORK.finditer(rework_reason)
+        if not any(match.start() < end and start < match.end() for start, end in marked_spans)
     )
+    latest = max([*marked_matches, *legacy_matches], key=lambda match: match.end(), default=None)
     state = [
         "\n### 3. Previous Epoch Observed State",
         "failure_kind=" + _safe_line(observed.get("failure_kind")),
@@ -135,8 +139,15 @@ def render_epoch_card(
         *(f"{_safe_line(check.get('id'))}: FAIL (exit={_safe_line(check.get('exit_code'))})" for check in failures),
         "diff_files=" + _safe_line(", ".join(observed.get("diff_files") or [])),
         "rework_reason=" + _safe_line(latest[1] if latest else rework_reason),
-        "feedback=" + _safe_line(feedback)[:400],
     ]
+    if superseded_amendments:
+        retired = []
+        for item in superseded_amendments[:6]:
+            if isinstance(item, Mapping):
+                item = f"v{item.get('rev', '?')}: {item.get('text', '')}"
+            retired.append(_safe_line(item)[:160])
+        state.append("superseded_amendments=" + " | ".join(retired))
+    state.append("feedback=" + _safe_line(feedback)[:400])
     before = "\n".join(state)
     after = "\n".join(["\n### 4. Open Questions / Findings [claimed]", *_claimed_lines(claimed or {})])
     evidence = "\n### 6. Evidence pointers\nhost/audit-only (do not assume readable inside worker sandbox)"

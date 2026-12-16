@@ -19,6 +19,7 @@ from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.storage.host_context import _is_link, read_intent_log, resolve_active_intent_amendments
 from oh_bros.storage.live_state import redact_sensitive_text
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
@@ -929,6 +930,44 @@ def _format_breaker_alert(breaker: Mapping[str, Any]) -> str:
     )
 
 
+def recovery_view_path(run_dir: Path) -> Path:
+    return run_dir / "context" / "recovery.v1.md"
+
+
+def _load_active_amendments(
+    run_dir: Path | None, run: Mapping[str, Any], active_amendments: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if active_amendments is not None:
+        return [dict(item) for item in active_amendments]
+    if run_dir is None:
+        return []
+    revision = int(run.get("intent_revision") or 0)
+    if revision <= 0:
+        return []
+    return resolve_active_intent_amendments(read_intent_log(run_dir, max_rev=revision))
+
+
+def _recovery_preview(value: Any, limit: int = 100) -> str:
+    if not isinstance(value, str):
+        return ""
+    if re.search(r"\b(lease_token|result_json|transcript|credentials|env)\b", value, re.I):
+        return "[redacted]"
+    return _clean_prose(redact_sensitive_text(value), limit)
+
+
+def _amendment_lines(active: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines = ["## Active Intent Amendments"]
+    for amendment in active:
+        revision = amendment.get("rev")
+        lines.append(
+            f"- v{revision if type(revision) is int else '?'} "
+            f"[{_recovery_preview(amendment.get('action'), 16)}/"
+            f"{_recovery_preview(amendment.get('target') or 'run', 32)}]: "
+            f"{_recovery_preview(amendment.get('text'), 200)}"
+        )
+    return lines
+
+
 def render_recovery_view(
     run: Mapping[str, Any],
     tasks: Sequence[Mapping[str, Any]],
@@ -936,6 +975,9 @@ def render_recovery_view(
     runtime_checkpoint: Mapping[str, Any] | None = None,
     decisions: Mapping[str, Any] | None = None,
     max_chars: int = 4000,
+    active_amendments: Sequence[Mapping[str, Any]] | None = None,
+    spec_digest: str | None = None,
+    run_dir: Path | None = None,
 ) -> str:
     """Render only recovery anchors, never serialize a task, report or checkpoint."""
     if decisions is None:
@@ -944,24 +986,25 @@ def render_recovery_view(
             runtime_checkpoint=dict(runtime_checkpoint) if runtime_checkpoint else None,
         )
 
-    def preview(value: Any, limit: int = 100) -> str:
-        if not isinstance(value, str):
-            return ""
-        if re.search(r"\b(lease_token|result_json|transcript|credentials|env)\b", value, re.I):
-            return "[redacted]"
-        return _clean_prose(redact_sensitive_text(value), limit)
-
+    preview = _recovery_preview
     objective = run.get("objective") or ""
     goal_hash = hashlib.sha256(objective.encode("utf-8", errors="replace")).hexdigest()[:16]
+    intent_rev = int(run.get("intent_revision") or 0)
+    effective_hash = str(run.get("effective_objective_sha256") or "") or goal_hash
+    active = _load_active_amendments(run_dir, run, active_amendments)
     counts = Counter(task.get("state") for task in tasks)
     lines = [
         f"# Recovery · run_id={preview(run.get('run_id'), 128) or '-'}",
         f"status={run.get('status')} applied_state={run.get('applied_state', 'unapplied')}",
         f"integration_branch={preview(run.get('integration_branch'))} base_commit={preview(run.get('base_commit'))}",
         f"goal_sha256={goal_hash}",
+        f"intent_revision: v{intent_rev}",
+        f"effective_objective_sha256: {preview(effective_hash, 16)}",
+        *([f"spec_digest: {preview(spec_digest, 32)}"] if spec_digest else []),
         f"objective: {preview(objective, 600)}",
         "See MISSION.md and task evidence. Verify Ledger revision before deciding or applying.",
         "task_counts: " + " ".join(f"{state}={counts[state]}" for state in TaskState if counts[state]),
+        *(_amendment_lines(active) if active else []),
         "## pending_human_decisions",
     ]
     for decision in decisions.get("pending_human_decisions", []):
@@ -988,6 +1031,31 @@ def render_recovery_view(
     return markdown[:max_chars - len(marker) + 1].rpartition("\n")[0] + marker
 
 
+def write_recovery_view_file(
+    run_dir: Path,
+    *,
+    run: Mapping[str, Any],
+    tasks: Sequence[Mapping[str, Any]],
+    runtime_checkpoint: dict[str, Any] | None = None,
+    decisions: Mapping[str, Any] | None = None,
+    active_amendments: Sequence[Mapping[str, Any]] | None = None,
+    spec_digest: str | None = None,
+    max_chars: int = 4000,
+) -> Path | None:
+    path = recovery_view_path(run_dir)
+    components = (run_dir, path.parent, path)
+    if any(_is_link(component) for component in components):
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = render_recovery_view(
+        run, tasks, runtime_checkpoint=runtime_checkpoint, decisions=decisions,
+        active_amendments=active_amendments, spec_digest=spec_digest, run_dir=run_dir, max_chars=max_chars,
+    )
+    if any(_is_link(component) for component in components):
+        return None
+    return write_text_atomic(path, content)
+
+
 def render_mission_markdown(
     *,
     run: dict[str, Any],
@@ -996,19 +1064,26 @@ def render_mission_markdown(
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
     runtime_checkpoint: dict[str, Any] | None = None,
     disabled_agents: Iterable[str] | None = None,
+    active_amendments: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     lines: list[str] = [
         f"# Oh-Bros Mission: `{run['run_id']}`",
         "",
-        f"- **Objective**: {run.get('objective') or '(unspecified)'}",
+        f"- **Objective**: {redact_sensitive_text(run.get('objective') or '(unspecified)')}",
         f"- **Project**: `{run.get('project_root')}`",
         f"- **Base Commit**: `{run.get('base_commit') or 'non-git'}`",
     ]
     if run.get("integration_branch"):
         lines.append(f"- **Integration Branch**: `{_clean_prose(str(run['integration_branch']))}`")
+    lines.append(f"- **Status**: `{run.get('status')}` (Updated: `{run.get('updated_at')}`)")
+    intent_rev = int(run.get("intent_revision") or 0)
+    if intent_rev > 0 or active_amendments:
+        lines.append(f"- **Intent Revision**: `v{intent_rev}`")
+        if effective_hash := _recovery_preview(run.get("effective_objective_sha256"), 16):
+            lines.append(f"- **effective_objective_sha256**: `{effective_hash}`")
+        lines.extend(["", *_amendment_lines(active_amendments or ())])
     lines.extend(
         [
-            f"- **Status**: `{run.get('status')}` (Updated: `{run.get('updated_at')}`)",
             "",
             "## 1. Tasks & Verification",
             "",
@@ -1172,6 +1247,11 @@ def update_mission_file(
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
     runtime_checkpoint: Any = _UNSET,
     disabled_agents: Iterable[str] | None = None,
+    write_recovery: bool = True,
+    decisions: Mapping[str, Any] | None = None,
+    active_amendments: Sequence[Mapping[str, Any]] | None = None,
+    spec_digest: str | None = None,
+    recovery_max_chars: int = 4000,
 ) -> Path:
     """Write MISSION.md, reading `runtime_state.json` only when the caller did not supply it.
 
@@ -1181,6 +1261,7 @@ def update_mission_file(
     checkpoint = (
         load_runtime_checkpoint_readonly(run_dir) if runtime_checkpoint is _UNSET else runtime_checkpoint
     )
+    amendments = _load_active_amendments(run_dir, run, active_amendments)
     content = render_mission_markdown(
         run=run,
         tasks=tasks,
@@ -1188,8 +1269,19 @@ def update_mission_file(
         task_risk_meta=task_risk_meta,
         runtime_checkpoint=checkpoint if isinstance(checkpoint, dict) else None,
         disabled_agents=disabled_agents,
+        active_amendments=amendments,
     )
-    return write_text_atomic(run_dir / "MISSION.md", content)
+    mission_path = write_text_atomic(run_dir / "MISSION.md", content)
+    if write_recovery:
+        try:
+            write_recovery_view_file(
+                run_dir, run=run, tasks=tasks, runtime_checkpoint=checkpoint if isinstance(checkpoint, dict) else None,
+                decisions=decisions, active_amendments=amendments, spec_digest=spec_digest, max_chars=recovery_max_chars,
+            )
+        except OSError:
+            pass
+    return mission_path
+
 
 def _refresh_mission_view(
     run_dir: Path, *, run: dict[str, Any], tasks: list[dict[str, Any]],

@@ -37,6 +37,8 @@ from oh_bros.quality.review_pack_meta import (
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.storage.host_context import read_intent_log, resolve_active_intent_amendments
+from oh_bros.storage.live_state import redact_sensitive_text
 from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
@@ -2386,11 +2388,35 @@ def _finding_adjudications(ledger: Ledger, run_id: str) -> list[dict[str, Any]]:
 
 
 def _contract_spec_digest(
-    spec_digest: str, contract_sha256: str, review_policy_digest: str
+    spec_digest: str, contract_sha256: str, review_policy_digest: str,
+    *, intent_revision: int = 0, effective_objective_sha256: str = "",
 ) -> str:
-    """12-char digest binding the reviewed spec to the contract and review policy."""
-    payload = f"{spec_digest}\0{contract_sha256}\0{review_policy_digest}".encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()[:12]
+    """Keep legacy bindings byte-identical until the run has intent metadata."""
+    payload = f"{spec_digest}\0{contract_sha256}\0{review_policy_digest}"
+    if intent_revision > 0 or effective_objective_sha256:
+        payload += f"\0intent:{intent_revision}\0{effective_objective_sha256}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _run_intent_binding(run_row: Mapping[str, Any] | None) -> tuple[int, str]:
+    run = run_row or {}
+    return int(run.get("intent_revision") or 0), str(run.get("effective_objective_sha256") or "")
+
+
+def _run_active_amendments_lines(run_dir: Path | None, intent_rev: int) -> list[str]:
+    if run_dir is None or intent_rev <= 0:
+        return []
+    active = resolve_active_intent_amendments(read_intent_log(run_dir, max_rev=intent_rev))
+
+    def clean(value: Any) -> str:
+        text = _sanitize_spec_text(redact_sensitive_text(value)) if isinstance(value, str) else ""
+        return " ".join(_escape_upstream_close(text).splitlines())
+
+    return [
+        f"- v{item['rev']} [{clean(item.get('action'))}/{clean(item.get('target') or 'run')}]: "
+        f"{clean(item.get('text'))}"
+        for item in active
+    ]
 
 
 def _threat_model_section(
@@ -2490,12 +2516,21 @@ def _write_pack_manifest(
     return manifest_path
 
 
-def _render_spec(objective: str, goals: list[str], criteria: list[str], non_goals: list[str]) -> str:
+def _render_spec(
+    objective: str, goals: list[str], criteria: list[str], non_goals: list[str],
+    amendments: Sequence[str] = (),
+) -> str:
     sections = {
         "## Objective & Task Goals": "\n".join([f"- **Run Objective**: {objective or '(see task goals)'}", *goals]),
         "## Acceptance Criteria": "\n".join(criteria) or "- *(none specified)*",
         "## Non-Goals": "\n".join(non_goals) or "- *(none)*",
     }
+    return _render_spec_sections(sections, amendments)
+
+
+def _render_spec_sections(sections: dict[str, str], amendments: Sequence[str]) -> str:
+    if amendments:
+        sections["## Active Intent Amendments"] = "\n".join(amendments)
     # Keep every heading and share unused space from short sections with the longer ones.
     remaining = _MAX_SPEC_CHARS - sum(len(title) + 1 for title in sections) - 2 * len(sections)
     marker = "\n... [truncated]"
@@ -2505,6 +2540,12 @@ def _render_spec(objective: str, goals: list[str], criteria: list[str], non_goal
             sections[title] = sections[title][:limit - len(marker)] + marker
         remaining -= len(sections[title])
     return "\n\n".join(f"{title}\n{body}" for title, body in sections.items())
+
+
+def _inline_check_ids(briefs: Sequence[TaskBrief], spec_truncated: bool) -> set[str] | None:
+    if spec_truncated:
+        return None
+    return {ac.id for brief in briefs for ac in brief.acceptance_criteria if ac.id and ac.check}
 
 
 def _integration_evidence(
@@ -2589,14 +2630,17 @@ def _git_delta_pack_payload(
             implementer_families.update(extract_task_author_families(task))
     # MUST match `review_replay._integrated_write_briefs(...)` exactly so `_staleness_reason`'s
     # integration spec check never reports a false stale binding.
-    spec_digest = compute_spec_digest([brief for _task_id, brief in integrated])
+    integrated_briefs = [brief for _, brief in integrated]
+    spec_digest = compute_spec_digest(integrated_briefs)
     contract_root = Path(str(run.get("project_root") or project_root))
     contract = load_project_contract(contract_root)
     contract_sha256 = compute_contract_sha256(contract_root) or "none"
     adjudications = _finding_adjudications(ledger, run_id)
     review_policy_digest = compute_review_policy_digest(contract, adjudications)
+    intent_rev, effective_hash = _run_intent_binding(run)
     contract_spec_digest = _contract_spec_digest(
-        spec_digest, contract_sha256, review_policy_digest
+        spec_digest, contract_sha256, review_policy_digest,
+        intent_revision=intent_rev, effective_objective_sha256=effective_hash,
     )
     approved_check_specs = _merged_approved_check_specs(
         integrated, contract, target_diff_files
@@ -2615,11 +2659,21 @@ def _git_delta_pack_payload(
         rationale = _sanitize_spec_text(str(row.get("rationale") or "").strip())
         accepted_risks.append(f"[{disposition}] {finding_key}: {rationale}")
     state_id = f"git:{tip}"
-    regression_proof = _integration_evidence(ledger, run_id, state_id, spec_digest)
-    criteria, catalog = blinded_criteria([brief for _, brief in integrated])
+    criteria, catalog = blinded_criteria(integrated_briefs)
     full = "\n".join(criteria)
-    spec_truncated = len(full) > _MAX_SPEC_CHARS
-    summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
+    amendments = _run_active_amendments_lines(paths.runs_dir / run_id, intent_rev)
+    if amendments:
+        summary = _render_spec_sections({"## Acceptance Criteria": full} if full else {}, amendments)
+        spec_truncated = "\n... [truncated]" in summary
+        ac_section = "\n" + summary + "\n"
+    else:
+        spec_truncated = len(full) > _MAX_SPEC_CHARS
+        summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
+        ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
+    regression_proof = _integration_evidence(
+        ledger, run_id, state_id, spec_digest,
+        omit_cmds_for_ids=_inline_check_ids(integrated_briefs, spec_truncated),
+    )
     ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
     ac_headers = (
         f"run_id: {run_id}\n"
@@ -2629,7 +2683,6 @@ def _git_delta_pack_payload(
         + ("full_ac_sidecar: sibling .ac.md\n" if spec_truncated else "")
     )
     policy_line = f"review_policy_digest: {review_policy_digest}\n" + ac_headers
-    ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
 
     def _render_delta(
         delta_diff: str,
@@ -2924,6 +2977,10 @@ def build_competing_group_blind_pack(
     spec = "## Objective\n" + anonymize(str(run.get("objective") or "").strip())
     if rubric.strip():
         spec += "\n\n## Evaluation Rubric\n" + anonymize(rubric.strip())
+    intent_rev, effective_hash = _run_intent_binding(run)
+    amendments = _run_active_amendments_lines(run_dir, intent_rev)
+    if amendments:
+        spec += "\n\n## Active Intent Amendments\n" + anonymize("\n".join(amendments))
     spec_digest = hashlib.sha256(spec.encode()).hexdigest()[:12]
     diff_sha256 = hashlib.sha256("\n\n".join(bodies).encode()).hexdigest()
     root = Path(run["project_root"]) if run.get("project_root") else None
@@ -2931,7 +2988,10 @@ def build_competing_group_blind_pack(
     contract_sha256 = (compute_contract_sha256(root) or "none") if root else "none"
     adjudications = _finding_adjudications(ledger, run_id) if hasattr(ledger, "list_finding_adjudications") else []
     review_policy_digest = compute_review_policy_digest(contract, adjudications)
-    contract_spec_digest = _contract_spec_digest(spec_digest, contract_sha256, review_policy_digest)
+    contract_spec_digest = _contract_spec_digest(
+        spec_digest, contract_sha256, review_policy_digest,
+        intent_revision=intent_rev, effective_objective_sha256=effective_hash,
+    )
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
         f"review_target: {target}", f"diff_sha256: {diff_sha256}", f"spec_digest: {spec_digest}",
@@ -3167,8 +3227,10 @@ def build_blind_review_pack(
     )
     adjudications = _finding_adjudications(ledger, run_id)
     review_policy_digest = compute_review_policy_digest(contract, adjudications)
+    intent_rev, effective_hash = _run_intent_binding(run_row)
     contract_spec_digest = _contract_spec_digest(
-        spec_digest, contract_sha256, review_policy_digest
+        spec_digest, contract_sha256, review_policy_digest,
+        intent_revision=intent_rev, effective_objective_sha256=effective_hash,
     )
     if target in ("integration", "workspace_diff"):
         approved_check_specs = _merged_approved_check_specs(
@@ -3217,8 +3279,15 @@ def build_blind_review_pack(
             hidden_goals += 1
     if hidden_goals:
         goals.append(f"- {hidden_goals} task goal(s) outside the displayed diff.")
+    criteria, catalog = blinded_criteria(selected_briefs)
+    amendments = _run_active_amendments_lines(run_dir, intent_rev)
+    summary = _render_spec(objective, goals, criteria, list(non_goals), amendments)
+    spec_truncated = "\n... [truncated]" in summary
     if target == "integration":
-        proof = _integration_evidence(ledger, run_id, state_id, spec_digest)
+        proof = _integration_evidence(
+            ledger, run_id, state_id, spec_digest,
+            omit_cmds_for_ids=_inline_check_ids(selected_briefs, spec_truncated),
+        )
         if proof:
             observed_blocks.append(proof)
     context_body = ""
@@ -3232,9 +3301,6 @@ def build_blind_review_pack(
             max_chars=BLIND_REVIEW_MAX_CONTEXT_CHARS,
             include_callers_and_tests=include_callers_and_tests,
         )
-    criteria, catalog = blinded_criteria(selected_briefs)
-    summary = _render_spec(objective, goals, criteria, list(non_goals))
-    spec_truncated = "\n... [truncated]" in summary
     ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
     ac_fields = {key: ac_binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")}
     sections = [
