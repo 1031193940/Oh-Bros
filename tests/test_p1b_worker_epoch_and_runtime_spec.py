@@ -329,9 +329,11 @@ def test_mid_attempt_stopping_intent_requires_decision(lab, worker, monkeypatch,
         assert result.state == TaskState.SUCCEEDED
 
 
-def test_intent_arriving_during_prompt_sync_is_not_lost(lab, worker, monkeypatch):
+@pytest.mark.parametrize("initial_revision", [0, 1])
+def test_intent_arriving_during_prompt_sync_is_not_lost(lab, worker, monkeypatch, initial_revision):
     task_id = phase1.task(lab, "inspect", role="explore")
-    _amend(lab, "add")
+    if initial_revision == 1:
+        _amend(lab, "add")
     commit = runner.Ledger.commit_attempt_result
 
     def amend_then_commit(ledger, **kwargs):
@@ -342,10 +344,10 @@ def test_intent_arriving_during_prompt_sync_is_not_lost(lab, worker, monkeypatch
     monkeypatch.setattr(runner.Ledger, "commit_attempt_result", amend_then_commit)
     result = runner.execute_task(task_id, paths=lab.paths)
     task = lab.db.get_task(task_id)
-    assert task["last_intent_revision"] == 1
+    assert task["last_intent_revision"] == initial_revision
     assert task["intent_stale"] == task["intent_stale_stopping"] == 1
     assert result.state == TaskState.NEEDS_DECISION
-    assert "intent_revision changed (1 -> 2)" in result.observed.failure_detail
+    assert f"intent_revision changed ({initial_revision} -> {initial_revision + 1})" in result.observed.failure_detail
     assert task["state"] == json.loads(task["result_json"])["state"] == TaskState.NEEDS_DECISION.value
     assert task["digest"] == result.digest and "state=needs_decision" in result.digest
     with closing(sqlite3.connect(lab.db.db_path)) as connection:

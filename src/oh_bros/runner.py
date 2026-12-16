@@ -7445,7 +7445,7 @@ def _run_claimed_attempt(
             claimed=claimed,
             defer_refresh=True,
             synced_intent_revision=synced_intent_rev,
-            expected_intent_revision=current_intent_rev if current_intent_rev > 0 else None,
+            expected_intent_revision=current_intent_rev,
             cache_hits=(
                 dict(ver_summary.cache_hits)
                 if ver_summary is not None and getattr(ver_summary, "cache_hits", None)
