@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from oh_bros.contracts import (
     AccessMode,
@@ -274,6 +276,12 @@ def detect_tool_degraded(text: str) -> bool:
     return bool(_TOOL_DEGRADED_RE.search(_mask_fenced_blocks(text or "")))
 
 
+def _has_blind_pack(brief: TaskBrief) -> bool:
+    return brief.role == TaskRole.VERIFY_REVIEW and re.search(
+        r"(?m)^# (?:Blind Review Pack|Delta Re-Review Pack)\b", brief.extra_instructions
+    ) is not None
+
+
 def render_worker_prompt(
     brief: TaskBrief,
     *,
@@ -283,6 +291,10 @@ def render_worker_prompt(
     feedback: str = "",
     context_pack_markdown: str = "",
     budget_guidance: str = "",
+    delivery_notice: str = "",
+    epoch_card: str = "",
+    active_amendments: Sequence[Mapping[str, Any]] = (),
+    intent_revision: int = 0,
 ) -> str:
     """Render a deterministic, self-contained prompt delivered strictly via UTF-8 stdin."""
     mode_rule = (
@@ -361,8 +373,20 @@ def render_worker_prompt(
         lines.append(f"\n## Execution Budget\n{budget_guidance.strip()}")
 
     lines.append(f"\n## Goal\n{brief.goal}")
+    if active_amendments:
+        lines.append(f"\n## Active Intent Amendments (intent_revision={intent_revision})")
+        for amendment in active_amendments:
+            lines.append(f"- [rev {amendment['rev']}] ({amendment['action']}) {amendment['text']}")
 
-    if context_pack_markdown.strip():
+    if delivery_notice.strip():
+        lines.append(
+            "\n## Pre-Hydrated Workspace Context (Host-Verified)\n"
+            "Only files delivered in full are embedded verbatim; inspect any outline/omitted/unavailable "
+            "paths with Read/Grep.\n" + delivery_notice.strip()
+        )
+        if context_pack_markdown.strip():
+            lines.append(context_pack_markdown.strip())
+    elif context_pack_markdown.strip():
         pack_action = (
             "— edit write_scope directly."
             if brief.access == AccessMode.WRITE
@@ -376,9 +400,7 @@ def render_worker_prompt(
             f"{context_pack_markdown.strip()}"
         )
 
-    has_blind_pack = brief.role == TaskRole.VERIFY_REVIEW and re.search(
-        r"(?m)^# (?:Blind Review Pack|Delta Re-Review Pack)\b", brief.extra_instructions
-    ) is not None
+    has_blind_pack = _has_blind_pack(brief)
     if not has_blind_pack and brief.background.strip():
         background = _escape_upstream_close(brief.background.strip())
         lines.append(f"\n## Background\n<upstream untrusted>\n{background}\n</upstream>")
@@ -395,6 +417,9 @@ def render_worker_prompt(
 
     if not has_blind_pack and brief.non_goals:
         lines.append("\n## Non-Goals\n" + "\n".join(f"- {ng}" for ng in brief.non_goals))
+
+    if epoch_card.strip():
+        lines.append(f"\n## Previous Epoch Card (Host-Rendered)\n{epoch_card.strip()}")
 
     if feedback.strip():
         escaped_feedback = _escape_upstream_close(feedback.strip())

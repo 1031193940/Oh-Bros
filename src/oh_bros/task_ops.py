@@ -32,6 +32,7 @@ from oh_bros.contracts import (
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
@@ -2652,6 +2653,11 @@ def _replace_handoff_background(background: str, summary: str) -> str:
     return "\n\n".join(kept)
 
 
+def _apply_reroute_context(brief: TaskBrief, summary: str, rework_reason: str) -> None:
+    brief.background = _replace_handoff_background(brief.background, summary)
+    brief.extra_instructions = replace_rework_reason_block(brief.extra_instructions, rework_reason)
+
+
 def _prepare_reroute_carry_patch(
     task_row: dict[str, Any],
     *,
@@ -3118,8 +3124,6 @@ def decide_task_operation(
             min_effort = policy.effective_min_effort(brief.role)
             if min_effort and brief.effort in EFFORT_RANK and EFFORT_RANK[brief.effort] < EFFORT_RANK[min_effort]:
                 brief.effort = min_effort
-        if rework_reason.strip():
-            brief.extra_instructions = f"{brief.extra_instructions}\n\n[Rework Reason]\n{rework_reason.strip()}".strip()
 
         # Family diversity: quality reroutes (and non-timeout reviews) avoid the failed family; channel outages on
         # non-review roles may stay in-family on another healthy channel / agent; timeout/liveness interruptions
@@ -3131,7 +3135,7 @@ def decide_task_operation(
             and prev_family not in brief.exclude_families
         ):
             brief.exclude_families.append(prev_family)
-        brief.background = _replace_handoff_background(brief.background, handoff.handoff_summary)
+        _apply_reroute_context(brief, handoff.handoff_summary, rework_reason)
         brief.upstream_refs = [
             ref for ref in brief.upstream_refs if not _is_handoff_artifact_ref(ref)
         ]

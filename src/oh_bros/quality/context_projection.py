@@ -1,0 +1,194 @@
+"""Pure projections of the current brief and the last epoch's host evidence."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import Any
+
+from oh_bros.contracts import FileDelivery, TaskBrief
+from oh_bros.quality.report_parser import _escape_upstream_close, _has_blind_pack, _mask_fenced_blocks, render_worker_prompt
+from oh_bros.storage.live_state import redact_sensitive_text
+
+_REWORK = re.compile(r"(?ms)^\[Rework Reason\][^\S\n]*$(.*?)(?=^(?:\[|## |<upstream|=== )|\Z)")
+_GRADING = "Effective Grading Checks"
+_CHECK = re.compile(r"(?m)^- `([^\r\n`]+)` \(([^)\r\n]*)\): `.*`(?=\r?$)")
+_TRUNCATED = "\n...[truncated]"
+
+
+def replace_rework_reason_block(extra_instructions: str, rework_reason: str) -> str:
+    cleaned = _REWORK.sub("", extra_instructions).strip()
+    reason = rework_reason.strip()
+    return f"{cleaned}\n\n[Rework Reason]\n{reason}".strip() if reason else cleaned
+
+
+def _pack_sections(markdown: str) -> Iterator[tuple[str, str]]:
+    """Use offsets in the masked copy so headings in embedded files are inert."""
+    title, start = "", 0
+    for heading in re.finditer(r"(?m)^### ([^\r\n]+)", _mask_fenced_blocks(markdown)):
+        yield title, markdown[start:heading.start()]
+        title, start = heading[1].strip(), heading.start()
+    yield title, markdown[start:]
+
+
+def deduplicate_context_pack_checks(context_pack_markdown: str, ac_ids: Collection[str]) -> str:
+    if not context_pack_markdown or not ac_ids:
+        return context_pack_markdown
+
+    def replace(match: re.Match[str]) -> str:
+        if match[1] not in ac_ids:
+            return match[0]
+        return f"- `{match[1]}` ({match[2]}): (see Acceptance Criteria above)"
+
+    return "".join(
+        _CHECK.sub(replace, body) if title == _GRADING else body
+        for title, body in _pack_sections(context_pack_markdown)
+    )
+
+
+def format_delivery_notice(deliveries: Sequence[FileDelivery]) -> str:
+    groups = []
+    for kind in ("outline", "omitted", "unavailable"):
+        paths = [item.path for item in deliveries if item.representation == kind]
+        if paths:
+            more = f" +{len(paths) - 16} more" if len(paths) > 16 else ""
+            groups.append(f"{kind}=[{', '.join(paths[:16])}]{more}")
+    return "Partial/omitted files (use Read/Grep for exact code): " + "; ".join(groups) if groups else ""
+
+
+def _safe(value: object) -> str:
+    return _escape_upstream_close(redact_sensitive_text(str(value if value is not None else "").strip()))
+
+
+def _claimed_lines(claimed: Mapping[str, Any]) -> list[str]:
+    if claimed.get("parse_mode") == "raw_fallback":
+        return ["report_unparsed"]
+    lines = []
+    for key, label in (("open_questions", "Open Questions"), ("findings", "Findings")):
+        for item in (claimed.get(key) or [])[:6]:
+            if isinstance(item, Mapping):
+                item = f"{item.get('location', '')} {item.get('detail', '')}"
+            lines.append(f"[claimed] {label}: " + " ".join(_safe(item).splitlines()))
+    return lines
+
+
+def render_epoch_card(
+    *, task_id: str, attempt: int, epoch_id: int, intent_revision: int = 0, access: str = "read_only",
+    write_scope: Sequence[str] = (), goal: str = "", frozen_ac_ids: Sequence[str] = (),
+    observed: Mapping[str, Any] | None = None, claimed: Mapping[str, Any] | None = None,
+    workspace_action: str = "new_clean", workspace_reused: bool = False, feedback: str = "",
+    rework_reason: str = "", diff_excerpt: str = "", max_chars: int = 4000,
+) -> str:
+    observed = observed or {}
+    digest = sha256(goal.encode()).hexdigest()[:16]
+    task, access, action = _safe(task_id), _safe(access), _safe(workspace_action)
+    warning = "\nWorkspace contains uncommitted edits; do NOT run git reset, git checkout, or git stash." if workspace_reused else ""
+    # Reserve both ends, then prioritize frozen IDs and scope over the preview.
+    goal_label = f"\nGoal (preview-only) goal_sha256={digest}: "
+    frozen_label = "\n### 2. Frozen AC IDs\n"
+    width = max(0, max_chars)
+    while True:
+        metadata = (
+            f"### 1. Metadata\ntask_id={task[:width]} attempt={attempt} epoch_id={epoch_id} "
+            f"intent_revision={intent_revision} access={access[:width]} write_scope="
+        )
+        workspace = (
+            f"\n### 5. Workspace\nworkspace_action={action[:width]} workspace_reused={workspace_reused}{warning}"
+        )
+        spare = max_chars - len(metadata + goal_label + frozen_label + workspace + _TRUNCATED)
+        if spare >= 0 or not width:
+            break
+        width //= 2
+    frozen = _safe(", ".join(frozen_ac_ids))[:max(0, spare)]
+    scope = _safe(", ".join(write_scope))[:max(0, spare - len(frozen))]
+    preview = _safe(goal)[:max(0, min(800, spare - len(frozen) - len(scope)))]
+    head = metadata + scope + goal_label + preview + frozen_label + frozen
+    room = max_chars - len(head) - len(workspace)
+
+    checks = observed.get("checks") or []
+    failures = [check for check in checks if not check.get("passed")]
+    reasons = _REWORK.findall(rework_reason)
+    state = [
+        "\n### 3. Previous Epoch Observed State",
+        "failure_kind=" + _safe(observed.get("failure_kind")),
+        "failure_detail=" + _safe(observed.get("failure_detail")),
+        f"passed={len(checks) - len(failures)} failed={len(failures)}",
+        *(f"{_safe(check.get('id'))}: FAIL (exit={_safe(check.get('exit_code'))})" for check in failures),
+        "diff_files=" + _safe(", ".join(observed.get("diff_files") or [])),
+        "rework_reason=" + _safe(reasons[-1] if reasons else rework_reason),
+        "feedback=" + _safe(feedback)[:400],
+    ]
+    before = "\n".join(state)
+    after = "\n".join(["\n### 4. Open Questions / Findings [claimed]", *_claimed_lines(claimed or {})])
+    evidence = "\n### 6. Evidence pointers\nhost/audit-only (do not assume readable inside worker sandbox)"
+    for key in ("report_artifact_ref", "diff_artifact_ref", "diff_sha256"):
+        evidence += f"\n{key}={_safe(observed.get(key))}"
+    available = room - len(before) - len(after) - len(evidence)
+    if available >= 0:
+        label = "\ndiff_excerpt="
+        if diff_excerpt and available > len(label):
+            before += label + _safe(diff_excerpt)[:min(2400, available - len(label))]
+        return head + before + after + workspace + evidence
+
+    middle = before + after
+    limit = max(0, room - len(_TRUNCATED))
+    if len(middle) <= limit:
+        return head + middle + workspace + evidence[:limit - len(middle)].rpartition("\n")[0] + _TRUNCATED
+    clipped = middle[:limit].rpartition("\n")[0]
+    return (head + clipped + workspace + _TRUNCATED)[:max(0, max_chars)]
+
+
+@dataclass(frozen=True)
+class ComposedPrompt:
+    prompt_text: str
+    utf8_bytes: int
+    prompt_mode: str
+    dropped_sections: tuple[str, ...] = ()
+    mandatory_overflow: bool = False
+    overflow_bytes: int = 0
+
+
+def compose_worker_prompt(
+    brief: TaskBrief, *, task_id: str, attempt: int, workspace_dir: str, feedback: str = "",
+    context_pack_markdown: str = "", budget_guidance: str = "", deliveries: Sequence[FileDelivery] = (),
+    epoch_card: str = "", active_amendments: Sequence[Mapping[str, Any]] = (), intent_revision: int = 0,
+    max_utf8_bytes: int | None = None, prompt_mode: str = "fresh_full",
+) -> ComposedPrompt:
+    blind = prompt_mode == "blind_review" or _has_blind_pack(brief)
+    pack = context_pack_markdown
+    if not blind:
+        pack = deduplicate_context_pack_checks(pack, {ac.id for ac in brief.acceptance_criteria if ac.id})
+    notice = format_delivery_notice(deliveries)
+    dropped: list[str] = []
+
+    def render() -> str:
+        return render_worker_prompt(
+            brief, task_id=task_id, attempt=attempt, workspace_dir=workspace_dir, feedback=feedback,
+            context_pack_markdown=pack, budget_guidance=budget_guidance, delivery_notice=notice,
+            epoch_card=epoch_card, active_amendments=active_amendments, intent_revision=intent_revision,
+        )
+
+    text = render()
+    size = len(text.encode())
+    for section in ("reverse_callers", "background", "file_bodies"):
+        if max_utf8_bytes is None or size <= max_utf8_bytes:
+            break
+        if section == "background":
+            if blind or not brief.background.strip():
+                continue
+            brief = brief.model_copy(update={"background": ""})
+        else:
+            if section == "reverse_callers":
+                reduced = "".join(body for title, body in _pack_sections(pack) if title != "1-Hop Reverse Callers")
+            else:
+                reduced = "".join(body for title, body in _pack_sections(pack) if title == _GRADING)
+            if reduced.strip() == pack.strip():
+                continue
+            pack = reduced
+        dropped.append(section)
+        text = render()
+        size = len(text.encode())
+    overflow = max(0, size - max_utf8_bytes) if max_utf8_bytes is not None else 0
+    return ComposedPrompt(text, size, prompt_mode, tuple(dropped), overflow > 0, overflow)
