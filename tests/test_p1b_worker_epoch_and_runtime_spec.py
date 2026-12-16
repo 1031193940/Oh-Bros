@@ -332,34 +332,89 @@ def test_mid_attempt_stopping_intent_requires_decision(lab, worker, monkeypatch,
 def test_intent_arriving_during_prompt_sync_is_not_lost(lab, worker, monkeypatch):
     task_id = phase1.task(lab, "inspect", role="explore")
     _amend(lab, "add")
-    mark_synced = runner.Ledger.mark_task_intent_synced
+    commit = runner.Ledger.commit_attempt_result
 
-    def amend_then_sync(ledger, task_id, *, intent_revision):
+    def amend_then_commit(ledger, **kwargs):
+        assert kwargs["result"].state == TaskState.SUCCEEDED
         _amend(lab, "tighten")
-        mark_synced(ledger, task_id, intent_revision=intent_revision)
+        return commit(ledger, **kwargs)
 
-    monkeypatch.setattr(runner.Ledger, "mark_task_intent_synced", amend_then_sync)
+    monkeypatch.setattr(runner.Ledger, "commit_attempt_result", amend_then_commit)
     result = runner.execute_task(task_id, paths=lab.paths)
     task = lab.db.get_task(task_id)
     assert task["last_intent_revision"] == 1
     assert task["intent_stale"] == task["intent_stale_stopping"] == 1
     assert result.state == TaskState.NEEDS_DECISION
     assert "intent_revision changed (1 -> 2)" in result.observed.failure_detail
+    assert task["state"] == json.loads(task["result_json"])["state"] == TaskState.NEEDS_DECISION.value
+    assert task["digest"] == result.digest and "state=needs_decision" in result.digest
+    with closing(sqlite3.connect(lab.db.db_path)) as connection:
+        assert connection.execute("SELECT succeeded FROM telemetry WHERE task_id=?", (task_id,)).fetchone() == (0,)
 
 
-@pytest.mark.parametrize("failure", ["lease_loss", "crash"])
-def test_fresh_epoch_without_replacement_session_replays_intent(lab, worker, failure):
+def _interrupted_session(lab):
     task_id = phase1.task(lab, "inspect", role="explore", session_mode="resume")
     attempt, _ = lab.db.claim_task_attempt(task_id=task_id, account_key="account", pid=os.getpid())
     assert lab.db.commit_attempt_result(result=TaskExecutionResult(
         run_id="phase1", task_id=task_id, attempt=attempt, state=TaskState.INTERRUPTED, claimed=ClaimedReport(),
         observed=ObservedReport(agent_id="codex", family="codex", cwd=".", exit_code=-1, duration_s=1, session_id="S"),
     ))
-    _amend(lab, "tighten")
+    return task_id
+
+
+@pytest.mark.parametrize("session_id", [None, "S"])
+def test_ledger_rejects_fresh_sync_for_retained_session(lab, session_id):
+    task_id = _interrupted_session(lab)
     lab.db.record_decision(
         run_id="phase1", task_id=task_id, expected_revision=lab.db.get_task(task_id)["revision"],
-        decision=DecisionKind.CONTINUE,
+        decision=DecisionKind.REROUTE, new_brief=TaskBrief(goal="inspect", role="explore", session_mode="fresh"),
     )
+    _amend(lab, "tighten")
+    attempt, _ = lab.db.claim_task_attempt(task_id=task_id, account_key="account", pid=os.getpid())
+    result = TaskExecutionResult(
+        run_id="phase1", task_id=task_id, attempt=attempt, state=TaskState.SUCCEEDED, claimed=ClaimedReport(),
+        observed=ObservedReport(agent_id="codex", family="codex", cwd=".", exit_code=0, duration_s=1, session_id=session_id),
+    )
+    assert lab.db.commit_attempt_result(result=result, synced_intent_revision=1, expected_intent_revision=1)
+    task = lab.db.get_task(task_id)
+    assert task["session_id"] == "S" and task["last_intent_revision"] == 0
+
+
+def test_continue_fences_intent_sync_at_commit(lab, worker, monkeypatch):
+    task_id = _interrupted_session(lab)
+    _amend(lab, "tighten")
+    continue_task = partial(lab.db.record_decision, run_id="phase1", task_id=task_id, decision=DecisionKind.CONTINUE)
+    continue_task(expected_revision=lab.db.get_task(task_id)["revision"])
+    commit = runner.Ledger.commit_attempt_result
+
+    def fence_then_commit(ledger, **kwargs):
+        assert kwargs["synced_intent_revision"] == 1
+        continue_task(expected_revision=lab.db.get_task(task_id)["revision"])
+        return commit(ledger, **kwargs)
+
+    monkeypatch.setattr(runner.Ledger, "commit_attempt_result", fence_then_commit)
+    with pytest.raises(runner.ConflictError, match="no longer current"):
+        runner.execute_task(task_id, paths=lab.paths)
+    task = lab.db.get_task(task_id)
+    assert task["session_id"] == "S" and task["last_intent_revision"] == 0
+
+
+@pytest.mark.parametrize(("failure", "reroute"), [
+    ("lease_loss", False), ("crash", False), ("crash", True), ("unchanged_session", True),
+])
+def test_fresh_epoch_without_replacement_session_replays_intent(lab, worker, failure, reroute):
+    task_id = _interrupted_session(lab)
+    brief = TaskBrief.model_validate_json(lab.db.get_task(task_id)["brief_json"])
+    if not reroute:
+        _amend(lab, "tighten")
+    lab.db.record_decision(
+        run_id="phase1", task_id=task_id, expected_revision=lab.db.get_task(task_id)["revision"],
+        decision=DecisionKind.REROUTE if reroute else DecisionKind.CONTINUE,
+        new_brief=brief.model_copy(update={"session_mode": "fresh"}) if reroute else None,
+        clear_session=False,
+    )
+    if reroute:
+        _amend(lab, "tighten")
     if failure == "lease_loss":
         lost = threading.Event()
         lost.set()
@@ -370,20 +425,26 @@ def test_fresh_epoch_without_replacement_session_replays_intent(lab, worker, fai
     else:
         spawn = runner.spawn_managed_process
 
-        def crash_before_session(argv, **kwargs):
-            return spawn([sys.executable, "-I", "-c", "raise SystemExit(1)"], **kwargs)
+        def crash_without_replacement(argv, **kwargs):
+            script = "raise SystemExit(1)"
+            if failure == "unchanged_session":
+                script = """print('{"type":"thread.started","thread_id":"S"}', flush=True)\n""" + script
+            return spawn([sys.executable, "-I", "-c", script], **kwargs)
 
         with (
-            patch.object(runner, "spawn_managed_process", crash_before_session),
+            patch.object(runner, "spawn_managed_process", crash_without_replacement),
             patch.object(runner.CircuitBreakerManager, "record_failure"),
         ):
             result = runner.execute_task(task_id, paths=lab.paths)
-        assert result.observed.exit_code == 1 and result.observed.context.prompt_mode == "fresh_epoch"
-    assert result.attempt == 2 and result.observed.session_id is None
+        assert result.observed.exit_code == 1
+        assert result.observed.context.prompt_mode == ("fresh_full" if reroute else "fresh_epoch")
+    assert result.attempt == 2
+    assert result.observed.session_id == ("S" if failure == "unchanged_session" else None)
     task = lab.db.get_task(task_id)
     assert task["session_id"] == "S" and task["last_intent_revision"] == 0
     lab.db.record_decision(
         run_id="phase1", task_id=task_id, expected_revision=task["revision"], decision=DecisionKind.CONTINUE,
+        new_brief=brief.model_copy(update={"resume_session_id": "S"}) if reroute else None,
     )
     adapter = runner.get_adapter("codex", paths=lab.paths)
     with patch.object(type(adapter), "build_invocation", wraps=adapter.build_invocation) as invocation:

@@ -1537,9 +1537,12 @@ class Ledger:
             rows = conn.execute(f"SELECT run_id, intent_revision FROM runs WHERE run_id IN ({placeholders})", run_ids)
             return {row["run_id"]: int(row["intent_revision"]) for row in rows}
 
-    def mark_task_intent_synced(self, task_id: str, *, intent_revision: int) -> None:
-        with self._tx(immediate=True) as conn:
-            now = utc_now_iso()
+    def mark_task_intent_synced(
+        self, task_id: str, *, intent_revision: int, _conn: sqlite3.Connection | None = None,
+        _now: str | None = None, record_change: bool = True,
+    ) -> None:
+        with nullcontext(_conn) if _conn is not None else self._tx(immediate=True) as conn:
+            now = _now or utc_now_iso()
             updated = conn.execute(
                 """UPDATE tasks SET last_intent_revision = :revision,
                    intent_stale = CASE WHEN runs.intent_revision > :revision THEN intent_stale ELSE 0 END,
@@ -1551,7 +1554,7 @@ class Ledger:
                             AND (intent_stale != 0 OR intent_stale_stopping != 0)))""",
                 {"revision": intent_revision, "now": now, "task_id": task_id},
             )
-            if updated.rowcount:
+            if updated.rowcount and record_change:
                 self._record_task_change(conn, task_id, "task_intent_synced", now)
 
     def is_task_intent_stale(self, task_id: str) -> bool:
@@ -2705,6 +2708,8 @@ class Ledger:
         phase_timings: dict[str, Any] | AttemptPhaseTimings | None = None,
         checks: list[VerificationCheckResult] | None = None,
         cache_hits: dict[str, bool] | None = None,
+        synced_intent_revision: int | None = None,
+        expected_intent_revision: int | None = None,
     ) -> bool:
         """Commit terminal attempt state, telemetry, phase timings, and check runs atomically.
 
@@ -2714,7 +2719,7 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             task = conn.execute(
                 """
-                SELECT task_id, run_id, revision, attempt, state, role, brief_json, family, access, result_json,
+                SELECT task_id, run_id, revision, attempt, state, role, brief_json, family, access, result_json, session_id,
                        author_families_json, last_failure_sig, failure_streak, last_counted_attempt
                 FROM tasks WHERE task_id = ?
                 """,
@@ -2730,8 +2735,8 @@ class Ledger:
             if not _attempt_issued(conn, result.run_id, result.task_id, result.attempt):
                 return False
             current = task["attempt"] == result.attempt and task["state"] == TaskState.RUNNING.value
-            telemetry = _result_telemetry(result, task["role"], now)
             if not current:
+                telemetry = _result_telemetry(result, task["role"], now)
                 replay = (task["attempt"] == result.attempt and task["state"] == result.state.value
                           and task["result_json"] == result.model_dump_json())
                 if not replay:
@@ -2739,7 +2744,24 @@ class Ledger:
                     telemetry.update(succeeded=False, failure_kind=FailureKind.CANCELLED.value)
                 _upsert_telemetry(conn, telemetry)
                 return bool(replay)
-            _upsert_telemetry(conn, telemetry, authoritative=True)
+            # Recheck under the write lock before deriving any authoritative outcome.
+            worker_succeeded = result.state == TaskState.SUCCEEDED
+            if expected_intent_revision is not None and worker_succeeded:
+                run_row = conn.execute(
+                    "SELECT intent_revision, last_stopping_intent_revision FROM runs WHERE run_id = ?",
+                    (result.run_id,),
+                ).fetchone()
+                if run_row is not None and int(run_row["last_stopping_intent_revision"] or 0) > expected_intent_revision:
+                    now_rev = int(run_row["intent_revision"] or expected_intent_revision)
+                    prefix = (
+                        f"Run intent_revision changed ({expected_intent_revision} -> {now_rev}) "
+                        "with tighten/supersede during attempt; "
+                    )
+                    detail = (prefix + str(result.observed.failure_detail or "")).strip()[:400]
+                    result.state = TaskState.NEEDS_DECISION
+                    result.observed = result.observed.model_copy(update={"failure_detail": detail})
+                    result.digest = result.digest.replace("state=succeeded", "state=needs_decision", 1)
+            _upsert_telemetry(conn, _result_telemetry(result, task["role"], now), authoritative=True)
 
             # Same-root-cause streak: each attempt is counted at most once; infra / transient failures (empty
             # signature) never touch the streak, so they can never falsely trip the root-cause halt.
@@ -2763,7 +2785,7 @@ class Ledger:
                 task["family"],
             )
 
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE tasks
                 SET state = ?,
@@ -2792,6 +2814,21 @@ class Ledger:
                     result.attempt,
                 ),
             )
+            if updated.rowcount > 0 and synced_intent_revision is not None:
+                previous_session = str(task["session_id"] or "").strip()
+                dispatched_session = (result.observed.session_id or "").strip()
+                # Only a successful full resume can deliver intent to the retained session.
+                context = result.observed.context
+                full_resume = (
+                    worker_succeeded and stored_brief is not None and stored_brief.session_mode == "resume"
+                    and (stored_brief.resume_session_id or previous_session).strip() == previous_session
+                    and (context is None or context.prompt_mode in ("resume_full_brief", "blind_review"))
+                )
+                if not previous_session or (dispatched_session and dispatched_session != previous_session) or full_resume:
+                    self.mark_task_intent_synced(
+                        result.task_id, intent_revision=synced_intent_revision,
+                        _conn=conn, _now=now, record_change=False,
+                    )
             conn.execute(
                 "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
                 (result.task_id, result.attempt),

@@ -2983,6 +2983,7 @@ def _finish(
     ledger: Ledger, *, task_row: dict[str, Any], attempt: int, state: TaskState, obs: ObservedReport,
     slot_id: str, claimed: ClaimedReport | None = None, tracker: LiveActivityTracker | None = None,
     cache_hits: dict[str, bool] | None = None,
+    synced_intent_revision: int | None = None, expected_intent_revision: int | None = None,
 ) -> TaskExecutionResult:
     if state == TaskState.FAILED and not getattr(obs, "failure_signature", ""):
         # Early deterministic failures (hydration / carry_diff / env resolution) still feed the root-cause streak.
@@ -3012,10 +3013,16 @@ def _finish(
         phase_timings=obs.phase_timings or None,
         checks=list(obs.checks) if obs.checks else None,
         cache_hits=cache_hits,
+        synced_intent_revision=synced_intent_revision,
+        expected_intent_revision=expected_intent_revision,
     )
     if not ledger.commit_attempt_result(result=res, slot_id=slot_id, **commit_extra):
         # The ledger can retain late usage even when a decision has superseded this result.
         raise ConflictError(f"Task '{res.task_id}' attempt {attempt} is no longer current. Result rejected.")
+    if "synced_intent_revision" not in commit_extra and synced_intent_revision is not None:
+        mark_synced = getattr(ledger, "mark_task_intent_synced", None)
+        if callable(mark_synced):
+            mark_synced(res.task_id, intent_revision=synced_intent_revision)
     if "phase_timings" not in commit_extra and obs.phase_timings and hasattr(ledger, "record_attempt_phases"):
         ledger.record_attempt_phases(
             run_id=task_row["run_id"],
@@ -3033,7 +3040,7 @@ def _finish(
             **_supported_kwargs(ledger.record_check_runs, cache_hits=cache_hits),
         )
     if tracker is not None:
-        tracker.finish(state=state.value, summary=res.claimed.summary or obs.failure_detail,
+        tracker.finish(state=res.state.value, summary=res.claimed.summary or res.observed.failure_detail,
                        files=obs.diff_files + obs.untracked_files)
     return res
 
@@ -3591,6 +3598,8 @@ def _run_claimed_attempt(
         claimed: ClaimedReport | None = None,
         cache_hits: dict[str, bool] | None = None,
         defer_refresh: bool = False,
+        synced_intent_revision: int | None = None,
+        expected_intent_revision: int | None = None,
     ) -> TaskExecutionResult:
         if _selfcheck_is_alive():
             _clear_active_selfcheck_worktree_path()
@@ -3609,6 +3618,8 @@ def _run_claimed_attempt(
             claimed=claimed,
             tracker=tracker,
             cache_hits=cache_hits,
+            synced_intent_revision=synced_intent_revision,
+            expected_intent_revision=expected_intent_revision,
         )
         if not defer_refresh and state in (TaskState.INTERRUPTED, TaskState.NEEDS_DECISION, TaskState.FAILED):
             _refresh_early_exit(ledger, paths, run_row, project_root, contract)
@@ -7342,18 +7353,17 @@ def _run_claimed_attempt(
                         review_verdict = "fail"
                     elif any(receipt.verdict == "inconclusive" for receipt in replay_receipts):
                         review_verdict = "unverified"
-        # A missing session ID leaves the previous session in the ledger via COALESCE.
-        dispatched_session_id = session_id.strip() if isinstance(session_id, str) else ""
-        if (
-            prompt_dispatched and current_intent_rev > 0 and current_intent_rev > last_intent_rev
-            and (
-                not forced_fresh_epoch or not prev_recorded_session_id
-                or (dispatched_session_id and dispatched_session_id != prev_recorded_session_id)
-            )
-        ):
-            mark_synced = getattr(ledger, "mark_task_intent_synced", None)
-            if callable(mark_synced):
-                mark_synced(task_id, intent_revision=current_intent_rev)
+        synced_intent_rev: int | None = None
+        if prompt_dispatched and current_intent_rev > 0 and current_intent_rev > last_intent_rev:
+            dispatched_session_id = session_id.strip() if isinstance(session_id, str) else ""
+            new_session = bool(dispatched_session_id) and dispatched_session_id != prev_recorded_session_id
+            if continuation_plan.session_action == "resume":
+                can_sync_intent = not use_resume_delta and (final_state == TaskState.SUCCEEDED or new_session)
+            else:
+                # COALESCE retains the old session when a fresh dispatch emits no replacement.
+                can_sync_intent = not prev_recorded_session_id or new_session
+            if can_sync_intent:
+                synced_intent_rev = current_intent_rev
         if final_state not in (TaskState.CANCELLED, TaskState.NEEDS_DECISION) and _task_is_intent_stale_now():
             run_now = ledger.get_run(run_id) if callable(getattr(ledger, "get_run", None)) else None
             now_rev = int((run_now or {}).get("intent_revision") or current_intent_rev)
@@ -7434,6 +7444,8 @@ def _run_claimed_attempt(
             obs=observed,
             claimed=claimed,
             defer_refresh=True,
+            synced_intent_revision=synced_intent_rev,
+            expected_intent_revision=current_intent_rev if current_intent_rev > 0 else None,
             cache_hits=(
                 dict(ver_summary.cache_hits)
                 if ver_summary is not None and getattr(ver_summary, "cache_hits", None)
@@ -7441,6 +7453,8 @@ def _run_claimed_attempt(
             ),
         )
 
+        if result.state == TaskState.NEEDS_DECISION and final_state != TaskState.NEEDS_DECISION:
+            record_failure = None
         try:
             if record_failure is not None:
                 record_failure()
