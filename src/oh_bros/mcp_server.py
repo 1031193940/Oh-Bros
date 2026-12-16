@@ -29,6 +29,7 @@ import os
 import re
 import shutil as shutil
 import sqlite3
+import stat
 import sys as sys
 import time as time
 from collections import Counter
@@ -36,6 +37,7 @@ from pathlib import Path
 from subprocess import SubprocessError
 from typing import Any, Callable, Literal
 
+import yaml
 from pydantic import StrictInt, ValidationError
 
 from oh_bros.check_rules import compute_ready_task_ids as _compute_ready_tasks, dep_is_write, parse_task_dependency_ids
@@ -210,6 +212,7 @@ from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accep
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError,
     _run_git,
+    _win32_final_path_for_fd,
     detect_git_repo,
     is_reparse_or_symlink,
     preflight_snapshot_budget,
@@ -1575,12 +1578,120 @@ def _oh_bros_prepare_impl(*, created_out: list[str], **kwargs: Any) -> str:
         _CREATED_TASK_SINK.reset(ledger_token)
 
 
+_MAX_DAG_PLAN_FILE_BYTES = 8 * 1024 * 1024
+_DAG_PLAN_OUTSIDE_ROOT = "plan_file must reside inside project_root, the run directory, or plans directory."
+
+
+def _open_dag_plan_fd(root: Path, candidate: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if sys.platform == "win32":
+        return os.open(candidate, flags)
+
+    # Pin each directory so an ancestor swapped after validation cannot redirect the open.
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    directory_flags = flags | getattr(os, "O_DIRECTORY", 0)
+    directory_fd = os.open(root, directory_flags)
+    try:
+        for part in candidate.relative_to(root).parts[:-1]:
+            child_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child_fd
+        return os.open(candidate.name, flags, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _read_dag_plan_file(root: Path, candidate: Path) -> str:
+    if _has_reparse_under_base(root, candidate) is not False:
+        raise ValueError("plan_file cannot traverse a symlink or reparse point.")
+    resolved = candidate.resolve(strict=True)
+    if root.resolve(strict=True) not in resolved.parents:
+        raise ValueError(_DAG_PLAN_OUTSIDE_ROOT)
+    before = candidate.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("plan_file must be a regular file.")
+    fd = _open_dag_plan_fd(root, candidate)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError("plan_file changed during open.")
+        if sys.platform == "win32":
+            final_path = _win32_final_path_for_fd(fd)
+            if not final_path or os.path.normcase(final_path) != os.path.normcase(resolved):
+                raise ValueError("plan_file handle does not match the validated path.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            contents = stream.read(_MAX_DAG_PLAN_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(contents) > _MAX_DAG_PLAN_FILE_BYTES:
+        raise ValueError(f"plan_file exceeds {_MAX_DAG_PLAN_FILE_BYTES} bytes.")
+    try:
+        return contents.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("plan_file must be valid UTF-8.") from exc
+
+
+def _load_dag_plan_file(
+    plan_file: str, project_root: str, run_id: str, paths: OhBrosPaths, objective: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str]:
+    """Load a local plan after run_id validation, without creating any state."""
+    if not isinstance(plan_file, str) or not (raw := plan_file.strip()) or "\x00" in raw:
+        raise ValueError("plan_file must be a non-empty path without NUL bytes.")
+    if raw.startswith(("\\\\", "//")):
+        raise ValueError("plan_file cannot be a UNC path.")
+    raw_path = Path(raw)
+    if ".." in raw_path.parts:
+        raise ValueError("plan_file cannot contain '..'.")
+    if raw_path.anchor and not raw_path.is_absolute():
+        raise ValueError(_DAG_PLAN_OUTSIDE_ROOT)
+    if not isinstance(project_root, str) or not project_root.strip():
+        raise ValueError("project_root must be a non-empty string.")
+    project = Path(project_root).expanduser().absolute()
+    if is_reparse_or_symlink(project) or not project.is_dir():
+        raise ValueError("project_root must be an existing directory without a symlink or reparse point.")
+
+    candidate = raw_path if raw_path.is_absolute() else project / raw_path
+    for root in (project, paths.runs_dir / run_id, paths.data_dir / "plans"):
+        if root in candidate.parents and not is_reparse_or_symlink(root):
+            break
+    else:
+        raise ValueError(_DAG_PLAN_OUTSIDE_ROOT)
+    suffix = candidate.suffix.casefold()
+    if suffix not in {".json", ".yaml", ".yml"}:
+        raise ValueError("plan_file must have a .json, .yaml or .yml suffix.")
+    contents = _read_dag_plan_file(root, candidate)
+    try:
+        data = json.loads(contents) if suffix == ".json" else yaml.safe_load(contents)
+    except (ValueError, yaml.YAMLError, RecursionError, OverflowError) as exc:
+        raise ValueError("Invalid JSON or YAML in plan_file.") from exc
+    if not isinstance(data, dict):
+        raise ValueError("plan_file must contain an object.")
+    if data.keys() - {"slices", "contract_stage", "objective"}:
+        raise ValueError("Unknown top-level field in plan_file. Allowed fields are slices, contract_stage and objective.")
+    slices = data.get("slices")
+    if not isinstance(slices, list):
+        raise ValueError("plan_file requires a slices list.")
+    stage = data.get("contract_stage")
+    if stage is not None and not isinstance(stage, dict):
+        raise ValueError("plan_file contract_stage must be an object or null.")
+    file_objective = data.get("objective")
+    if file_objective is not None and not isinstance(file_objective, str):
+        raise ValueError("plan_file objective must be a string or null.")
+    if not isinstance(objective, str):
+        raise ValueError("objective must be a string.")
+    inline = objective.strip()
+    from_file = (file_objective or "").strip()
+    if inline and from_file and inline != from_file:
+        raise ValueError("Conflicting objective provided inline and in plan_file.")
+    return slices, stage, inline or from_file
+
+
 @mcp.tool()
 def oh_bros_prepare_dag(
     run_id: str,
     project_root: str,
-    objective: str,
-    slices: list[dict[str, Any]],
+    objective: str = "",
+    slices: list[dict[str, Any]] | None = None,
     contract_stage: dict[str, Any] | None = None,
     max_tool_calls: StrictInt | None = None,
     timeout_s: StrictInt | None = None,
@@ -1588,8 +1699,12 @@ def oh_bros_prepare_dag(
     reasoning_timeout_s: StrictInt | None = None,
     task_profile: str | None = None,
     salvage_on_timeout: bool | None = None,
+    plan_file: str | None = None,
 ) -> str:
     """Validate and prepare an entire contract-first DAG in a single MCP round-trip.
+
+    Provide inline slices or a local JSON/YAML plan_file with slices and optional contract_stage
+    and objective. Relative paths start at project_root. The file size limit is 8 MiB.
 
     Validation runs *before* any SQLite mutation, so duplicate / empty / unknown / cyclic /
     overlapping plans never leave partial task rows behind. Stage 0 is prepared first, then
@@ -1597,13 +1712,20 @@ def oh_bros_prepare_dag(
     Both stages reject undeclared fields. Use `oh_bros_prepare` for `non_goals` or `competing_group`.
     Stage 0 writes `contract_paths`. Stage 1 defaults to write access and alone accepts `frozen_paths`.
 
-    The trailing `max_tool_calls` / timeout / `task_profile` / `salvage_on_timeout` arguments are
+    The `max_tool_calls` / timeout / `task_profile` / `salvage_on_timeout` arguments are
     DAG-level defaults applied to every slice whose own field is `None` (a slice `0` / `False`
     override wins). They are validated before any task row is created.
     """
     guard_err = _check_recursion_guard()
     if guard_err:
         return _err(guard_err)
+
+    if slices is not None and plan_file is not None:
+        return _err("Provide either slices or plan_file, not both.")
+    if slices is None and plan_file is None:
+        return _err("Provide either slices or plan_file.")
+    if plan_file is not None and contract_stage is not None:
+        return _err("Provide contract_stage inside plan_file, not as an inline argument.")
 
     # Validate every batch-level budget knob BEFORE touching SQLite or the filesystem.
     dag_defaults, budget_err = _validated_tool_budget_args(
@@ -1622,8 +1744,14 @@ def oh_bros_prepare_dag(
     paths = resolve_paths()
     try:
         run_id = _validated_run_id(run_id, paths)
-    except (ValueError, TypeError) as exc:
+        if plan_file is not None:
+            slices, contract_stage, objective = _load_dag_plan_file(plan_file, project_root, run_id, paths, objective)
+    except OSError as exc:
+        return _err(f"Cannot access plan_file or run directory: {exc}")
+    except (ValueError, TypeError, RuntimeError) as exc:
         return _err(str(exc))
+    if not isinstance(slices, list):
+        return _err("invalid_slice: expected an object", expected_item_schema=EXPECTED_AC_ITEM_SCHEMA)
 
     def _normalize_dag_acceptance(raw: Any, *, label: str) -> dict[str, Any] | str:
         if isinstance(raw, (ModuleSlice, ContractStageSpec)):
@@ -1669,6 +1797,15 @@ def oh_bros_prepare_dag(
         )
     except (ValueError, TypeError) as exc:
         return _err(str(exc))
+
+    # prepare_dag_operation also checks write scopes, but only after opening the ledger.
+    if plan_file is not None:
+        contract = plan.stage0_contract
+        if contract is not None and _has_invalid_write_scope(contract.contract_paths):
+            return _err(f"prepare_dag_failed: invalid_write_scope: {contract.slice_id}")
+        for module in plan.stage1_slices:
+            if module.access == AccessMode.WRITE and _has_invalid_write_scope(module.write_scope):
+                return _err(f"prepare_dag_failed: invalid_write_scope: {module.slice_id}")
 
     from oh_bros.runtime import AutonomousDagRuntime
 
