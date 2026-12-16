@@ -7742,6 +7742,11 @@ def test_r42_virgin_session_prompt_bypass_binds_first_turn_after_textless_step(
          "toolCall": {"name": "read_file", "args": {"Path": "src/a.py"}}}
     ) == {}
     assert_bound(post_tool_conversation, completed=False)
+    post_state = _state(paths, post_tool_conversation)
+    assert post_state["core_files"] == []
+    assert post_state["edit_seq"] == 0
+    assert post_state["seen_dirty_fingerprints"] == {}
+    assert post_state["edit_workspaces"] == []
 
     # A prompt-carrying SessionStart on the virgin session binds it too.
     session_conversation = "r42-virgin-session-start"
@@ -7905,6 +7910,10 @@ def test_r43_stale_same_hash_stop_and_replay_do_not_complete_open_turn(
     assert advanced["max_invocation_num"] == 6 and advanced["max_invocation_turn_seq"] == 2
     assert advanced["max_step_idx"] == 8 and advanced["max_step_turn_seq"] == 2
     assert advanced["bound_max_inv"] == 6 and advanced["bound_max_step"] == 7
+    assert advanced["core_files"] == []
+    assert advanced["edit_seq"] == 0
+    assert advanced["seen_dirty_fingerprints"] == {}
+    assert advanced["edit_workspaces"] == []
     # Delayed normal Turn A at invocation 5 is below the recovered live counter: it stays stale.
     assert hooks_cmd._is_stale_invocation(advanced, 5, NORMAL) is True
     assert hooks_cmd.handle_pre_invocation(

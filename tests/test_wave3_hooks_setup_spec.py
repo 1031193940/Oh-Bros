@@ -137,6 +137,7 @@ def test_hook_cold_import_and_generated_matchers(plugin):
     assert set(cfg["PreToolUse"][0]["matcher"].split("|")) == {"run_command", "invoke_subagent"}
     post_tools = set(cfg["PostToolUse"][0]["matcher"].split("|"))
     assert hooks._READ_TOOL_NAMES <= post_tools
+    assert set(hooks.WRITE_TOOL_NAMES).isdisjoint(hooks._READ_TOOL_NAMES)
     assert post_tools == hooks._READ_TOOL_NAMES | {
         "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
 

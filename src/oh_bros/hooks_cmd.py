@@ -1128,33 +1128,57 @@ def _advance_completed_turn_seq(
 
 def _sync_existing_session_passthrough(payload: dict[str, Any]) -> None:
     """Sync turn/step state on an existing session without creating files or running git."""
-    conversation_id = payload.get("conversationId")
-    if not isinstance(conversation_id, str) or not conversation_id.strip():
+    with suppress(OSError, ValueError):
+        _sync_passthrough_session(payload, read_only_post_tool=False)
+
+
+def _sync_read_only_post_tool_session(payload: dict[str, Any]) -> None:
+    _sync_passthrough_session(payload, read_only_post_tool=True)
+
+
+def _sync_passthrough_session(payload: dict[str, Any], *, read_only_post_tool: bool) -> None:
+    """Sync turn metadata without treating a tool's target as an edit or workspace."""
+    session_path = _session_path(payload, resolve_paths().data_dir)
+    if session_path is None:
         return
+    raw_input = _extract_user_input(payload)
     step_idx = _step_idx(payload)
     inv_num = _invocation_num(payload)
-    raw_input = _extract_user_input(payload)
-    if step_idx is None and inv_num is None and raw_input is None:
+    has_metadata = step_idx is not None or inv_num is not None or raw_input is not None
+    if not has_metadata and not read_only_post_tool:
         return
-    with suppress(OSError, ValueError):
-        session_path = _session_path(payload, resolve_paths().data_dir)
-        if session_path is None or not session_path.exists():
+    can_create = read_only_post_tool and raw_input is not None and _has_explicit_oh_bros_command(raw_input)
+    if not session_path.exists() and not can_create:
+        return
+    if not has_metadata and _workspace_root(payload) is None:
+        return
+
+    with _session_lock(session_path):
+        existed = session_path.exists()
+        if not existed and not can_create:
             return
-        with _session_lock(session_path):
-            state = _read_session(session_path)
-            if raw_input is None and state.get("turn_completed") is True:
-                if _advance_completed_turn_seq(state, inv_num, step_idx):
-                    _write_session(session_path, state)
-                return
-            synced, _, ignored_stale = _sync_explicit_turn_state(
-                state,
-                payload,
-                allow_late_event=True,
-                allow_turn_switch=False,
-                consume_completed=False,
-            )
-            if not ignored_stale and synced:
+        state = _read_session(session_path)
+        if raw_input is None and state.get("turn_completed") is True:
+            if existed and _advance_completed_turn_seq(state, inv_num, step_idx):
                 _write_session(session_path, state)
+            return
+        synced, _, ignored_stale = _sync_explicit_turn_state(
+            state,
+            payload,
+            allow_late_event=True,
+            allow_turn_switch=False,
+            consume_completed=False,
+        )
+        if ignored_stale:
+            return
+        # Stop may arrive without a workspace. Only a current read can supply a missing root.
+        if read_only_post_tool and not state.get("workspace_root"):
+            workspace_root = _workspace_root(payload)
+            if workspace_root:
+                state["workspace_root"] = workspace_root
+                synced = True
+        if synced and (existed or state.get("explicit_oh_bros") is True):
+            _write_session(session_path, state)
 
 
 def _turn_needs_baseline_snapshot(state: dict[str, Any], payload: dict[str, Any]) -> bool:
@@ -2284,9 +2308,19 @@ def _is_core_source_file(path: Path) -> bool:
     return path.suffix.lower() in _SOURCE_SUFFIXES or path.name.casefold() in _CORE_CONFIG_NAMES
 
 
+def _is_read_tool(payload: dict[str, Any]) -> bool:
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return False
+    tool_name = tool_call.get("name")
+    return isinstance(tool_name, str) and tool_name in _READ_TOOL_NAMES
+
+
 def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     raw_workspace = _resolve_workspace_root(payload)
     workspace_root = _normalize_root(raw_workspace) if raw_workspace else None
+    if _is_read_tool(payload):
+        return workspace_root, None
     tool_call = payload.get("toolCall")
     args = tool_call.get("args") if isinstance(tool_call, dict) else None
     if not isinstance(args, dict):
@@ -3448,6 +3482,9 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     with suppress(OSError, ValueError, sqlite3.Error):
         _record_native_review_read(payload)
     with suppress(OSError, ValueError):
+        if _is_read_tool(payload):
+            _sync_read_only_post_tool_session(payload)
+            return {}
         workspace_root, source_path = _edit_context(payload)
         if workspace_root is not None or source_path is not None:
             session_path = _session_path(payload, resolve_paths().data_dir)
