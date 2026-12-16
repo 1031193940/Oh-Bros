@@ -11,6 +11,7 @@ import codecs
 import hashlib
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ ARTIFACT_MAX_BYTES = 16_384
 # Content-byte ceiling below ARTIFACT_MAX_BYTES, leaving room for JSON metadata/escaping.
 ARTIFACT_SAFE_MAX_BYTES = 14_800
 ARTIFACT_PAGE_JSON_BYTES = ARTIFACT_MAX_BYTES
+_ARTIFACT_INDEX_CACHE: dict[tuple[str, int, int], tuple[str, list[dict[str, Any]]]] = {}
 
 # List-valued keys that may be progressively trimmed to honour the byte cap. `assumptions` is
 # first: non-blocking reversible assumptions must be shed before tasks/decisions are touched.
@@ -133,6 +135,149 @@ def _nbytes(text: str) -> int:
     return len(text.encode("utf-8", errors="replace"))
 
 
+class _ArtifactSections(list[dict[str, Any]]):
+    """Keep the full count alongside the bounded list, including on cache hits."""
+
+    total_sections: int = 0
+
+
+def _scan_artifact_index(path: Path, *, refresh: bool = False) -> tuple[int, str, list[dict[str, Any]]]:
+    sections = _ArtifactSections()
+    pending: list[dict[str, Any]] = []
+
+    def close_sections(level: int, end: int) -> None:
+        while pending and pending[-1]["level"] >= level:
+            entry = pending.pop()
+            entry.update(end_offset=end, bytes=end - entry["start_offset"])
+
+    with path.open("rb") as fh:
+        stat = os.fstat(fh.fileno())
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if not refresh and key in _ARTIFACT_INDEX_CACHE:
+            return stat.st_size, *_ARTIFACT_INDEX_CACHE[key]
+
+        digest = hashlib.sha256()
+        total = 0
+        fence = b""
+        diff_fence = in_diff = in_long_line = False
+        while chunk := fh.readline(256 * 1024):
+            digest.update(chunk)
+            start = total
+            total += len(chunk)
+            continuation = in_long_line
+            in_long_line = not chunk.endswith(b"\n")
+            if continuation:
+                continue
+
+            if not in_diff or fence:
+                marker = re.match(rb" {0,3}(`{3,}|~{3,})(.*)", chunk)
+                if marker:
+                    delimiter, info = marker.groups()
+                    if not fence:
+                        fence = delimiter
+                        diff_fence = info.strip().lower() == b"diff"
+                    elif delimiter.startswith(fence) and not info.strip():
+                        if in_diff:
+                            close_sections(1, start)
+                        fence = b""
+                        in_diff = False
+                    continue
+                if fence and not diff_fence:
+                    continue
+
+            if diff := re.match(rb"diff --git a/.+? b/([^\r\n]+)", chunk):
+                in_diff = True
+                kind, level, title = "diff_file", 1, diff[1]
+            elif not fence and not in_diff and (heading := re.match(rb"(#{1,6})[ \t]+(.*)", chunk)):
+                kind, level, title = "heading", len(heading[1]), heading[2].lstrip().rstrip(b"# \t\r\n")
+            else:
+                continue
+
+            close_sections(level, start)
+            sections.total_sections += 1
+            if len(sections) < 500:
+                entry = {
+                    "id": f"s{sections.total_sections}", "kind": kind, "level": level,
+                    "title": title.decode("utf-8", "replace")[:200], "start_offset": start,
+                }
+                sections.append(entry)
+                pending.append(entry)
+        close_sections(1, total)
+        actual = digest.hexdigest()
+        after = os.fstat(fh.fileno())
+        if total == stat.st_size == after.st_size and after.st_mtime_ns == stat.st_mtime_ns:
+            if key not in _ARTIFACT_INDEX_CACHE and len(_ARTIFACT_INDEX_CACHE) >= 128:
+                _ARTIFACT_INDEX_CACHE.pop(next(iter(_ARTIFACT_INDEX_CACHE)))
+            _ARTIFACT_INDEX_CACHE[key] = actual, sections
+        return total, actual, sections
+
+
+def index_artifact_file(
+    path: Path, *, expected_sha256: str | None = None, max_json_bytes: int = ARTIFACT_PAGE_JSON_BYTES,
+) -> dict[str, Any]:
+    """Return a byte-bounded outline without exposing mutable cache entries."""
+    if not path.is_file():
+        return {"exists": False, "path": str(path), "total_bytes": 0, "sections": []}
+    total, actual, sections = _scan_artifact_index(path, refresh=expected_sha256 is not None)
+    if expected_sha256 is not None and actual != (expected := expected_sha256.strip().lower()):
+        return {
+            "exists": True, "path": str(path), "total_bytes": total, "sections": [],
+            "stale_artifact": True, "expected_sha256": expected, "actual_sha256": actual,
+        }
+    count = getattr(sections, "total_sections", len(sections))
+    kept = [entry.copy() for entry in sections]
+    result: dict[str, Any] = {
+        "exists": True, "path": str(path), "view": "index", "total_bytes": total,
+        "sha256": actual, "total_sections": count, "sections": kept,
+    }
+    if count > len(kept) or _nbytes(_dumps({"ok": True, **result})) > max_json_bytes:
+        result["sections_truncated"] = True
+        size = _nbytes(_dumps({"ok": True, **result}))
+        while kept and size > max_json_bytes:
+            size -= _nbytes(_dumps(kept.pop())) + bool(kept)  # Include the removed comma.
+    return result
+
+
+def _stale_page(path: Path, offset: int, total: int, expected: str, actual: str) -> dict[str, Any]:
+    return {
+        "exists": True, "path": str(path), "offset": offset, "bytes_read": 0,
+        "total_bytes": total, "has_more": False, "next_offset": None, "content": "",
+        "stale_artifact": True, "expected_sha256": expected, "actual_sha256": actual,
+    }
+
+
+def read_artifact_section(
+    path: Path, section: str, *, offset: int = 0, limit: int = 12_000,
+    max_json_bytes: int = ARTIFACT_PAGE_JSON_BYTES, expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Resolve an indexed section and verify the digest while collecting its page."""
+    empty: dict[str, Any] = {
+        "exists": path.is_file(), "path": str(path), "section": section, "content": "", "has_more": False,
+    }
+    if not empty["exists"]:
+        return empty
+    total, actual, sections = _scan_artifact_index(path, refresh=expected_sha256 is not None)
+    if expected_sha256 is not None and actual != (expected := expected_sha256.strip().lower()):
+        return _stale_page(path, max(0, offset), total, expected, actual)
+
+    query = section.strip().casefold()
+    matches = [entry for entry in sections if entry["id"].casefold() == query]
+    if query and not matches:
+        matches = [entry for entry in sections if entry["title"].casefold() == query]
+    if query and not matches:
+        matches = [entry for entry in sections if query in entry["title"].casefold()]
+    if not matches:
+        return {**empty, "error": "section_not_found"}
+    if len(matches) > 1:
+        candidates = [{"id": entry["id"], "title": entry["title"]} for entry in matches[:10]]
+        return {**empty, "error": "section_ambiguous", "candidates": candidates}
+
+    selected = matches[0]
+    relative = max(0, min(offset, selected["bytes"]))
+    requested = min(max(64, min(limit, ARTIFACT_SAFE_MAX_BYTES)), selected["bytes"] - relative)
+    return _read_artifact_page(path, selected["start_offset"] + relative, requested, max_json_bytes, actual, selected)
+
+
 def read_artifact_slice(
     path: Path,
     *,
@@ -157,6 +302,14 @@ def read_artifact_slice(
             "content": "",
             "has_more": False,
         }
+    return _read_artifact_page(path, safe_offset, safe_limit, max_json_bytes, expected_sha256)
+
+
+def _read_artifact_page(
+    path: Path, safe_offset: int, safe_limit: int, max_json_bytes: int,
+    expected_sha256: str | None, section: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    relative = safe_offset - section["start_offset"] if section else safe_offset
     actual = None
     if expected_sha256:
         # Capture the page from the very bytes hashed, even if the artifact is replaced mid-read.
@@ -172,37 +325,45 @@ def read_artifact_slice(
                 total += len(block)
         actual = digest.hexdigest().strip().lower()
         if actual != expected:
-            return {
-                "exists": True, "path": str(path), "offset": safe_offset, "bytes_read": 0,
-                "total_bytes": total, "has_more": False, "next_offset": None, "content": "",
-                "stale_artifact": True, "expected_sha256": expected, "actual_sha256": actual,
-            }
+            return _stale_page(path, relative, total, expected, actual)
     else:
         total = path.stat().st_size
         with path.open("rb") as fh:
             fh.seek(safe_offset)
             raw = fh.read(safe_limit)
 
+    page_end = section["end_offset"] if section else total
+    position = {
+        "view": "section", "section_id": section["id"], "section_title": section["title"],
+        "section_bytes": section["bytes"], "section_offset": relative,
+    } if section else {"offset": safe_offset}
+    # An explicit section offset can land inside a code point. Advance past its
+    # continuation bytes, counting them in the cursor without emitting replacements.
+    skipped = 0
+    if section and relative:
+        while skipped < min(3, len(raw)) and raw[skipped] & 0xC0 == 0x80:
+            skipped += 1
+
     def build(n: int, *, force_byte: bool = False) -> dict[str, Any]:
-        chunk = raw[:n]
+        chunk = raw[skipped:n]
         # Non-final UTF-8 decoding leaves up to three incomplete suffix bytes for the next page.
-        final = force_byte or safe_offset + n >= total
+        final = force_byte or safe_offset + n >= page_end
         lossy = False
         try:
             content, consumed = codecs.utf_8_decode(chunk, "strict", final)
         except UnicodeDecodeError:
             content, consumed = codecs.utf_8_decode(chunk, "replace", final)
             lossy = True
-        end = safe_offset + consumed
-        more = end < total
+        consumed += skipped
+        more = safe_offset + consumed < page_end
         return {
             "exists": True,
             "path": str(path),
-            "offset": safe_offset,
+            **position,
             "bytes_read": consumed,
             "total_bytes": total,
             "has_more": more,
-            "next_offset": end if more else None,
+            "next_offset": relative + consumed if more else None,
             "content": content,
             **({"sha256": actual} if actual else {}),
             **({"encoding_lossy": True} if lossy else {}),
@@ -216,9 +377,9 @@ def read_artifact_slice(
         return build(1, force_byte=True)
     if fits(best) or len(raw) <= 1:
         return best
-    lo, hi = 1, len(raw) - 1
+    lo, hi = max(1, skipped), len(raw) - 1
     # Keep the one-byte progress fallback only if no complete character fits.
-    best = build(1, force_byte=True)
+    best = build(lo, force_byte=True)
     while lo <= hi:
         mid = (lo + hi) // 2
         page = build(mid)
