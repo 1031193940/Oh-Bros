@@ -6,6 +6,7 @@ import dataclasses
 from collections.abc import Callable
 from typing import Any
 
+from oh_bros.adapters.antigravity import AntigravityAdapter
 from oh_bros.adapters.base import AdapterCapabilities, SessionStreamAdapter
 from oh_bros.adapters.claude_code import ClaudeCodeAdapter
 from oh_bros.adapters.codex import CodexAdapter
@@ -20,6 +21,7 @@ from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 _BUILTIN_ADAPTERS: dict[str, Callable[[], SessionStreamAdapter]] = {
     "claude-code": ClaudeCodeAdapter,
     "codex": CodexAdapter,
+    "antigravity": AntigravityAdapter,
     "cursor-agent": CursorAgentAdapter,
     "kimi-code": KimiCodeAdapter,
     "omp": OmpAdapter,

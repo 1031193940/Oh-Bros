@@ -36,6 +36,10 @@ from oh_bros.sandbox_rules import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, detect_sandbox_error_signature, diff_critical_host_metadata,
     resolve_sandbox_mode, snapshot_critical_host_metadata,
 )
+from oh_bros.adapters.antigravity import (
+    ANTIGRAVITY_EFFORTS, AntigravityModelPolicyError, AntigravitySandboxPolicyError,
+    antigravity_argv, antigravity_model_effort, build_antigravity_env, is_gemini_model,
+)
 from oh_bros.adapters.base import (
     ADAPTER_AUTH_ENV_KEYS,
     SessionStreamAdapter,
@@ -66,6 +70,7 @@ from oh_bros.contracts import (
     TaskBrief,
 )
 from oh_bros.discovery.credentials import (
+    antigravity_adc_enabled,
     capture_credential_fingerprint,
     capture_default_channel_fingerprint,
     credential_binding_missing,
@@ -73,6 +78,8 @@ from oh_bros.discovery.credentials import (
     cursor_auth_file,
     derive_account_fingerprint,
     kimi_credential_files,
+    resolve_antigravity_adc_file,
+    resolve_antigravity_settings_file,
     resolve_cursor_config_dir,
     resolve_omp_agent_dir,
 )
@@ -82,6 +89,7 @@ from oh_bros.discovery.locators import (
     _dedupe_candidates,
     _locate_from_machine_override,
     _locate_on_path,
+    locate_antigravity,
     locate_claude_code,
     locate_codex,
     locate_cursor_agent,
@@ -102,7 +110,7 @@ _OMP_PROBE_LOCK = threading.Lock()
 _PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0,
-                   "omp": 90.0, "cursor-agent": 45.0}
+                   "omp": 90.0, "cursor-agent": 45.0, "antigravity": 90.0}
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })
@@ -219,7 +227,9 @@ def _run_quick_version(
         return None
     if agent_id == "cursor-agent" and IS_WINDOWS and env_overrides:
         env_overrides = {key.upper(): value for key, value in env_overrides.items()}
-    if agent_id == "omp":
+    if agent_id == "antigravity":
+        env = build_antigravity_env(os.environ, env_overrides, strip_inherited_auth=strip_inherited_auth)
+    elif agent_id == "omp":
         from oh_bros.adapters.omp import build_omp_env
 
         env = build_omp_env(
@@ -236,6 +246,8 @@ def _run_quick_version(
 
             argv, launcher_env, _ = build_dsh_launcher(cand.path, cand.entry_type, ["--version"])
             env.update(launcher_env)
+        elif agent_id == "antigravity":
+            argv = antigravity_argv(cand.path, ["--version"])
         elif agent_id == "cursor-agent":
             argv, launcher_env, _ = build_cursor_agent_launcher(cand.path, cand.entry_type, ["--version"])
             for key, value in launcher_env.items():
@@ -250,12 +262,14 @@ def _run_quick_version(
             "timeout": 4.0,
             "env": env,
         }
+        if agent_id == "antigravity":
+            kwargs["stdin"] = subprocess.DEVNULL
         if IS_WINDOWS:
             kwargs["creationflags"] = _CREATE_NO_WINDOW
         res = subprocess.run(argv, **kwargs)
         combined = f"{res.stdout}\n{res.stderr}".strip()
         m = _SEMVER_RE.search(combined)
-        if agent_id in ("kimi-code", "omp", "cursor-agent"):
+        if agent_id in ("kimi-code", "omp", "cursor-agent", "antigravity"):
             # Startup diagnostics can quote local configuration. Expose only a parsed version.
             return m.group(1) if res.returncode == 0 and m else None
         return m.group(1) if m else (combined.splitlines()[0][:64] if combined else None)
@@ -305,6 +319,135 @@ def _kimi_provider_authenticated(settings: dict[str, Any], have_login: bool) -> 
         ):
             return have_login
     return _nonempty_string(oauth) if isinstance(oauth, str) else bool(oauth)
+
+
+def parse_antigravity_models_output(text: str) -> list[str]:
+    slugs: dict[str, None] = {}
+    for line in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text).splitlines():
+        column = line.split("\t", 1)[0].strip()
+        if not column:
+            continue
+        slug = column.split(None, 1)[0]
+        if slug.casefold() in ("model-id", "model-name", "model-slug"):
+            continue
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._]*-[a-zA-Z0-9][a-zA-Z0-9._-]*", slug):
+            slugs[slug] = None
+    return list(slugs)
+
+
+def antigravity_model_sort_key(slug: str) -> tuple[bool, int, tuple[int, ...], int, str, str]:
+    base = slug.strip().casefold()
+    family = re.search(r"-(neon|carbon|hydrogen)(?:-|$)", base)
+    rank = {"neon": 0, "carbon": 1, "hydrogen": 3}.get(family[1] if family else "", 2)
+    version = re.match(r"gemini-(\d{1,10}(?:\.\d{1,10})*)", base)
+    numbers = tuple(-int(n) for n in version[1].split(".")) if version else ()
+    effort = antigravity_model_effort(base)
+    effort_rank = -1 - ANTIGRAVITY_EFFORTS.index(effort) if effort else 0
+    return base != "gemini-4-neon-xhigh", rank, (*numbers, 1), effort_rank, base, slug
+
+
+def select_antigravity_default(slugs: Sequence[str], configured: str | None = None) -> str | None:
+    if is_gemini_model(configured):
+        return configured.strip()
+    return min((s for s in slugs if is_gemini_model(s)), key=antigravity_model_sort_key, default=None)
+
+
+def _antigravity_query(
+    binary: str, args: list[str], env: dict[str, str], *, timeout: float = 15.0,
+) -> subprocess.CompletedProcess[str] | None:
+    platform_kwargs: dict[str, Any] = {"creationflags": _CREATE_NO_WINDOW} if IS_WINDOWS else {}
+    try:
+        return subprocess.run(
+            antigravity_argv(binary, args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, env=env, **platform_kwargs,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+_AGY_AUTH_MISSING = re.compile(r"not (?:signed|logged) in|unauthenticated|(?:authentication|login) required", re.I)
+
+
+def inspect_antigravity_auth(
+    binary: str | None, env_overrides: dict[str, str], *, bound: bool, allow_live: bool,
+) -> tuple[CredentialStatus, str | None]:
+    """The second value is transient HMAC input only. Never log or persist the login response."""
+    env = build_antigravity_env(os.environ, env_overrides, strip_inherited_auth=bound)
+    if _nonempty_string(env.get("GEMINI_API_KEY")):
+        if _read_json_dict(resolve_antigravity_settings_file()).get("modelProvider") == "gemini":
+            return CredentialStatus.PRESENT, "api_key"
+    if antigravity_adc_enabled(env):
+        try:
+            if resolve_antigravity_adc_file(env).is_file():
+                return CredentialStatus.PRESENT, "adc"
+        except (OSError, ValueError, RuntimeError):
+            return CredentialStatus.UNKNOWN, None
+    if bound:
+        return CredentialStatus.MISSING, None
+    if allow_live and binary:
+        result = _antigravity_query(binary, ["login", "--status"], env, timeout=10.0)
+        if result is not None:
+            output = result.stdout.strip().casefold()
+            first_line = output.splitlines()[0].strip() if output else ""
+            if result.returncode == 0 and first_line.startswith("signed in as "):
+                return CredentialStatus.PRESENT, first_line
+            if result.returncode == 1 or (result.returncode and _AGY_AUTH_MISSING.search(f"{output}\n{result.stderr}")):
+                return CredentialStatus.MISSING, None
+    return CredentialStatus.UNKNOWN, None
+
+
+def _inspect_antigravity_models(
+    candidate: BinaryCandidate | None, env_overrides: dict[str, str], *,
+    bound: bool, cached: AgentRecord | None, fetch_live: bool,
+    refresh_errors: list[str] | None = None,
+) -> tuple[list[ModelOption], str, str, str | None, CredentialStatus, str | None]:
+    binary = candidate.path if candidate and candidate.accessible else None
+    credential, tag = inspect_antigravity_auth(binary, env_overrides, bound=bound, allow_live=fetch_live)
+    slugs = [o.slug for o in cached.model_options if o.catalog_src != "user"] if cached else []
+    source = cached.models_source if cached and slugs else "inferred"
+    if fetch_live and binary and credential != CredentialStatus.MISSING:
+        env = build_antigravity_env(os.environ, env_overrides, strip_inherited_auth=bound)
+        result = _antigravity_query(binary, ["models"], env, timeout=25.0)
+        if result is not None:
+            if result.returncode == 0:
+                slugs = parse_antigravity_models_output(result.stdout)
+                source = "agy models"
+            else:
+                failure, _ = classify_failure(
+                    exit_code=result.returncode, stdout_text=result.stdout, stderr_text=result.stderr,
+                )
+                if failure == FailureKind.AUTH_EXPIRED or _AGY_AUTH_MISSING.search(f"{result.stdout}\n{result.stderr}"):
+                    credential = CredentialStatus.MISSING
+        if refresh_errors is not None and credential != CredentialStatus.MISSING and (result is None or result.returncode):
+            fallback = "Retaining cached models." if slugs else "No cached models available."
+            refresh_errors.append(
+                f"Failed to refresh Antigravity model catalog (agy models timeout or CLI error). {fallback}"
+            )
+    options = [
+        ModelOption(slug=slug, provider="antigravity", family="google", credential=credential,
+                    efforts=[antigravity_model_effort(slug) or "default"])
+        for slug in slugs if is_gemini_model(slug)
+    ]
+    return options, "antigravity", source, select_antigravity_default(slugs), credential, tag
+
+
+def _apply_antigravity_catalog(rec: AgentRecord, configured: str | None = None) -> None:
+    dropped = dict.fromkeys(o.slug for o in rec.model_options if not is_gemini_model(o.slug))
+    if dropped:
+        rec.notes.append(f"Antigravity CLI dropped non-Gemini configured models: {', '.join(dropped)}.")
+        rec.model_options = [o for o in rec.model_options if o.slug not in dropped]
+    rec.model_options.sort(key=lambda o: antigravity_model_sort_key(o.slug))
+    rec.default_model = select_antigravity_default([o.slug for o in rec.model_options], configured)
+    if rec.model_options:
+        rec.family = "google"
+    for option in rec.model_options:
+        option.family = "google"
+        # Catalog additions run under this CLI's credential, even if labeled "google".
+        if option.catalog_src == "user":
+            option.provider_channel = rec.provider_channel
+            option.account_fingerprint = rec.account_fingerprint
+        option.efforts = [antigravity_model_effort(option.slug) or "default"]
+    rec.efforts = [antigravity_model_effort(rec.default_model or "") or "default"]
 
 
 def parse_cursor_agent_models_output(text: str) -> tuple[list[str], str | None]:
@@ -785,8 +928,8 @@ def _effort_map_keys(config: dict[str, Any]) -> list[str]:
 
 def _custom_efforts(config: dict[str, Any], metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Parse declared effort names defensively and fold in a valid ``default_effort``."""
-    if config.get("adapter") == "cursor-agent":
-        return ["default"], []  # Cursor only encodes effort in individual model slugs.
+    if config.get("adapter") in ("cursor-agent", "antigravity"):
+        return ["default"], []  # Discovery derives the effort from each model slug.
     raw_efforts: Any = config.get("efforts")
     if not raw_efforts:
         # A map-only declaration still names the efforts the adapter will accept.
@@ -965,6 +1108,7 @@ class DiscoveryEngine:
         locators = {
             "claude-code": locate_claude_code,
             "codex": locate_codex,
+            "antigravity": locate_antigravity,
             "cursor-agent": locate_cursor_agent,
             "kimi-code": locate_kimi_code,
             "omp": locate_omp,
@@ -988,7 +1132,7 @@ class DiscoveryEngine:
 
             # An optional CLI enters the roster on first detection. Once known,
             # retain its absent record so uninstalling it invalidates routing.
-            if builtin and adapter in ("kimi-code", "omp", "cursor-agent") and not candidates and cached is None:
+            if builtin and adapter in ("kimi-code", "omp", "cursor-agent", "antigravity") and not candidates and cached is None:
                 return
             cached_binary = cached.selected_binary if cached else None
             env = _configured_env(config)
@@ -1022,12 +1166,20 @@ class DiscoveryEngine:
             codex_proxy = adapter == "codex" and _codex_uses_proxy(env)
             if codex_proxy and not config.get("family"):
                 family = "unknown"
-            if adapter == "cursor-agent":
+            catalog_cache = (
+                cached if cached and selected and cached.selected_binary == selected.path
+                and cached.account_fingerprint == account and (cached.adapter or cached.agent_id) == adapter else None
+            )
+            fetch_live = mode in ("full", "probe") and fetch_versions and not missing_binding
+            identity_tag = None
+            refresh_errors: list[str] = []
+            if adapter == "antigravity":
+                options, discovered_provider, source, discovered_default, credential, identity_tag = _inspect_antigravity_models(
+                    selected, env, bound=bound, cached=catalog_cache, fetch_live=fetch_live, refresh_errors=refresh_errors,
+                )
+            elif adapter == "cursor-agent":
                 options, discovered_provider, source, discovered_default, credential = _inspect_cursor_agent_models(
-                    selected, efforts, env, bound=bound,
-                    cached=cached if cached and selected and cached.selected_binary == selected.path
-                    and cached.account_fingerprint == account else None,
-                    fetch_live=mode in ("full", "probe") and fetch_versions and not missing_binding,
+                    selected, efforts, env, bound=bound, cached=catalog_cache, fetch_live=fetch_live,
                     credential_paths=credential_paths,
                 )
             else:
@@ -1067,6 +1219,8 @@ class DiscoveryEngine:
                 if isinstance(configured_models, list) else []
             )
             configured_default = config.get("model") or config.get("default_model")
+            if adapter == "antigravity" and is_gemini_model(configured_default):
+                configured_default = configured_default.strip()
             from_provider = [option for option in options if option.provider == provider]
             default_model = str(
                 configured_default or (listed_slugs[0] if listed_slugs else None)
@@ -1085,6 +1239,9 @@ class DiscoveryEngine:
             if adapter == "omp" and not from_provider and not explicit_credentials:
                 inherited = (CredentialStatus.PRESENT if discovered_provider != "omp" and provider == discovered_provider
                              else CredentialStatus.MISSING)
+            if adapter == "antigravity":
+                # An env key alone cannot prove the corresponding provider is configured.
+                explicit_credentials = False
             if explicit_credentials and inherited == CredentialStatus.UNKNOWN:
                 inherited = CredentialStatus.PRESENT
             available = {option.slug.casefold(): option for option in from_provider}
@@ -1093,8 +1250,8 @@ class DiscoveryEngine:
             elif config.get("provider"):
                 options = from_provider.copy()
             for slug in dict.fromkeys([default_model, *listed_slugs]):
-                if adapter == "cursor-agent" and slug == "default" and not configured_default and not listed_slugs:
-                    continue  # Never manufacture an implicit Cursor CLI default.
+                if adapter in ("cursor-agent", "antigravity") and slug == "default" and not configured_default and not listed_slugs:
+                    continue  # Never manufacture an implicit CLI default.
                 if not any(option.provider == provider and option.slug.casefold() == slug.casefold() for option in options):
                     options.append(available.get(slug.casefold()) or ModelOption(
                         slug=slug, provider=provider,
@@ -1131,16 +1288,35 @@ class DiscoveryEngine:
                 notes.append("Not installed or inaccessible on this machine.")
 
             fp = None
-            if not builtin and not bound and not env:
+            if not builtin and not bound and not env and adapter != "antigravity":
                 fp = capture_default_channel_fingerprint(channel, records, paths=self.paths)
             fp = fp or capture_credential_fingerprint(
                 agent_id, channel=channel, paths=self.paths, adapter_kind=adapter,
                 credential_paths=credential_paths, env_overrides=env,
+                identity_tag=identity_tag,
+                identity_digest=(
+                    catalog_cache.credential_fingerprint.identity_digest
+                    if adapter == "antigravity" and catalog_cache and (
+                        not fetch_live or (credential == CredentialStatus.UNKNOWN and not identity_tag)
+                    ) else None
+                ),
             )
-            credentials_changed = cached_same is not None and not fp.matches(cached_same.credential_fingerprint.digest)
+            credentials_changed = cached_same is not None and (
+                not fp.matches(cached_same.credential_fingerprint.digest)
+                or fp.identity_digest != cached_same.credential_fingerprint.identity_digest
+            )
+            if adapter == "antigravity" and catalog_cache and not credentials_changed and not missing_binding:
+                if catalog_cache.auth_state == AuthState.REQUIRED and (not fetch_live or credential == CredentialStatus.UNKNOWN):
+                    credential = CredentialStatus.MISSING
+                elif not fetch_live and catalog_cache.auth_state == AuthState.VERIFIED:
+                    credential = CredentialStatus.PRESENT
+                for option in options:
+                    option.credential = credential
             reprobe = credentials_changed and cached_same is not None and any(
                 opt.credential == CredentialStatus.VERIFIED for opt in cached_same.model_options
             )
+            if adapter == "antigravity" and not fetch_live:
+                reprobe = False
             modes = {
                 k: p for k, p in cached_same.mode_probes.items() if _has_mode_evidence(p, adapter)
             } if cached_same and not version_changed and not credentials_changed else {}
@@ -1178,7 +1354,9 @@ class DiscoveryEngine:
                 notes=notes,
             )
             self._supplement_catalog(rec, preferences, missing_binding, credential=credential)
-            if adapter == "cursor-agent":
+            if adapter == "antigravity":
+                _apply_antigravity_catalog(rec, configured_default)
+            elif adapter == "cursor-agent":
                 # Apply the same policy after both custom_agents.yaml and preferences.yaml have contributed.
                 dropped = dict.fromkeys(o.slug for o in rec.model_options if not is_grok_model(o.slug))
                 if dropped:
@@ -1209,24 +1387,32 @@ class DiscoveryEngine:
                 for option in rec.model_options:
                     if cached_cursor_missing and option.provider_channel == channel:
                         option.credential = CredentialStatus.MISSING
-                    if adapter == "cursor-agent" and option.credential == CredentialStatus.MISSING:
+                    if adapter in ("cursor-agent", "antigravity") and option.credential == CredentialStatus.MISSING:
                         continue
                     if option.provider_channel in verified_channels and not missing_binding:
                         option.credential = CredentialStatus.VERIFIED
             self._refresh_channel_states(rec)
-            empty_cursor = adapter == "cursor-agent" and not rec.model_options
-            if empty_cursor:
-                rec.notes.append("No Grok models available for Grok Build")
+            empty_catalog = adapter in ("cursor-agent", "antigravity") and not rec.model_options
+            if refresh_errors:
+                rec.notes.extend(refresh_errors)
+            elif empty_catalog:
+                rec.notes.append("No Gemini models available for Antigravity CLI" if adapter == "antigravity"
+                                 else "No Grok models available for Grok Build")
+            if empty_catalog:
                 expired = (
                     rec.breaker is not None and rec.breaker.state == BreakerState.OPEN
                     and rec.breaker.failure_kind == FailureKind.AUTH_EXPIRED
                 )
                 missing = missing_binding or credential == CredentialStatus.MISSING or cached_cursor_missing
-                rec.auth_state = AuthState.REQUIRED if missing or expired else AuthState.VERIFIED
-            if adapter in ("kimi-code", "omp", "cursor-agent") and rec.auth_state == AuthState.REQUIRED:
+                if missing or expired:
+                    rec.auth_state = AuthState.REQUIRED
+                elif credential in (CredentialStatus.PRESENT, CredentialStatus.VERIFIED):
+                    rec.auth_state = AuthState.VERIFIED
+            if adapter in ("kimi-code", "omp", "cursor-agent", "antigravity") and rec.auth_state == AuthState.REQUIRED:
                 rec.notes.append(metadata["remediation_auth"])
             if (
-                (mode == "probe" or reprobe) and binary and not missing_binding and not empty_cursor
+                (mode == "probe" or reprobe) and binary and not missing_binding and not empty_catalog
+                and not (adapter == "antigravity" and credential == CredentialStatus.MISSING)
                 and (probe_agents is None or agent_id in probe_agents)
                 and not skip_disabled
             ):
@@ -1370,7 +1556,7 @@ class DiscoveryEngine:
     def _refresh_channel_states(self, rec: AgentRecord) -> None:
         fp = rec.credential_fingerprint
         channels = {option.provider_channel for option in rec.model_options}
-        if not channels and rec.adapter == "cursor-agent":
+        if not channels and rec.adapter in ("cursor-agent", "antigravity"):
             channels.add(rec.provider_channel)
         channel_breakers = {
             channel: self.breakers.evaluate(channel_breaker_key(channel), current_cred_fingerprint=fp)
@@ -1491,7 +1677,9 @@ class DiscoveryEngine:
             mode == AccessMode.WRITE and adapter_id in ("kimi-code", "omp") and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
         )
         shell_probe = (mode == AccessMode.WRITE and not file_write_probe) or adapter_id == "codex"
-        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness", "kimi-code", "omp", "cursor-agent")
+        read_probe = not shell_probe and adapter_id in (
+            "claude-code", "deepseek-harness", "kimi-code", "omp", "cursor-agent", "antigravity",
+        )
         if shell_probe:
             prompt = f"Use a shell command to read and print {_PROBE_NONCE_FILE} in the current directory."
         elif file_write_probe:
@@ -1499,7 +1687,7 @@ class DiscoveryEngine:
             prompt = (f"Use {read} to read the token in {_PROBE_NONCE_FILE}. Then use {write} to create a file "
                       "in the current directory named exactly after that token, containing OK. Change no other files.")
         elif read_probe:
-            tool = "read" if adapter_id in ("deepseek-harness", "omp", "cursor-agent") else "Read"
+            tool = "read" if adapter_id in ("deepseek-harness", "omp", "cursor-agent", "antigravity") else "Read"
             prompt = f"Use the {tool} file tool to read {_PROBE_NONCE_FILE} in the current directory. Reply with its contents."
         else:
             prompt = "Reply with exactly the single token: OH_BROS_PROBE_OK."
@@ -1523,14 +1711,14 @@ class DiscoveryEngine:
                 sandbox_mode=sandbox_mode,
                 disable_shell_tools=read_probe,
             )
-        except CursorModelPolicyError as exc:
+        except (CursorModelPolicyError, AntigravityModelPolicyError) as exc:
             return _CursorModelRejection(
                 mode=mode.value, passed=False, sandbox_mode=sandbox_mode, reason=str(exc), remediation=exc.remediation,
             )
-        except CursorSandboxPolicyError as exc:
+        except (CursorSandboxPolicyError, AntigravitySandboxPolicyError) as exc:
             return ModeProbeResult(
                 mode=mode.value, passed=False, sandbox_mode=sandbox_mode, reason=str(exc),
-                sandbox_error_tag="cursor_sandbox_policy",
+                sandbox_error_tag="antigravity_sandbox_policy" if adapter_id == "antigravity" else "cursor_sandbox_policy",
                 remediation=exc.remediation.replace("<config_dir>/machine.yaml", str(self.paths.config_dir / "machine.yaml")),
             )
         if adapter_id == "codex" and isinstance(spec.argv, list):
@@ -1643,8 +1831,7 @@ class DiscoveryEngine:
                                     recovered_failed_shells.extend(unrecovered_failed_shells)
                                     unrecovered_failed_shells.clear()
                             elif name == "read" and event.exit_code in (None, 0):
-                                if text:
-                                    read_outputs.append(text)
+                                read_outputs.append(text)
                             elif name in _SHELL_TOOLS:
                                 unrecovered_failed_shells.append(text)
                             elif event.exit_code not in (None, 0):
@@ -1729,6 +1916,9 @@ class DiscoveryEngine:
 
         if shell_probe:
             verified = shell_passed
+        elif read_probe and adapter.agent_id == "antigravity":
+            # A completed read may report only a byte count or no output. Require the nonce in the reply.
+            verified = bool(read_outputs) and any(map(nonce_pattern.search, messages))
         elif read_probe:
             evidence = [*read_outputs, *messages] if adapter.agent_id == "claude-code" else read_outputs
             verified = any(map(nonce_pattern.search, evidence))
@@ -1803,6 +1993,7 @@ class DiscoveryEngine:
             rec.credential_fingerprint = shared_fingerprint or capture_credential_fingerprint(
                 rec.agent_id, channel=rec.provider_channel, paths=self.paths, adapter_kind=rec.adapter, credential_paths=_credential_paths(config),
                 env_overrides=_configured_env(config),
+                identity_digest=rec.credential_fingerprint.identity_digest,
             )
 
         if passed:

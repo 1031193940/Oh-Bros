@@ -156,7 +156,7 @@ def _stub_discovery(monkeypatch: pytest.MonkeyPatch, binary: BinaryCandidate) ->
     monkeypatch.setattr(discovery, "_quick_windows_codex_candidates", candidates)
     for locator in (
         "locate_codex", "locate_claude_code", "locate_deepseek_harness",
-        "locate_kimi_code", "locate_cursor_agent", "locate_omp",
+        "locate_kimi_code", "locate_cursor_agent", "locate_antigravity", "locate_omp",
     ):
         monkeypatch.setattr(discovery, locator, candidates)
 

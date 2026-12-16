@@ -498,7 +498,7 @@ def test_discovery_omp_record_never_contains_sqlite_secrets(
         BinaryCandidate(path=str(binary), source="known", entry_type="exe"),
     ])
     for name in (
-        "locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_cursor_agent",
+        "locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_cursor_agent", "locate_antigravity",
     ):
         monkeypatch.setattr(engine_module, name, lambda *_a, **_k: [])
     monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_a, **_k: [], raising=False)
@@ -557,7 +557,7 @@ def _discover_with_omp_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         BinaryCandidate(path=str(binary), source="known", entry_type="exe"),
     ])
     for name in (
-        "locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_cursor_agent",
+        "locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_cursor_agent", "locate_antigravity",
     ):
         monkeypatch.setattr(engine_module, name, lambda *_a, **_k: [])
     monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_a, **_k: [], raising=False)
@@ -651,20 +651,20 @@ def test_priors_ship_omp_and_capability_ordered_chains() -> None:
 
     assert priors["fallback_chains"] == {
         "explore": [
-            "claude-code", "codex", "cursor-agent", "deepseek-harness@github-copilot", "native:research",
+            "claude-code", "codex", "antigravity", "cursor-agent", "deepseek-harness@github-copilot", "native:research",
             "omp@deepseek", "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan",
             "deepseek-harness@deepseek-account", "omp", "deepseek-harness", "kimi-code",
         ],
         "design": [
-            "claude-code", "codex", "cursor-agent", "native:self", "omp@deepseek",
+            "claude-code", "codex", "antigravity", "cursor-agent", "native:self", "omp@deepseek",
             "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan", "omp", "deepseek-harness", "kimi-code",
         ],
         "implement": [
-            "claude-code", "codex", "cursor-agent", "deepseek-harness@deepseek-official", "omp@deepseek",
+            "claude-code", "codex", "antigravity", "cursor-agent", "deepseek-harness@deepseek-official", "omp@deepseek",
             "omp@zhipu-coding-plan", "omp", "deepseek-harness", "kimi-code", "native:self",
         ],
         "verify_review": [
-            "claude-code", "codex", "cursor-agent", "native:self", "omp@deepseek",
+            "claude-code", "codex", "antigravity", "cursor-agent", "native:self", "omp@deepseek",
             "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan", "omp", "deepseek-harness",
             "native:research", "kimi-code",
         ],

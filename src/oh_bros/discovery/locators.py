@@ -354,6 +354,22 @@ def locate_codex(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
     return _dedupe_candidates(out)
 
 
+def locate_antigravity(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
+    out = _locate_from_machine_override("antigravity", machine_cfg)
+    out.extend(_locate_on_path(["agy.exe", "agy.cmd", "agy"] if IS_WINDOWS else ["agy"]))
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA")
+        known = [Path(local) / "agy" / "bin" / "agy.exe"] if local else []
+    else:
+        known = [Path.home() / ".local/bin/agy", Path("/usr/local/bin/agy"), Path("/opt/homebrew/bin/agy")]
+    for path in known:
+        if path.is_file():
+            ok, error = _check_accessible(path)
+            out.append(BinaryCandidate(path=str(path), source="known", entry_type=_entry_type_for(path),
+                                       accessible=ok, error=error))
+    return _dedupe_candidates(out)
+
+
 def locate_cursor_agent(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
     out = _locate_from_machine_override("cursor-agent", machine_cfg)
     names = ["cursor-agent.exe", "cursor-agent.cmd", "cursor-agent"] if IS_WINDOWS else ["cursor-agent"]

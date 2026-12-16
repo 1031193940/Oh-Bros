@@ -75,7 +75,7 @@ def oh_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
     monkeypatch.delenv("PLUGIN_DATA", raising=False)
     for name in (
         "locate_claude_code", "locate_codex", "locate_deepseek_harness",
-        "locate_kimi_code", "locate_cursor_agent", "locate_omp",
+        "locate_kimi_code", "locate_cursor_agent", "locate_antigravity", "locate_omp",
     ):
         monkeypatch.setattr(engine_mod, name, lambda *_a, **_k: [])
     monkeypatch.chdir(tmp_path)

@@ -534,7 +534,7 @@ def test_discovery_quick_skips_subprocesses_and_probe_runs_agents_concurrently(l
     monkeypatch.setattr(discovery, "_quick_windows_codex_candidates", lambda *args: [binary])
     for locator in (
         "locate_codex", "locate_claude_code", "locate_deepseek_harness",
-        "locate_kimi_code", "locate_cursor_agent", "locate_omp",
+        "locate_kimi_code", "locate_cursor_agent", "locate_antigravity", "locate_omp",
     ):
         monkeypatch.setattr(discovery, locator, lambda *args: [binary])
 
@@ -546,7 +546,7 @@ def test_discovery_quick_skips_subprocesses_and_probe_runs_agents_concurrently(l
     cold_candidate = binary.model_copy(update={"version": None})
     with monkeypatch.context() as cold:
         for locator in ("_quick_windows_codex_candidates", "locate_codex", "locate_claude_code", "locate_deepseek_harness",
-                        "locate_kimi_code", "locate_cursor_agent", "locate_omp"):
+                        "locate_kimi_code", "locate_cursor_agent", "locate_antigravity", "locate_omp"):
             cold.setattr(discovery, locator, lambda *args: [cold_candidate])
         assert all(record.selected_binary for record in engine.discover(mode="quick"))
 

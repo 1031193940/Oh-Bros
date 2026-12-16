@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from oh_bros.adapters.antigravity import is_gemini_model
 from oh_bros.adapters.cursor_agent import is_grok_model
 from oh_bros.contracts import (
     AccessMode,
@@ -257,20 +258,20 @@ class Router:
 
     def _options(self, agent: AgentRecord, preferences: dict[str, Any]) -> list[ModelOption]:
         cursor = agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent"
+        antigravity = agent.agent_id == "antigravity" or agent.adapter == "antigravity"
         if agent.model_options:
             options = []
             for option in agent.model_options:
-                if cursor and not is_grok_model(option.slug):
-                    continue  # Older persisted records can still contain non-Grok options.
+                if (cursor and not is_grok_model(option.slug)) or (antigravity and not is_gemini_model(option.slug)):
+                    continue  # Persisted records may predate the model restrictions.
                 provider, channel, account = resolve_model_binding(agent, option)
                 options.append(option.model_copy(update={
                     "provider": provider, "provider_channel": channel, "account_fingerprint": account,
                 }))
             return options
 
-        if cursor:
-            # Grok Build is Grok-only: with no Grok slug discovered it stays unroutable instead of
-            # falling back to the CLI's own `default` model.
+        if cursor or antigravity:
+            # These adapters require an explicit eligible model.
             return []
 
         status = {
@@ -321,6 +322,12 @@ class Router:
             and brief.requires_shell
         ):
             return "cursor-agent read-only mode denies Shell(*)"
+
+        if (
+            (agent.agent_id == "antigravity" or agent.adapter == "antigravity")
+            and brief.access == AccessMode.READ_ONLY and brief.requires_shell
+        ):
+            return "antigravity read-only mode denies command(*)"
 
         if (
             (agent.agent_id == "kimi-code" or agent.adapter == "kimi-code")
@@ -575,10 +582,11 @@ class Router:
                             EFFORT_RANK[effort] for effort in declared_efforts if effort in EFFORT_RANK
                         ]
                         is_cursor_agent = agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent"
+                        is_antigravity = agent.agent_id == "antigravity" or agent.adapter == "antigravity"
                         if hard_effort_floor and not is_critical and (
                             (known_effort_ranks and max(known_effort_ranks) < EFFORT_RANK["high"])
                             or (
-                                (not pinned or is_cursor_agent)
+                                (not pinned or is_cursor_agent or is_antigravity)
                                 and agent.executor != ExecutorKind.NATIVE
                                 and declared_efforts
                                 and not known_effort_ranks

@@ -67,10 +67,20 @@ _HASH_CHUNK = 1 << 16
 _UNREADABLE = "<unreadable>"
 
 
-def agent_has_vendor_os_sandbox(agent_id: str, *, platform: str | None = None) -> bool:
+def agent_has_vendor_os_sandbox(
+    agent_id: str, *, platform: str | None = None, windows_build: int | None = None,
+) -> bool:
     """Whether policy can request the adapter's native sandbox on this platform."""
     host = sys.platform if platform is None else platform
-    return not (agent_id == "cursor-agent" and host == "win32")
+    if host != "win32":
+        return True
+    if agent_id == "antigravity":
+        if windows_build is None:
+            if sys.platform != "win32" or not hasattr(sys, "getwindowsversion"):
+                return False
+            windows_build = getattr(sys.getwindowsversion(), "build", 0)
+        return windows_build >= 26100
+    return agent_id != "cursor-agent"
 
 
 def detect_sandbox_error_signature(text: str) -> str | None:

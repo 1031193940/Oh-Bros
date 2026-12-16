@@ -20,7 +20,8 @@ from oh_bros.workspace.isolation import is_reparse_or_symlink
 _REDACT_PATTERNS = [
     re.compile(r"(?i)\b(?:cursor[-_ ]?agent[\w.-]*|grok[-_ ]?build[\w.-]*|grok[- ]?(?:\d|code)[\w.-]*|composer-\d[\w.-]*|xai)\b"),
     re.compile(r"(?i)\b(?:kimi[- ]?code(?:/[\w.-]+)?|kimi[- ]?(?:for-coding|k[23])[\w.-]*|k3\.1[- ]?pro(?:-highspeed)?|moonshot)\b"),
-    re.compile(r"(?i)\b(claude[- ]?code|claude[- ]?opus[^\s]*|claude[- ]?sonnet[^\s]*|codex|gpt-6[^\s]*|deepseek[- ]?harness|antigravity)\b"),
+    re.compile(r"(?i)\b(claude[- ]?code|claude[- ]?opus[^\s]*|claude[- ]?sonnet[^\s]*|codex|gpt-6[^\s]*|"
+               r"deepseek[- ]?harness|antigravity|agy|gemini[- ]?\d[\w.-]*)\b"),
     re.compile(r"(?i)\b(?:oh[- ]?my[- ]?pi|omp[- ]?glm|zhipu(?:ai)?(?:[- ]?coding[- ]?plan)?|z\.ai|glm[- ]?[45](?:\.\d+)?(?:[- ]?(?:flashx?|turbo|air|highspeed|v))?)\b"),
     re.compile(r"(?im)^Author:.*$"),
     re.compile(r"(?im)^Co-Authored-By:.*$"),

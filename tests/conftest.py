@@ -9,6 +9,7 @@ module fixtures also ``chdir(tmp_path)``). Tests that exercise the guards set en
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,10 @@ _GUARD_ENV = (
     "GROK_BUILD_AUTH_TOKEN",
     "CURSOR_CONFIG_DIR",
     "CURSOR_API_ENDPOINT",
+    "GEMINI_API_KEY",
+    "AGY_ADC_AUTH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GEMINI_BASE_URL",
 )
 _PATH_ENV = {
     "OH_BROS_DATA_DIR": "data",
@@ -45,6 +50,9 @@ _PATH_ENV = {
 def _hermetic_oh_bros_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key in _GUARD_ENV:
         monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if key.upper().startswith("ANTIGRAVITY_"):
+            monkeypatch.delenv(key)
     root = tmp_path / "_oh_bros_env"
     for key, name in _PATH_ENV.items():
         monkeypatch.setenv(key, str(root / name))

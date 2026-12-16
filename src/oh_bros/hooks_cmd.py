@@ -26,6 +26,7 @@ from typing import Any, Iterator
 from oh_bros.ports import parse_utc_iso as _parse_utc_dt
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
+from oh_bros.recursion_guard import is_worker_depth, path_inside_worker_worktree
 
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path).
 # The task id is CAPTURED from the `exec` argument: scanning the whole command could falsely match a
@@ -88,7 +89,7 @@ _READ_PATH_ARG_KEYS = ("Path", "path", "file_path", "AbsolutePath", "target_file
 # ONLY these host tools execute a shell command; any other tool's `command`-shaped args are inert.
 _SHELL_EXEC_TOOL_NAMES = frozenset({"run_command", "bash", "shell", "exec_command"})
 
-_BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp", "cursor-agent"})
+_BLOCKED_CLIS = frozenset({"claude", "codex", "agy", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp", "cursor-agent"})
 _UV_RUN_VALUE_FLAGS = frozenset({
     "--directory", "--project", "--python", "--with", "--with-editable", "--with-requirements",
     "--extra", "--group", "--only-group", "--env-file", "--index", "--index-url", "--extra-index-url",
@@ -2451,8 +2452,50 @@ def _read_cached_roster(db_path: Path) -> str | None:
     return _format_roster_message(ready, alerts)
 
 
+def _is_worker_hook(payload: dict[str, Any]) -> bool:
+    if is_worker_depth():
+        return True
+    with suppress(OSError, RuntimeError, ValueError):
+        if path_inside_worker_worktree(Path.cwd()):
+            return True
+    primary = [path for key in ("cwd", "workspaceRoot", "workspacePath")
+               if isinstance(path := payload.get(key), (str, Path)) and str(path).strip()]
+    if primary:
+        return all(path_inside_worker_worktree(path) for path in primary)
+    paths = payload.get("workspacePaths")
+    return isinstance(paths, list) and bool(paths) and all(
+        isinstance(path, (str, Path)) and str(path).strip() and path_inside_worker_worktree(path) for path in paths
+    )
+
+
+def _pre_tool_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return "", {}, None
+    name = str(tool_call.get("name") or "").strip()
+    args = tool_call["args"] if isinstance(tool_call.get("args"), dict) else {}
+    # Unicode lookalikes (e.g. ſhell) must never match shell tool names via casefold.
+    if name.isascii() and name.lower() in _SHELL_EXEC_TOOL_NAMES:
+        return name, args, str(args.get("CommandLine") or args.get("command") or "")
+    return name, args, None
+
+
+def _worker_hook_response(event: str, payload: dict[str, Any]) -> dict[str, str]:
+    if event == "pre-tool":
+        _, _, cmd = _pre_tool_call(payload)
+        if cmd is not None and _command_invokes_direct_cli(cmd):
+            return {
+                "decision": "deny",
+                "reason": "Direct invocation of external coding agent CLIs is blocked inside Oh-Bros workers.",
+            }
+    # "allow" defers to the remaining hooks and normal CLI permission checks.
+    return {"decision": "allow"} if event in ("pre-tool", "stop") else {}
+
+
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Initialize session state; inject the roster ONLY when Oh-Bros was explicitly invoked."""
+    if _is_worker_hook(payload):
+        return _worker_hook_response("session-start", payload)
     _record_host_model(payload)
     paths = resolve_paths()
     ensure_dirs(paths)
@@ -3156,11 +3199,10 @@ def _is_live_ledger_task(db_path: Path, task_id: str, workspace_root: str | None
 
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate `run_command` (allow `oh-bros exec`, block direct CLIs) and `invoke_subagent`."""
+    if _is_worker_hook(payload):
+        return _worker_hook_response("pre-tool", payload)
     _record_host_model(payload)
-    tool_call = payload.get("toolCall")
-    tool_name = str(tool_call.get("name") or "").strip() if isinstance(tool_call, dict) else ""
-    raw_args = tool_call.get("args") if isinstance(tool_call, dict) else {}
-    args = raw_args if isinstance(raw_args, dict) else {}
+    tool_name, args, cmd = _pre_tool_call(payload)
 
     if tool_name == "invoke_subagent":
         result = _handle_invoke_subagent(payload, args)
@@ -3170,16 +3212,11 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
             _sync_existing_session_passthrough(payload)
         return result
 
-    # Unicode casefold lookalikes (e.g. `ſhell`) must never fold onto a shell tool name and
-    # thereby reach the exec allowlist/CLI denylist or activate explicit mode. ASCII names
-    # (`run_command`, `Run_Command`, `SHELL`, `Bash`, `exec_command`) keep matching via lower().
-    if not tool_name.isascii() or tool_name.lower() not in _SHELL_EXEC_TOOL_NAMES:
+    if cmd is None:
         # A non-shell tool carrying a `command`-shaped argument must never match the exec
         # allowlist, the CLI denylist, or activate explicit mode.
         _sync_existing_session_passthrough(payload)
         return {"decision": "ask"}
-
-    cmd = str(args.get("CommandLine") or args.get("command") or "")
 
     # Never allow shell chaining characters to smuggle commands alongside `oh-bros exec`
     exec_match = _ALLOWED_EXEC_RE.match(cmd)
@@ -3482,6 +3519,8 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
 
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Track direct core-source edits only while an explicit Oh-Bros turn is active."""
+    if _is_worker_hook(payload):
+        return _worker_hook_response("post-tool", payload)
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         _record_native_review_read(payload)
@@ -3788,6 +3827,8 @@ def _poll_hook_transcript(
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """Sync the current turn; inject roster/delegation hints ONLY in explicit Oh-Bros turns."""
+    if _is_worker_hook(payload):
+        return _worker_hook_response("pre-invocation", payload)
     payload = _transcript_session_payload(payload)
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
@@ -4805,6 +4846,8 @@ def _is_confirmed_external_offline(db_path: Path, host_family: str) -> bool:
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     """Bounded Stop hook (Decision 5A): pending tasks, out-of-lock diff gate, strict review check,
     a 2-block burst cap, and a 3-block per-session ceiling across fingerprint bumps."""
+    if _is_worker_hook(payload):
+        return _worker_hook_response("stop", payload)
     payload = _transcript_session_payload(payload)
     _record_host_model(payload)
     if (
@@ -5104,7 +5147,9 @@ def run_hook(event: str) -> int:
     if not isinstance(payload, dict):
         payload = {}
 
-    if event == "session-start":
+    if _is_worker_hook(payload):
+        out = _worker_hook_response(event, payload)
+    elif event == "session-start":
         out = handle_session_start(payload)
     elif event == "pre-tool":
         out = handle_pre_tool(payload)
