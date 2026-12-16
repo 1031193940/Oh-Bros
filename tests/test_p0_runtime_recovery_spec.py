@@ -81,7 +81,7 @@ def test_a4_resume_authorized_expansions_through_completion(repo, tmp_path, twic
         )
 
     completed = runtime.resume_run(RUN_ID, ledger=ledger, executor_fn=execute)
-    assert completed.status == "completed_ready_for_apply", completed.interrupt
+    assert completed.status == "completed_needs_review", completed.interrupt
     assert completed.batch_verified and completed.completed_tasks == [task_id]
     assert runtime.resume_run(RUN_ID, ledger=ledger, executor_fn=_unexpected_dispatch).batch_verified
     additions = ["b.py", "c.py"] if twice else ["b.py"]
