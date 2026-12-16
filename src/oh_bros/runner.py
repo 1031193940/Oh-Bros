@@ -4004,6 +4004,81 @@ def _run_claimed_attempt(
                 raise ValueError("Blind review pack target mismatch.")
             # Review isolation: inline ONLY the selected blind pack, never extra 64K upstream refs.
             refs = [pack_ref]
+
+        role_label = str(getattr(brief.role, "value", brief.role))
+        review_diff_files = (
+            (parse_pack_file_list(review_meta, "target_diff_files") or ())
+            if brief.role == TaskRole.VERIFY_REVIEW else ()
+        )
+        review_pack_truncated = (
+            _is_review_pack_truncated(review_meta) if brief.role == TaskRole.VERIFY_REVIEW else False
+        )
+        start_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
+        effective_feedback = (
+            _resolve_resume_feedback(
+                feedback=feedback, brief=brief, ledger=ledger, run_id=task_row["run_id"], task_id=task_id,
+                # The claim increments revision exactly once after the prepared decision.
+                revision=int(task_row["revision"]) - 1,
+            )
+            if brief.session_mode == "resume" else feedback
+        )
+
+        def _make_budget_ctx(pack: ContextPack | None, *, is_delta: bool, prompt_char_len: int) -> ToolBudgetContext:
+            included_files = tuple(getattr(pack, "included_files", ()) or ())
+            target_paths = build_budget_target_paths(
+                files=brief.files, write_scope=brief.write_scope, review_paths=brief.review_paths,
+                included_files=included_files, review_diff_files=review_diff_files,
+            )
+            scope_top_level = {path.split("/", 1)[0] for path in target_paths if "/" in path}
+            if contract.tool_budget.repo_scale == "auto" and len(target_paths) < 16 and len(scope_top_level) < 4:
+                probe_repo_scale_cached(project_root)
+            return ToolBudgetContext(
+                role=role_label, access=str(getattr(brief.access, "value", brief.access)),
+                risk_effective=start_effective_risk.value, task_profile=brief.task_profile,
+                target_paths=target_paths, has_context_pack=pack is not None,
+                context_pack_included_count=len(included_files),
+                context_pack_truncated=bool(getattr(pack, "truncated", False)),
+                review_pack_truncated=review_pack_truncated, use_resume_delta=is_delta,
+                is_read_only=is_read_only, project_root=project_root, base_commit=ws.base_commit,
+                timeout_s=float(brief.timeout_s), adapter_kind=adapter_kind, prompt_char_len=prompt_char_len,
+                kimi_prompt_file_path=str(attempt_dir / "prompt_in" / "task_prompt.md"),
+            )
+
+        def _stabilize_prompt(
+            pack: ContextPack | None, *, is_delta: bool, render_fn: Callable[[str], str],
+            max_utf8_bytes: int | None = None,
+        ) -> tuple[str, ToolBudgetPlan, ToolBudgetContext] | None:
+            def exceeds_limit(text: str) -> bool:
+                return max_utf8_bytes is not None and (not text or len(text.encode("utf-8")) > max_utf8_bytes)
+
+            prompt_text = render_fn("")
+            if exceeds_limit(prompt_text):
+                return None
+            budget_ctx = _make_budget_ctx(pack, is_delta=is_delta, prompt_char_len=len(prompt_text))
+            # The adaptive replay ceiling includes the prompt itself. Re-render until the
+            # digit count of the ceiling (and thus the actual prompt length) stabilizes.
+            for _ in range(4):
+                budget_ctx.prompt_char_len = len(prompt_text)
+                plan = resolve_tool_budget(brief=brief, contract=contract, context=budget_ctx, environ=os.environ)
+                guidance = plan.render_prompt_guidance(remaining_wall_s=float(brief.timeout_s), compact=is_delta)
+                prompt_text = render_fn(guidance)
+                if exceeds_limit(prompt_text):
+                    return None
+                if len(prompt_text) == budget_ctx.prompt_char_len:
+                    break
+            return prompt_text, plan, budget_ctx
+
+        # Only skip hydration once the delta fits with its compact budget guidance.
+        stabilized_prompt = None
+        if use_resume_delta:
+            def _render_delta(budget_guidance: str) -> str:
+                return _render_resume_delta_prompt(
+                    brief, feedback=effective_feedback, task_id=task_id, attempt=attempt, budget_guidance=budget_guidance,
+                )
+
+            stabilized_prompt = _stabilize_prompt(None, is_delta=True, render_fn=_render_delta, max_utf8_bytes=4096)
+            use_resume_delta = stabilized_prompt is not None
+
         if refs and not use_resume_delta:
             ref_texts: list[str] = []
             for rp in refs[:3]:
@@ -4079,73 +4154,14 @@ def _run_claimed_attempt(
                 common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
                 common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
-        role_label = str(getattr(brief.role, "value", brief.role))
-        review_diff_files = (
-            (parse_pack_file_list(review_meta, "target_diff_files") or ())
-            if brief.role == TaskRole.VERIFY_REVIEW
-            else ()
-        )
-        ctx_pack_files = (
-            tuple(getattr(ctx_pack, "included_files", ()) or ()) if ctx_pack is not None else ()
-        )
-        target_paths = build_budget_target_paths(
-            files=brief.files,
-            write_scope=brief.write_scope,
-            review_paths=brief.review_paths,
-            included_files=ctx_pack_files,
-            review_diff_files=review_diff_files,
-        )
-        ctx_pack_included_count = len(ctx_pack_files) if ctx_pack is not None else 0
-        ctx_pack_truncated = (
-            bool(getattr(ctx_pack, "truncated", False)) if ctx_pack is not None else False
-        )
-        review_pack_truncated = (
-            _is_review_pack_truncated(review_meta) if brief.role == TaskRole.VERIFY_REVIEW else False
-        )
-        context_gap = compute_context_gap(
-            role=role_label,
-            use_resume_delta=use_resume_delta,
-            has_context_pack=(ctx_pack is not None),
-            context_pack_included_count=ctx_pack_included_count,
-            context_pack_truncated=ctx_pack_truncated,
-            review_pack_truncated=review_pack_truncated,
-        )
-        start_effective_risk = RiskLevel(
-            ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
-        )
-        scope_top_level = {path.split("/", 1)[0] for path in target_paths if "/" in path}
-        if contract.tool_budget.repo_scale == "auto" and not (
-            len(target_paths) >= 16 or len(scope_top_level) >= 4
-        ):
-            probe_repo_scale_cached(project_root)
-        effective_feedback = (
-            _resolve_resume_feedback(
-                feedback=feedback,
-                brief=brief,
-                # The claim increments revision exactly once after the prepared decision.
-                revision=int(task_row["revision"]) - 1,
-                ledger=ledger,
-                run_id=task_row["run_id"],
-                task_id=task_id,
-            )
-            if brief.session_mode == "resume"
-            else feedback
-        )
-
-        def render_prompt(budget_guidance: str = "", budget_guidance_compact: str = "") -> str:
-            delta_text = _render_resume_delta_prompt(
-                brief, feedback=effective_feedback, task_id=task_id, attempt=attempt,
-                budget_guidance=budget_guidance_compact,
-            ) if use_resume_delta else ""
-            if delta_text and len(delta_text.encode("utf-8")) <= 4096:
-                return delta_text
-            else:
+        if not use_resume_delta:
+            full_feedback = effective_feedback
+            if brief.session_mode == "resume" and effective_feedback:
                 # Keep leading/trailing whitespace inside the full renderer's upstream block.
-                # Its outer strip applies only to the envelope, never to the decision text.
-                full_feedback = effective_feedback
-                if brief.session_mode == "resume" and effective_feedback:
-                    size = len(effective_feedback.encode("utf-8"))
-                    full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
+                size = len(effective_feedback.encode("utf-8"))
+                full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
+
+            def _render_full(budget_guidance: str) -> str:
                 return render_worker_prompt(
                     effective_brief,
                     task_id=task_id,
@@ -4159,39 +4175,18 @@ def _run_claimed_attempt(
                     ),
                 )
 
-        prompt_text = render_prompt()
-        budget_ctx = ToolBudgetContext(
+            stabilized_prompt = _stabilize_prompt(ctx_pack, is_delta=False, render_fn=_render_full)
+
+        assert stabilized_prompt is not None
+        prompt_text, budget_plan, budget_ctx = stabilized_prompt
+        context_gap = compute_context_gap(
             role=role_label,
-            access=str(getattr(brief.access, "value", brief.access)),
-            risk_effective=start_effective_risk.value,
-            task_profile=brief.task_profile,
-            target_paths=target_paths,
-            has_context_pack=(ctx_pack is not None),
-            context_pack_included_count=ctx_pack_included_count,
-            context_pack_truncated=ctx_pack_truncated,
-            review_pack_truncated=review_pack_truncated,
             use_resume_delta=use_resume_delta,
-            is_read_only=is_read_only,
-            project_root=project_root,
-            base_commit=ws.base_commit,
-            timeout_s=float(brief.timeout_s),
-            adapter_kind=adapter_kind,
-            prompt_char_len=len(prompt_text),
-            kimi_prompt_file_path=str(attempt_dir / "prompt_in" / "task_prompt.md"),
+            has_context_pack=budget_ctx.has_context_pack,
+            context_pack_included_count=budget_ctx.context_pack_included_count or 0,
+            context_pack_truncated=budget_ctx.context_pack_truncated,
+            review_pack_truncated=review_pack_truncated,
         )
-        # The adaptive replay ceiling includes the prompt itself. Re-render until the
-        # digit count of the ceiling (and thus the actual prompt length) stabilizes.
-        for _ in range(4):
-            budget_ctx.prompt_char_len = len(prompt_text)
-            budget_plan = resolve_tool_budget(
-                brief=brief, contract=contract, context=budget_ctx, environ=os.environ
-            )
-            prompt_text = render_prompt(
-                budget_plan.render_prompt_guidance(remaining_wall_s=float(brief.timeout_s)),
-                budget_plan.render_prompt_guidance(remaining_wall_s=float(brief.timeout_s), compact=True),
-            )
-            if len(prompt_text) == budget_ctx.prompt_char_len:
-                break
         assert budget_plan is not None
         budget_tracker = _RunnerBudgetTracker(budget_plan, role=role_label)
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
