@@ -172,6 +172,7 @@ def mark_carry_patch_consumed(
         "task_id": str(task_id),
         "consumed_attempt": int(attempt),
         "patch_sha256": str(patch_sha256),
+        "applied": False,
     }
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
@@ -183,6 +184,50 @@ def mark_carry_patch_consumed(
         stream.flush()
         os.fsync(stream.fileno())
     return True
+
+
+def mark_carry_patch_applied(
+    patch_path: Path, *, task_id: str, attempt: int, worktree_path: str, patch_sha256: str,
+    boundary: Path | None = None,
+) -> None:
+    """Publish a successful apply without opening a gap for another claim."""
+    consumed_path = carry_patch_consumed_path(patch_path)
+    if _has_link_in_ancestors(consumed_path, boundary=boundary):
+        raise OSError("Refusing symlink/reparse carry patch consumed marker.")
+    marker = {
+        "version": 1, "task_id": str(task_id), "consumed_attempt": int(attempt),
+        "patch_sha256": str(patch_sha256), "applied": True, "worktree_path": str(worktree_path),
+    }
+    write_text_atomic(consumed_path, json.dumps(marker, sort_keys=True, separators=(",", ":")))
+
+
+def is_carry_patch_applied_to_worktree(
+    patch_path: Path, *, task_id: str, worktree_path: str, boundary: Path | None = None,
+) -> tuple[bool, str]:
+    consumed_path = carry_patch_consumed_path(patch_path)
+    try:
+        if _has_link_in_ancestors(consumed_path, boundary=boundary):
+            return False, "carry_patch_symlink_rejected"
+        marker = json.loads(_read_patch_bytes_nofollow(consumed_path, boundary=boundary))
+    except FileNotFoundError:
+        return False, "carry_patch_not_applied"
+    except (OSError, ValueError, RecursionError):
+        return False, "carry_patch_consumed_corrupt"
+    if not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] != 1:
+        return False, "carry_patch_consumed_corrupt"
+    if marker.get("applied") is not True:
+        return False, "carry_patch_not_applied"
+    if marker.get("task_id") != str(task_id):
+        return False, "carry_patch_task_mismatch"
+    try:
+        recorded = marker["worktree_path"]
+        if not isinstance(recorded, str) or not recorded.strip():
+            return False, "carry_patch_worktree_mismatch"
+        if os.path.normcase(str(Path(recorded).resolve())) != os.path.normcase(str(Path(worktree_path).resolve())):
+            return False, "carry_patch_worktree_mismatch"
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return False, "carry_patch_worktree_mismatch"
+    return True, ""
 
 
 def consume_carry_patch_bytes(

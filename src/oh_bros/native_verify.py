@@ -30,7 +30,7 @@ from oh_bros.workspace.snapshot_evidence import (
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
-from oh_bros.quality.handoff import consume_carry_patch_bytes
+from oh_bros.quality.handoff import consume_carry_patch_bytes, mark_carry_patch_applied
 from oh_bros.quality.verifier import (
     detect_test_tampering, freeze_test_paths, merge_effective_checks, resolve_freeze_dir, verify_with_frozen_overlay,
 )
@@ -1944,13 +1944,17 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         )
         if base and brief.handoff_mode == "carry_diff" and brief.carry_patch_path:
             cpath = Path(brief.carry_patch_path)
+            boundary = paths.runs_dir if cpath.is_relative_to(paths.runs_dir) else None
             ok, reason, raw, binding = consume_carry_patch_bytes(
-                cpath, task_id=tid, attempt=attempt, require_meta=True,
-                boundary=paths.runs_dir if cpath.is_relative_to(paths.runs_dir) else None,
+                cpath, task_id=tid, attempt=attempt, require_meta=True, boundary=boundary,
             )
             if not ok or raw is None or binding is None:
                 raise RuntimeError(f"carry_diff patch rejected ({reason}): {cpath}")
             _git(work, "apply", "--3way", "--whitespace=nowarn", "-", stdin=raw)
+            mark_carry_patch_applied(
+                cpath, task_id=tid, attempt=attempt, worktree_path=str(work),
+                patch_sha256=binding["patch_sha256"], boundary=boundary,
+            )
             hints["carried_author_families"] = binding["author_families"]
         if base:
             hints["hydrated_file_hashes"] = hydrated_file_hashes

@@ -44,7 +44,8 @@ def test_takeover_identity_and_selfcheck(tmp_path):
 
     def verify(raw, read_only=False):
         return runner._verify_write_fresh_reuse_takeover(
-            raw, is_read_only=read_only, prev_observed={}, paths=paths, task_row={"worktree_path": str(tmp_path)},
+            raw, is_read_only=read_only, prev_observed={"cwd": str(tmp_path)}, paths=paths,
+            task_row={"worktree_path": raw},
         )
 
     assert verify(None, True) == (False, "read_only_task")
@@ -52,7 +53,7 @@ def test_takeover_identity_and_selfcheck(tmp_path):
     assert verify(str(tmp_path / "absent")) == (False, "worktree_missing")
     other = tmp_path / "other"
     other.mkdir()
-    assert verify(str(other)) == (False, "worktree_binding_mismatch")
+    assert verify(str(other)) == (False, "worktree_cwd_mismatch")
     with patch.object(runner, "is_reparse_or_symlink", return_value=True):
         assert verify(str(tmp_path)) == (False, "worktree_symlink_rejected")
         assert runner._write_context_summary(tmp_path, {}) is None
@@ -97,15 +98,27 @@ def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in
         frozen_paths=["core.py"] if fault == "frozen" else [],
     )
     pool = runner.WorktreePool(lab.db, lab.paths)
-    pool.max_pool = 1
+    pool.max_pool = 0 if fault in ("outside", "cwd", "shared", "dedicated", "ancestor") else 1
+    root = tmp_path if fault == "outside" else runner.resolve_worktree_root(lab.repo, paths=lab.paths)
     worktree, _ = pool.acquire(
-        repo_root=lab.repo, base_commit=lab.head, target_dir=tmp_path / "writer",
+        repo_root=lab.repo, base_commit=lab.head, target_dir=root / "writer",
         task_id="other" if fault == "owner" else task_id, lease_mode="task",
     )
     (worktree / "core.py").write_text("answer = 42\n", encoding="utf-8")
     if fault == "scope":
         (worktree / "outside.py").write_text("unexpected", encoding="utf-8")
     previous = {"context": {"pressure_state": "normal" if intent else "high", "confidence": "reported_window"}}
+    previous["cwd"] = str(lab.repo if fault == "cwd" else worktree)
+    if fault == "shared":
+        other = phase1.task(lab, "other", access="write", write_scope=["other.py"])
+        lab.db.set_task_paths(other, worktree_path=str(worktree))
+    if fault == "ancestor":
+        original = handoff._is_link
+        monkeypatch.setattr(handoff, "_is_link", lambda path: path == root or original(path))
+    if fault == "host":
+        previous["failure_detail"] = runner._HOST_TAMPERING_DETAIL + "git:config"
+    if fault == "tampering":
+        previous["test_tampering_detected"] = True
     if fault == "recorded":
         previous["scope_violations"] = ["outside.py"]
     retained = str(tmp_path / "absent") if fault == "missing" else str(worktree)
@@ -125,12 +138,12 @@ def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in
 
 
 @pytest.mark.parametrize(("variant", "reason"), [
-    ("pressure", "context_pressure_high"), ("intent", "intent_revision_changed"),
+    ("pressure", "context_pressure_high"), ("intent", "intent_revision_changed"), ("dedicated", "context_pressure_high"),
     ("missing_sid", "resume_unavailable"), ("unsupported", "resume_unavailable"),
 ])
 def test_write_fresh_epoch_preserves_dirty_workspace(lab, worker, tmp_path, monkeypatch, variant, reason):
     task_id, worktree = _resume_writer(
-        lab, tmp_path, monkeypatch, intent=variant == "intent", opt_in=variant != "unsupported",
+        lab, tmp_path, monkeypatch, intent=variant == "intent", opt_in=variant != "unsupported", fault=variant,
         session_id=None if variant == "missing_sid" else "prior",
     )
     if variant == "unsupported":
@@ -155,10 +168,23 @@ def test_write_fresh_epoch_preserves_dirty_workspace(lab, worker, tmp_path, monk
     assert json.loads(summary.read_text(encoding="utf-8"))["workspace_binding"] == expected
 
 
+def test_host_quarantine_precedes_unavailable_resume(lab, worker, tmp_path, monkeypatch):
+    task_id, worktree = _resume_writer(lab, tmp_path, monkeypatch, fault="host", opt_in=False)
+    monkeypatch.setattr(runner, "_adapter_supports_resume", lambda *args: False)
+    result = runner.execute_task(task_id, paths=lab.paths)
+    assert not worker.turns and result.state == TaskState.FAILED
+    assert result.observed.failure_kind == FailureKind.PERMISSION_BLOCKED
+    assert result.observed.failure_detail == runner._HOST_TAMPERING_DETAIL + "git:config"
+    assert result.observed.cwd == str(worktree)
+
+
 @pytest.mark.parametrize("unavailable", [False, True])
 @pytest.mark.parametrize(("fault", "reason"), [
     ("missing", "worktree_missing"), ("empty", "worktree_missing"), ("active", "selfcheck_active"),
     ("recorded", "scope_violations_recorded"),
+    ("tampering", "tampering_recorded"), ("outside", "worktree_outside_root"),
+    ("cwd", "worktree_cwd_mismatch"), ("shared", "worktree_owned_by_other_task"),
+    ("ancestor", "worktree_symlink_rejected"),
     ("owner", "workspace_not_reused"), ("scope", "workspace_observation_failed"),
     ("frozen", "workspace_observation_failed"), ("head", "workspace_observation_failed"),
     ("reparse", "workspace_observation_failed"),
@@ -216,16 +242,23 @@ def _bound_patch(lab, tmp_path):
     return task_id, cpath
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_single_use_or_continue_existing_edits(lab, worker, tmp_path, resume):
-    task_id, cpath = _bound_patch(lab, tmp_path)
-    first = runner.execute_task(task_id, paths=lab.paths)
-    assert first.state == TaskState.SUCCEEDED, first.observed.failure_detail
-    assert "historical" in first.observed.author_families
+def test_reuse_skips_only_absent_patch_and_marker(tmp_path, monkeypatch):
+    cpath = tmp_path / "missing.patch"
     marker = handoff.carry_patch_consumed_path(cpath)
-    assert json.loads(marker.read_text())["consumed_attempt"] == 1
-    source = Path(first.observed.cwd) / "core.py"
-    assert source.read_text() == "answer = 42\n"
+
+    def check():
+        return runner._check_reused_carry_patch(cpath, task_id="t", worktree=tmp_path, boundary=tmp_path)
+
+    assert check() == ([], "")
+    for link in (cpath, marker):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(handoff, "_is_link", lambda path, target=link: path == target)
+            assert check() == ([], "carry_patch_symlink_rejected")
+    marker.write_bytes(b"{}")
+    assert check() == ([], "carry_patch_consumed_corrupt")
+
+
+def _retry_carry(lab, task_id, resume=True):
     brief = TaskBrief.model_validate_json(lab.db.get_task(task_id)["brief_json"])
     if resume:
         brief.session_mode = "resume"
@@ -233,7 +266,45 @@ def test_single_use_or_continue_existing_edits(lab, worker, tmp_path, resume):
     with closing(sqlite3.connect(lab.db.db_path)) as connection, connection:
         connection.execute("UPDATE tasks SET state='prepared', brief_json=? WHERE task_id=?",
                            (brief.model_dump_json(), task_id))
-    second = runner.execute_task(task_id, paths=lab.paths)
+    return runner.execute_task(task_id, paths=lab.paths)
+
+
+@pytest.mark.parametrize("fault", ["meta_missing", "apply"])
+def test_failed_carry_cannot_resume_retained_worktree(lab, worker, tmp_path, fault):
+    task_id, cpath = _bound_patch(lab, tmp_path)
+    marker = handoff.carry_patch_consumed_path(cpath)
+    if fault == "meta_missing":
+        handoff.carry_patch_meta_path(cpath).unlink()
+    else:
+        cpath.write_bytes(b"invalid git patch")
+        handoff.write_carry_patch_binding(cpath, task_id=task_id, attempt=0)
+    first = runner.execute_task(task_id, paths=lab.paths)
+    assert first.state == TaskState.FAILED
+    if fault == "meta_missing":
+        assert "carry_patch_meta_missing" in first.observed.failure_detail and not marker.exists()
+    else:
+        assert "failed to apply" in first.observed.failure_detail
+        assert json.loads(marker.read_bytes())["applied"] is False
+        cpath.unlink()  # A remaining claim still requires verification.
+    second = _retry_carry(lab, task_id)
+    assert not worker.turns and second.state == TaskState.FAILED
+    assert second.observed.cwd == first.observed.cwd
+    assert second.observed.failure_kind == FailureKind.PERMISSION_BLOCKED
+    assert "carry_patch_not_applied" in second.observed.failure_detail
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_single_use_or_continue_existing_edits(lab, worker, tmp_path, resume):
+    task_id, cpath = _bound_patch(lab, tmp_path)
+    first = runner.execute_task(task_id, paths=lab.paths)
+    assert first.state == TaskState.SUCCEEDED, first.observed.failure_detail
+    assert "historical" in first.observed.author_families
+    marker = json.loads(handoff.carry_patch_consumed_path(cpath).read_bytes())
+    assert marker["consumed_attempt"] == 1 and marker["applied"] is True
+    assert marker["worktree_path"] == first.observed.cwd
+    source = Path(first.observed.cwd) / "core.py"
+    assert source.read_text() == "answer = 42\n"
+    second = _retry_carry(lab, task_id, resume)
     if resume:
         assert second.state == TaskState.SUCCEEDED, second.observed.failure_detail
         assert second.observed.cwd == first.observed.cwd and "historical" in second.observed.author_families
@@ -305,6 +376,7 @@ def test_apply_uses_verified_bytes_after_path_swap(lab, worker, tmp_path, monkey
         assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
         cwd = result.observed.cwd
     assert (Path(cwd) / "core.py").read_text() == "answer = 42\n"
+    assert handoff.is_carry_patch_applied_to_worktree(cpath, task_id=task_id, worktree_path=cwd) == (True, "")
 
 
 @pytest.mark.parametrize("fault", ["missing", "meta_missing", "hash_mismatch"])

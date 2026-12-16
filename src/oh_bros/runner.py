@@ -162,7 +162,10 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
-from oh_bros.quality.handoff import consume_carry_patch_bytes
+from oh_bros.quality.handoff import (
+    _has_link_in_ancestors, _read_patch_bytes_nofollow, carry_patch_consumed_path, carry_patch_meta_path,
+    consume_carry_patch_bytes, is_carry_patch_applied_to_worktree, mark_carry_patch_applied,
+)
 from oh_bros.quality.review_pack_meta import (
     AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_diff_truncated, remove_staged_ac,
     stage_ac_sidecar, verified_ac_body,
@@ -2067,9 +2070,37 @@ def _verify_write_fresh_reuse_takeover(
         return False, "overlay_unrestored"
     if _is_selfcheck_worktree_active(wt, paths=paths):
         return False, "selfcheck_active"
-    if str(task_row.get("worktree_path") or "").strip() != str(wt):
-        return False, "worktree_binding_mismatch"
+    previous_cwd = prev_observed.get("cwd")
+    if isinstance(previous_cwd, str) and previous_cwd:
+        try:
+            if os.path.normcase(str(Path(previous_cwd).resolve())) != os.path.normcase(str(wt.resolve())):
+                return False, "worktree_cwd_mismatch"
+        except (OSError, ValueError, RuntimeError):
+            return False, "worktree_cwd_mismatch"
     return True, ""
+
+
+def _dedicated_worktree_rejection(
+    worktree: Path, root: Path, *, ledger: Ledger, run_id: str, task_id: str,
+) -> str:
+    try:
+        if root not in worktree.parents:
+            return "worktree_outside_root"
+        if _has_link_in_ancestors(worktree, boundary=root):
+            return "worktree_symlink_rejected"
+        resolved_worktree = worktree.resolve()
+        if root.resolve() not in resolved_worktree.parents:
+            return "worktree_outside_root"
+        list_tasks = getattr(ledger, "list_tasks", None)
+        if callable(list_tasks):
+            for other in list_tasks(run_id):
+                if other["task_id"] == task_id or not other.get("worktree_path"):
+                    continue
+                if Path(other["worktree_path"]).resolve() == resolved_worktree:
+                    return "worktree_owned_by_other_task"
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
+        return "workspace_observation_failed"
+    return ""
 
 
 def _compute_workspace_binding(work_dir: Path, *, ws_mode: str) -> dict[str, str]:
@@ -2100,17 +2131,36 @@ def _write_context_summary(attempt_dir: Path, payload: Mapping[str, Any]) -> str
         return None
 
 
-def _consume_carry_patch(
-    cpath: Path, *, task_id: str, attempt: int, paths: OhBrosPaths,
-) -> tuple[bytes | None, list[str], str]:
-    ok, reason, raw, meta = consume_carry_patch_bytes(
-        cpath, task_id=task_id, attempt=attempt, require_meta=True,
-        boundary=paths.runs_dir if cpath.is_relative_to(paths.runs_dir) else None,
+def _check_reused_carry_patch(
+    cpath: Path, *, task_id: str, worktree: Path, boundary: Path | None,
+) -> tuple[list[str], str]:
+    consumed = carry_patch_consumed_path(cpath)
+    try:
+        if any(_has_link_in_ancestors(path, boundary=boundary) for path in (cpath, consumed)):
+            return [], "carry_patch_symlink_rejected"
+        try:
+            cpath.lstat()
+        except FileNotFoundError:
+            # Legacy briefs may reference a patch that was never exported.
+            consumed.lstat()
+    except FileNotFoundError:
+        return [], ""
+    except (OSError, ValueError):
+        return [], "carry_patch_unreadable"
+    applied, reason = is_carry_patch_applied_to_worktree(
+        cpath, task_id=task_id, worktree_path=str(worktree), boundary=boundary,
     )
-    if not ok or meta is None:
-        # Legacy CLI briefs can point to a patch that was never exported.
-        return None, [], "" if reason == "carry_patch_missing" else reason
-    return raw, meta["author_families"], ""
+    if not applied:
+        return [], reason
+    # Supplement the brief and ledger provenance when the original binding is still available.
+    try:
+        meta = json.loads(_read_patch_bytes_nofollow(carry_patch_meta_path(cpath), boundary=boundary))
+    except (OSError, ValueError, RecursionError):
+        return [], ""
+    families = meta.get("author_families") if isinstance(meta, dict) and meta.get("task_id") == task_id else None
+    if not isinstance(families, list):
+        return [], ""
+    return [family for family in families if isinstance(family, str)], ""
 
 
 def _previous_attempt_context(
@@ -3814,7 +3864,7 @@ def _run_claimed_attempt(
 
     if reuse_dir is not None:
         if (
-            not requires_write_takeover and prev_observed.get("cwd") == str(reuse_dir)
+            prev_observed.get("cwd") == str(reuse_dir)
             and str(prev_observed.get("failure_detail", "")).startswith(_HOST_TAMPERING_DETAIL)
         ):
             obs = _observed(
@@ -3865,7 +3915,17 @@ def _run_claimed_attempt(
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
     wt_span = phase_span("worktree", wt_start, phase_state.get("queue_span_id"), ("queue_wait",))
+    pooled = None
     if reuse_dir and reuse_dir.exists():
+        wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
+        if requires_write_takeover:
+            pooled = _resolve_pool_bucket_for_slot(reuse_dir, paths=paths)
+            if pooled is None:
+                rejection = _dedicated_worktree_rejection(
+                    reuse_dir, wt_root_preflight, ledger=ledger, run_id=task_row["run_id"], task_id=task_id,
+                )
+                if rejection:
+                    return block_write_takeover(rejection)
         resume_baseline = task_dir / "baselines" / reuse_dir.name
         if not resume_baseline.is_dir() or is_reparse_or_symlink(resume_baseline):
             sibling_baseline = reuse_dir.parent / f"{reuse_dir.name}.baseline"
@@ -3879,7 +3939,6 @@ def _run_claimed_attempt(
         resume_budget_excludes = (
             [] if is_git else _non_git_integration_budget_excludes(contract, is_read_only=is_read_only)
         )
-        wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
         if brief.depends_on:
             fresh_run_row = ledger.get_run(task_row["run_id"]) or run_row
             if is_git:
@@ -4185,7 +4244,6 @@ def _run_claimed_attempt(
     if requires_write_takeover:
         if reuse_dir is None or ws.disposable or ws.work_dir != reuse_dir or not reuse_dir.is_dir():
             return block_write_takeover("workspace_not_reused")
-        pooled = _resolve_pool_bucket_for_slot(reuse_dir, paths=paths)
         if pooled is not None:
             # A new runner has no in-memory generation for a slot leased by the previous attempt.
             bucket, slot = pooled
@@ -4476,22 +4534,43 @@ def _run_claimed_attempt(
 
         # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
         carried_binding_families: list[str] | None = None
-        if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree" and reuse_dir is None:
+        if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree":
             cpath = Path(brief.carry_patch_path)
-            patch_bytes, carried_binding_families, patch_rejection = _consume_carry_patch(
-                cpath, task_id=task_id, attempt=attempt, paths=paths,
-            )
+            boundary = paths.runs_dir if cpath.is_relative_to(paths.runs_dir) else None
+            patch_bytes = None
+            patch_meta = None
+            if reuse_dir is not None:
+                carried_binding_families, patch_rejection = _check_reused_carry_patch(
+                    cpath, task_id=task_id, worktree=ws.work_dir, boundary=boundary,
+                )
+            else:
+                ok, patch_rejection, patch_bytes, patch_meta = consume_carry_patch_bytes(
+                    cpath, task_id=task_id, attempt=attempt, require_meta=True, boundary=boundary,
+                )
+                if not ok and patch_rejection == "carry_patch_missing":
+                    patch_rejection = ""
             if patch_rejection:
                 poisoned_workspace = True
+                detail = f"carry_diff patch rejected ({patch_rejection}): {cpath}"
+                if reuse_dir is not None:
+                    detail = (
+                        f"carry_diff patch was not cleanly applied to reused worktree ({patch_rejection}): "
+                        f"{cpath}. Reroute with clean_base or fresh carry_diff."
+                    )
                 return finish_attempt(state=TaskState.FAILED, obs=_observed(
                     agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.PERMISSION_BLOCKED,
-                    failure_detail=f"carry_diff patch rejected ({patch_rejection}): {cpath}", **common_obs,
+                    failure_detail=detail, **common_obs,
                 ))
-            if patch_bytes is not None:
+            if patch_bytes is not None and patch_meta is not None:
+                carried_binding_families = patch_meta["author_families"]
                 try:
                     snapshot_evidence._git(ws.work_dir, "apply", "--3way", "--whitespace=nowarn", "-", stdin=patch_bytes)
                     del patch_bytes
+                    mark_carry_patch_applied(
+                        cpath, task_id=task_id, attempt=attempt, worktree_path=str(ws.work_dir),
+                        patch_sha256=patch_meta["patch_sha256"], boundary=boundary,
+                    )
                 except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     poisoned_workspace = True
                     detail = " ".join(str(exc).split())[:400]
@@ -4658,6 +4737,7 @@ def _run_claimed_attempt(
                 binding_line = (
                     f"\nworkspace_binding=head:{workspace_binding['head']} "
                     f"diff_sha256:{workspace_binding['diff_sha256'][:16]}"
+                    if ws.mode == "git_worktree" else f"\nworkspace_binding=mode:{ws.mode} (non-git)"
                 )
                 if len(epoch_card_text) + len(binding_line) <= ctx_cfg.worker.epoch_card_max_chars:
                     epoch_card_text += binding_line

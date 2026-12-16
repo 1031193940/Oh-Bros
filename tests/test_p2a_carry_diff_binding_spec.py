@@ -50,9 +50,40 @@ def test_binding_and_single_use(patch_path: Path) -> None:
     assert mark_carry_patch_consumed(patch_path, task_id="t", attempt=2, patch_sha256=DIGEST)
     assert not mark_carry_patch_consumed(patch_path, task_id="t", attempt=3, patch_sha256="different")
     assert json.loads(patch_path.with_name("carry.patch.consumed.json").read_bytes()) == {
-        "version": 1, "task_id": "t", "consumed_attempt": 2, "patch_sha256": DIGEST,
+        "version": 1, "task_id": "t", "consumed_attempt": 2, "patch_sha256": DIGEST, "applied": False,
     }
     assert verify_carry_patch_binding(patch_path, task_id="t") == (False, "carry_patch_already_consumed", None)
+
+
+def test_apply_marker_binds_task_and_worktree(patch_path: Path) -> None:
+    marker = carry_patch_consumed_path(patch_path)
+    worktree = str(patch_path.parent / "work")
+
+    def check():
+        return handoff.is_carry_patch_applied_to_worktree(patch_path, task_id="t", worktree_path=worktree)
+
+    assert check() == (False, "carry_patch_not_applied")
+    assert mark_carry_patch_consumed(patch_path, task_id="t", attempt=2, patch_sha256=DIGEST)
+    assert check() == (False, "carry_patch_not_applied")
+    with patch.object(handoff, "_is_link", side_effect=lambda path: path == marker):
+        assert check() == (False, "carry_patch_symlink_rejected")
+        with pytest.raises(OSError):
+            handoff.mark_carry_patch_applied(
+                patch_path, task_id="t", attempt=2, worktree_path=worktree, patch_sha256=DIGEST,
+            )
+    handoff.mark_carry_patch_applied(patch_path, task_id="t", attempt=2, worktree_path=worktree, patch_sha256=DIGEST)
+    assert check() == (True, "")
+    assert not mark_carry_patch_consumed(patch_path, task_id="t", attempt=3, patch_sha256=DIGEST)
+    applied = json.loads(marker.read_bytes())
+    for edit, reason in (
+        ({"version": 2}, "consumed_corrupt"), ({"applied": 1}, "not_applied"),
+        ({"task_id": "other"}, "task_mismatch"), ({"worktree_path": worktree + "-other"}, "worktree_mismatch"),
+        ({"worktree_path": None}, "worktree_mismatch"),
+    ):
+        marker.write_bytes(json.dumps({**applied, **edit}).encode())
+        assert check() == (False, "carry_patch_" + reason)
+    marker.write_bytes(b"{")
+    assert check() == (False, "carry_patch_consumed_corrupt")
 
 
 def test_legacy_and_missing(patch_path: Path) -> None:
