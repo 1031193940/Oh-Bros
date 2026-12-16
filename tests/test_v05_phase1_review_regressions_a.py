@@ -1731,7 +1731,7 @@ def test_r4_context_pack_v2_cache_key_and_strict_utf8_binary_filter(
 ) -> None:
     from oh_bros.contracts import AcceptanceCriterion
 
-    assert context_pack._PACK_FORMAT_VERSION == "v2"
+    assert context_pack._PACK_FORMAT_VERSION == "v3"
 
     repo = tmp_path / "repo"
     head = init_repo(repo)

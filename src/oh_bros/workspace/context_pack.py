@@ -13,14 +13,14 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from oh_bros.contracts import AcceptanceCriterion, TaskBrief
+from oh_bros.contracts import AcceptanceCriterion, FileDelivery, TaskBrief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import (
     _dir_could_match_paths,
@@ -31,7 +31,7 @@ from oh_bros.workspace.isolation import (
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, path_matches_pattern
 
-_PACK_FORMAT_VERSION = "v2"
+_PACK_FORMAT_VERSION = "v3"
 _IGNORED_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"})
 _IGNORED_DIRS_LOWER = frozenset(d.lower() for d in _IGNORED_DIRS)
 _JS_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
@@ -68,6 +68,7 @@ class ContextPack(BaseModel):
     pack_id: str
     base_commit: str
     included_files: list[str] = Field(default_factory=list)
+    deliveries: list[FileDelivery] = Field(default_factory=list)
     symbol_definitions: list[dict[str, Any]] = Field(default_factory=list)
     symbol_callers: list[dict[str, Any]] = Field(default_factory=list)
     grading_checks: list[dict[str, Any]] = Field(default_factory=list)
@@ -76,6 +77,10 @@ class ContextPack(BaseModel):
     char_count: int = 0
     truncated: bool = False
     cache_hit: bool = False
+
+    def delivered_body_files(self) -> list[str]:
+        """Return paths actually delivered as full text or partial ranges (excluding outline/omitted/unavailable)."""
+        return [d.path for d in self.deliveries if d.representation in ("full", "ranges")]
 
 
 def _normalize_rel(raw: str) -> str | None:
@@ -541,6 +546,7 @@ def _compute_pack_id(
     *, project_root: Path, commit_or_fp: str, write_scope: Sequence[str], files: Sequence[str],
     grading_checks: list[dict[str, Any]], baseline_map: Mapping[str, Any], max_chars: int, max_lines_per_file: int,
     include_callers: bool = False, allowed_paths: Sequence[str] | None = None,
+    omit_grading_check_ids: Collection[str] | None = None,
 ) -> str:
     try:
         repo_norm = str(project_root.resolve())
@@ -560,6 +566,8 @@ def _compute_pack_id(
     }
     if allowed_paths:
         payload["allowed_paths"] = sorted({normalize_pattern(p) for p in allowed_paths})
+    if omit_grading_check_ids:
+        payload["omit_grading_check_ids"] = sorted(omit_grading_check_ids)
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
@@ -676,17 +684,25 @@ def _format_file_body(
 
 def _render_sections(
     *, grading_checks: list[dict[str, Any]], baseline_excerpts: dict[str, Any],
-    write_scope_bodies: list[tuple[str, str]], symbol_definitions: list[dict[str, Any]],
-    symbol_callers: list[dict[str, Any]], extra_bodies: list[tuple[str, str]],
+    write_scope_bodies: Sequence[tuple[str, str | None]], symbol_definitions: list[dict[str, Any]],
+    symbol_callers: list[dict[str, Any]], extra_bodies: Sequence[tuple[str, str | None]],
     max_chars: int, max_lines_per_file: int,
-) -> tuple[str, bool]:
+    omit_grading_check_ids: Collection[str] | None = None,
+) -> tuple[str, bool, list[FileDelivery]]:
     truncated = False
     sections: list[str] = []
+    separator = "\n\n"
+    deliveries: list[FileDelivery] = []
+    block_spans: list[tuple[int, int, FileDelivery]] = []
 
     rubric: list[str] = []
     if grading_checks:
         rubric.append("### Effective Grading Checks")
-        rubric.extend(f"- `{c['id']}` ({c.get('mode') or 'must_pass'}): `{c.get('cmd') or ''}`" for c in grading_checks)
+        for check in grading_checks:
+            command = f"`{check.get('cmd') or ''}`"
+            if omit_grading_check_ids and check["id"] in omit_grading_check_ids:
+                command = "(see Acceptance Criteria)"
+            rubric.append(f"- `{check['id']}` ({check.get('mode') or 'must_pass'}): {command}")
     if baseline_excerpts:
         rubric.append("### Baseline Excerpts")
         rubric.extend(
@@ -711,18 +727,35 @@ def _render_sections(
                 ]))
         if group:
             blocks = [heading]
+            # Absolute character offsets in the joined sections, independent of header-like file content.
+            section_start = sum(len(section) + len(separator) for section in sections)
+            block_start = section_start + len(heading) + len(separator)
             for rel, text in group:
+                if text is None:
+                    deliveries.append(FileDelivery(path=rel, representation="unavailable", reason="unreadable"))
+                    continue
                 block, trimmed = _format_file_body(rel, text, max_lines_per_file, symbol_definitions)
                 truncated = truncated or trimmed
                 blocks.append(block)
-            sections.append("\n\n".join(blocks))
+                delivery = FileDelivery(
+                    path=rel, content_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    representation="outline" if trimmed else "full",
+                    reason=f"lines>{max_lines_per_file}" if trimmed else None,
+                )
+                deliveries.append(delivery)
+                block_end = block_start + len(block)
+                block_spans.append((block_start, block_end, delivery))
+                block_start = block_end + len(separator)
+            if len(blocks) > 1:
+                sections.append(separator.join(blocks))
 
     budget = max(0, int(max_chars))
     parts: list[str] = []
     used = 0
     marker = "\n... [truncated]"
+    marker_chars = 0
     for sec in sections:
-        sep = "\n\n" if parts else ""
+        sep = separator if parts else ""
         if used + len(sep) + len(sec) <= budget:
             parts.append(sep + sec)
             used += len(sep) + len(sec)
@@ -730,14 +763,29 @@ def _render_sections(
         truncated = True
         rem = budget - used - len(sep)
         if rem > 0:
-            snippet = (sec[: rem - len(marker)].rstrip() + marker)[:rem] if rem > len(marker) + 4 else sec[:rem]
+            if rem > len(marker) + 4:
+                snippet = sec[: rem - len(marker)].rstrip() + marker
+                marker_chars = len(marker)
+            else:
+                snippet = sec[:rem]
             parts.append(sep + snippet)
         break
 
     rendered = "".join(parts)
     if len(rendered) > budget:
         rendered, truncated = rendered[:budget], True
-    return rendered, truncated
+    content_end = len(rendered) - marker_chars
+    for start, end, delivery in block_spans:
+        if content_end < start + len(f"#### `{delivery.path}`"):
+            delivery.representation = "omitted"
+            delivery.reason = "budget_omitted"
+            continue
+        delivery.rendered_bytes = len(rendered[start:min(end, content_end)].encode("utf-8"))
+        if content_end < end:
+            if delivery.representation == "full":
+                delivery.representation = "ranges"
+            delivery.reason = "budget_truncated"
+    return rendered, truncated, deliveries
 
 
 def _extract_check_referenced_files(
@@ -812,6 +860,7 @@ def build_context_pack(
     all_checks: Sequence[AcceptanceCriterion] | None = None, baseline_map: Mapping[str, Mapping[str, Any]] | None = None,
     cache_dir: Path | None = None, max_chars: int = 20_000, max_lines_per_file: int = 120,
     allowed_paths: Sequence[str] | None = None, assume_clean: bool = False, include_callers: bool = False,
+    omit_grading_check_ids: Collection[str] | None = None,
 ) -> ContextPack:
     """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`.
 
@@ -854,6 +903,7 @@ def build_context_pack(
         project_root=project_root, commit_or_fp=commit_or_fp, write_scope=brief.write_scope, files=brief.files,
         grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars, max_lines_per_file=max_lines_per_file,
         include_callers=include_callers, allowed_paths=scope,
+        omit_grading_check_ids=omit_grading_check_ids,
     )
     if cache_dir is not None:
         cache_path = cache_dir / f"{pack_id}.json"
@@ -885,15 +935,17 @@ def build_context_pack(
     elif callers is None:
         callers = caller_files(walk_cache) if symbol_definitions else []
     symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, callers)
-    rendered, truncated = _render_sections(
+    rendered, truncated, deliveries = _render_sections(
         grading_checks=grading_checks, baseline_excerpts=baseline_dict,
-        write_scope_bodies=[(r, file_texts[r]) for r in ws_files if r in file_texts],
+        write_scope_bodies=[(r, file_texts.get(r)) for r in ws_files],
         symbol_definitions=symbol_definitions, symbol_callers=symbol_callers,
-        extra_bodies=[(r, file_texts[r]) for r in extra_files if r in file_texts],
+        extra_bodies=[(r, file_texts.get(r)) for r in extra_files],
         max_chars=max_chars, max_lines_per_file=max_lines_per_file,
+        omit_grading_check_ids=omit_grading_check_ids,
     )
     pack = ContextPack(
         pack_id=pack_id, base_commit=str(base_commit or ""), included_files=included_files,
+        deliveries=deliveries,
         symbol_definitions=symbol_definitions, symbol_callers=symbol_callers,
         grading_checks=grading_checks, baseline_excerpts=baseline_dict,
         rendered_markdown=rendered, char_count=len(rendered), truncated=truncated, cache_hit=False,
