@@ -3531,6 +3531,206 @@ def _quantile(sorted_values: list[float], q: float) -> float | None:
     return sorted_values[left] + (sorted_values[math.ceil(position)] - sorted_values[left]) * (position - left)
 
 
+CONTEXT_GOVERNANCE_ARMS: tuple[str, ...] = ("A", "B", "C", "D", "E")
+CONTEXT_GOVERNANCE_ARM_DESCRIPTIONS: dict[str, str] = {
+    "A": "baseline (no context governance beyond tool budget)",
+    "B": "+ Host focus cursor, artifact index/section, and Arena blind pack",
+    "C": "+ Prompt Composer, FileDelivery, and Epoch Card",
+    "D": "+ read-only / high-confidence fresh_epoch and inner-heal gate",
+    "E": "+ write-task fresh + reuse_verified and carry_diff single-use binding",
+}
+_WINDOW_PEAK_SOURCES = ("claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript")
+
+
+def _finite_number(value: Any) -> float | None:
+    if type(value) in (int, float):
+        with suppress(OverflowError):
+            if math.isfinite(value):
+                return float(value)
+    return None
+
+
+def _context_measurement(context: Mapping[str, Any], confidence: str) -> float | None:
+    if confidence == "proxy_bytes":
+        history = _finite_number(context.get("visible_history_bytes"))
+        return history if history is not None and history >= 0 else None
+    if confidence not in ("reported_window", "per_step_total") or context.get("peak_source") not in _WINDOW_PEAK_SOURCES:
+        return None
+    ratio = _finite_number(context.get("peak_ratio"))
+    if ratio is not None:
+        return ratio
+    peak = _finite_number(context.get("peak_input_tokens"))
+    size = _finite_number(context.get("context_size"))
+    if peak is not None and peak >= 0 and size is not None and size > 0:
+        return _finite_number(peak / size)
+    return None
+
+
+def calibrate_context_budget_thresholds(
+    db_path: Path, *, min_samples_per_adapter: int = 20, shadow_cut_rate_warn: float = 0.30,
+    target_quantiles: tuple[float, float, float, float] = (0.50, 0.60, 0.75, 0.85),
+) -> dict[str, Any]:
+    """Estimate advisory thresholds independently for each adapter and confidence level."""
+    if type(min_samples_per_adapter) is not int or min_samples_per_adapter < 1:
+        raise ValueError("min_samples_per_adapter must be a positive integer")
+    if not 0 <= shadow_cut_rate_warn <= 1:
+        raise ValueError("shadow_cut_rate_warn must be in [0, 1]")
+    recovery, soft, high, critical = target_quantiles
+    if not 0 < recovery <= soft <= high <= critical <= 1:
+        raise ValueError("target quantiles must be ordered in (0, 1]")
+
+    report: dict[str, Any] = {"ok": True, "total_observations": 0, "adapters": {}, "recommended_default_mode": "shadow"}
+    if not db_path.is_file():
+        return {**report, "note": "ledger_missing"}
+    samples: dict[tuple[str, str], list[float]] = defaultdict(list)
+    counts: Counter[tuple[str, str]] = Counter()
+    cuts: Counter[tuple[str, str]] = Counter()
+    try:
+        with closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)) as database:
+            for agent_id, raw in database.execute("SELECT agent_id, result_json FROM tasks WHERE result_json IS NOT NULL"):
+                try:
+                    result = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                observed = result.get("observed") if isinstance(result, dict) else None
+                context = observed.get("context") if isinstance(observed, dict) else None
+                if not isinstance(context, dict):
+                    continue
+                confidence = context.get("confidence", "none")
+                if confidence not in ("reported_window", "per_step_total", "proxy_bytes", "none"):
+                    continue
+                key = (str(agent_id or "").strip() or "unknown", confidence)
+                value = _context_measurement(context, confidence)
+                # Untrusted peaks must not make an undersampled bucket ready.
+                if value is not None:
+                    samples[key].append(value)
+                elif confidence != "none":
+                    continue
+                counts[key] += 1
+                cuts[key] += int(context.get("epoch_action") == "shadow_would_cut")
+    except sqlite3.Error as error:
+        return {**report, "ok": False, "error": str(error)}
+
+    report["total_observations"] = counts.total()
+    for (adapter, confidence), count in sorted(counts.items()):
+        cut_count = cuts[adapter, confidence]
+        rate = cut_count / count
+        ready = count >= min_samples_per_adapter
+        bucket: dict[str, Any] = {
+            "sample_count": count, "shadow_would_cut_count": cut_count,
+            "shadow_would_cut_rate": round(rate, 4), "shadow_cut_rate_warning": rate > shadow_cut_rate_warn,
+            "ready": ready, "reason": "ok" if ready else "insufficient_samples",
+        }
+        report["adapters"].setdefault(adapter, {})[confidence] = bucket
+        if confidence == "none":
+            continue
+        values = sorted(samples[adapter, confidence])
+        proxy = confidence == "proxy_bytes"
+        bucket["visible_history_bytes" if proxy else "peak_ratio"] = {
+            "p50": _quantile(values, 0.50), "p90": _quantile(values, 0.90), "max": values[-1],
+        }
+        if ready and proxy:
+            bucket["recommended_proxy_history_bytes"] = {
+                name: max(1024, int(_quantile(values, quantile) or 0))
+                for name, quantile in (("soft", soft), ("high", high))
+            }
+        elif ready:
+            bucket["recommended_pressure_ratio"] = {
+                name: min(0.98, max(0.05, _quantile(values, quantile) or 0.0))
+                for name, quantile in zip(("recovery", "soft", "high", "critical"), target_quantiles, strict=True)
+            }
+    return report
+
+
+def _paired_success_deltas(report: Mapping[str, Any], count: int) -> list[int]:
+    explicit = "pair_outcomes" in report
+    outcomes = report.get("pair_outcomes" if explicit else "pairs")
+    if not isinstance(outcomes, list) or len(outcomes) != count:
+        return []
+    deltas: list[int] = []
+    for pair in outcomes:
+        if not explicit and isinstance(pair, Mapping):
+            baseline, candidate = pair.get("baseline"), pair.get("candidate")
+            if not isinstance(baseline, Mapping) or not isinstance(candidate, Mapping):
+                return []
+            before, after = baseline.get("succeeded"), candidate.get("succeeded")
+        elif explicit and isinstance(pair, Mapping):
+            before, after = pair.get("baseline_ok"), pair.get("candidate_ok")
+        elif explicit and isinstance(pair, (tuple, list)) and len(pair) == 2:
+            before, after = pair
+        else:
+            return []
+        if not isinstance(before, bool) or not isinstance(after, bool):
+            return []
+        deltas.append(int(after) - int(before))
+    return deltas
+
+
+def evaluate_context_governance_promotion(
+    paired_report: Mapping[str, Any], *, arm: str = "E", min_pairs: int = 20,
+    min_host_bytes_reduction: float = 0.70, min_peak_p90_reduction: float = 0.25,
+    max_wall_time_overhead: float = 0.03, max_success_rate_drop: float = 0.02,
+    seed: int = 42, bootstrap_samples: int = 2000,
+) -> dict[str, Any]:
+    """Require complete paired evidence, including a one-sided success non-inferiority bound."""
+    if arm not in CONTEXT_GOVERNANCE_ARMS:
+        raise ValueError(f"unknown context governance arm: {arm}")
+    pairs = paired_report.get("pairs")
+    count = paired_report.get("pair_count", len(pairs) if isinstance(pairs, list) else 0)
+    pair_count = count if type(count) is int and count > 0 else 0
+    host = _finite_number(paired_report.get("host_status_bytes_reduction"))
+    peak = _finite_number(paired_report.get("peak_input_tokens_p90_reduction"))
+    wall = _finite_number(paired_report.get("wall_time_overhead_ratio"))
+    regressions = paired_report.get("security_gate_regressions")
+    leaks = paired_report.get("blocker_critical_leak_delta")
+    deltas = _paired_success_deltas(paired_report, pair_count)
+    observed_delta = 0.0
+    lower_ci = None
+    if deltas:
+        # Sampling per-pair differences preserves baseline/candidate correlation.
+        observed_delta = sum(deltas) / pair_count
+        rng = random.Random(seed)
+        draws = sorted(sum(rng.choices(deltas, k=pair_count)) / pair_count
+                       for _ in range(max(100, int(bootstrap_samples))))
+        lower_ci = _quantile(draws, 0.05)
+
+    checks = {
+        "min_pairs": pair_count >= min_pairs,
+        "strict_end_to_end_complete": paired_report.get("strict_end_to_end_complete") is True,
+        "host_status_bytes_reduction": host is not None and host >= min_host_bytes_reduction,
+        "peak_input_tokens_p90_reduction": peak is not None and peak >= min_peak_p90_reduction,
+        "wall_time_overhead_ratio": wall is not None and wall <= max_wall_time_overhead,
+        "security_gate_regressions": type(regressions) is int and regressions == 0,
+        "blocker_critical_leak_delta": type(leaks) is int and leaks <= 0,
+        "pair_outcomes": bool(deltas),
+        "success_rate_ci95_lower": lower_ci is not None and lower_ci >= -max_success_rate_drop,
+    }
+    blocking_reasons = [name for name, passed in checks.items() if not passed]
+    return {
+        "ok": True, "arm": arm, "promote_to_enforce": not blocking_reasons,
+        "recommended_mode": "shadow" if blocking_reasons else "enforce",
+        "pair_count": pair_count, "min_pairs": min_pairs, "success_rate_delta": round(observed_delta, 6),
+        "success_rate_ci95_lower": round(lower_ci, 6) if lower_ci is not None else None,
+        "checks": checks, "blocking_reasons": blocking_reasons,
+    }
+
+
+def summarize_context_governance_ablation(
+    arm_reports: Mapping[str, Mapping[str, Any]], *, target_arm: str = "E", **gate_kwargs: Any,
+) -> dict[str, Any]:
+    """Only a passing target with a registered baseline supports promotion."""
+    evaluated = {
+        arm: evaluate_context_governance_promotion(report, arm=arm, **gate_kwargs)
+        for arm, report in arm_reports.items() if arm != "A"
+    }
+    baseline_present = "A" in arm_reports
+    promote = baseline_present and target_arm in evaluated and evaluated[target_arm]["promote_to_enforce"]
+    return {
+        "ok": True, "baseline_present": baseline_present, "target_arm": target_arm, "arms": evaluated,
+        "overall_recommended_mode": "enforce" if promote else "shadow",
+    }
+
+
 def _count(value: Any, name: str) -> int:
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer")
@@ -3887,9 +4087,13 @@ def run_bench(
 
 
 __all__ = [
+    "CONTEXT_GOVERNANCE_ARMS",
+    "CONTEXT_GOVERNANCE_ARM_DESCRIPTIONS",
     "PairedArmEnv",
     "VALID_SUITES",
+    "calibrate_context_budget_thresholds",
     "create_isolated_arm_workspace",
+    "evaluate_context_governance_promotion",
     "evaluate_delivery_unit_success",
     "observe_paired_apply",
     "run_bench",
@@ -3901,5 +4105,6 @@ __all__ = [
     "run_quality_suite",
     "run_speed_suite",
     "run_telemetry_suite",
+    "summarize_context_governance_ablation",
     "summarize_paired_experiment",
 ]

@@ -1,0 +1,85 @@
+# 上下文预算与晋级门禁
+
+默认保持 `shadow`，只记录本应切换 epoch 的决策。即使校准样本充足，也要等真实配对实验通过成功率非劣效检验和全部安全、性能门禁后，才建议手动启用 `enforce`。
+
+## 用户配置
+
+`load_context_budget_config` 从 `paths.config_dir / "preferences.yaml"` 读取 `context_budget`。Linux 通常在 `~/.config/oh-bros/preferences.yaml`，Windows 默认在 `~/.oh-bros/config/preferences.yaml`，可用 `OH_BROS_CONFIG_DIR` 指定配置目录。将预算放在用户偏好中可避免修改项目的 `.oh-bros.yaml`、改变 `contract_sha256` 并使在途盲审包失效。
+
+以下是 `ContextBudgetConfig` 的完整默认值。
+
+```yaml
+context_budget:
+  mode: shadow
+  shadow_cut_rate_warn: 0.30
+  pressure_ratio:
+    recovery: 0.50
+    soft: 0.60
+    high: 0.75
+    critical: 0.85
+  proxy_history_bytes:
+    soft: 262144
+    high: 524288
+  worker:
+    prompt_bytes_by_role:
+      explore: 32768
+      design: 49152
+      implement: 65536
+      verify_review: 131072
+      verify_ui: 49152
+    pack_stream_hard_bytes: 2097152
+    p0_p1_omitted_prompt_cap: 50
+    epoch_card_max_chars: 4000
+    max_epochs_per_task: 3
+    allow_write_fresh_reuse: false
+  host:
+    transcript_polling: true
+    compact_ceiling_tokens: 500000
+    soft_ratio: 0.60
+    high_ratio: 0.75
+    artifact_default_view: index
+```
+
+**即时回滚**　将 `preferences.yaml` 中的模式改回 `mode: shadow`，或用 `mode: "off"` 关闭治理。YAML 1.1 会把未加引号的 `off` 解析成布尔值，加载器也兼容 `False` → `"off"`。无需迁移，`SCHEMA_VERSION` 保持 `6`。
+
+## 证据隔离与校准
+
+| confidence | 可用测量 | 允许的阈值 |
+| --- | --- | --- |
+| `reported_window` | 直接报告的窗口占用 | recovery、soft、high、critical |
+| `per_step_total` | 单步输入峰值与窗口大小 | 同上，单独统计 |
+| `proxy_bytes` | `visible_history_bytes` | 仅 soft、high |
+| `none` | 无可靠测量 | 只计数 |
+
+前两类只接受 `claude_assistant`、`dsh_step`、`acp_context_used`、`omp_message`、`host_transcript` 的有限 `peak_ratio`，缺失或非有限时可由非负峰值除以正窗口大小计算。`codex` / `cursor-agent` 的累计计费值（`codex_turn` / `cursor_result`）以及 `history_bytes` 不能当作窗口峰值，不能据此 abort 或触发 `critical`。
+
+`calibrate_context_budget_thresholds(db_path)` 只读查询账本的 `observed.context`。按 `adapters[agent_id][confidence]` 查看样本数、模拟切换率和测量的 p50、p90、最大值。模拟切换率 **> 30%** 时告警。每桶至少 20 个有效样本才建议阈值。窗口用 p50/p60/p75/p85，限制在 [0.05, 0.98]，代理用 p60/p75，最低 1024 字节。校准只建议 `shadow`，不会改写偏好。
+
+## A/B/C/D/E 配对实验
+
+用同一批任务将各候选组与 A 配对，逐组叠加能力。
+
+| 组 | 新增能力 |
+| --- | --- |
+| A | 基线，仅工具预算 |
+| B | Host focus cursor、artifact index/section、Arena blind pack |
+| C | Prompt Composer、FileDelivery、Epoch Card |
+| D | 只读任务的高置信度 `fresh_epoch` 和 inner-heal 门禁 |
+| E | 写任务新会话接管 `reuse_verified` 和 `carry_diff` 单次绑定 |
+
+`evaluate_context_governance_promotion(report, arm="E")` 要求至少 20 对，`strict_end_to_end_complete` 严格为 `True`，每对都有布尔型基线和候选结果。以下条件必须全部满足。
+
+- Host 状态字节减少 ≥ 70%，输入 token 峰值的 p90 减少 ≥ 25%，墙钟耗时增幅 ≤ 3%。
+- 安全门禁回归数为 0，blocker/critical 漏检增量 ≤ 0。
+- 按整对有放回抽样（默认 seed 42、2000 次）。候选成功率减基线成功率的单侧 95% 置信下界（p5）≥ −0.02，即最多下降 2 个百分点。
+
+缺项、无效测量或任一门禁失败均回退到 `shadow`，原因见 `blocking_reasons`。`summarize_context_governance_ablation(arm_reports)` 只在 A 存在且目标组（默认 E）通过时建议 `enforce`。
+
+## E 组启用前检查
+
+`worker.allow_write_fresh_reuse: false` 默认禁止写任务在新会话接管旧工作区。显式开启前，须逐项验证以下安全条件。任何一项无法确认都应拒绝接管。
+
+- 排除测试篡改（tampering）、SelfCheckPortal 被篡改或遗留异常、symlink/reparse 路径替换。
+- 校验 `worktree_path` 与已登记工作区一致，基线与预期 upstream tip 一致。只读任务也必须绑定获准的只读工作区。
+- Epoch Card 记录已验证的进度和保留的改动，明确禁止 `git reset`、`git checkout`、`git stash`。
+- 对 `carry_diff`，应用前须验证旁车 `.meta.json` 的补丁 SHA-256、`task_id` 和 `author_families`，再以 `O_EXCL` 独占创建 `.consumed.json` 作为单次消费锁。缺失绑定、校验失败或已消费均不得应用。仅开启偏好开关无法证明这些保护已生效。
