@@ -46,7 +46,7 @@ _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])"
 # `bros-how.md`, `my-bros-arena`, and `"/bros-review"` never look like user intent.
 _EXPLICIT_COMMAND_RE = re.compile(
     r"(?<![A-Za-z0-9_/\\.:~#?&=`\"'“”‘’「」『』-])"
-    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate)|/oh-bros)"
+    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate|(?P<bugfix>bugfix))|/oh-bros)"
     r"(?![A-Za-z0-9_/\\:~`\"'“”‘’「」『』-]|\.[A-Za-z0-9])",
     # re.ASCII: `re.IGNORECASE` alone would let U+017F (`ſ`) fold onto ASCII `s`, so
     # `/broſ-review` would falsely opt in. CJK prefixes/quotes are unaffected.
@@ -661,7 +661,11 @@ def _strip_fenced_code_blocks(text: str) -> str:
                 fence_len = len(marker)
                 fence_stack_len = len(containers)
                 continue
-        kept.append(line[pos:])
+        content = line[pos:]
+        if quote_indices:
+            # A quoted bug report can include a sample command. Keep legacy commands' blockquote semantics.
+            content = _EXPLICIT_COMMAND_RE.sub(lambda match: " " if match["bugfix"] else match[0], content)
+        kept.append(content)
     return "\n".join(kept)
 
 

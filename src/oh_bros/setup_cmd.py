@@ -39,6 +39,7 @@ PLUGIN_SKILL_NAMES: tuple[str, ...] = (
     "bros-how",
     "bros-arena",
     "bros-interrogate",
+    "bros-bugfix",
 )
 # Obsolete pre-rename skill dirs removed during in-place setup/upgrade.
 _LEGACY_SKILL_DIRS: tuple[str, ...] = ("orchestrate", "review")

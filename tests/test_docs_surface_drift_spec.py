@@ -111,6 +111,15 @@ def test_readme_plugin_skills_bullet_list_matches_plugin_skill_names() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "guide", [README, PLUGIN_DIR / "rules/AGENTS.md", PLUGIN_DIR / "skills/bros-orchestrate/SKILL.md"]
+)
+def test_fast_path_keeps_explicit_bugfix_exception_local(guide: Path) -> None:
+    """T03. Other low-risk edits retain their fast path even after bugfix opts out."""
+    guidance = guide.read_text(encoding="utf-8").lower().splitlines()
+    assert any("50" in line and "bros-bugfix" in line and "except" in line for line in guidance)
+
+
 def test_bench_suite_choices_track_valid_suites() -> None:
     assert "phase3" in VALID_SUITES
     assert VALID_SUITES is bench_suites.VALID_SUITES, "bench.VALID_SUITES must re-export the leaf tuple"
@@ -201,7 +210,7 @@ def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> N
 
 
 def test_plugin_skills_dirs_match_plugin_skill_names_without_legacy_dirs() -> None:
-    """Both the source and packaged plugin must carry exactly the 6 `bros-*` skills and no legacy dirs."""
+    """Both the source and packaged plugin must carry the registered skills and no legacy dirs."""
     for base in (PLUGIN_DIR, PACKAGED_PLUGIN_DIR):
         skills_root = base / "skills"
         assert skills_root.is_dir(), f"skills dir missing: {skills_root}"
@@ -333,10 +342,11 @@ def test_skill_descriptions_gate_activation_on_explicit_invocation(skill: str) -
 
 def test_plugin_manifest_is_explicitly_invoked_and_versioned() -> None:
     manifest = json.loads((PACKAGED_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.9.3"
+    assert manifest["version"] == "0.10.0"
     description = manifest["description"].lower()
     assert "explicitly invoked" in description
     assert "never auto-triggered" in description
+    assert set(re.findall(r"/(bros-[a-z-]+)", description)) == set(PLUGIN_SKILL_NAMES)
     prompts = manifest["suggestedPrompts"]
     assert prompts, "plugin.json must advertise suggested prompts"
     assert all(prompt.startswith("/bros-") for prompt in prompts), prompts

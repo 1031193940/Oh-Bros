@@ -18,7 +18,7 @@ description: >-
 
 ## Triage and routing
 
-Call `oh_bros_discover` first. Use its `fam` index to select healthy routes by actual model family. Omit `agent`, `model` and `tier` to use policy defaults across `FAST`, `STANDARD` and `DEEP` lanes. Do not use orchestration for a trivial low-risk single-file edit of ≤50 lines or a lookup the host can answer directly.
+Call `oh_bros_discover` first. Use its `fam` index to select healthy routes by actual model family. Omit `agent`, `model` and `tier` to use policy defaults across `FAST`, `STANDARD` and `DEEP` lanes. Handle simple lookups directly. Use the Fast Path for trivial low-risk single-file edits of ≤50 lines except for explicitly authorized `/bros-bugfix` repairs, which require orchestration and independent review.
 
 | Role × risk | Low / medium | High | Critical |
 | --- | --- | --- | --- |
@@ -44,8 +44,9 @@ The `max_tool_calls` baseline defaults to 35 for review/UI, 45 for explore/desig
 
 - Use `oh_bros_decide` with `continue` for a scoped fix. Give the failed check and expected change. A supported same-session resume sends a delta only (scope and latest feedback). A fresh session needs the full brief. Stop at `max_continues=2` or after two consecutive identical deterministic failures (`same_cause`).
 - Use `reroute` for a channel outage and `rework_reason` for quality rework. Record reversible in-scope choices as `assumption:` under Open Questions. Escalate irreversible changes to the user.
-- Accept writes into the integration worktree. The DAG runtime finalizes its batch automatically. `integrate_batch` is NOT a standalone interactive MCP tool. Finalize an interactive deferred wave with a non-deferred final **write-task** `oh_bros_decide(decision="accept", defer_integration_verify=False)` because accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`.
+- For `/bros-bugfix` local delivery, use one isolated writer. Skip automatic DAG integration and write-task acceptance, which can create internal commits. Return the candidate to the host for review and delivery.
+- For standard integration, accept writes into the integration worktree. The DAG runtime finalizes its batch automatically. `integrate_batch` is NOT a standalone interactive MCP tool. Finalize an interactive deferred wave with a non-deferred final **write-task** `oh_bros_decide(decision="accept", defer_integration_verify=False)` because accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`.
 
 ## Review and delivery
 
-Follow `bros-review` for a full unsharded `review_target="integration"` or (only inside an explicitly invoked Oh-Bros workflow) `review_target="workspace_diff"` for direct host edits. Low/medium/high require one independent cross-family flagship review. Critical risk cannot be downgraded and requires two blocking reviews from distinct eligible families at xhigh effort. Verify frozen checks and review coverage against the final effective risk. Present observed changes, check results, open questions and apply status. Obtain explicit user confirmation before running `oh-bros apply`.
+Follow `bros-review` for a full unsharded review. Use the writer task ID for the complete uncommitted `/bros-bugfix` candidate, `review_target="integration"` for standard integration, or `review_target="workspace_diff"` for direct host edits inside an explicitly invoked Oh-Bros workflow. Low/medium/high require one independent cross-family flagship review. Critical risk cannot be downgraded and requires two blocking reviews from distinct eligible families at xhigh effort. Verify frozen checks and review coverage against the final effective risk. Present observed changes, check results, open questions and apply status. Obtain explicit user confirmation before running `oh-bros apply`.

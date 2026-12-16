@@ -88,6 +88,17 @@ def _write_sdist(path: Path, html: bytes, member: str = "oh_bros-0.8.0/src/oh_br
         archive.addfile(info, fileobj=BytesIO(html))
 
 
+def test_release_verifier_requires_all_installed_skills():
+    from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES
+
+    verifier = runpy.run_path(str(SCRIPT))
+    assert set(verifier["PLUGIN_SKILL_NAMES"]) == set(PLUGIN_SKILL_NAMES)
+    for skill in PLUGIN_SKILL_NAMES:
+        relative = f"skills/{skill}/SKILL.md"
+        assert relative in verifier["PLUGIN_REQUIRED_RELS"]
+        assert f"assets/plugin/{relative}" in verifier["PACKAGE_REQUIRED_RELS"]
+
+
 def test_ci_workflow_linear_three_platform_dag():
     workflow = _load_ci()
     jobs = workflow["jobs"]

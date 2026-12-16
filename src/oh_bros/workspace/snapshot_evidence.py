@@ -915,7 +915,10 @@ def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
         after = new.read_bytes() if new.is_file() else b""
         chunks.append(f"diff --git a/{name} b/{name}\n".encode())
         if b"\x00" in before or b"\x00" in after:
-            chunks.append(f"Binary file {name} changed\n".encode())
+            # Bind blind review to the actual asset revision, even when the name stays unchanged.
+            old_digest = hashlib.sha256(before).hexdigest() if old.is_file() else "absent"
+            new_digest = hashlib.sha256(after).hexdigest() if new.is_file() else "absent"
+            chunks.append(f"Binary file {name} changed (sha256={old_digest}..{new_digest})\n".encode())
         else:
             for rec in difflib.diff_bytes(
                 difflib.unified_diff, before.splitlines(True), after.splitlines(True),

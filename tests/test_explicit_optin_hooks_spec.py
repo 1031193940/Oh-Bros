@@ -189,6 +189,10 @@ def test_extract_user_input_priority_and_normalization() -> None:
         "/bros-why did that fail",
         "/bros-how does this work",
         "/bros-interrogate the design",
+        "/bros-bugfix 切换 LOD 闪烁，如何修？",
+        "请用/bros-bugfix直接修复",
+        "bros-bugfix",
+        "> /bros-bugfix cited example\n\n/BROS-BUGFIX reproduce it",
         "bros-arena",
         "请用 /bros-arena 对比",
         "用bros-review检查",
@@ -215,6 +219,16 @@ def test_explicit_command_matrix_matches(text: str) -> None:
         "oh-bros is a tool",
         "bros-orchestrates things",
         "x/bros-why",
+        "请直接修复这个 BUG",
+        "plugins/oh-bros/skills/bros-bugfix/SKILL.md",
+        "docs/dev/bros-bugfix/spec.md",
+        "bros-bugfix-v2",
+        "请解释 `/bros-bugfix`",
+        "“/bros-bugfix 直接修复” 是一个例子",
+        "示例\n```text\n/bros-bugfix 直接修复\n```",
+        "参见 [/bros-bugfix](docs/dev/bros-bugfix/spec.md)",
+        "> /bros-bugfix 直接修复",
+        "- > 引用 /BROS-BUGFIX 请直接修复",
     ],
 )
 def test_explicit_command_matrix_rejects(text: str) -> None:
@@ -359,6 +373,8 @@ def test_sync_tracks_turn_sequence_and_restarts_completed_identical_turns() -> N
         {"conversationId": "normal-1", "lastUserInput": NORMAL},
         {"conversationId": "normal-2", "lastUserInput": "open plugins/oh-bros/skills/bros-arena/SKILL.md"},
         {"conversationId": "normal-3", "lastUserInput": "tell me about oh-bros"},
+        {"conversationId": "normal-4", "lastUserInput": "请直接修复这个 BUG"},
+        {"conversationId": "normal-5", "lastUserInput": "文档示例\n> /bros-bugfix 直接修复"},
     ],
 )
 def test_normal_session_start_skips_discovery_and_roster(paths, monkeypatch, payload) -> None:
@@ -447,9 +463,10 @@ def test_normal_tab_never_gets_hijacked_by_other_tab_prepared_task(paths, tmp_pa
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_explicit_session_start_injects_roster_once(paths, monkeypatch) -> None:
+@pytest.mark.parametrize("command", [EXPLICIT, "/bros-bugfix investigate a crash"])
+def test_explicit_session_start_injects_roster_once(paths, monkeypatch, command) -> None:
     monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kw: [])
-    reply = hooks_cmd.handle_session_start({"conversationId": "explicit-start", "lastUserInput": EXPLICIT})
+    reply = hooks_cmd.handle_session_start({"conversationId": "explicit-start", "lastUserInput": command})
     msg = reply["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[Oh-Bros Roster]" in msg
     assert "Explicit Oh-Bros command active: use `oh_bros_discover` / `oh_bros_prepare` + " in msg

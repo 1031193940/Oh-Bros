@@ -175,6 +175,7 @@ agents:
 
 
 def test_setup_and_uninstall_purge_zero_residue(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("oh_bros.setup_cmd.DiscoveryEngine.discover", lambda *args, **kwargs: [])
     paths = OhBrosPaths(
         data_dir=tmp_path / "data",
         config_dir=tmp_path / "config",
@@ -191,7 +192,9 @@ def test_setup_and_uninstall_purge_zero_residue(tmp_path: Path, monkeypatch) -> 
     assert (plugin_dir / "hooks.json").exists()
     assert (plugin_dir / "rules" / "AGENTS.md").exists()
     for skill in PLUGIN_SKILL_NAMES:
-        assert (plugin_dir / "skills" / skill / "SKILL.md").exists()
+        relative = Path("skills") / skill / "SKILL.md"
+        source = Path(__file__).resolve().parents[1] / "plugins/oh-bros" / relative
+        assert (plugin_dir / relative).read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
     for legacy in ("orchestrate", "review"):
         assert not (plugin_dir / "skills" / legacy).exists()
 
@@ -213,7 +216,7 @@ def test_setup_removes_legacy_skill_dirs_but_preserves_reparse_flagged_dirs(
     tmp_path: Path, monkeypatch
 ) -> None:
     """In-place setup/upgrade deletes legacy `orchestrate`/`review` skill dirs and installs
-    all 6 `bros-*` skills, but NEVER removes a legacy dir flagged as a symlink/junction."""
+    all registered `bros-*` skills, but NEVER removes a legacy dir flagged as a symlink/junction."""
     paths = OhBrosPaths(
         data_dir=tmp_path / "data",
         config_dir=tmp_path / "config",

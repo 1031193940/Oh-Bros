@@ -26,6 +26,7 @@ PLUGIN_SKILL_NAMES = (
     "bros-how",
     "bros-arena",
     "bros-interrogate",
+    "bros-bugfix",
 )
 PLUGIN_REQUIRED_RELS = (
     "plugin.json",

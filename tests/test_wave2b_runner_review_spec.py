@@ -157,18 +157,21 @@ def test_merge_effective_checks_rejects_same_id_brief_shadowing() -> None:
 def test_runner_and_native_verify_wire_contract_metadata() -> None:
     from oh_bros import native_verify
 
-    assert runner._collect_all_checks_and_frozen is native_verify._collect_all_checks_and_frozen
-    assert "merge_effective_checks(" in inspect.getsource(runner._collect_all_checks_and_frozen)
+    assert runner.merge_effective_checks is native_verify.merge_effective_checks
+    for caller in (runner._run_claimed_attempt, native_verify._native_checks_and_frozen):
+        source = inspect.getsource(caller)
+        assert "merge_effective_checks(" in source
+        assert "allow_frozen_path_updates=brief.allow_frozen_path_updates" in source
     runner_source = inspect.getsource(runner)
     for token in (
-        "_collect_all_checks_and_frozen(", "allowed_reparse_targets", "BLIND_REVIEW_MAX_DIFF_CHARS",
+        "allowed_reparse_targets", "BLIND_REVIEW_MAX_DIFF_CHARS",
         "compute_workspace_diff_sha256", "compute_diff_budget_stats", "budget_violations",
         "diff_budget_exceeded", "integration_state_id", "spec_digest",
     ):
         assert token in runner_source, f"runner.py must wire {token}"
     native_source = inspect.getsource(native_verify)
     for token in (
-        "_collect_all_checks_and_frozen(", "allowed_reparse_targets", "compute_workspace_diff_sha256", "compute_diff_budget_stats",
+        "_native_checks_and_frozen(", "allowed_reparse_targets", "compute_workspace_diff_sha256", "compute_diff_budget_stats",
         "budget_violations", "diff_budget_exceeded",
     ):
         assert token in native_source, f"native_verify.py must wire {token}"
