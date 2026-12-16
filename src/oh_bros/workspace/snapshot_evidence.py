@@ -18,7 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from oh_bros.contracts import TaskBrief
+from oh_bros.contracts import TaskBrief, TaskRole
 from oh_bros.paths import OhBrosPaths
 from oh_bros.runtime_primitives import IS_WINDOWS, _expand_dependency_ancestors, _file_mutex
 from oh_bros.storage.artifacts import write_text_atomic
@@ -817,14 +817,18 @@ def _observe_bounded_non_git_workspace(
 def _integrated_upstream_tip(
     ledger: Ledger, run_row: dict[str, Any], brief: TaskBrief, toplevel: Path
 ) -> str | None:
-    """Tip of the run's integration branch when any transitive upstream write dependency is integrated."""
-    if not brief.depends_on or not run_row.get("integration_branch"):
+    """Resolve the integration tip for integrated ancestors or a dependency-free integration review."""
+    if not run_row.get("integration_branch"):
         return None
-    getter = getattr(ledger, "get_latest_integrated_commit", None)
-    run_id = str(run_row["run_id"])
-    all_ancestors = _expand_dependency_ancestors(ledger, run_id, brief.depends_on)
-    upstream = getter(run_id, all_ancestors) if callable(getter) else None
-    if not upstream:
+    upstream = None
+    if brief.depends_on:
+        getter = getattr(ledger, "get_latest_integrated_commit", None)
+        run_id = str(run_row["run_id"])
+        all_ancestors = _expand_dependency_ancestors(ledger, run_id, brief.depends_on)
+        upstream = getter(run_id, all_ancestors) if callable(getter) else None
+        if not upstream:
+            return None
+    elif brief.role != TaskRole.VERIFY_REVIEW or str(brief.review_target or "").strip() != "integration":
         return None
     branch = str(run_row["integration_branch"])
     res = _run_git(toplevel, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"])
