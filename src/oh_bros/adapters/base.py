@@ -10,7 +10,9 @@ from typing import Any, NotRequired, Protocol, TypedDict, Unpack
 
 from oh_bros.contracts import AccessMode, AgentRecord, NormalizedEvent as NormalizedEvent, TaskBrief
 
-PROTECTED_ENV_PREFIXES = ("OH_BROS_", "DYLD_", "LD_")
+_HOST_ENV_PREFIXES = ("OH_BROS_", "ANTIGRAVITY_")
+_CSRF_ENV_SUFFIX = "_CSRF_TOKEN"
+PROTECTED_ENV_PREFIXES = (*_HOST_ENV_PREFIXES, "DYLD_", "LD_")
 PROTECTED_ENV_KEYS = {
     "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
     "PATH", "PATHEXT", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC",
@@ -31,7 +33,7 @@ ADAPTER_AUTH_ENV_KEYS = {
     "deepseek-harness": ("DEEPSEEK_API_KEY",),
 }
 _AUTH_ENV_KEYS = frozenset(key for keys in ADAPTER_AUTH_ENV_KEYS.values() for key in keys)
-_AUTH_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET_KEY")
+_AUTH_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET_KEY", _CSRF_ENV_SUFFIX)
 _IDENTITY_ENV_KEYS = {
     "CLAUDE_CONFIG_DIR", "CODEX_HOME", "AWS_PROFILE", "DSH_HOME", "KIMI_CODE_HOME",
     "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_DIR", "CURSOR_CONFIG_DIR", "CURSOR_API_ENDPOINT",
@@ -49,20 +51,33 @@ def is_identity_env_key(key: str) -> bool:
     return upper_key in _IDENTITY_ENV_KEYS or upper_key.endswith("_BASE_URL")
 
 
-def _env_override_is_valid(key: str, value: Any) -> bool:
+def _is_protected_env_key(key: str) -> bool:
     upper_key = key.upper()
     return (
+        upper_key in PROTECTED_ENV_KEYS
+        or upper_key.startswith(PROTECTED_ENV_PREFIXES)
+        or upper_key.endswith(_CSRF_ENV_SUFFIX)
+    )
+
+
+def _env_override_is_valid(key: str, value: Any) -> bool:
+    return (
         bool(key) and "=" not in key and "\0" not in key
-        and upper_key not in PROTECTED_ENV_KEYS and not upper_key.startswith(PROTECTED_ENV_PREFIXES)
+        and not _is_protected_env_key(key)
         and isinstance(value, str) and "\0" not in value
     )
+
+
+def _env_reference_value(name: str) -> str:
+    # Treat protected references as missing without reading them from the host.
+    return "" if _is_protected_env_key(name) else os.environ.get(name, "")
 
 
 def env_override_has_value(key: str, value: Any) -> bool:
     """Check credential presence without expanding secret references into the roster."""
     if not _env_override_is_valid(key, value):
         return False
-    return bool(value) and all(os.environ.get(name) for name in _ENV_REFERENCE.findall(value))
+    return bool(value) and all(_env_reference_value(name) for name in _ENV_REFERENCE.findall(value))
 
 
 def apply_safe_env_overrides(
@@ -77,7 +92,8 @@ def apply_safe_env_overrides(
     isolate_auth = strip_inherited_auth or any(is_identity_env_key(key) for key in overrides)
     env = {
         key: value for key, value in base_env.items()
-        if not key.upper().startswith("OH_BROS_")
+        if not key.upper().startswith(_HOST_ENV_PREFIXES)
+        and not key.upper().endswith(_CSRF_ENV_SUFFIX)
         and not (isolate_auth and is_auth_env_key(key))
     }
     for key, value in overrides.items():
@@ -88,7 +104,7 @@ def apply_safe_env_overrides(
             for inherited_key in list(env):
                 if inherited_key != key and inherited_key.upper() == key.upper():
                     env.pop(inherited_key)
-        references = {name: os.environ.get(name, "") for name in _ENV_REFERENCE.findall(value)}
+        references = {name: _env_reference_value(name) for name in _ENV_REFERENCE.findall(value)}
         if not all(references.values()):
             env.pop(key, None)
         else:
