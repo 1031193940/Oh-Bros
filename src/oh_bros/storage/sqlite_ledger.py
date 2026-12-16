@@ -141,6 +141,16 @@ CREATE TABLE IF NOT EXISTS runs (
     integration_verify_gen INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS run_leases (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL,
+    holder_kind TEXT NOT NULL DEFAULT 'host',
+    acquired_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    takeover_reason TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS context_changes (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -495,6 +505,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "last_intent_revision", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "logged_state_digest", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "logged_task_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "max_run_retries", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -1688,6 +1700,151 @@ class Ledger:
             return dict(row) if row else None
         finally:
             conn.close()
+
+    @staticmethod
+    def _run_retry_counts(conn: sqlite3.Connection, run_id: str) -> tuple[int, int]:
+        row = conn.execute(
+            "SELECT retry_count, max_run_retries FROM runs WHERE run_id = ?", (run_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Run '{run_id}' not found")
+        return row["retry_count"], row["max_run_retries"]
+
+    def set_run_max_retries(self, run_id: str, max_run_retries: int) -> dict[str, int]:
+        if type(max_run_retries) is not int or max_run_retries < 0:
+            raise ValueError("max_run_retries must be a non-negative integer.")
+        with self._tx(immediate=True) as conn:
+            retry_count, _ = self._run_retry_counts(conn, run_id)
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE runs SET max_run_retries = ?, updated_at = ? WHERE run_id = ?",
+                (max_run_retries, now, run_id),
+            )
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="run", entity_id=run_id, revision=0, attempt=0,
+                change_kind="run_retry_budget_updated", created_at=now,
+            )
+            return {"retry_count": retry_count, "max_run_retries": max_run_retries}
+
+    def get_run_retry_budget(self, run_id: str) -> dict[str, int | None]:
+        with self._tx() as conn:
+            retry_count, max_run_retries = self._run_retry_counts(conn, run_id)
+            return {
+                "retry_count": retry_count,
+                "max_run_retries": max_run_retries,
+                "remaining": None if max_run_retries == 0 else max(0, max_run_retries - retry_count),
+            }
+
+    @staticmethod
+    def _validate_run_lease(owner_id: str, ttl_s: int) -> str:
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("owner_id must be non-empty.")
+        if type(ttl_s) is not int or not 1 <= ttl_s <= 86400 * 7:
+            raise ValueError("ttl_s must be an integer between 1 and 604800.")
+        return owner_id.strip()
+
+    @staticmethod
+    def _read_run_lease(conn: sqlite3.Connection, run_id: str, now: datetime) -> dict[str, Any] | None:
+        row = conn.execute("SELECT * FROM run_leases WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        expires = _parse_iso(row["expires_at"])
+        if expires is None:
+            raise ValueError(f"Invalid run lease expiry for run '{run_id}'.")
+        return {**dict(row), "expired": expires <= now}
+
+    @staticmethod
+    def _run_lease_conflict(lease: dict[str, Any]) -> ConflictError:
+        return ConflictError(
+            f"run_lease_held: run '{lease['run_id']}' is leased by '{lease['owner_id']}' until {lease['expires_at']}"
+        )
+
+    def acquire_run_lease(
+        self, run_id: str, *, owner_id: str, holder_kind: str = "host", ttl_s: int = 1800,
+        force: bool = False, takeover_reason: str = "",
+    ) -> dict[str, Any]:
+        owner_id = self._validate_run_lease(owner_id, ttl_s)
+        if not isinstance(holder_kind, str) or holder_kind.strip() not in ("host", "runtime", "cli"):
+            raise ValueError("holder_kind must be host, runtime or cli.")
+        with self._tx(immediate=True) as conn:
+            if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            now = _now()
+            timestamp = _iso(now)
+            previous = self._read_run_lease(conn, run_id, now)
+            acquired_at = timestamp
+            reason = ""
+            change_kind = "run_lease_acquired"
+            if previous and not previous["expired"]:
+                if previous["owner_id"] == owner_id:
+                    acquired_at = previous["acquired_at"]
+                    reason = previous["takeover_reason"]
+                    change_kind = ""
+                else:
+                    if not force:
+                        raise self._run_lease_conflict(previous)
+                    reason = takeover_reason.strip()
+                    if not reason:
+                        raise ValueError("takeover_reason is required when force-taking over an active run lease.")
+                    change_kind = "run_lease_taken_over"
+
+            lease = {
+                "run_id": run_id, "owner_id": owner_id, "holder_kind": holder_kind.strip(),
+                "acquired_at": acquired_at, "heartbeat_at": timestamp,
+                "expires_at": _iso(now + timedelta(seconds=ttl_s)), "takeover_reason": reason,
+            }
+            conn.execute(
+                """INSERT INTO run_leases(run_id, owner_id, holder_kind, acquired_at, heartbeat_at,
+                                          expires_at, takeover_reason)
+                   VALUES (:run_id, :owner_id, :holder_kind, :acquired_at, :heartbeat_at, :expires_at, :takeover_reason)
+                   ON CONFLICT(run_id) DO UPDATE SET owner_id = excluded.owner_id, holder_kind = excluded.holder_kind,
+                       acquired_at = excluded.acquired_at, heartbeat_at = excluded.heartbeat_at,
+                       expires_at = excluded.expires_at, takeover_reason = excluded.takeover_reason""",
+                lease,
+            )
+            if change_kind:
+                self._record_context_change(
+                    conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind=change_kind,
+                    created_at=timestamp,
+                )
+            return {**lease, "expired": False}
+
+    def renew_run_lease(self, run_id: str, *, owner_id: str, ttl_s: int = 1800) -> dict[str, Any]:
+        owner_id = self._validate_run_lease(owner_id, ttl_s)
+        with self._tx(immediate=True) as conn:
+            now = _now()
+            lease = self._read_run_lease(conn, run_id, now)
+            if not lease or lease["owner_id"] != owner_id or lease["expired"]:
+                raise ConflictError(f"run_lease_not_held: run '{run_id}' has no active lease held by '{owner_id}'")
+            lease["heartbeat_at"] = _iso(now)
+            lease["expires_at"] = _iso(now + timedelta(seconds=ttl_s))
+            conn.execute(
+                "UPDATE run_leases SET heartbeat_at = ?, expires_at = ? WHERE run_id = ?",
+                (lease["heartbeat_at"], lease["expires_at"], run_id),
+            )
+            return lease
+
+    def release_run_lease(self, run_id: str, *, owner_id: str, force: bool = False) -> bool:
+        with self._tx(immediate=True) as conn:
+            now = _now()
+            lease = self._read_run_lease(conn, run_id, now)
+            if lease is None:
+                return False
+            if lease["owner_id"] != owner_id.strip() and not force and not lease["expired"]:
+                raise self._run_lease_conflict(lease)
+            conn.execute("DELETE FROM run_leases WHERE run_id = ?", (run_id,))
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="run", entity_id=run_id,
+                change_kind="run_lease_released", created_at=_iso(now),
+            )
+            return True
+
+    def get_run_lease(self, run_id: str, *, include_expired: bool = False) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            lease = self._read_run_lease(conn, run_id, _now())
+            if lease and lease["expired"] and not include_expired:
+                return None
+            return lease
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         conn = self._connect()
@@ -3003,6 +3160,15 @@ class Ledger:
                 continue_count = 0
                 reset_streak = bool(override or spec_changed)
 
+            is_retry = decision in (DecisionKind.CONTINUE, DecisionKind.REROUTE)
+            if is_retry:
+                retry_count, max_run_retries = self._run_retry_counts(conn, run_id)
+                if not override and max_run_retries > 0 and retry_count >= max_run_retries:
+                    raise ConflictError(
+                        f"run_retry_budget_exhausted: run '{run_id}' reached {retry_count}/{max_run_retries} "
+                        "retries; supply override_reason or cancel."
+                    )
+
             # Fence out any in-flight / queued runner: its late commit must never overwrite this decision.
             next_attempt = int(task["attempt"])
             if state in (TaskState.RUNNING.value, TaskState.QUEUED.value):
@@ -3061,7 +3227,7 @@ class Ledger:
                     )
                 author_families_json_update = json.dumps(families)
 
-            if new_brief is not None and decision in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+            if new_brief is not None and is_retry:
                 self._refresh_scope_leases(conn, run_id=run_id, task_id=task_id, brief=new_brief, now=now)
 
             conn.execute(
@@ -3147,7 +3313,12 @@ class Ledger:
                 conn, run_id=run_id, entity_kind="task", entity_id=task_id, revision=expected_revision + 1,
                 attempt=next_attempt, change_kind=f"decision_{decision.value}", created_at=now,
             )
-            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+            if is_retry:
+                conn.execute(
+                    "UPDATE runs SET updated_at = ?, retry_count = retry_count + 1 WHERE run_id = ?", (now, run_id),
+                )
+            else:
+                conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             conn.execute(
                 """UPDATE native_dispatch_grants SET invalidated_at = ?
