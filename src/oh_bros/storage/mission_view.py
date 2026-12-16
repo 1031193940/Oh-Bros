@@ -924,6 +924,54 @@ def _format_breaker_alert(breaker: Mapping[str, Any]) -> str:
     )
 
 
+def render_session_relay_template(
+    run_id: str, *, project_root: str, intent_revision: int = 0,
+    command: str = "/bros-orchestrate", recovery_ref: str | None = None, active_native_tasks: int = 0,
+) -> str:
+    """Render a first message for a user-initiated conversation handoff."""
+    def clean(value: str, field: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{field} must be a string.")
+        text = sanitize_inline_text(redact_sensitive_text(value.strip()))
+        return "".join(char if char.isprintable() else " " for char in text).strip()
+
+    run_id = clean(run_id, "run_id")
+    project_root = clean(project_root, "project_root")
+    if not run_id or not project_root:
+        raise ValueError("run_id and project_root must be non-empty.")
+    if not isinstance(command, str) or not command.strip().startswith("/bros-"):
+        raise ValueError("command must start with /bros-.")
+    command = clean(command, "command")
+    if not command.startswith("/bros-") or any(char.isspace() for char in command):
+        raise ValueError("command must be a single /bros-* command.")
+    if type(intent_revision) is not int or intent_revision < 0:
+        raise ValueError("intent_revision must be a non-negative integer.")
+    if type(active_native_tasks) is not int or active_native_tasks < 0:
+        raise ValueError("active_native_tasks must be a non-negative integer.")
+
+    lines = []
+    if active_native_tasks:
+        lines.append(
+            f"WARNING: {active_native_tasks} active native:* task(s) are still running. "
+            "Wait for them to finish or cancel them before switching conversations."
+        )
+    lines.extend([
+        command,
+        f"run_id: {run_id}",
+        f"project_root: {project_root}",
+        f"intent_revision: v{intent_revision}",
+    ])
+    if recovery_ref is not None and (reference := clean(recovery_ref, "recovery_ref")):
+        lines.append(f"recovery_ref: {reference}")
+    quoted_run_id = run_id.replace("\\", "\\\\").replace("'", "\\'")
+    lines.append(f"Call oh_bros_status(run_id='{quoted_run_id}', view='recovery') before resuming.")
+    lines.append(
+        "Check ownership in run_leases before dispatching concurrent writes. "
+        "Ask the current owner to release the lease or explicitly take it over."
+    )
+    return "\n".join(lines)
+
+
 def recovery_view_path(run_dir: Path) -> Path:
     return run_dir / "context" / "recovery.v1.md"
 

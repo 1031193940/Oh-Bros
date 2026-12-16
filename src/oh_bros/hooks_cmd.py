@@ -3872,6 +3872,71 @@ def _check_intent_revision_steps(
     return steps, bool(updates)
 
 
+def _check_run_lease_conflict_steps(
+    paths: OhBrosPaths, *, conversation_id: str, bound_run_ids: Sequence[str], state: dict[str, Any],
+) -> tuple[list[dict[str, Any]], bool]:
+    conversation_id = conversation_id.strip()
+    if not conversation_id or not bound_run_ids or not paths.db_path.is_file():
+        return [], False
+    try:
+        with closing(_connect_readonly(paths.db_path)) as conn:
+            placeholders = ",".join("?" for _ in bound_run_ids)
+            rows = conn.execute(
+                "SELECT run_id, owner_id, holder_kind, acquired_at, expires_at FROM run_leases "
+                f"WHERE run_id IN ({placeholders})", bound_run_ids,
+            )
+            leases = {row[0]: row for row in rows}
+    except sqlite3.OperationalError:
+        return [], False  # Older ledgers may not have run_leases yet.
+    if not leases:
+        return [], False
+
+    from oh_bros.storage.host_context import record_host_projection_bytes
+    from oh_bros.storage.live_state import redact_sensitive_text
+
+    def compact(value: str, limit: int) -> str:
+        text = redact_sensitive_text(value)
+        return "".join(char if char.isprintable() else " " for char in text[:limit])
+
+    stored = state.get("lease_conflict_keys")
+    seen = [key for key in stored if isinstance(key, str)][-32:] if isinstance(stored, list) else []
+    steps: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc)
+    for run_id in bound_run_ids:
+        if run_id not in leases:
+            continue
+        _, owner_id, holder_kind, acquired_at, expires_at = leases[run_id]
+        owner_id = str(owner_id).strip()
+        if owner_id == conversation_id:
+            continue
+        try:
+            expires_dt = _parse_utc_dt(expires_at)
+        except OverflowError:  # An offset can push a boundary date outside the UTC range.
+            continue
+        if expires_dt is None or expires_dt <= now:
+            continue
+        # Heartbeat renewals change expires_at, but preserve the acquisition.
+        key = f"{run_id}|{owner_id}|{acquired_at}"
+        if key in seen:
+            continue
+        seen.append(key)
+
+        # Bound each field separately so long identifiers cannot displace the advice.
+        message = (
+            f"[Run Lease Conflict] run_id={compact(run_id, 128)} owner_id={compact(owner_id, 48)} "
+            f"holder_kind={compact(str(holder_kind), 8)} expires_at={compact(expires_at.strip(), 32)}. "
+            "Do not dispatch overlapping writes until expiry, release or explicit takeover "
+            "(force=True with takeover_reason)."
+        )
+        steps.append({"systemMessage": {"systemMessage": message}})
+        with suppress(OSError, ValueError):
+            record_host_projection_bytes(paths, run_id, channel="hook_inject", byte_count=len(message.encode("utf-8")))
+
+    if steps:
+        state["lease_conflict_keys"] = seen[-32:]
+    return steps, bool(steps)
+
+
 def _ensure_recovery_file(paths: OhBrosPaths, run_id: str) -> None:
     from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
     from oh_bros.storage.mission_view import recovery_view_path, write_recovery_view_file
@@ -4222,6 +4287,12 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     intent_steps, intent_changed = _check_intent_revision_steps(paths, bound_run_ids, state)
                     steps.extend(intent_steps)
                     changed |= intent_changed
+                    lease_steps, lease_changed = _check_run_lease_conflict_steps(
+                        paths, conversation_id=str(payload.get("conversationId") or ""),
+                        bound_run_ids=bound_run_ids, state=state,
+                    )
+                    steps.extend(lease_steps)
+                    changed |= lease_changed
                     hint, hint_changed = _host_pressure_hint_step(
                         paths, conversation_id=str(payload.get("conversationId") or ""),
                         bound_run_ids=bound_run_ids, turn_seq=expected_turn_seq, state=state,

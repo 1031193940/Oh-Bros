@@ -94,3 +94,19 @@ CLI 和 `native:self` 在新建 Git 工作区时共用 `consume_carry_patch_byte
 领取时 `.consumed.json` 记录 `applied: false`。只有 Git 应用成功后，CLI 和 `native:self` 才原子更新为 `applied: true` 并写入 `worktree_path`。CLI 复用 Git 工作区时，必须确认标记版本为 1、`applied: true`、`task_id` 匹配且解析后的工作区路径一致。跳过重复应用前，还须验证 `.meta.json` 可安全读取、版本为整数 1、任务一致且作者族为字符串列表。消费标记含 `patch_sha256` 时，两者的哈希必须一致。校验失败返回 `FAILED` 和 `PERMISSION_BLOCKED`，需用 `clean_base` 或新的 `carry_diff` 重新路由。
 
 为兼容旧任务，CLI 仅在补丁与消费标记都不存在时跳过检查，悬空链接仍会被拒绝。`native_verify.py` 对缺失补丁也拒绝并清理新工作区。`native:self` 的写任务 `continue` 能否复用既有工作区由 `task_ops.py` 单独判断，复用时不会再次应用补丁。
+
+## P2-4 运行时串行盲审与重试预算
+
+串行盲审的接入约定是将全量验证结果 `verification_passed` 与盲审结果 `review_passed` 分开记录。启用盲审时，只有全量验证通过后才串行调用 `serial_review_hook`，不挂入 `parallel_review_hook`。返工后重新全量验证，再进入下一轮盲审，由 `max_review_rounds` 限制轮数。
+
+同一运行内的重试共用单调递增的 `runs.retry_count`，`rework_reason`、`spec_changed` 和 `reroute` 均不重置计数。`max_run_retries` 为 `0` 时不限次数。达到正数上限后，再次重试会触发 `run_retry_budget_exhausted`，需提供 `override_reason` 或取消。
+
+## P2-5 运行级所有权租约与会话接力
+
+`run_leases` 按运行记录所有权。用 `get_run_lease` 查询，`acquire_run_lease` 领取，`renew_run_lease` 续期，`release_run_lease` 释放。显式主会话的 `PreInvocation` 只读检查绑定运行，发现其他持有者的有效租约时注入 `[Run Lease Conflict]` 系统提示（`systemMessage`）。Hook 会话按 `(run_id, owner_id, acquired_at)` 保留最近 32 条提示记录，续期不重复提醒，重新领取或接管会再次提醒。重叠写入前应等待租约到期或释放，也可用 `force=True` 和非空 `takeover_reason` 显式接管。
+
+`render_session_relay_template` 只返回文本，不创建会话或写文件。若首行警告仍有在途 `native:*` 任务，先等任务结束或取消，再将从 `/bros-*` 命令开始的内容粘贴为新会话首条消息。按模板调用 `oh_bros_status(run_id=..., view='recovery')`，核对意图版本和租约后再派发写任务。
+
+`oh_bros_prepare_dag(plan_file=...)` 接受不超过 8 MiB 的 UTF-8 JSON 或 YAML 普通文件（`json.loads` / `yaml.safe_load`）。相对路径以 `project_root` 为基准，文件须位于 `project_root`、`paths.runs_dir / run_id` 或 `paths.data_dir / "plans"` 下，拒绝 UNC、`..`、符号链接和 reparse point。文件内必须提供 `slices` 列表，可选填 `contract_stage` 和 `objective`，调用时不可再内联传入 `slices` 或 `contract_stage`。
+
+`SCHEMA_VERSION` 保持 `6`，`conv-*.json` 文件名和字段集不变。
