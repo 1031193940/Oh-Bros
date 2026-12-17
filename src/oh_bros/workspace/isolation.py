@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -920,6 +920,632 @@ def _is_excluded(name: str, rel_posix: str, extra_patterns: tuple[str, ...], *, 
     return False
 
 
+def _is_literal_snapshot_pattern(pattern: str) -> bool:
+    return not _is_glob(pattern) and "..." not in pattern
+
+
+@dataclass
+class _SnapshotSelection:
+    """Shared bounded `include_paths` selection state (deny-overrides-allow over traversal)."""
+
+    patterns: list[str] | None
+    bounded: bool
+    literal_patterns: list[str]
+    frozen_patterns: list[str]
+    matched_literals: set[str] = field(default_factory=set)
+    matched_frozen: set[str] = field(default_factory=set)
+    selected_files: int = 0
+
+    @classmethod
+    def build(
+        cls,
+        include_paths: Sequence[str] | None,
+        required_frozen_paths: Sequence[str] = (),
+    ) -> _SnapshotSelection:
+        frozen: list[str] = []
+        for raw in required_frozen_paths or ():
+            text = str(raw).strip()
+            if not text:
+                continue
+            normalized = normalize_pattern(text)
+            if normalized not in frozen:
+                frozen.append(normalized)
+        if include_paths is None or _paths_unbounded(include_paths):
+            return cls(patterns=None, bounded=False, literal_patterns=[], frozen_patterns=frozen)
+        patterns: list[str] = []
+        for raw in include_paths:
+            text = str(raw).strip()
+            if not text:
+                continue
+            normalized = normalize_pattern(text)
+            if normalized and normalized not in patterns:
+                patterns.append(normalized)
+        if not patterns:
+            return cls(patterns=None, bounded=False, literal_patterns=[], frozen_patterns=frozen)
+        literals = [p for p in patterns if _is_literal_snapshot_pattern(p)]
+        return cls(patterns=patterns, bounded=True, literal_patterns=literals, frozen_patterns=frozen)
+
+    @property
+    def has_frozen(self) -> bool:
+        return bool(self.frozen_patterns)
+
+    def dir_allowed(self, rel: str) -> bool:
+        return self.patterns is None or _dir_could_match_paths(rel, self.patterns)
+
+    def file_allowed(self, rel: str) -> bool:
+        return self.patterns is None or path_matches_any(rel, self.patterns)
+
+    def matches_frozen(self, rel: str) -> bool:
+        return bool(self.frozen_patterns) and path_matches_any(rel, self.frozen_patterns)
+
+    def note_selected(self, rel: str) -> None:
+        if self.bounded:
+            self.selected_files += 1
+            for pattern in self.literal_patterns:
+                if pattern not in self.matched_literals and path_matches_pattern(rel, pattern):
+                    self.matched_literals.add(pattern)
+        for pattern in self.frozen_patterns:
+            if pattern not in self.matched_frozen and path_matches_pattern(rel, pattern):
+                self.matched_frozen.add(pattern)
+
+    def check_skipped(self, rel: str, reason: str, *, could_be_dir: bool) -> None:
+        if not self.frozen_patterns:
+            return
+        if path_matches_any(rel, self.frozen_patterns):
+            raise WorkspaceSnapshotError(f"Required frozen path '{rel}' was skipped: {reason}.")
+        if could_be_dir and _dir_could_match_paths(rel, self.frozen_patterns):
+            raise WorkspaceSnapshotError(f"Required frozen path may be inside skipped directory '{rel}': {reason}.")
+
+    def validate_complete(self) -> None:
+        if self.bounded and self.selected_files == 0:
+            raise WorkspaceSnapshotError("replay_paths matched no regular files")
+        if self.bounded:
+            for pattern in self.literal_patterns:
+                if pattern not in self.matched_literals:
+                    raise WorkspaceSnapshotError(f"replay_paths literal path matched no regular files: '{pattern}'.")
+        for pattern in self.frozen_patterns:
+            if pattern not in self.matched_frozen:
+                raise WorkspaceSnapshotError(f"Required frozen path matched no eligible regular file: '{pattern}'.")
+
+
+def _snapshot_entry_could_be_dir(entry: os.DirEntry[str], full: Path) -> bool:
+    try:
+        if is_reparse_or_symlink(full):
+            return True
+        return bool(entry.is_dir(follow_symlinks=False))
+    except OSError:
+        return True
+
+
+def _snapshot_rel_parts(rel: str) -> list[str] | None:
+    if not rel:
+        return None
+    parts = rel.split("/")
+    if not parts or any(p in ("", ".", "..") or "\0" in p for p in parts):
+        return None
+    if IS_WINDOWS and any("\\" in p or ":" in p for p in parts):
+        return None
+    return parts
+
+
+def _ensure_snapshot_dest_dir(dest_root: Path, target_dir: Path) -> None:
+    """Create `target_dir` beneath `dest_root` without traversing any link/reparse component."""
+    try:
+        rel = target_dir.relative_to(dest_root)
+    except ValueError as exc:
+        raise WorkspaceSnapshotError(f"Snapshot destination escapes root: '{target_dir}'.") from exc
+    if is_reparse_or_symlink(dest_root):
+        raise WorkspaceSnapshotError(f"Snapshot destination root is a link or reparse point: '{dest_root}'.")
+    try:
+        if not stat.S_ISDIR(os.lstat(dest_root).st_mode):
+            raise WorkspaceSnapshotError(f"Snapshot destination root is not a directory: '{dest_root}'.")
+    except FileNotFoundError as exc:
+        raise WorkspaceSnapshotError(f"Snapshot destination root vanished: '{dest_root}'.") from exc
+    cur = dest_root
+    parts = list(rel.parts)
+    if any(p in ("..", "/", "\\", "\0") for p in parts):
+        raise WorkspaceSnapshotError(f"Invalid snapshot destination path: '{target_dir}'.")
+    for part in parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            raise WorkspaceSnapshotError(f"Snapshot destination traverses a link or reparse point: '{cur}'.")
+        try:
+            os.mkdir(cur)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            if _is_disk_full_error(exc):
+                raise WorkspaceSnapshotError(f"Disk full while creating snapshot directory '{cur}': {exc}") from exc
+            raise
+        if is_reparse_or_symlink(cur):
+            raise WorkspaceSnapshotError(f"Snapshot destination traverses a link or reparse point: '{cur}'.")
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise WorkspaceSnapshotError(f"Cannot inspect snapshot destination directory '{cur}': {exc}") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise WorkspaceSnapshotError(f"Snapshot destination component is not a directory: '{cur}'.")
+
+
+def _win32_path_strictly_inside(final_path: str, root_resolved: Path) -> bool:
+    try:
+        candidate = os.path.normcase(os.path.abspath(final_path))
+        root = os.path.normcase(os.path.abspath(os.fspath(root_resolved)))
+        if not candidate or not root:
+            return False
+        return os.path.commonpath([candidate, root]) == root and candidate != root
+    except (OSError, ValueError):
+        return False
+
+
+@contextmanager
+def _open_bound_regular_fd(
+    root: Path,
+    root_resolved: Path,
+    parts: Sequence[str],
+    *,
+    extra_patterns: tuple[str, ...] | None,
+) -> Iterator[int]:
+    if not parts or any(p in ("", ".", "..") or "\0" in p for p in parts):
+        raise WorkspaceSnapshotError(f"Invalid snapshot relative path: {'/'.join(parts)!r}")
+    if IS_WINDOWS and any("\\" in p or ":" in p for p in parts):
+        raise WorkspaceSnapshotError(f"Invalid snapshot relative path: {'/'.join(parts)!r}")
+    if extra_patterns is not None:
+        cumulative: list[str] = []
+        for index, part in enumerate(parts):
+            cumulative.append(part)
+            if _is_excluded(part, "/".join(cumulative), extra_patterns, is_top=index == 0):
+                raise WorkspaceSnapshotError(f"Snapshot path is excluded: {'/'.join(parts)}")
+    if sys.platform != "win32":
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        directory = getattr(os, "O_DIRECTORY", 0)
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        if not nofollow or not directory or os.open not in os.supports_dir_fd:
+            raise WorkspaceSnapshotError(
+                "Descriptor-bound snapshot open requires dir_fd/O_NOFOLLOW/O_DIRECTORY support."
+            )
+        root_flags = os.O_RDONLY | directory | nofollow | cloexec
+        file_flags = os.O_RDONLY | nofollow | nonblock | cloexec
+        cur_fd: int | None = None
+        fd: int | None = None
+        try:
+            cur_fd = os.open(str(root_resolved), root_flags)
+            for part in parts[:-1]:
+                next_fd = os.open(part, root_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = None
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkspaceSnapshotError(f"Snapshot path is not a regular file: {'/'.join(parts)}")
+            yield fd
+        finally:
+            if cur_fd is not None:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return
+
+    full = root.joinpath(*parts)
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            raise WorkspaceSnapshotError(
+                f"Snapshot path traverses a symlink or reparse point: {'/'.join(parts)}"
+            )
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    fd = None
+    try:
+        fd = os.open(full, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspaceSnapshotError(f"Snapshot path is not a regular file: {'/'.join(parts)}")
+        final_path = _win32_final_path_for_fd(fd)
+        if not final_path:
+            raise WorkspaceSnapshotError(f"Cannot resolve the open handle path for snapshot file: {'/'.join(parts)}")
+        if not _win32_path_strictly_inside(final_path, root_resolved):
+            raise WorkspaceSnapshotError(f"Snapshot file escapes the snapshot root: {'/'.join(parts)}")
+        try:
+            lstat_st = os.lstat(full)
+        except OSError as exc:
+            raise WorkspaceSnapshotError(f"Snapshot file vanished while opening: {'/'.join(parts)}") from exc
+        if not os.path.samestat(st, lstat_st):
+            raise WorkspaceSnapshotError(f"Snapshot descriptor no longer matches the path: {'/'.join(parts)}")
+        yield fd
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@contextmanager
+def _open_snapshot_regular_fd(
+    root: Path,
+    root_resolved: Path,
+    rel: str,
+    *,
+    extra_patterns: tuple[str, ...],
+) -> Iterator[int]:
+    """Open `rel` under `root` through a descriptor-bound, no-follow safe open."""
+    parts = _snapshot_rel_parts(rel)
+    if parts is None:
+        raise WorkspaceSnapshotError(f"Invalid snapshot relative path: {rel!r}")
+    with _open_bound_regular_fd(root, root_resolved, parts, extra_patterns=extra_patterns) as fd:
+        yield fd
+
+
+_STRICT_COPY_CHUNK = 65_536
+
+
+def _write_all_bytes(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write while copying snapshot file")
+        view = view[written:]
+
+
+def _snapshot_stat_identity_matches(a: os.stat_result, b: os.stat_result) -> bool:
+    return (
+        int(a.st_dev) == int(b.st_dev)
+        and int(a.st_ino) == int(b.st_ino)
+        and bool(os.path.samestat(a, b))
+    )
+
+
+def _apply_snapshot_file_metadata(dst_path: Path, st: os.stat_result) -> None:
+    mode = stat.S_IMODE(int(st.st_mode))
+    try:
+        if IS_WINDOWS:
+            os.chmod(dst_path, stat.S_IREAD | stat.S_IWRITE)
+        else:
+            os.chmod(dst_path, mode & 0o777)
+    except OSError:
+        pass
+    try:
+        os.utime(dst_path, ns=(int(st.st_atime_ns), int(st.st_mtime_ns)), follow_symlinks=False)
+    except (OSError, NotImplementedError, ValueError):
+        pass
+
+
+def _strict_copy_snapshot_file(
+    *,
+    source: Path,
+    source_resolved: Path,
+    dest_root: Path,
+    dest_path: Path,
+    rel: str,
+    extra_patterns: tuple[str, ...],
+    eff_max_bytes: int,
+    copied_bytes: int,
+) -> tuple[int, str]:
+    """Descriptor-bound streaming copy with exact byte cap, identity checks, and SHA-256 digest."""
+    hasher = hashlib.sha256()
+    dst_fd: int | None = None
+    created = False
+    succeeded = False
+    try:
+        with _open_snapshot_regular_fd(source, source_resolved, rel, extra_patterns=extra_patterns) as src_fd:
+            initial = os.fstat(src_fd)
+            if not stat.S_ISREG(initial.st_mode):
+                raise WorkspaceSnapshotError(f"Snapshot path is not a regular file: '{rel}'.")
+            _ensure_snapshot_dest_dir(dest_root, dest_path.parent)
+            dst_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dst_fd = os.open(dest_path, dst_flags, 0o600)
+            created = True
+            total_copied = copied_bytes
+            file_written = 0
+            while True:
+                remaining = eff_max_bytes - total_copied
+                chunk = os.read(src_fd, min(_STRICT_COPY_CHUNK, remaining + 1))
+                if not chunk:
+                    break
+                if len(chunk) > remaining:
+                    raise WorkspaceSnapshotError(
+                        f"Aborted non-Git snapshot copy of '{source}': size exceeded runtime limit "
+                        f"({eff_max_bytes // (1024 * 1024)} MiB)."
+                    )
+                _write_all_bytes(dst_fd, chunk)
+                total_copied += len(chunk)
+                file_written += len(chunk)
+                hasher.update(chunk)
+            after = os.fstat(src_fd)
+            if (
+                file_written != int(initial.st_size)
+                or int(after.st_size) != int(initial.st_size)
+                or after.st_mtime_ns != initial.st_mtime_ns
+                or not _snapshot_stat_identity_matches(initial, after)
+            ):
+                raise WorkspaceSnapshotError(
+                    f"Snapshot file changed while copying '{rel}' (expected {int(initial.st_size)} bytes, "
+                    f"wrote {file_written}, current size {int(after.st_size)})."
+                )
+            if IS_WINDOWS:
+                final_path = _win32_final_path_for_fd(src_fd)
+                if not final_path or not _win32_path_strictly_inside(final_path, source_resolved):
+                    raise WorkspaceSnapshotError(f"Snapshot file escaped the snapshot root while copying: '{rel}'.")
+                try:
+                    lstat_st = os.lstat(source.joinpath(*rel.split("/")))
+                except OSError as exc:
+                    raise WorkspaceSnapshotError(f"Snapshot file vanished while copying: '{rel}'.") from exc
+                if not os.path.samestat(after, lstat_st):
+                    raise WorkspaceSnapshotError(f"Snapshot file was replaced while copying: '{rel}'.")
+            if dst_fd is not None:
+                os.close(dst_fd)
+                dst_fd = None
+            _apply_snapshot_file_metadata(dest_path, initial)
+        succeeded = True
+        return file_written, hasher.hexdigest()
+    finally:
+        if dst_fd is not None:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+        if created and not succeeded:
+            try:
+                os.unlink(dest_path)
+            except OSError:
+                pass
+
+
+_MANIFEST_FAIL_PREFIX = "Snapshot manifest verification failed: "
+
+
+def _manifest_error(message: str) -> WorkspaceSnapshotError:
+    if message.startswith(_MANIFEST_FAIL_PREFIX):
+        return WorkspaceSnapshotError(message)
+    return WorkspaceSnapshotError(_MANIFEST_FAIL_PREFIX + message)
+
+
+def _hash_regular_fd_bounded(fd: int, *, remaining_cap: int) -> tuple[str, int]:
+    if remaining_cap < 0:
+        raise _manifest_error("snapshot exceeds max_bytes budget")
+    hasher = hashlib.sha256()
+    total = 0
+    while True:
+        remaining = remaining_cap - total
+        chunk = os.read(fd, min(_STRICT_COPY_CHUNK, remaining + 1))
+        if not chunk:
+            break
+        if len(chunk) > remaining:
+            raise _manifest_error(f"snapshot exceeds max_bytes budget ({remaining_cap} bytes remaining)")
+        hasher.update(chunk)
+        total += len(chunk)
+    return hasher.hexdigest(), total
+
+
+def _source_snapshot_manifest(
+    source: Path,
+    selection: _SnapshotSelection,
+    extra_patterns: tuple[str, ...],
+    *,
+    eff_max_files: int,
+    eff_max_bytes: int,
+) -> dict[str, str]:
+    manifest: dict[str, str] = {}
+    if not source.exists():
+        return manifest
+    try:
+        root_resolved = source.resolve()
+    except OSError as exc:
+        raise _manifest_error(f"cannot resolve source '{source}': {exc}") from exc
+    total_bytes = 0
+    stack: list[tuple[Path, str, bool]] = [(source, "", True)]
+    while stack:
+        cur_dir, rel_prefix, is_top = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except FileNotFoundError as exc:
+            if is_top:
+                raise _manifest_error(f"source directory vanished: '{cur_dir}'") from exc
+            continue
+        except OSError as exc:
+            raise _manifest_error(f"cannot scan source directory '{cur_dir}': {exc}") from exc
+        for entry in entries:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
+                continue
+            full = Path(entry.path)
+            try:
+                if is_reparse_or_symlink(full):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if selection.dir_allowed(rel):
+                        stack.append((full, rel, False))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if not selection.file_allowed(rel):
+                    continue
+            except FileNotFoundError as exc:
+                raise _manifest_error(f"source entry vanished during verification: '{rel}'") from exc
+            except OSError as exc:
+                raise _manifest_error(f"cannot inspect source entry '{rel}': {exc}") from exc
+            if len(manifest) + 1 > eff_max_files:
+                raise _manifest_error(f"source file count exceeds max_files ({eff_max_files})")
+            try:
+                with _open_snapshot_regular_fd(source, root_resolved, rel, extra_patterns=extra_patterns) as fd:
+                    initial = os.fstat(fd)
+                    if not stat.S_ISREG(initial.st_mode):
+                        raise _manifest_error(f"source path is not a regular file: '{rel}'")
+                    digest, file_bytes = _hash_regular_fd_bounded(
+                        fd, remaining_cap=eff_max_bytes - total_bytes
+                    )
+                    after = os.fstat(fd)
+                    if (
+                        file_bytes != int(initial.st_size)
+                        or int(after.st_size) != int(initial.st_size)
+                        or after.st_mtime_ns != initial.st_mtime_ns
+                        or not _snapshot_stat_identity_matches(initial, after)
+                    ):
+                        raise _manifest_error(f"source file changed while hashing: '{rel}'")
+            except WorkspaceSnapshotError as exc:
+                raise _manifest_error(str(exc)) from exc
+            except FileNotFoundError as exc:
+                raise _manifest_error(f"source file vanished during verification: '{rel}'") from exc
+            except OSError as exc:
+                raise _manifest_error(f"cannot read source file '{rel}': {exc}") from exc
+            total_bytes += file_bytes
+            manifest[rel] = digest
+    return manifest
+
+
+def _destination_snapshot_manifest(
+    dest: Path,
+    *,
+    eff_max_files: int,
+    eff_max_bytes: int,
+) -> dict[str, str]:
+    manifest: dict[str, str] = {}
+    if not dest.exists():
+        if os.path.lexists(dest) or is_reparse_or_symlink(dest):
+            raise _manifest_error(f"destination is a dangling link or missing target: '{dest}'")
+        return manifest
+    if is_reparse_or_symlink(dest):
+        raise _manifest_error(f"destination root is a link or reparse point: '{dest}'")
+    try:
+        is_dir = dest.is_dir()
+    except OSError as exc:
+        raise _manifest_error(f"cannot inspect destination '{dest}': {exc}") from exc
+    if not is_dir:
+        raise _manifest_error(f"destination is not a directory: '{dest}'")
+    try:
+        dest_resolved = dest.resolve()
+    except OSError as exc:
+        raise _manifest_error(f"cannot resolve destination '{dest}': {exc}") from exc
+    total_bytes = 0
+    stack: list[tuple[Path, str]] = [(dest, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise _manifest_error(f"cannot scan destination directory '{cur_dir}': {exc}") from exc
+        for entry in entries:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            full = Path(entry.path)
+            try:
+                if is_reparse_or_symlink(full):
+                    raise _manifest_error(f"destination contains a link or reparse point: '{rel}'")
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((full, rel))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    raise _manifest_error(f"destination contains a non-regular entry: '{rel}'")
+            except WorkspaceSnapshotError:
+                raise
+            except OSError as exc:
+                raise _manifest_error(f"cannot inspect destination entry '{rel}': {exc}") from exc
+            if len(manifest) + 1 > eff_max_files:
+                raise _manifest_error(f"destination file count exceeds max_files ({eff_max_files})")
+            parts = _snapshot_rel_parts(rel)
+            if parts is None:
+                raise _manifest_error(f"invalid destination path: '{rel}'")
+            try:
+                with _open_bound_regular_fd(dest, dest_resolved, parts, extra_patterns=None) as fd:
+                    initial = os.fstat(fd)
+                    if not stat.S_ISREG(initial.st_mode):
+                        raise _manifest_error(f"destination entry is not a regular file: '{rel}'")
+                    digest, file_bytes = _hash_regular_fd_bounded(
+                        fd, remaining_cap=eff_max_bytes - total_bytes
+                    )
+                    after = os.fstat(fd)
+                    if (
+                        file_bytes != int(initial.st_size)
+                        or int(after.st_size) != int(initial.st_size)
+                        or after.st_mtime_ns != initial.st_mtime_ns
+                        or not _snapshot_stat_identity_matches(initial, after)
+                    ):
+                        raise _manifest_error(f"destination file changed while hashing: '{rel}'")
+            except WorkspaceSnapshotError as exc:
+                raise _manifest_error(str(exc)) from exc
+            except OSError as exc:
+                raise _manifest_error(f"cannot read destination file '{rel}': {exc}") from exc
+            total_bytes += file_bytes
+            manifest[rel] = digest
+    return manifest
+
+
+def _verify_snapshot_manifest(
+    source: Path,
+    dest: Path,
+    expected: Mapping[str, str],
+    *,
+    include_paths: Sequence[str] | None,
+    extra_excludes: Sequence[str],
+    max_files: int | None,
+    max_bytes: int | None,
+) -> None:
+    """Re-enumerate source/dest under the shared selection and require exact key+digest equality."""
+    eff_max_bytes = max_bytes if (max_bytes is not None and max_bytes > 0) else _env_int(
+        "OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES, minimum=1
+    )
+    eff_max_files = max_files if (max_files is not None and max_files > 0) else _env_int(
+        "OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES, minimum=1
+    )
+    extra_patterns = _normalize_excludes(extra_excludes)
+    selection = _SnapshotSelection.build(include_paths)
+    expected_manifest = dict(expected)
+    source_manifest = _source_snapshot_manifest(
+        source,
+        selection,
+        extra_patterns,
+        eff_max_files=eff_max_files,
+        eff_max_bytes=eff_max_bytes,
+    )
+    dest_manifest = _destination_snapshot_manifest(
+        dest,
+        eff_max_files=eff_max_files,
+        eff_max_bytes=eff_max_bytes,
+    )
+    if source_manifest == expected_manifest and dest_manifest == expected_manifest:
+        return
+    details: list[str] = []
+    for label, actual in (("source", source_manifest), ("destination", dest_manifest)):
+        missing = sorted(set(expected_manifest) - set(actual))
+        extra = sorted(set(actual) - set(expected_manifest))
+        changed = sorted(
+            path for path in (set(actual) & set(expected_manifest)) if actual[path] != expected_manifest[path]
+        )
+        if missing:
+            details.append(f"{label} missing {len(missing)} path(s), e.g. {missing[:5]}")
+        if extra:
+            details.append(f"{label} has {len(extra)} unexpected path(s), e.g. {extra[:5]}")
+        if changed:
+            details.append(f"{label} digest mismatch for {len(changed)} path(s), e.g. {changed[:5]}")
+    if not details:
+        details.append("manifest mismatch")
+    raise WorkspaceSnapshotError(_MANIFEST_FAIL_PREFIX + "; ".join(details))
+
+
+verify_snapshot_manifest = _verify_snapshot_manifest
+
+
 def _nearest_existing_dir(path: Path) -> Path:
     cur = Path(os.path.abspath(os.fspath(path)))
     while not cur.exists() and cur.parent != cur:
@@ -936,6 +1562,7 @@ def preflight_snapshot_budget(
     max_files: int | None = None,
     min_free_bytes: int | None = None,
     copies: int = 1,
+    include_paths: Sequence[str] | None = None,
 ) -> tuple[int, int]:
     """Fail-fast check before copying a non-Git tree: enforces file count, byte size, and free disk space.
 
@@ -952,6 +1579,7 @@ def preflight_snapshot_budget(
     )
     eff_copies = max(1, int(copies))
     extra_patterns = _normalize_excludes(extra_excludes)
+    selection = _SnapshotSelection.build(include_paths)
 
     free_bytes: int | None = None
     try:
@@ -971,6 +1599,8 @@ def preflight_snapshot_budget(
         )
 
     if not source.exists():
+        if selection.bounded:
+            raise WorkspaceSnapshotError("replay_paths matched no regular files")
         return 0, 0
 
     total_files = 0
@@ -1002,9 +1632,12 @@ def preflight_snapshot_budget(
                     continue
                 is_dir = entry.is_dir(follow_symlinks=False)
                 if is_dir:
-                    stack.append((full, rel, False))
+                    if selection.dir_allowed(rel):
+                        stack.append((full, rel, False))
                     continue
                 if not entry.is_file(follow_symlinks=False):
+                    continue
+                if not selection.file_allowed(rel):
                     continue
                 st = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
@@ -1017,6 +1650,7 @@ def preflight_snapshot_budget(
                 raise  # fail closed: permission / IO errors must never be silently swallowed
             total_files += 1
             total_bytes += int(st.st_size)
+            selection.note_selected(rel)
             if total_files > eff_max_files:
                 raise WorkspaceSnapshotError(
                     f"Refusing non-Git directory snapshot of '{source}': file count exceeds limit "
@@ -1039,6 +1673,7 @@ def preflight_snapshot_budget(
                     f"({free_bytes // (1024 * 1024)} MiB) on '{dest_parent}'."
                 )
 
+    selection.validate_complete()
     return total_files, total_bytes
 
 
@@ -1354,6 +1989,10 @@ def copy_tree_without_links(
     extra_excludes: Iterable[str] | None = None,
     max_bytes: int | None = None,
     max_files: int | None = None,
+    include_paths: Sequence[str] | None = None,
+    strict_fd: bool = False,
+    record_hashes: dict[str, str] | None = None,
+    required_frozen_paths: Sequence[str] = (),
 ) -> None:
     """Copy a project tree (skipping `.git`/`.venv`/`node_modules`/`__pycache__`, configured excludes,
     ALL symlinks/junctions and secret files such as `.env*` / `.envrc` / `*.pem` / `*.key`).
@@ -1361,6 +2000,9 @@ def copy_tree_without_links(
     Enforces runtime byte/file caps during copy (closing TOCTOU growth races) and fails fast on
     disk-full errors (`ENOSPC` / WinError 112) by raising `WorkspaceSnapshotError`.
     """
+    if record_hashes is not None and not strict_fd:
+        raise ValueError("record_hashes requires strict_fd=True")
+    selection = _SnapshotSelection.build(include_paths, required_frozen_paths)
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1368,6 +2010,7 @@ def copy_tree_without_links(
             raise WorkspaceSnapshotError(f"Disk full while creating snapshot directory '{dest}': {exc}") from exc
         raise
     if not source.exists():
+        selection.validate_complete()
         return
 
     eff_max_bytes = max_bytes if (max_bytes is not None and max_bytes > 0) else _env_int(
@@ -1377,6 +2020,9 @@ def copy_tree_without_links(
         "OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES, minimum=1
     )
     extra_patterns = _normalize_excludes(extra_excludes)
+    source_resolved: Path = source
+    if strict_fd:
+        source_resolved = source.resolve()
     copied_files = 0
     copied_bytes = 0
     stack: list[tuple[Path, Path, str, bool]] = [(source, dest, "", True)]
@@ -1386,7 +2032,11 @@ def copy_tree_without_links(
         try:
             with os.scandir(src_dir) as it:
                 entries = list(it)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if strict_fd:
+                raise WorkspaceSnapshotError(
+                    f"Snapshot directory vanished during strict copy: '{src_dir}'."
+                ) from exc
             if not is_top:
                 continue  # vanished transient subdirectory: nothing left to copy
             raise
@@ -1398,16 +2048,57 @@ def copy_tree_without_links(
             name = entry.name
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
             if _is_excluded(name, rel, extra_patterns, is_top=is_top):
+                if selection.has_frozen:
+                    selection.check_skipped(
+                        rel,
+                        "excluded by snapshot policy",
+                        could_be_dir=_snapshot_entry_could_be_dir(entry, Path(entry.path)),
+                    )
                 continue
             src_path = Path(entry.path)
             dst_path = dst_dir / name
             try:
                 if is_reparse_or_symlink(src_path):
+                    if selection.has_frozen:
+                        selection.check_skipped(rel, "is a symlink or reparse point", could_be_dir=True)
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    dst_path.mkdir(parents=True, exist_ok=True)
+                    if not selection.dir_allowed(rel):
+                        continue
+                    if strict_fd:
+                        _ensure_snapshot_dest_dir(dest, dst_path)
+                    else:
+                        dst_path.mkdir(parents=True, exist_ok=True)
                     stack.append((src_path, dst_path, rel, False))
-                elif entry.is_file(follow_symlinks=False):
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    if selection.has_frozen:
+                        selection.check_skipped(rel, "is not a regular file", could_be_dir=False)
+                    continue
+                if not selection.file_allowed(rel):
+                    continue
+                if strict_fd:
+                    copied_files += 1
+                    if copied_files > eff_max_files:
+                        raise WorkspaceSnapshotError(
+                            f"Aborted non-Git snapshot copy of '{source}': file count exceeded runtime limit "
+                            f"({eff_max_files} files)."
+                        )
+                    file_written, digest = _strict_copy_snapshot_file(
+                        source=source,
+                        source_resolved=source_resolved,
+                        dest_root=dest,
+                        dest_path=dst_path,
+                        rel=rel,
+                        extra_patterns=extra_patterns,
+                        eff_max_bytes=eff_max_bytes,
+                        copied_bytes=copied_bytes,
+                    )
+                    copied_bytes += file_written
+                    if record_hashes is not None:
+                        record_hashes[rel] = digest
+                    selection.note_selected(rel)
+                else:
                     file_size = int(entry.stat(follow_symlinks=False).st_size)
                     copied_files += 1
                     copied_bytes += file_size
@@ -1422,16 +2113,34 @@ def copy_tree_without_links(
                             f"({eff_max_bytes // (1024 * 1024)} MiB)."
                         )
                     shutil.copy2(src_path, dst_path)
+                    selection.note_selected(rel)
             except WorkspaceSnapshotError:
                 raise
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
+                if strict_fd:
+                    raise WorkspaceSnapshotError(
+                        f"Snapshot entry vanished during strict copy: '{rel}'."
+                    ) from exc
+                if selection.matches_frozen(rel):
+                    raise WorkspaceSnapshotError(
+                        f"Required frozen path '{rel}' could not be read safely: {exc}"
+                    ) from exc
                 continue  # entry vanished mid-scan: skip only this transient entry
             except OSError as exc:
                 if _is_disk_full_error(exc):
                     raise WorkspaceSnapshotError(
                         f"Disk full while copying snapshot file '{rel}' to '{dst_path}': {exc}"
                     ) from exc
+                if selection.matches_frozen(rel):
+                    raise WorkspaceSnapshotError(
+                        f"Required frozen path '{rel}' could not be read safely: {exc}"
+                    ) from exc
+                if strict_fd:
+                    raise WorkspaceSnapshotError(
+                        f"Failed to copy snapshot file '{rel}' to '{dst_path}': {exc}"
+                    ) from exc
                 raise  # fail closed: permission / IO errors must never be silently swallowed
+    selection.validate_complete()
 
 
 def _matches_scope(rel_path: str, write_scope: list[str]) -> bool:
