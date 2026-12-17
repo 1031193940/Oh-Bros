@@ -2888,7 +2888,9 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
         try:
             opened, opened_ok = list_p4_opened(project_root)
             inspected = (
-                inspect_p4_concrete_paths(project_root, claimed_rels, case_insensitive=case_insensitive)
+                inspect_p4_concrete_paths(
+                    project_root, claimed_rels, case_insensitive=case_insensitive, raise_on_error=True,
+                )
                 if claimed_rels else {}
             )
             depot_map = (

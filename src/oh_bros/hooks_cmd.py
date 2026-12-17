@@ -4738,7 +4738,8 @@ def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: 
         if not opened_ok:
             return stop_floor
         inspected = inspect_p4_concrete_paths(
-            root, rels, timeout=_p4_hooks_timeout(), case_insensitive=case_insensitive
+            root, rels, timeout=_p4_hooks_timeout(), case_insensitive=case_insensitive,
+            raise_on_error=True,
         )
         depot_map = build_p4_depot_map(opened, inspected, rels, case_insensitive=case_insensitive)
     except (OSError, subprocess.SubprocessError, ValueError, ImportError):

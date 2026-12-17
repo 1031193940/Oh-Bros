@@ -81,8 +81,12 @@ def test_count_p4_changed_lines_depot_map_and_fail_closed(tmp_path: Path, monkey
     )
     monkeypatch.setattr(perforce, "list_p4_opened", lambda *_a, **_k: ([], True))
 
-    def inspect(project_root: Path, rels: list[str], timeout: float = 10.0, case_insensitive: bool | None = None):
+    def inspect(
+        project_root: Path, rels: list[str], timeout: float = 10.0,
+        case_insensitive: bool | None = None, **kwargs: object,
+    ):
         seen["inspect_ci"] = case_insensitive
+        seen["inspect_raise"] = kwargs.get("raise_on_error")
         return {gone: {"depotFile": "//depot/src/gone.py", "haveRev": "4"}}
 
     def depot_map(opened, inspected, wanted, *, case_insensitive: bool):
@@ -106,9 +110,10 @@ def test_count_p4_changed_lines_depot_map_and_fail_closed(tmp_path: Path, monkey
     assert total == 1
     assert seen["print"] == ("//depot/src/gone.py", "4")
     assert seen["inspect_ci"] is True and seen["map_ci"] is True
+    assert seen["inspect_raise"] is True
     assert "diff_files" not in seen
 
-    def inspect_live(project_root, rels, timeout=10.0, case_insensitive=None):
+    def inspect_live(project_root, rels, timeout=10.0, case_insensitive=None, **_kwargs: object):
         seen["live_ci"] = case_insensitive
         return {live: {"depotFile": "//depot/src/app.py", "haveRev": "2", "action": "edit"}}
 
@@ -148,6 +153,14 @@ def test_count_p4_changed_lines_depot_map_and_fail_closed(tmp_path: Path, monkey
     monkeypatch.setattr(perforce, "diff_p4_files", raise_parse)
     monkeypatch.setattr(perforce, "probe_p4_local_path", lambda *_a, **_k: "regular")
     assert hooks_cmd._count_p4_changed_lines([str(root / "src" / "app.py")], root) == 51
+
+    def raise_fstat(*_a: object, **kwargs: object) -> dict[str, dict[str, str]]:
+        seen["fstat_raise"] = kwargs.get("raise_on_error")
+        raise P4DiffParseError("p4 fstat failed")
+
+    monkeypatch.setattr(perforce, "inspect_p4_concrete_paths", raise_fstat)
+    assert hooks_cmd._count_p4_changed_lines([str(root / "src" / "app.py")], root) == 51
+    assert seen["fstat_raise"] is True
 
 
 def test_extract_cited_criterion_ids_accepts_safe_ids_only() -> None:
@@ -371,6 +384,7 @@ def test_verify_self_edits_forwards_p4_scope_and_fails_closed(tmp_path: Path, mo
     assert kwargs["depot_to_rel"]
     assert kwargs["force_unopened"] is True and kwargs["raise_on_error"] is True
     assert seen["inspect_kwargs"]["case_insensitive"] is True
+    assert seen["inspect_kwargs"]["raise_on_error"] is True
     diff_files = list(seen["diff_args"][1])
     assert diff_files == ["src/dirty.py", "src/clean.py"]
     assert "src/gone.py" not in diff_files and "src/new.py" not in diff_files
@@ -401,6 +415,15 @@ def test_verify_self_edits_forwards_p4_scope_and_fails_closed(tmp_path: Path, mo
     blocked_info = mcp_server._verify_self_edits(root, ["src/alias.py"])
     assert blocked_info["p4_verified"] == []
     assert blocked_info["unverified"] == ["src/alias.py"]
+
+    def raise_fstat(*_a: object, **kwargs: object) -> dict[str, dict[str, str]]:
+        assert kwargs.get("raise_on_error") is True
+        raise P4DiffParseError("p4 fstat failed")
+
+    monkeypatch.setattr(mcp_server, "inspect_p4_concrete_paths", raise_fstat)
+    fstat_failed = mcp_server._verify_self_edits(root, ["src/dirty.py", "src/gone.py"])
+    assert fstat_failed["p4_verified"] == []
+    assert fstat_failed["unverified"] == ["src/dirty.py", "src/gone.py"]
 
 
 @pytest.mark.parametrize("exc,needle,banned", [

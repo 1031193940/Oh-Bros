@@ -744,6 +744,34 @@ def test_ac_check_map_emitted_in_standard_and_delta_packs_and_stripped_from_prom
     assert "ac_check_map" not in empty_manifest
 
 
+def test_target_diff_files_null_and_oversized_set_truncated(tmp_path: Path) -> None:
+    pack = tmp_path / "blind-target-files.md"
+    pack.write_text("# Blind\nreview_target: integration\n\nbody\n", encoding="utf-8")
+    manifest = blind.pack_manifest_path(pack)
+    manifest.write_text(json.dumps({"target_diff_files": None}), encoding="utf-8")
+    meta = blind.parse_blind_review_pack_metadata(pack, max_stream_bytes=10_000)
+    assert meta.get("target_diff_files_truncated") == "true"
+    assert "target_diff_files" not in meta
+    assert meta.get("truncated") == "true"
+
+    huge = "z" * 400
+    pack.write_text(
+        "\n".join([
+            "# Blind",
+            "review_target: integration",
+            f'target_diff_files: ["{huge}"]',
+            "",
+            "body",
+        ]),
+        encoding="utf-8",
+    )
+    manifest.unlink()
+    meta = blind.parse_blind_review_pack_metadata(pack, max_stream_bytes=80)
+    assert meta.get("target_diff_files_truncated") == "true"
+    assert "target_diff_files" not in meta
+    assert meta.get("truncated") == "true"
+
+
 def test_manifest_duplicate_keys_and_explicit_null_fail_closed(tmp_path):
     from oh_bros.quality.review_pack_meta import parse_approved_check_specs_state
 

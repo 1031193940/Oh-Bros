@@ -528,3 +528,48 @@ def test_delta_pack_ac_check_map_participates_in_overhead_and_budget(
         )
     )
     assert manifest["ac_check_map"] == {"AC-0001": ["AC-1"]}
+
+
+def test_empty_delta_rejects_placeholder_overshoot(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    root = tmp_path / "repo-empty"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(root, "init")
+    _git(root, "add", "--force", ".")
+    _git(root, "commit", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    run_id = "r-binding-delta-empty-budget"
+    ledger = Ledger(paths.db_path)
+    ledger.ensure_run(run_id, str(root), base_commit=base)
+    branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    ledger.set_run_integration_info(run_id, branch=branch, worktree=str(root))
+    brief = TaskBrief(
+        goal="empty delta budget",
+        access=AccessMode.WRITE,
+        write_scope=["src/**"],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="fixed", check="pytest -q")],
+    )
+    row, _ = ledger.prepare_task(
+        run_id=run_id, request_id="delta-empty-budget", project_root=str(root), brief=brief,
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+        conn.execute("UPDATE tasks SET integrated=1,state='accepted' WHERE task_id=?", (row["task_id"],))
+    content = blind.build_git_delta_review_pack(
+        ledger, run_id, root, f"git:{base}", paths=paths, max_chars=1_000_000,
+    )
+    assert content.count("(empty delta)") == 1
+    overhead = len(content) - len("(empty delta)")
+    with pytest.raises(ValueError, match="delta review pack overhead exceeds max_chars budget"):
+        blind.build_git_delta_review_pack(
+            ledger, run_id, root, f"git:{base}", paths=paths, max_chars=overhead + 5,
+        )
+    fitted = blind.build_git_delta_review_pack(
+        ledger, run_id, root, f"git:{base}", paths=paths, max_chars=overhead + len("(empty delta)"),
+    )
+    assert len(fitted) <= overhead + len("(empty delta)")

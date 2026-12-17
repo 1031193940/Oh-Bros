@@ -562,7 +562,9 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
             fields.pop(key, None)
         if _OMITTED_KEY in unavailable:
             fields["p0_p1_omitted_truncated"] = "true"
-        for key in ("approved_checks", "approved_check_specs", "ac_catalog", "ac_check_map"):
+        for key in (
+            "approved_checks", "approved_check_specs", "ac_catalog", "ac_check_map", "target_diff_files",
+        ):
             if key in unavailable:
                 fields[f"{key}_truncated"] = "true"
         if prompt and "header" in unavailable:
@@ -2057,7 +2059,7 @@ def _workspace_diff_p4(
     diffs: dict[str, tuple[str, bool]] = {}
     if query_rels:
         edit_depot = build_p4_depot_map(
-            opened, inspected, edit_rels, case_insensitive=case_insensitive
+            opened, inspected, query_rels, case_insensitive=case_insensitive
         )
         diffs = diff_p4_files(
             project_root, query_rels, raise_on_error=True,
@@ -3401,6 +3403,8 @@ def _git_delta_pack_payload(
                 break
         content = "".join(content_lines)
     content += ac_section
+    if len(content) > max_chars:
+        raise ValueError("delta review pack overhead exceeds max_chars budget")
     identity = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     pack_path = paths.runs_dir / run_id / "reviews" / f"blind-delta-{identity}.md"
     p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
