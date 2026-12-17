@@ -30,7 +30,10 @@ from oh_bros.contracts import (
     ObservedReport,
     RiskLevel,
 )
-from oh_bros.quality.review_pack_meta import build_delta_rereview_pack as build_delta_rereview_pack
+from oh_bros.quality.review_pack_meta import (
+    build_delta_rereview_pack as build_delta_rereview_pack,
+    is_safe_criterion_id,
+)
 from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict, parse_claimed_report
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.workspace.isolation import _run_git
@@ -67,9 +70,10 @@ _PATH_RE = re.compile(
     r"(?<![\w./\\-])((?:[A-Za-z]:)?[/\\]?(?:[\w.\\-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+))?"
 )
 _VERDICT_RE = re.compile(r"(?im)\bverdict\b\s*[:=]\s*[*_`\"']*\s*([A-Za-z][A-Za-z _-]*)")
+_CRITERION_TOKEN = r"[^\s\[\]`\"'<>]+"
 _CRITERION_MARKER_RE = re.compile(
-    r"(?i)(?:criterion_id|criterion)\s*[:=]\s*[`\"']?([A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)"
-    r"|\[ac:([A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)\]"
+    rf"(?i)(?:criterion_id|criterion)\s*[:=]\s*[`\"']?({_CRITERION_TOKEN})"
+    rf"|\[ac:\s*[`\"']?({_CRITERION_TOKEN})[`\"']?\]"
 )
 _SEVERITY_RE = re.compile(r"\[\s*(?:blocker|high)\s*\]", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*")
@@ -743,10 +747,26 @@ def extract_cited_criterion_ids(review_text: str, findings: Sequence[Any] = ()) 
             add(finding.get("criterion_id"))
         else:
             add(getattr(finding, "criterion_id", None))
-    for match in _CRITERION_MARKER_RE.finditer(review_text or ""):
-        marker = match.group(1) or match.group(2)
-        if marker:
-            add(marker.rstrip("."))
+    masked = _mask_fenced_blocks(review_text or "")
+    for match in _CRITERION_MARKER_RE.finditer(masked):
+        raw_token = match.group(1) or match.group(2) or ""
+        token = raw_token.strip()
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in "`\"'":
+            token = token[1:-1].strip()
+        token = token.rstrip(".,;):")
+        if not token or not is_safe_criterion_id(token):
+            continue
+        line_ref = re.search(r":\d+$", raw_token) is not None or re.search(r":\d+$", token) is not None
+        base = re.sub(r":\d+$", "", token) if line_ref else token
+        path_match = _PATH_RE.fullmatch(token) or (_PATH_RE.fullmatch(base) if line_ref else None)
+        if path_match is not None:
+            normalized = path_match.group(1).replace("\\", "/")
+            suffix = normalized.rsplit(".", 1)[-1].lower()
+            if suffix in _CODE_SUFFIXES:
+                continue
+        if "/" in token and line_ref:
+            continue
+        add(token)
     return ids
 
 

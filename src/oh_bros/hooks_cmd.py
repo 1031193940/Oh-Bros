@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -4595,6 +4595,33 @@ def _detect_p4_for_hooks(root: Path) -> tuple[bool, Path | None]:
     return bool(is_p4), client_root
 
 
+_DEFAULT_DETECT_P4_FOR_HOOKS = _detect_p4_for_hooks
+
+
+def _detect_p4_info_for_hooks(root: Path) -> Any:
+    """Return full P4 workspace info, preserving `_detect_p4_for_hooks` monkeypatch compatibility."""
+    try:
+        from oh_bros.workspace.perforce import P4WorkspaceInfo, detect_p4_workspace
+    except ImportError:
+        return None
+    if _detect_p4_for_hooks is not _DEFAULT_DETECT_P4_FOR_HOOKS:
+        is_p4, client_root = _detect_p4_for_hooks(root)
+        return P4WorkspaceInfo(
+            bool(is_p4),
+            client_root if isinstance(client_root, Path) else None,
+            case_insensitive=(sys.platform == "win32"),
+        )
+    try:
+        if not root.is_dir():
+            return P4WorkspaceInfo(False)
+    except OSError:
+        return P4WorkspaceInfo(False)
+    try:
+        return detect_p4_workspace(root, timeout=_p4_hooks_timeout())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return P4WorkspaceInfo(False)
+
+
 def _root_supports_dirty_scan(root: Path, *, allow_p4: bool) -> bool:
     if _is_git_workspace(root):
         return True
@@ -4628,7 +4655,9 @@ def _count_unified_diff_lines(blob: str) -> int:
     total = 0
     in_hunk = False
     old_left = new_left = 0
-    for line in blob.splitlines():
+    norm = blob.replace("\r\n", "\n")
+    lines = norm[:-1].split("\n") if norm.endswith("\n") else norm.split("\n")
+    for line in lines:
         if in_hunk and (old_left > 0 or new_left > 0):
             if line.startswith("\\"):
                 continue
@@ -4666,10 +4695,21 @@ _P4_TRACKED_ACTIONS = frozenset({"edit", "integrate", "delete", "move/delete"})
 def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: bool = False) -> int:
     """Count P4 changed lines for Stop; fail closed to the review floor on confirmed-P4 errors."""
     stop_floor = _STOP_FAST_PATH_LINE_LIMIT + 1
-    is_p4, client_root = _detect_p4_for_hooks(root)
-    if not is_p4:
+    p4_info = _detect_p4_info_for_hooks(root)
+    if p4_info is None or not p4_info.is_p4:
         return stop_floor if confirmed_p4 else 0
+    client_root = p4_info.client_root
     scan_root = client_root if isinstance(client_root, Path) else root
+    case_insensitive = bool(p4_info.case_insensitive) or sys.platform == "win32"
+
+    def fold_rel(value: str) -> str:
+        norm = value.replace("\\", "/")
+        return norm.casefold() if case_insensitive else os.path.normcase(norm)
+
+    try:
+        root_resolved = Path(os.path.realpath(root))
+    except OSError:
+        root_resolved = Path(os.path.abspath(root))
     rels: list[str] = []
     seen: set[str] = set()
     for raw_file in core_files:
@@ -4686,34 +4726,46 @@ def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: 
         return 0
     try:
         from oh_bros.workspace.perforce import (
+            build_p4_depot_map,
             diff_p4_files,
             inspect_p4_concrete_paths,
             list_p4_opened,
             print_p4_revision_bytes,
+            probe_p4_local_path,
         )
 
         opened, opened_ok = list_p4_opened(root, timeout=_p4_hooks_timeout())
         if not opened_ok:
             return stop_floor
-        inspected = inspect_p4_concrete_paths(root, rels, timeout=_p4_hooks_timeout())
+        inspected = inspect_p4_concrete_paths(
+            root, rels, timeout=_p4_hooks_timeout(), case_insensitive=case_insensitive
+        )
+        depot_map = build_p4_depot_map(opened, inspected, rels, case_insensitive=case_insensitive)
     except (OSError, subprocess.SubprocessError, ValueError, ImportError):
         return stop_floor
 
     opened_by_rel: dict[str, Any] = {}
     for entry in opened:
         if entry.rel_path:
-            opened_by_rel[os.path.normcase(entry.rel_path.replace("\\", "/"))] = entry
+            opened_by_rel[fold_rel(entry.rel_path)] = entry
+
+    def inspected_rec(rel: str) -> Mapping[str, str]:
+        rec = inspected.get(rel)
+        if rec is not None:
+            return rec
+        key = fold_rel(rel)
+        for name, value in inspected.items():
+            if fold_rel(name) == key:
+                return value
+        return {}
 
     added: list[str] = []
     tracked: list[str] = []
     deleted: list[str] = []
     for rel in rels:
-        opened_entry = opened_by_rel.get(os.path.normcase(rel))
+        opened_entry = opened_by_rel.get(fold_rel(rel))
         action = (opened_entry.action or "").lower() if opened_entry is not None else ""
-        rec = inspected.get(rel) or next(
-            (value for key, value in inspected.items() if os.path.normcase(key) == os.path.normcase(rel)),
-            {},
-        )
+        rec = inspected_rec(rel)
         if action in {"delete", "move/delete"}:
             deleted.append(rel)
         elif action in _P4_ADD_ACTIONS or (
@@ -4723,11 +4775,25 @@ def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: 
         else:
             tracked.append(rel)
 
+    existing_tracked: list[str] = []
+    try:
+        for rel in tracked:
+            state = probe_p4_local_path(root, root_resolved, rel)
+            if state == "missing":
+                deleted.append(rel)
+            elif state == "regular":
+                existing_tracked.append(rel)
+            else:
+                return stop_floor
+    except OSError:
+        return stop_floor
+
     total = 0
     for rel in deleted:
-        opened_entry = opened_by_rel.get(os.path.normcase(rel))
-        depot = opened_entry.depot_file if opened_entry is not None else ""
-        have_rev = opened_entry.have_rev if opened_entry is not None else None
+        opened_entry = opened_by_rel.get(fold_rel(rel))
+        rec = inspected_rec(rel)
+        depot = (opened_entry.depot_file if opened_entry is not None else "") or rec.get("depotFile", "")
+        have_rev = (opened_entry.have_rev if opened_entry is not None else None) or rec.get("haveRev") or None
         if not depot:
             return stop_floor
         try:
@@ -4745,19 +4811,27 @@ def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: 
             total += min(line_count, stop_floor)
         if total >= stop_floor:
             return stop_floor
-    if tracked:
+    if existing_tracked:
         try:
-            diffs = diff_p4_files(root, tracked, force_unopened=True, timeout=_p4_hooks_timeout(), raise_on_error=True)
+            diffs = diff_p4_files(
+                root,
+                existing_tracked,
+                force_unopened=True,
+                timeout=_p4_hooks_timeout(),
+                raise_on_error=True,
+                depot_to_rel=depot_map,
+                case_insensitive=case_insensitive,
+            )
         except (OSError, subprocess.SubprocessError, ValueError, ImportError):
             return stop_floor
-        existing_tracked = [rel for rel in tracked if (root / rel).exists() or (scan_root / rel).exists()]
         if existing_tracked and not diffs and not inspected:
             return stop_floor
-        for rel in tracked:
+        for rel in existing_tracked:
             item = diffs.get(rel)
             if item is None:
+                key = fold_rel(rel)
                 item = next(
-                    (value for key, value in diffs.items() if os.path.normcase(key) == os.path.normcase(rel)),
+                    (value for name, value in diffs.items() if fold_rel(name) == key),
                     None,
                 )
             if item is None:

@@ -185,6 +185,7 @@ def compose_worker_prompt(
     context_pack_markdown: str = "", budget_guidance: str = "", deliveries: Sequence[FileDelivery] = (),
     epoch_card: str = "", active_amendments: Sequence[Mapping[str, Any]] = (), intent_revision: int = 0,
     max_utf8_bytes: int | None = None, prompt_mode: str = "fresh_full",
+    pack_has_ac_catalog: bool | None = None,
 ) -> ComposedPrompt:
     blind = prompt_mode == "blind_review" or _has_blind_pack(brief)
     pack = context_pack_markdown
@@ -198,6 +199,7 @@ def compose_worker_prompt(
             brief, task_id=task_id, attempt=attempt, workspace_dir=workspace_dir, feedback=feedback,
             context_pack_markdown=pack, budget_guidance=budget_guidance, delivery_notice=notice,
             epoch_card=epoch_card, active_amendments=active_amendments, intent_revision=intent_revision,
+            pack_has_ac_catalog=pack_has_ac_catalog,
         )
 
     text = render()

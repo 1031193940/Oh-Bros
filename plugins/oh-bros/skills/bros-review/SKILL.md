@@ -16,7 +16,7 @@ description: >-
 
 2. R-IQ: Use one independent cross-family flagship at high effort for low/medium/high, two blocking flagships from distinct families at xhigh for critical. Exclude writer families and host for host edits. Never downgrade to a weaker reviewer. Report `review_independence: degraded` if unavailable. Verify receipt family, tier and effort, then execute each as directed.
 
-3. Start with blind diff, sanitized spec and observed checks. Inspect applicable integration proof. Exclude author identity and self-reports. Explore <=10 files. Read omitted P0/P1 files only in the authorized target tree. If unavailable list gaps and report `unverified`. For truncated specs read full criteria and cite each ID with path on one line, e.g. `criterion: AC-0001 src/app.py:4`.
+3. Start with blind diff, sanitized spec and observed checks. Inspect applicable integration proof. Exclude author identity and self-reports. Explore <=10 files. Read omitted P0/P1 only in the authorized tree. Report gaps as `unverified`. Cite only supplied IDs. Declarative items run no commands. For truncated specs read all criteria and cite each outside fences on one line like `criterion: AC-0001 src/app.py:4`.
 
 4. **Worker evidence (internal/L2)**. In `## Summary` list inspected changed paths, invariants and gaps. End with a separate `Verdict: <pass|fail|unverified>` line (choose one, unverified if insufficient). Under `## Findings` give `path:line` and repro, violated contract or missing check per issue, or only `- none`.
 

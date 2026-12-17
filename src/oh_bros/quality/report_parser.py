@@ -16,6 +16,7 @@ from oh_bros.contracts import (
     TaskRole,
     normalize_task_profile,
 )
+from oh_bros.quality.review_pack_meta import _sanitize_spec_text, review_declarative_criteria
 from oh_bros.storage.live_state import redact_sensitive_text
 
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
@@ -306,6 +307,7 @@ def render_worker_prompt(
     epoch_card: str = "",
     active_amendments: Sequence[Mapping[str, Any]] = (),
     intent_revision: int = 0,
+    pack_has_ac_catalog: bool | None = None,
 ) -> str:
     """Render a deterministic, self-contained prompt delivered strictly via UTF-8 stdin."""
     mode_rule = (
@@ -370,9 +372,10 @@ def render_worker_prompt(
                 "A pass requires an inspected changed path and evidence for the reviewed scope. "
                 "Read all omitted_p0_p1_files from the reviewed tree within your cwd. If that version is "
                 "unavailable, list the gaps and report unverified. Never substitute another checkout. "
-                "For a truncated spec, read the "
-                "full inline criteria or designated file and cite each actual ID and inspected path on the "
-                "same line outside code fences (e.g. criterion: AC-0001 inspected src/app.py:4). "
+                "Cite only supplied criterion IDs. Declarative checklist items require evidence and run no commands. "
+                "For a truncated spec, read the full inline criteria or designated file and cite every actual ID with an "
+                "inspected path on the same line outside code fences "
+                "(e.g. criterion: AC-0001 inspected src/app.py:4). "
                 "Use fail for a blocking finding and unverified for insufficient evidence."
             )
 
@@ -430,6 +433,15 @@ def render_worker_prompt(
             chk = f" (Check: `{ac.check}`)" if ac.check else ""
             ac_lines.append(f"- **{ac.id}**: {ac.text}{chk}")
         lines.append("\n## Acceptance Criteria\n" + "\n".join(ac_lines))
+    elif has_blind_pack:
+        checklist = review_declarative_criteria(brief, pack_has_ac_catalog=pack_has_ac_catalog)
+        if checklist:
+            rows = [
+                f"- **{ac.id.strip()}**: "
+                f"{_escape_upstream_close(_sanitize_spec_text(' '.join(ac.text.split())))}"
+                for ac in checklist
+            ]
+            lines.append("\n## Review Checklist (Declarative)\n" + "\n".join(rows))
 
     if not has_blind_pack and brief.non_goals:
         lines.append("\n## Non-Goals\n" + "\n".join(f"- {ng}" for ng in brief.non_goals))
