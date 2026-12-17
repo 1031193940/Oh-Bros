@@ -34,7 +34,7 @@ import sys as sys
 import time as time
 from collections import Counter
 from pathlib import Path
-from subprocess import SubprocessError
+from subprocess import CalledProcessError, SubprocessError, TimeoutExpired
 from typing import Any, Callable, Literal
 
 import yaml
@@ -149,7 +149,8 @@ from oh_bros.quality.blind_review import (
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.quality.review_pack_meta import (
-    ac_read_confirmed, ac_sidecar_path, legacy_ac_missing, pack_diff_truncated, verified_ac_body,
+    _sanitize_spec_text, ac_read_confirmed, ac_sidecar_path, legacy_ac_missing, pack_ac_catalog_flag,
+    pack_diff_truncated, review_declarative_criteria, verified_ac_body,
 )
 from oh_bros.quality.review_orchestrator import (
     ConvergenceDecision,
@@ -218,10 +219,15 @@ from oh_bros.workspace.isolation import (
     preflight_snapshot_budget,
 )
 from oh_bros.workspace.perforce import (
+    P4DiffParseError,
+    P4WorkspaceInfo,
+    build_p4_depot_map,
     detect_p4_repo,
+    detect_p4_workspace,
     diff_p4_files,
     inspect_p4_concrete_paths,
     list_p4_opened,
+    probe_p4_local_path,
 )
 from oh_bros.workspace.project_contract import (
     ProjectContract,
@@ -1417,6 +1423,21 @@ def oh_bros_prepare(
     )
 
 
+def _safe_review_pack_error(exc: BaseException) -> str:
+    """Return a pack-build error that never includes command lines, env, or stdout."""
+    if isinstance(exc, KeyError):
+        return str(exc.args[0]) if exc.args else str(exc)
+    if isinstance(exc, TimeoutExpired):
+        return "command timed out"
+    if isinstance(exc, CalledProcessError):
+        return f"exit code {exc.returncode}"
+    if isinstance(exc, P4DiffParseError):
+        return str(exc)[:400]
+    if isinstance(exc, SubprocessError):
+        return type(exc).__name__
+    return str(exc)
+
+
 def _prepare_targeted_review(
     run_id: str, review_target: str, brief: TaskBrief, contract_root: Path, contract: ProjectContract,
     ledger: Ledger, paths: OhBrosPaths, existing_run: dict[str, Any] | None, base_commit: str | None,
@@ -1536,8 +1557,8 @@ def _prepare_targeted_review(
                 **state_pin_kwargs,
             )
             review_pack_mode = "full"
-    except (KeyError, ValueError, RuntimeError, OSError) as exc:
-        return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+    except (KeyError, ValueError, RuntimeError, OSError, SubprocessError) as exc:
+        return _err(_safe_review_pack_error(exc))
     blind_pack_ref = str(pack.pack_path)
     upstream_refs.append(blind_pack_ref)
     excl.extend(f for f in pack.implementer_families if f not in excl)
@@ -1561,6 +1582,18 @@ def _prepare_targeted_review(
         info["suggested_shards"] = suggested_shards
     if oversized_single_files:
         info["oversized_single_files"] = oversized_single_files
+    if review_target == "workspace_diff" and group_name is None:
+        try:
+            pack_meta = parse_blind_review_pack_metadata(pack.pack_path)
+        except OSError:
+            pack_meta = {}
+        flag = pack_ac_catalog_flag(pack_meta)
+        decl = review_declarative_criteria(brief, pack_has_ac_catalog=flag)
+        if decl:
+            info["declarative_checklist"] = [
+                {"id": ac.id.strip(), "text": _sanitize_spec_text(" ".join(ac.text.split()))}
+                for ac in decl
+            ]
     return brief, info
 
 
@@ -2807,6 +2840,24 @@ def _claimed_rel_path(project_root: Path, raw: str) -> str:
     return text
 
 
+_DEFAULT_DETECT_P4_REPO = detect_p4_repo
+
+
+def _detect_p4_info_for_mcp(project_root: Path) -> P4WorkspaceInfo:
+    """Honor a monkeypatched `detect_p4_repo`; otherwise return full workspace info."""
+    if detect_p4_repo is not _DEFAULT_DETECT_P4_REPO:
+        try:
+            is_p4, client_root, _name = detect_p4_repo(project_root)
+        except Exception:
+            return P4WorkspaceInfo(False)
+        root = client_root if isinstance(client_root, Path) else None
+        return P4WorkspaceInfo(bool(is_p4), root, case_insensitive=(sys.platform == "win32"))
+    try:
+        return detect_p4_workspace(project_root)
+    except Exception:
+        return P4WorkspaceInfo(False)
+
+
 def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str, Any]:
     """Best-effort Git/P4 verification of files a `native:self` writer claims to have touched."""
     info: dict[str, Any] = {
@@ -2818,48 +2869,95 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
         is_git, toplevel = False, None
     claimed = [str(f) for f in files_touched[:50] if str(f).strip()]
     if not is_git or toplevel is None:
-        try:
-            is_p4, _, _ = detect_p4_repo(project_root)
-        except Exception:
-            is_p4 = False
-        if not is_p4:
+        p4_info = _detect_p4_info_for_mcp(project_root)
+        if not p4_info.is_p4:
             info["git"] = "not a git repository (unverified)"
             return info
         info["vcs"] = "p4"
         claimed_rels = [_claimed_rel_path(project_root, item) for item in claimed]
+        case_insensitive = bool(p4_info.case_insensitive) or sys.platform == "win32"
+
+        def fold(value: str) -> str:
+            norm = str(value).replace("\\", "/")
+            return norm.casefold() if case_insensitive else os.path.normcase(norm)
+
+        try:
+            project_resolved = Path(os.path.realpath(project_root))
+        except OSError:
+            project_resolved = Path(os.path.abspath(project_root))
         try:
             opened, opened_ok = list_p4_opened(project_root)
-            inspected = inspect_p4_concrete_paths(project_root, claimed_rels) if claimed_rels else {}
-            diffs = diff_p4_files(project_root, claimed_rels, force_unopened=True) if claimed_rels else {}
+            inspected = (
+                inspect_p4_concrete_paths(project_root, claimed_rels, case_insensitive=case_insensitive)
+                if claimed_rels else {}
+            )
+            depot_map = (
+                build_p4_depot_map(opened, inspected, claimed_rels, case_insensitive=case_insensitive)
+                if claimed_rels else {}
+            )
+            probe_states = {
+                rel: probe_p4_local_path(project_root, project_resolved, rel) for rel in claimed_rels
+            }
+            diff_rels: list[str] = []
+            seen_diff: set[str] = set()
+            for rel in claimed_rels:
+                if probe_states.get(rel) == "regular" and rel not in seen_diff:
+                    seen_diff.add(rel)
+                    diff_rels.append(rel)
+            diffs = (
+                diff_p4_files(
+                    project_root,
+                    diff_rels,
+                    force_unopened=True,
+                    raise_on_error=True,
+                    depot_to_rel=depot_map,
+                    case_insensitive=case_insensitive,
+                )
+                if diff_rels else {}
+            )
         except Exception:
             info["p4_verified"] = []
             info["unverified"] = claimed[:20]
             return info
-        opened_rels = {
-            os.path.normcase((entry.rel_path or "").replace("\\", "/"))
-            for entry in opened
-            if entry.rel_path
+        opened_by_rel = {
+            fold(entry.rel_path): entry for entry in opened if entry.rel_path
         }
+        opened_rels = set(opened_by_rel)
         verified: list[str] = []
         for original, rel in zip(claimed, claimed_rels, strict=False):
-            key = os.path.normcase(rel)
+            state = probe_states.get(rel, "blocked")
+            key = fold(rel)
             rec = inspected.get(rel) or next(
-                (value for name, value in inspected.items() if os.path.normcase(name) == key),
+                (value for name, value in inspected.items() if fold(name) == key),
                 {},
             )
+            opened_entry = opened_by_rel.get(key)
             diff_item = diffs.get(rel)
             if diff_item is None:
                 diff_item = next(
-                    (value for name, value in diffs.items() if os.path.normcase(name) == key),
+                    (value for name, value in diffs.items() if fold(name) == key),
                     None,
                 )
             blob, is_binary = diff_item if diff_item is not None else ("", False)
-            if (
-                (opened_ok and key in opened_rels)
-                or bool(rec.get("action"))
-                or bool(blob.strip())
-                or is_binary
-            ):
+            ok = False
+            if state == "missing":
+                opened_delete = (
+                    opened_ok
+                    and opened_entry is not None
+                    and (opened_entry.action or "").lower() in {"delete", "move/delete"}
+                )
+                rec_delete = str(rec.get("action") or "").lower() in {"delete", "move/delete"}
+                has_depot = bool(rec.get("depotFile")) or bool(opened_entry and opened_entry.depot_file)
+                has_have = bool(rec.get("haveRev")) or bool(opened_entry and opened_entry.have_rev)
+                ok = opened_delete or rec_delete or (has_depot and has_have)
+            elif state == "regular":
+                ok = (
+                    (opened_ok and key in opened_rels)
+                    or bool(rec.get("action"))
+                    or bool(blob.strip())
+                    or is_binary
+                )
+            if ok:
                 verified.append(original)
         info["p4_verified"] = verified[:20]
         info["unverified"] = [item for item in claimed if item not in verified][:20]
@@ -3137,6 +3235,12 @@ def oh_bros_report_submit(
         observed.uncovered_diff_files = list(review_ev.uncovered_diff_files)
         observed.review_read_files = host_reads
         if brief.review_target:
+            decl_ids = [
+                ac.id.strip()
+                for ac in review_declarative_criteria(
+                    brief, pack_has_ac_catalog=pack_ac_catalog_flag(review_meta),
+                )
+            ]
             receipts = replay_cited_frozen_checks(
                 run_id=run_id,
                 review_target=brief.review_target,
@@ -3148,6 +3252,7 @@ def oh_bros_report_submit(
                 paths=paths,
                 project_root=Path(str(run_row["project_root"])),
                 review_paths=brief.review_paths or None,
+                **_supported_kwargs(replay_cited_frozen_checks, review_declarative_ids=decl_ids),
             )
             observed.replay_receipts = receipts
             if brief.review_target == "workspace_diff" and observed.review_verdict == "pass":

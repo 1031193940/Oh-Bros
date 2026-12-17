@@ -167,8 +167,8 @@ from oh_bros.quality.handoff import (
     consume_carry_patch_bytes, is_carry_patch_applied_to_worktree, mark_carry_patch_applied,
 )
 from oh_bros.quality.review_pack_meta import (
-    AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_diff_truncated, remove_staged_ac,
-    stage_ac_sidecar, verified_ac_body,
+    AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_ac_catalog_flag, pack_diff_truncated,
+    remove_staged_ac, review_declarative_criteria, stage_ac_sidecar, verified_ac_body,
 )
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
@@ -204,6 +204,7 @@ from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_au
 from oh_bros.storage.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import ContextPack, _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
+from oh_bros.workspace.perforce import P4DiffParseError
 from oh_bros.workspace.isolation import (
     PreparedWorkspace,
     WorkspaceObservation,
@@ -4753,17 +4754,43 @@ def _run_claimed_attempt(
                             return finish_attempt(state=TaskState.FAILED, obs=obs)
                         expected_state_id = str(gate.get("state_id") or "")
                 pack_kwargs = {"expected_state_id": expected_state_id} if expected_state_id else {}
-                pack_ref = build_blind_review_pack(
-                    task_row["run_id"], target=brief.review_target, ledger=ledger,
-                    paths=paths, review_paths=brief.review_paths or None,
-                    **_supported_kwargs(build_blind_review_pack, **pack_kwargs),
-                ).pack_path
+                try:
+                    pack_ref = build_blind_review_pack(
+                        task_row["run_id"], target=brief.review_target, ledger=ledger,
+                        paths=paths, review_paths=brief.review_paths or None,
+                        **_supported_kwargs(build_blind_review_pack, **pack_kwargs),
+                    ).pack_path
+                except subprocess.SubprocessError as exc:
+                    if isinstance(exc, P4DiffParseError):
+                        pack_failure = str(exc)[:200]
+                    elif isinstance(exc, subprocess.TimeoutExpired):
+                        pack_failure = "command timed out"
+                    elif isinstance(exc, subprocess.CalledProcessError):
+                        pack_failure = f"exit code {exc.returncode}"
+                    else:
+                        pack_failure = type(exc).__name__
+                    obs = _observed(
+                        agent_id=agent.agent_id,
+                        family=agent.family,
+                        cwd=str(ws.work_dir),
+                        exit_code=1,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=FailureKind.TOOL_DEGRADED,
+                        failure_detail=pack_failure,
+                        **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.FAILED, obs=obs)
                 review_meta = parse_blind_review_pack_metadata(pack_ref)
             if review_meta.get("review_target") != brief.review_target:
                 raise ValueError("Blind review pack target mismatch.")
             # Review isolation: inline ONLY the selected blind pack, never extra 64K upstream refs.
             refs = [pack_ref]
 
+        pack_has_ac_catalog: bool | None = (
+            pack_ac_catalog_flag(review_meta)
+            if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target and review_meta
+            else None
+        )
         role_label = str(getattr(brief.role, "value", brief.role))
         review_diff_files = (
             (parse_pack_file_list(review_meta, "target_diff_files") or ())
@@ -4972,6 +4999,7 @@ def _run_claimed_attempt(
                         active_amendments=active_amendments,
                         intent_revision=current_intent_rev,
                         budget_guidance=budget_guidance,
+                        pack_has_ac_catalog=pack_has_ac_catalog,
                     ),
                 )
 
@@ -7693,6 +7721,10 @@ def _run_claimed_attempt(
             review_coverage_ok = review_ev.coverage_ok
             uncovered_diff_files = list(review_ev.uncovered_diff_files)
             if brief.review_target:
+                review_declarative_ids = [
+                    ac.id.strip()
+                    for ac in review_declarative_criteria(brief, pack_has_ac_catalog=pack_has_ac_catalog)
+                ]
                 replay_receipts = replay_cited_frozen_checks(
                     run_id=str(task_row["run_id"]),
                     review_target=brief.review_target,
@@ -7704,6 +7736,10 @@ def _run_claimed_attempt(
                     paths=paths,
                     project_root=project_root,
                     review_paths=brief.review_paths or None,
+                    **_supported_kwargs(
+                        replay_cited_frozen_checks,
+                        review_declarative_ids=review_declarative_ids,
+                    ),
                 )
                 if brief.review_target == "workspace_diff" and review_verdict == "pass":
                     if any(receipt.verdict == "contradicted" for receipt in replay_receipts):
