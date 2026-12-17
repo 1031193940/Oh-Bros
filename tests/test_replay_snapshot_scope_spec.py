@@ -700,3 +700,169 @@ def test_remove_readonly_copy_handles_missing_and_readonly_files(tmp_path: Path)
         os.chmod(readonly, 0o444)
     isolation._remove_readonly_copy(view)
     assert not view.exists()
+
+
+def _cache_project(tmp_path: Path) -> Path:
+    proj = tmp_path / "proj"
+    (proj / "tests" / "__pycache__").mkdir(parents=True)
+    (proj / "tests" / "__pycache__" / "a.pyc").write_bytes(b"pyc")
+    (proj / "tests" / ".pytest_cache").mkdir()
+    (proj / "tests" / ".pytest_cache" / "state").write_text("x", encoding="utf-8")
+    (proj / "tests" / "test_a.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
+    return proj
+
+
+def _copy_scoped(
+    proj: Path,
+    dest: Path,
+    frozen: list[str],
+    *,
+    extra_excludes: list[str] | None = None,
+    ignorable_frozen_excludes: frozenset[str] | None = None,
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    copy_tree_without_links(
+        proj,
+        dest,
+        include_paths=["tests/**"],
+        extra_excludes=extra_excludes,
+        ignorable_frozen_excludes=ignorable_frozen_excludes or (),
+        max_files=20,
+        max_bytes=10_000,
+        strict_fd=True,
+        record_hashes=hashes,
+        required_frozen_paths=frozen,
+    )
+    return hashes
+
+
+def test_ignorable_cache_dirs_do_not_fail_broad_frozen_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proj = _cache_project(tmp_path)
+    ignorable = isolation._BUILT_IN_CACHE_SKIP_NAMES_CASEFOLD
+    for index, frozen in enumerate((["tests/**"], ["tests/"], ["tests/**/*.py"])):
+        hashes = _copy_scoped(
+            proj,
+            tmp_path / f"broad-{index}",
+            frozen,
+            extra_excludes=sorted(ignorable),
+            ignorable_frozen_excludes=ignorable,
+        )
+        assert set(hashes) == {"tests/test_a.py"}
+        assert not (tmp_path / f"broad-{index}" / "tests" / "__pycache__").exists()
+
+    for index, frozen in enumerate((["tests/__pycache__"], ["tests/__pycache__/a.pyc"])):
+        with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+            _copy_scoped(
+                proj,
+                tmp_path / f"literal-{index}",
+                frozen,
+                extra_excludes=sorted(ignorable),
+                ignorable_frozen_excludes=ignorable,
+            )
+
+    (proj / "tests" / ".env").write_text("TOKEN=1", encoding="utf-8")
+    (proj / "tests" / "secret.py").write_text("s = 1\n", encoding="utf-8")
+    with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+        _copy_scoped(
+            proj,
+            tmp_path / "secret-env",
+            ["tests/**"],
+            extra_excludes=sorted(ignorable),
+            ignorable_frozen_excludes=ignorable,
+        )
+    (proj / "tests" / ".env").unlink()
+    with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+        _copy_scoped(
+            proj,
+            tmp_path / "user-exclude",
+            ["tests/**"],
+            extra_excludes=[*sorted(ignorable), "tests/secret.py"],
+            ignorable_frozen_excludes=ignorable,
+        )
+    with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+        _copy_scoped(
+            proj,
+            tmp_path / "explicit-cache-path",
+            ["tests/**"],
+            extra_excludes=[*sorted(ignorable), "tests/__pycache__"],
+            ignorable_frozen_excludes=ignorable,
+        )
+
+    cache = proj / "tests" / "__pycache__"
+    real_is_reparse = isolation.is_reparse_or_symlink
+
+    def fake_is_reparse(path: object) -> bool:
+        return Path(os.fspath(path)) == cache or real_is_reparse(Path(path))
+
+    monkeypatch.setattr(isolation, "is_reparse_or_symlink", fake_is_reparse)
+    with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+        _copy_scoped(
+            proj,
+            tmp_path / "linked-cache",
+            ["tests/**"],
+            extra_excludes=sorted(ignorable),
+            ignorable_frozen_excludes=ignorable,
+        )
+    monkeypatch.setattr(isolation, "is_reparse_or_symlink", real_is_reparse)
+
+    # Default ignorable set is empty: a cache dir under a broad frozen glob still fails closed.
+    with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+        _copy_scoped(proj, tmp_path / "default-ignorable", ["tests/**"], extra_excludes=sorted(ignorable))
+
+
+def test_windows_in_root_final_path_mismatch_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows handle path check")
+    proj = tmp_path / "proj"
+    (proj / "keep").mkdir(parents=True)
+    (proj / "keep" / "a.txt").write_text("a", encoding="utf-8")
+    (proj / "other").mkdir()
+    (proj / "other" / "a.txt").write_text("b", encoding="utf-8")
+    dest = tmp_path / "ok"
+    copy_tree_without_links(proj, dest, strict_fd=True, max_files=10, max_bytes=1000)
+    assert (dest / "keep" / "a.txt").read_text(encoding="utf-8") == "a"
+
+    real_final = isolation._win32_final_path_for_fd
+    swapped_tail = os.path.normcase(str(proj / "keep" / "a.txt"))
+
+    def swapped(fd: int) -> str | None:
+        found = real_final(fd)
+        if found is not None and os.path.normcase(found).endswith(swapped_tail):
+            return str((proj / "other" / "a.txt").resolve())
+        return found
+
+    monkeypatch.setattr(isolation, "_win32_final_path_for_fd", swapped)
+    with pytest.raises(WorkspaceSnapshotError, match="does not match the opened relative path"):
+        copy_tree_without_links(proj, tmp_path / "swapped", strict_fd=True, max_files=10, max_bytes=1000)
+
+
+def test_materialize_scoped_replay_skips_cache_unless_contract_excludes_it(tmp_path: Path) -> None:
+    import json
+    import shutil
+
+    from oh_bros.quality.review_replay import _materialize_isolated_workspace
+
+    proj = _cache_project(tmp_path)
+    copied = _materialize_isolated_workspace(
+        proj, include_paths=["tests/**"], required_frozen_paths=["tests/**"]
+    )
+    try:
+        assert (copied / "tests" / "test_a.py").is_file()
+        assert not (copied / "tests" / "__pycache__").exists()
+    finally:
+        shutil.rmtree(copied, ignore_errors=True)
+
+    (proj / ".oh-bros.yaml").write_text(
+        json.dumps(
+            {
+                "hydration": {"mode": "none"},
+                "snapshot_exclude": ["__pycache__"],
+                "verification": {"baseline_required": False, "frozen_checks": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkspaceSnapshotError, match="frozen"):
+        _materialize_isolated_workspace(
+            proj, include_paths=["tests/**"], required_frozen_paths=["tests/**"]
+        )

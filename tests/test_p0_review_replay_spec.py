@@ -3228,6 +3228,7 @@ def test_replay_workspace_diff_groups_scopes_and_unbounded_is_one_arg(db, tmp_pa
             "diff_sha256": _live_workspace_sha(root, run_id),
             "approved_check_specs": json.dumps(specs),
             "approved_checks": "{}",
+            "target_diff_files": "[]",
         },
         run_id=run_id,
     )
@@ -3306,6 +3307,7 @@ def test_replay_group_materialize_drift_aborts_with_empty_cmd(db, tmp_path, monk
                 "diff_sha256": _live_workspace_sha(root, run_id),
                 "approved_check_specs": json.dumps(specs),
                 "approved_checks": "{}",
+                "target_diff_files": "[]",
             },
             run_id=run_id,
         )
@@ -3452,6 +3454,7 @@ def test_materialize_skips_nested_git_and_scoped_replay_skips_huge_dir(db, tmp_p
             "diff_sha256": _live_workspace_sha(root, run_id),
             "approved_check_specs": json.dumps({"gate": _m5b_spec(_py_cmd(0), paths=["src/keep.py"])}),
             "approved_checks": "{}",
+            "target_diff_files": "[]",
         },
         run_id=run_id,
     )
@@ -3774,4 +3777,180 @@ def test_replay_unloaded_import_guard_on_python_check_is_inconclusive(db, tmp_pa
     assert receipts[0].exit_code is None
     assert "replay import guard did not load for python check" in receipts[0].excerpt
     assert marker.is_file()
+
+
+def test_replay_pass_citation_of_frozen_blind_label_stays_ambiguous(db, tmp_path):
+    """A passing review keeps the frozen run and reports the colliding explicit cite as ambiguous."""
+    frozen_marker = tmp_path / "frozen-ac.txt"
+    unit_marker = tmp_path / "blind-unit.txt"
+    frozen_cmd = _marker_cmd(frozen_marker, 0)
+    unit_cmd = _marker_cmd(unit_marker, 0)
+    root = _plain_project(
+        tmp_path, _frozen_contract([{"id": "AC-0001", "cmd": frozen_cmd, "mode": "must_pass"}])
+    )
+    run_id = _m5b_run(db, root, tmp_path, "ambig-pass")
+    _m5b_integrate(
+        db,
+        root,
+        TaskBrief(
+            goal="Blind unit",
+            access=AccessMode.WRITE,
+            write_scope=["src/app.py"],
+            acceptance_criteria=[
+                AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="must_pass")
+            ],
+        ),
+        run_id,
+    )
+    specs = {"AC-0001": _m5b_spec(frozen_cmd), "unit": _m5b_spec(unit_cmd)}
+    catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
+    assert mapping["AC-0001"] == ["unit"]
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-0001")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_checks": "{}",
+            "approved_check_specs": json.dumps(specs),
+            "ac_catalog": json.dumps(catalog),
+            "ac_delivery_digest": digest,
+            "ac_check_map": json.dumps(mapping),
+        },
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in receipts] == ["AC-0001", "AC-0001"]
+    assert receipts[0].verdict == "reproduced"
+    assert receipts[0].cmd == frozen_cmd
+    assert receipts[1].verdict == "inconclusive"
+    assert receipts[1].cmd == ""
+    assert receipts[1].excerpt == "criterion_id is ambiguous between blind AC label and approved check"
+    assert frozen_marker.is_file()
+    assert not unit_marker.exists()
+
+
+def test_replay_pass_frozen_id_citation_also_replays_mapped_unit(db, tmp_path):
+    """When the frozen id is also a mapped check target, the blind label's check still replays."""
+    unit_marker = tmp_path / "mapped-unit.txt"
+    raw_marker = tmp_path / "mapped-raw.txt"
+    unit_cmd = _marker_cmd(unit_marker, 0)
+    raw_cmd = _marker_cmd(raw_marker, 0)
+    root = _plain_project(
+        tmp_path, _frozen_contract([{"id": "AC-0001", "cmd": raw_cmd, "mode": "must_pass"}])
+    )
+    run_id = _m5b_run(db, root, tmp_path, "mapped-pass")
+    _m5b_integrate(
+        db,
+        root,
+        TaskBrief(
+            goal="Unit check",
+            access=AccessMode.WRITE,
+            write_scope=["src/unit.py"],
+            acceptance_criteria=[
+                AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="must_pass")
+            ],
+        ),
+        run_id,
+        request_id=f"{run_id}-unit",
+    )
+    _m5b_integrate(
+        db,
+        root,
+        TaskBrief(
+            goal="Raw AC id",
+            access=AccessMode.WRITE,
+            write_scope=["src/raw.py"],
+            acceptance_criteria=[
+                AcceptanceCriterion(id="AC-0001", text="raw id holds", check=raw_cmd, mode="must_pass")
+            ],
+        ),
+        run_id,
+        request_id=f"{run_id}-raw",
+    )
+    specs = {"unit": _m5b_spec(unit_cmd), "AC-0001": _m5b_spec(raw_cmd)}
+    catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
+    assert mapping["AC-0001"] == ["unit"]
+    assert mapping["AC-0002"] == ["AC-0001"]
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-0001")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_checks": "{}",
+            "approved_check_specs": json.dumps(specs),
+            "ac_catalog": json.dumps(catalog),
+            "ac_delivery_digest": digest,
+            "ac_check_map": json.dumps(mapping),
+        },
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in receipts] == ["AC-0001", "unit"]
+    assert [receipt.cmd for receipt in receipts] == [raw_cmd, unit_cmd]
+    assert [receipt.verdict for receipt in receipts] == ["reproduced", "reproduced"]
+    assert raw_marker.is_file()
+    assert unit_marker.is_file()
+
+
+def test_replay_bounded_scope_rejects_invalid_target_diff_files(db, tmp_path, monkeypatch):
+    from oh_bros.quality import review_replay
+
+    root = _plain_project(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    run_id = _m5b_run(db, root, tmp_path, "diff-files")
+    cmd = _py_cmd(0)
+    base = {
+        "diff_sha256": _live_workspace_sha(root, run_id),
+        "approved_check_specs": json.dumps({"gate": _m5b_spec(cmd, paths=["src/a.py"])}),
+        "approved_checks": "{}",
+    }
+    valid = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\ngate.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={**base, "target_diff_files": "[]"},
+        run_id=run_id,
+    )
+    assert [receipt.verdict for receipt in valid] == ["reproduced"]
+
+    calls = {"n": 0}
+
+    def forbid(**_kwargs):
+        calls["n"] += 1
+        raise AssertionError("bounded replay ran without a valid target_diff_files list")
+
+    monkeypatch.setattr(review_replay, "_run_replay_check", forbid)
+    rejected = [
+        {},
+        {"target_diff_files": "not-json"},
+        {"target_diff_files": "{}"},
+        {"target_diff_files": "[1]"},
+        {"target_diff_files": "[]", "target_diff_files_truncated": "true"},
+    ]
+    for extra in rejected:
+        receipts = _replay(
+            db,
+            root,
+            review_target="workspace_diff",
+            review_text="Verdict: pass\ngate.",
+            verdict="pass",
+            findings=[ParsedFinding(severity="high", criterion_id="gate")],
+            meta={**base, **extra},
+            run_id=run_id,
+        )
+        assert [receipt.criterion_id for receipt in receipts] == ["gate"]
+        assert receipts[0].verdict == "inconclusive"
+        assert receipts[0].cmd == cmd
+        assert receipts[0].excerpt == "replay_paths scope could not be verified against frozen paths"
+    assert calls["n"] == 0
 

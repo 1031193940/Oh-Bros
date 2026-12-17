@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -228,6 +228,22 @@ def _sha256_regular_file_nofollow(path: Path, root_resolved: Path) -> str:
 
 _ENV_MANAGED_DIRS = frozenset({".venv", "node_modules", ".oh-bros-cargo-target"})
 _SNAPSHOT_SKIP_TOP = (".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__")
+# Cache/VCS directory names that a broad frozen glob may skip without failing the snapshot.
+# Must stay aligned with review_replay._ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD.
+_BUILT_IN_CACHE_SKIP_NAMES_CASEFOLD = frozenset(
+    name.casefold()
+    for name in (
+        ".git",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+    )
+)
 _SECRET_SUFFIXES = (".pem", ".key")
 
 
@@ -895,12 +911,20 @@ def _normalize_excludes(extra_excludes: Iterable[str] | None) -> tuple[str, ...]
     return tuple(cleaned)
 
 
-def _is_excluded(name: str, rel_posix: str, extra_patterns: tuple[str, ...], *, is_top: bool) -> bool:
+def _is_excluded(
+    name: str,
+    rel_posix: str,
+    extra_patterns: tuple[str, ...],
+    *,
+    is_top: bool,
+    include_builtins: bool = True,
+) -> bool:
     name_cmp = name.casefold() if IS_WINDOWS else name
     rel_cmp = rel_posix.casefold() if IS_WINDOWS else rel_posix
-    if is_top and name_cmp in _SNAPSHOT_SKIP_TOP:
+    if include_builtins and is_top and name_cmp in _SNAPSHOT_SKIP_TOP:
         return True
-    if name_cmp == "__pycache__" or is_secret_filename(name):
+    # Secrets stay excluded even when the caller suppresses built-in cache names.
+    if is_secret_filename(name) or (include_builtins and name_cmp == "__pycache__"):
         return True
     for pat in extra_patterns:
         pat_cmp = pat.casefold() if IS_WINDOWS else pat
@@ -1008,6 +1032,98 @@ class _SnapshotSelection:
                 raise WorkspaceSnapshotError(f"Required frozen path matched no eligible regular file: '{pattern}'.")
 
 
+def _ignorable_frozen_name_set(ignorable_frozen_excludes: Collection[str]) -> frozenset[str]:
+    return frozenset(
+        str(item).strip().casefold() for item in ignorable_frozen_excludes if str(item).strip()
+    )
+
+
+def _non_ignorable_exclude_patterns(
+    extra_patterns: tuple[str, ...],
+    ignorable_names: Collection[str],
+) -> tuple[str, ...]:
+    """Exclude patterns that are not solely a bare ignorable cache/VCS directory name."""
+    ignorable = _ignorable_frozen_name_set(ignorable_names)
+    if not ignorable:
+        return extra_patterns
+    kept: list[str] = []
+    for pattern in extra_patterns:
+        folded = pattern.strip().strip("/").casefold()
+        if "/" not in folded and not _is_glob(folded) and folded in ignorable:
+            continue
+        kept.append(pattern)
+    return tuple(kept)
+
+
+def _literal_frozen_names_rel_or_descendant(selection: _SnapshotSelection, rel: str) -> bool:
+    """True when a literal frozen pattern is `rel` itself or a path beneath it."""
+    rel_norm = rel.replace("\\", "/").strip("/")
+    if not rel_norm:
+        return False
+    rel_cmp = rel_norm.casefold() if IS_WINDOWS else rel_norm
+    prefix = rel_cmp + "/"
+    for pattern in selection.frozen_patterns:
+        if not _is_literal_snapshot_pattern(pattern):
+            continue
+        literal = pattern.replace("\\", "/").strip("/")
+        if not literal:
+            continue
+        literal_cmp = literal.casefold() if IS_WINDOWS else literal
+        if literal_cmp == rel_cmp or literal_cmp.startswith(prefix):
+            return True
+    return False
+
+
+def _frozen_excluded_entry_is_ignorable(
+    *,
+    name: str,
+    rel: str,
+    src_path: Path,
+    extra_patterns: tuple[str, ...],
+    ignorable_names: Collection[str],
+    selection: _SnapshotSelection,
+    is_top: bool,
+) -> bool:
+    """Broad frozen globs may skip cache dirs; literal names, links, and user excludes may not."""
+    ignorable = _ignorable_frozen_name_set(ignorable_names)
+    if not ignorable or name.casefold() not in ignorable:
+        return False
+    if is_reparse_or_symlink(src_path):
+        return False
+    user_patterns = _non_ignorable_exclude_patterns(extra_patterns, ignorable)
+    if _is_excluded(name, rel, user_patterns, is_top=is_top, include_builtins=False):
+        return False
+    if _literal_frozen_names_rel_or_descendant(selection, rel):
+        return False
+    return True
+
+
+def _raise_if_frozen_exclude_not_ignorable(
+    *,
+    name: str,
+    rel: str,
+    src_path: Path,
+    extra_patterns: tuple[str, ...],
+    ignorable_names: Collection[str],
+    selection: _SnapshotSelection,
+    is_top: bool,
+    could_be_dir: bool,
+) -> None:
+    if not selection.has_frozen:
+        return
+    if _frozen_excluded_entry_is_ignorable(
+        name=name,
+        rel=rel,
+        src_path=src_path,
+        extra_patterns=extra_patterns,
+        ignorable_names=ignorable_names,
+        selection=selection,
+        is_top=is_top,
+    ):
+        return
+    selection.check_skipped(rel, "excluded by snapshot policy", could_be_dir=could_be_dir)
+
+
 def _snapshot_entry_could_be_dir(entry: os.DirEntry[str], full: Path) -> bool:
     try:
         if is_reparse_or_symlink(full):
@@ -1067,10 +1183,16 @@ def _ensure_snapshot_dest_dir(dest_root: Path, target_dir: Path) -> None:
             raise WorkspaceSnapshotError(f"Snapshot destination component is not a directory: '{cur}'.")
 
 
+def _win32_normalized_path(path: str | os.PathLike[str]) -> str:
+    """Normalize a Windows path for equality: strip the extended prefix, then case-fold."""
+    text = _strip_extended_fs_prefix(os.fspath(path))
+    return os.path.normcase(os.path.abspath(text))
+
+
 def _win32_path_strictly_inside(final_path: str, root_resolved: Path) -> bool:
     try:
-        candidate = os.path.normcase(os.path.abspath(final_path))
-        root = os.path.normcase(os.path.abspath(os.fspath(root_resolved)))
+        candidate = _win32_normalized_path(final_path)
+        root = _win32_normalized_path(root_resolved)
         if not candidate or not root:
             return False
         return os.path.commonpath([candidate, root]) == root and candidate != root
@@ -1155,6 +1277,11 @@ def _open_bound_regular_fd(
             raise WorkspaceSnapshotError(f"Cannot resolve the open handle path for snapshot file: {'/'.join(parts)}")
         if not _win32_path_strictly_inside(final_path, root_resolved):
             raise WorkspaceSnapshotError(f"Snapshot file escapes the snapshot root: {'/'.join(parts)}")
+        expected = _win32_normalized_path(root_resolved.joinpath(*parts))
+        if _win32_normalized_path(final_path) != expected:
+            raise WorkspaceSnapshotError(
+                f"Snapshot file path does not match the opened relative path: {'/'.join(parts)}"
+            )
         try:
             lstat_st = os.lstat(full)
         except OSError as exc:
@@ -1342,6 +1469,7 @@ def _source_snapshot_manifest(
     *,
     eff_max_files: int,
     eff_max_bytes: int,
+    ignorable_frozen_excludes: Collection[str] = (),
 ) -> dict[str, str]:
     manifest: dict[str, str] = {}
     if not source.exists():
@@ -1366,9 +1494,19 @@ def _source_snapshot_manifest(
         for entry in entries:
             name = entry.name
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
-            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
-                continue
             full = Path(entry.path)
+            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
+                _raise_if_frozen_exclude_not_ignorable(
+                    name=name,
+                    rel=rel,
+                    src_path=full,
+                    extra_patterns=extra_patterns,
+                    ignorable_names=ignorable_frozen_excludes,
+                    selection=selection,
+                    is_top=is_top,
+                    could_be_dir=_snapshot_entry_could_be_dir(entry, full),
+                )
+                continue
             try:
                 if is_reparse_or_symlink(full):
                     continue
@@ -1500,6 +1638,7 @@ def _verify_snapshot_manifest(
     extra_excludes: Sequence[str],
     max_files: int | None,
     max_bytes: int | None,
+    ignorable_frozen_excludes: Collection[str] = (),
 ) -> None:
     """Re-enumerate source/dest under the shared selection and require exact key+digest equality."""
     eff_max_bytes = max_bytes if (max_bytes is not None and max_bytes > 0) else _env_int(
@@ -1517,6 +1656,7 @@ def _verify_snapshot_manifest(
         extra_patterns,
         eff_max_files=eff_max_files,
         eff_max_bytes=eff_max_bytes,
+        ignorable_frozen_excludes=ignorable_frozen_excludes,
     )
     dest_manifest = _destination_snapshot_manifest(
         dest,
@@ -1993,6 +2133,7 @@ def copy_tree_without_links(
     strict_fd: bool = False,
     record_hashes: dict[str, str] | None = None,
     required_frozen_paths: Sequence[str] = (),
+    ignorable_frozen_excludes: Collection[str] = (),
 ) -> None:
     """Copy a project tree (skipping `.git`/`.venv`/`node_modules`/`__pycache__`, configured excludes,
     ALL symlinks/junctions and secret files such as `.env*` / `.envrc` / `*.pem` / `*.key`).
@@ -2047,15 +2188,19 @@ def copy_tree_without_links(
         for entry in entries:
             name = entry.name
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
-            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
-                if selection.has_frozen:
-                    selection.check_skipped(
-                        rel,
-                        "excluded by snapshot policy",
-                        could_be_dir=_snapshot_entry_could_be_dir(entry, Path(entry.path)),
-                    )
-                continue
             src_path = Path(entry.path)
+            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
+                _raise_if_frozen_exclude_not_ignorable(
+                    name=name,
+                    rel=rel,
+                    src_path=src_path,
+                    extra_patterns=extra_patterns,
+                    ignorable_names=ignorable_frozen_excludes,
+                    selection=selection,
+                    is_top=is_top,
+                    could_be_dir=_snapshot_entry_could_be_dir(entry, src_path),
+                )
+                continue
             dst_path = dst_dir / name
             try:
                 if is_reparse_or_symlink(src_path):

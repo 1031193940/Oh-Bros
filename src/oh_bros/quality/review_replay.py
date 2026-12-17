@@ -265,6 +265,22 @@ def parse_pack_file_list(review_meta: Mapping[str, str], key: str) -> list[str] 
     return out
 
 
+def _has_valid_target_diff_files(review_meta: Mapping[str, str]) -> bool:
+    """True only when ``target_diff_files`` is present, untruncated, and a JSON list of strings."""
+    if review_meta.get("target_diff_files_truncated") == "true":
+        return False
+    if "target_diff_files" not in review_meta:
+        return False
+    raw = review_meta.get("target_diff_files")
+    try:
+        decoded = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if not isinstance(decoded, list):
+        return False
+    return all(isinstance(item, str) for item in decoded)
+
+
 def _normalize_read_path(raw: str) -> str:
     text = raw.strip().replace("\\", "/")
     while text.startswith("./"):
@@ -1252,10 +1268,11 @@ def _requested_criteria_with_source(
         ]
     if review_target == "workspace_diff" and verdict == "pass":
         requested: list[tuple[str, bool]] = []
-        seen: set[str] = set()
+        seen_frozen: set[str] = set()
+        seen_cited: set[str] = set()
         for spec in contract.verification.frozen_checks:
             criterion_id = str(spec.id or "").strip()
-            if not criterion_id or criterion_id in seen:
+            if not criterion_id or criterion_id in seen_frozen:
                 continue
             # A pack-pinned `expect_red` check must never auto-run for a passing review; the mode is
             # honored even when the live contract has since changed.
@@ -1264,12 +1281,12 @@ def _requested_criteria_with_source(
             )
             if mode == "expect_red":
                 continue
-            seen.add(criterion_id)
+            seen_frozen.add(criterion_id)
             requested.append((criterion_id, True))
         for criterion_id in extract_cited_criterion_ids(review_text, findings):
-            if criterion_id in seen:
+            if criterion_id in seen_cited:
                 continue
-            seen.add(criterion_id)
+            seen_cited.add(criterion_id)
             requested.append((criterion_id, False))
         return requested
     return []
@@ -1284,17 +1301,19 @@ def _requested_criteria(
     contract: ProjectContract,
     check_modes: Mapping[str, str] | None = None,
 ) -> list[str]:
-    return [
-        criterion_id
-        for criterion_id, _from_frozen in _requested_criteria_with_source(
-            review_target=review_target,
-            review_text=review_text,
-            findings=findings,
-            review_verdict=review_verdict,
-            contract=contract,
-            check_modes=check_modes,
+    return list(
+        dict.fromkeys(
+            criterion_id
+            for criterion_id, _from_frozen in _requested_criteria_with_source(
+                review_target=review_target,
+                review_text=review_text,
+                findings=findings,
+                review_verdict=review_verdict,
+                contract=contract,
+                check_modes=check_modes,
+            )
         )
-    ]
+    )
 
 
 def _is_safe_exec_dir(candidate: Path) -> bool:
@@ -1397,6 +1416,12 @@ def _materialize_isolated_workspace(
             raise WorkspaceSnapshotError("replay workspace destination overlaps project_root")
         safe_to_delete = True
         contract = load_project_contract(root)
+        explicit_excludes = {
+            pattern.strip().casefold()
+            for pattern in contract.snapshot_exclude
+            if isinstance(pattern, str) and pattern.strip()
+        }
+        ignorable_frozen_excludes = _ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD - explicit_excludes
         extra_excludes = [
             *contract.snapshot_exclude,
             *sorted(_ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD),
@@ -1423,6 +1448,7 @@ def _materialize_isolated_workspace(
             strict_fd=True,
             record_hashes=copied_hashes,
             required_frozen_paths=eff_required,
+            ignorable_frozen_excludes=ignorable_frozen_excludes,
         )
         _verify_snapshot_manifest(
             root,
@@ -1432,6 +1458,7 @@ def _materialize_isolated_workspace(
             extra_excludes=extra_excludes,
             max_files=contract.max_snapshot_files,
             max_bytes=contract.max_snapshot_bytes,
+            ignorable_frozen_excludes=ignorable_frozen_excludes,
         )
         if record_hashes is not None:
             record_hashes.update(copied_hashes)
@@ -1847,7 +1874,9 @@ def replay_cited_frozen_checks(
         contract=contract,
         check_modes=pinned_modes,
     )
-    raw_requested = [criterion_id for criterion_id, _from_frozen in requested_with_source]
+    raw_requested = list(
+        dict.fromkeys(criterion_id for criterion_id, _from_frozen in requested_with_source)
+    )
     meta_state = str(review_meta.get("integration_state_id") or "").strip()
     meta_spec = str(review_meta.get("spec_digest") or "").strip()
     meta_diff = str(review_meta.get("diff_sha256") or "").strip()
@@ -2010,24 +2039,29 @@ def replay_cited_frozen_checks(
 
     all_mapped_targets = {target for targets in validated_map.values() for target in targets}
     ordered_items: list[tuple[str, _ReplayItemKind]] = []
-    seen_ids: set[str] = set()
+    seen_items: set[tuple[str, _ReplayItemKind]] = set()
+    seen_cited_inputs: set[str] = set()
 
     def _catalog_has_cmd(cid: str) -> bool:
         spec = catalog.get(cid)
         return spec is not None and bool(str(spec.get("cmd") or "").strip())
 
     def _append_item(cid: str, kind: _ReplayItemKind) -> None:
-        if cid and cid not in seen_ids:
-            seen_ids.add(cid)
+        key = (cid, kind)
+        if cid and key not in seen_items:
+            seen_items.add(key)
             ordered_items.append((cid, kind))
 
     for raw_cid, from_frozen in requested_with_source:
         cid = str(raw_cid).strip()
-        if not cid or cid in seen_ids:
+        if not cid:
             continue
         if from_frozen:
             _append_item(cid, "executable" if _catalog_has_cmd(cid) else "unknown")
             continue
+        if cid in seen_cited_inputs:
+            continue
+        seen_cited_inputs.add(cid)
         if cid in valid_ac_ids:
             # An un-blinded project/frozen check that reuses a blind AC label is not either command.
             if _catalog_has_cmd(cid) and cid not in all_mapped_targets:
@@ -2165,15 +2199,15 @@ def replay_cited_frozen_checks(
             excerpt=excerpt,
         )
 
-    receipts_by_cid: dict[str, ReviewReplayReceipt] = {}
+    receipts_by_key: dict[tuple[str, _ReplayItemKind], ReviewReplayReceipt] = {}
     if review_target == "workspace_diff":
         if not _is_safe_exec_dir(project_root):
             for cid, kind in ordered_items:
                 if kind != "executable":
-                    receipts_by_cid[cid] = _nonexec_receipt(cid, kind)
+                    receipts_by_key[(cid, kind)] = _nonexec_receipt(cid, kind)
                 else:
                     cmd = str(catalog.get(cid, {}).get("cmd") or "")
-                    receipts_by_cid[cid] = _receipt(
+                    receipts_by_key[(cid, kind)] = _receipt(
                         cid,
                         cmd=cmd,
                         verdict="inconclusive",
@@ -2182,13 +2216,13 @@ def replay_cited_frozen_checks(
                         meta_diff=meta_diff,
                         excerpt="replay working directory is missing or not a directory",
                     )
-            return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+            return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
         pairs, pairs_ok = _select_binding_pairs(tasks, review_target, target_row)
         groups: dict[tuple[str, ...] | None, list[str]] = {}
         group_required: dict[tuple[str, ...] | None, set[str]] = {}
         for cid, kind in ordered_items:
             if kind != "executable":
-                receipts_by_cid[cid] = _nonexec_receipt(cid, kind)
+                receipts_by_key[(cid, kind)] = _nonexec_receipt(cid, kind)
                 continue
             spec = catalog.get(cid, {})
             cmd = str(spec.get("cmd") or "")
@@ -2204,8 +2238,8 @@ def replay_cited_frozen_checks(
                 )
                 scope_key = normalized_scope or None
             if scope_key is not None:
-                if not pairs_ok:
-                    receipts_by_cid[cid] = _receipt(
+                if not pairs_ok or not _has_valid_target_diff_files(review_meta):
+                    receipts_by_key[(cid, kind)] = _receipt(
                         cid,
                         cmd=cmd,
                         verdict="inconclusive",
@@ -2225,7 +2259,7 @@ def replay_cited_frozen_checks(
                         task_scoped=False,
                     )
                 except ValueError as exc:
-                    receipts_by_cid[cid] = _receipt(
+                    receipts_by_key[(cid, kind)] = _receipt(
                         cid,
                         cmd=cmd,
                         verdict="inconclusive",
@@ -2236,7 +2270,7 @@ def replay_cited_frozen_checks(
                     )
                     continue
                 if not set(required).issubset(set(scope_key)):
-                    receipts_by_cid[cid] = _receipt(
+                    receipts_by_key[(cid, kind)] = _receipt(
                         cid,
                         cmd=cmd,
                         verdict="inconclusive",
@@ -2250,6 +2284,7 @@ def replay_cited_frozen_checks(
             groups.setdefault(scope_key, []).append(cid)
 
         for scope_key, group_cids in groups.items():
+            item_kind: _ReplayItemKind = "executable"
             required_frozen = tuple(sorted(group_required.get(scope_key, set())))
             try:
                 if scope_key is None and not required_frozen:
@@ -2263,7 +2298,7 @@ def replay_cited_frozen_checks(
             except (WorkspaceSnapshotError, OSError, ValueError) as exc:
                 for cid in group_cids:
                     cmd = str(catalog.get(cid, {}).get("cmd") or "")
-                    receipts_by_cid[cid] = _receipt(
+                    receipts_by_key[(cid, item_kind)] = _receipt(
                         cid,
                         cmd=cmd,
                         verdict="inconclusive",
@@ -2284,7 +2319,7 @@ def replay_cited_frozen_checks(
                     cmd = str(spec.get("cmd") or "")
                     bypass = command_bypasses_import_guard(cmd)
                     if bypass is not None:
-                        receipts_by_cid[cid] = _receipt(
+                        receipts_by_key[(cid, item_kind)] = _receipt(
                             cid,
                             cmd=cmd,
                             verdict="inconclusive",
@@ -2310,7 +2345,7 @@ def replay_cited_frozen_checks(
                         subprocess.SubprocessError,
                         WorkspaceSnapshotError,
                     ) as exc:
-                        receipts_by_cid[cid] = _receipt(
+                        receipts_by_key[(cid, item_kind)] = _receipt(
                             cid,
                             cmd=cmd,
                             verdict="inconclusive",
@@ -2320,7 +2355,7 @@ def replay_cited_frozen_checks(
                             excerpt=f"replay could not run: {exc}"[:400],
                         )
                         continue
-                    receipts_by_cid[cid] = _check_receipt(
+                    receipts_by_key[(cid, item_kind)] = _check_receipt(
                         cid, cmd, spec, rc, output, tampered_files
                     )
             finally:
@@ -2328,7 +2363,7 @@ def replay_cited_frozen_checks(
                     _remove_readonly_copy(workspace)
                 except FileNotFoundError:
                     pass
-        return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+        return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
 
     exec_cwd = _resolve_exec_cwd(
             review_target=review_target,
@@ -2362,14 +2397,14 @@ def replay_cited_frozen_checks(
     )
     for cid, kind in ordered_items:
         if kind != "executable":
-            receipts_by_cid[cid] = _nonexec_receipt(cid, kind)
+            receipts_by_key[(cid, kind)] = _nonexec_receipt(cid, kind)
     if freeze_required and freeze_dir is None:
         # A required snapshot that is missing/unreadable must NEVER degrade to running the
         # worktree's own (possibly tampered) test files.
         for cid, kind in ordered_items:
             if kind == "executable":
                 cmd = str(catalog.get(cid, {}).get("cmd") or "")
-                receipts_by_cid[cid] = _receipt(
+                receipts_by_key[(cid, kind)] = _receipt(
                     cid,
                     cmd=cmd,
                     verdict="inconclusive",
@@ -2378,14 +2413,14 @@ def replay_cited_frozen_checks(
                     meta_diff=meta_diff,
                     excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
                 )
-        return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+        return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
     for cid, kind in ordered_items:
         if kind != "executable":
             continue
         spec = catalog.get(cid, {})
         cmd = str(spec.get("cmd") or "")
         if exec_cwd is None:
-            receipts_by_cid[cid] = _receipt(
+            receipts_by_key[(cid, kind)] = _receipt(
                 cid,
                 cmd=cmd,
                 verdict="inconclusive",
@@ -2406,7 +2441,7 @@ def replay_cited_frozen_checks(
                 isolated_workspace=False,
             )
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            receipts_by_cid[cid] = _receipt(
+            receipts_by_key[(cid, kind)] = _receipt(
                 cid,
                 cmd=cmd,
                 verdict="inconclusive",
@@ -2416,8 +2451,8 @@ def replay_cited_frozen_checks(
                 excerpt=f"replay could not run: {exc}"[:400],
             )
             continue
-        receipts_by_cid[cid] = _check_receipt(cid, cmd, spec, rc, output, tampered_files)
-    return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+        receipts_by_key[(cid, kind)] = _check_receipt(cid, cmd, spec, rc, output, tampered_files)
+    return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
 
 
 __all__ = [

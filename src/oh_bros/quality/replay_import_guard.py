@@ -32,7 +32,6 @@ from pathlib import Path
 from oh_bros.check_rules import (
     _command_basename,
     _is_python_command,
-    _skip_runner_options,
     _strip_ansi,
     _strip_outer_grouping,
     _top_level_segments,
@@ -92,7 +91,51 @@ _RUNNER_GLOBAL_VALUE_OPTIONS = frozenset(
         "--reinstall-package",
         "--upgrade-package",
         "--pypi-mirror",
-        "--managed-python",
+        "--python-downloads",
+    }
+)
+# Value-taking `uv run` / `poetry run` / `pipenv run` flags. Boolean flags (`--frozen`, `--offline`,
+# `--managed-python`, `--isolated`, `-q`, `-v`, ...) must stay OUT of this set.
+_RUNNER_RUN_VALUE_OPTIONS = frozenset(
+    {
+        "--cache-dir",
+        "--config-file",
+        "--color",
+        "--index-url",
+        "--extra-index-url",
+        "--default-index",
+        "--find-links",
+        "--link-mode",
+        "--python-preference",
+        "-w",
+        "-C",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "-p",
+        "--directory",
+        "--project",
+        "--package",
+        "--extra",
+        "--group",
+        "--only-group",
+        "--no-extra",
+        "--no-group",
+        "--index",
+        "--keyring-provider",
+        "--exclude-newer",
+        "--allow-insecure-host",
+        "--config-setting",
+        "--config-settings",
+        "--resolution",
+        "--prerelease",
+        "--fork-strategy",
+        "--reinstall-package",
+        "--upgrade-package",
+        "--pypi-mirror",
+        "--python-downloads",
+        "--env-file",
     }
 )
 _PYTHON_CLI_NAMES = frozenset(
@@ -114,6 +157,7 @@ _PYTHONPATH_BYPASS_REASON = (
     "command clears or overrides PYTHONPATH, bypassing the replay import guard"
 )
 _PS_PYTHONPATH_ASSIGN_RE = re.compile(r"(?i)^\$env:pythonpath=")
+_PS_PYTHONPATH_ASSIGN_SEARCH_RE = re.compile(r"(?i)\$env:pythonpath\s*=")
 _PS_PYTHONPATH_ITEM_RE = re.compile(r"(?i)^env:\\?pythonpath$")
 
 _SITECUSTOMIZE_TEMPLATE = r'''"""Host-generated oh-bros replay import isolation guard (sitecustomize)."""
@@ -559,6 +603,27 @@ def _consume_env_prefix(tokens: list[str]) -> list[str]:
     return rest[index:]
 
 
+def _skip_runner_run_options(tokens: list[str]) -> list[str]:
+    """Drop value-taking and boolean ``run`` options. ``-m``/``--module`` becomes ``python -m``."""
+    index = 0
+    limit = len(tokens)
+    while index < limit:
+        token = tokens[index]
+        if token == "--":
+            return tokens[index + 1 :]
+        if not token.startswith("-"):
+            return tokens[index:]
+        option, sep, value = token.partition("=")
+        if option in {"-m", "--module"}:
+            module_args = ([value] if sep == "=" and value else []) + tokens[index + 1 :]
+            return ["python", "-m", *module_args]
+        if sep == "" and option in _RUNNER_RUN_VALUE_OPTIONS:
+            index += 2
+            continue
+        index += 1
+    return tokens[index:]
+
+
 def _consume_runner_invocation(tokens: list[str]) -> list[str] | None:
     """Return argv after ``uv|poetry|pipenv [global opts] run [runner opts]``.
 
@@ -569,7 +634,7 @@ def _consume_runner_invocation(tokens: list[str]) -> list[str] | None:
     while index < limit:
         token = tokens[index]
         if token == "run":
-            return _skip_runner_options(tokens[index + 1 :])
+            return _skip_runner_run_options(tokens[index + 1 :])
         if token == "--" or not token.startswith("-"):
             return None
         option, sep, _value = token.partition("=")
@@ -807,21 +872,219 @@ def _matching_paren(text: str, start: int) -> tuple[str, int | None]:
     return "", None
 
 
+def _matching_group_end(text: str, start: int, opener: str) -> int | None:
+    closer = ")" if opener == "(" else "}"
+    depth = 1
+    quote: str | None = None
+    index = start
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            elif quote == '"' and char == "\\" and index + 1 < length and text[index + 1] == '"':
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _leading_group_body(text: str) -> str | None:
+    """Inner text of a leading ``(...)`` or ``{ ...; }`` group, even with a trailing redirect."""
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in "({":
+        return None
+    end = _matching_group_end(stripped, 1, stripped[0])
+    if end is None:
+        return None
+    inner = stripped[1:end].strip()
+    if stripped[0] == "{" and inner.endswith(";"):
+        inner = inner[:-1].strip()
+    if not inner or inner == text.strip():
+        return None
+    return inner
+
+
+def _env_split_payloads(text: str) -> list[str]:
+    """Payloads of ``env -S`` / ``env --split-string`` / ``env --split-string=...``."""
+    tokens = _segment_tokens(text)
+    index = 0
+    while index < len(tokens) and _ENV_ASSIGNMENT_RE.match(tokens[index]):
+        index += 1
+    if index >= len(tokens) or _command_basename(tokens[index]) != "env":
+        return []
+    index += 1
+    while index < len(tokens):
+        token = tokens[index]
+        if _ENV_ASSIGNMENT_RE.match(token):
+            index += 1
+            continue
+        if token == "--":
+            return []
+        option, sep, value = token.partition("=")
+        if option == "-S" or option.casefold() == "--split-string":
+            if sep == "=":
+                return [value] if value else []
+            if index + 1 < len(tokens):
+                return [tokens[index + 1]]
+            return []
+        if token.startswith("-"):
+            index += 1
+            if sep == "" and option in _ENV_VALUE_OPTIONS and index < len(tokens):
+                index += 1
+            continue
+        return []
+    return []
+
+
+def _span_tokens(text: str) -> list[tuple[str, int, int]]:
+    return [
+        (token, start, end)
+        for token, start, end in _tokenize_command_spans(text)
+        if not token.startswith("#")
+    ]
+
+
+def _skip_env_span(spans: list[tuple[str, int, int]], env_index: int) -> int:
+    index = env_index + 1
+    limit = len(spans)
+    while index < limit:
+        token = spans[index][0]
+        if _ENV_ASSIGNMENT_RE.match(token):
+            index += 1
+            continue
+        if token == "--":
+            return index + 1
+        if token.startswith("-"):
+            index += 1
+            if token in _ENV_VALUE_OPTIONS and index < limit:
+                index += 1
+            continue
+        break
+    return index
+
+
+def _runner_command_span(spans: list[tuple[str, int, int]], runner_index: int) -> int | None:
+    index = runner_index + 1
+    limit = len(spans)
+    while index < limit:
+        token = spans[index][0]
+        if token == "run":
+            return _run_command_span(spans, index + 1)
+        if token == "--" or not token.startswith("-"):
+            return None
+        option, sep, _value = token.partition("=")
+        index += 1
+        if sep == "" and option in _RUNNER_GLOBAL_VALUE_OPTIONS and index < limit:
+            index += 1
+    return None
+
+
+def _run_command_span(spans: list[tuple[str, int, int]], index: int) -> int:
+    limit = len(spans)
+    while index < limit:
+        token = spans[index][0]
+        if token == "--":
+            return index + 1
+        if not token.startswith("-"):
+            return index
+        option, sep, _value = token.partition("=")
+        if option in {"-m", "--module"}:
+            return index
+        if sep == "" and option in _RUNNER_RUN_VALUE_OPTIONS:
+            index += 2
+            continue
+        index += 1
+    return index
+
+
+def _wrapper_suffix_text(text: str) -> str | None:
+    """Original text of the command after leading assignments, ``env``, and runner wrappers."""
+    spans = _span_tokens(text)
+    if not spans:
+        return None
+    index = 0
+    for _ in range(8):
+        while index < len(spans) and _ENV_ASSIGNMENT_RE.match(spans[index][0]):
+            index += 1
+        if index >= len(spans):
+            return None
+        head = _command_basename(spans[index][0])
+        if head == "env":
+            index = _skip_env_span(spans, index)
+            continue
+        if head in _RUNNER_NAMES:
+            nxt = _runner_command_span(spans, index)
+            if nxt is None:
+                return text[spans[index][1] :]
+            index = nxt
+            continue
+        return text[spans[index][1] :]
+    return None
+
+
+def _shell_payloads(text: str) -> list[str]:
+    """``sh -c`` / ``cmd /c`` payloads of the raw text and of the wrapper-peeled suffix."""
+    candidates = [text]
+    suffix = _wrapper_suffix_text(text)
+    if suffix is not None:
+        stripped = suffix.strip()
+        if stripped and stripped != text.strip():
+            candidates.append(stripped)
+    found: list[str] = []
+    for candidate in candidates:
+        unwrapped = _unwrap_shell_command(candidate)
+        if unwrapped is None:
+            continue
+        payload = unwrapped.strip()
+        if payload and payload != text.strip() and payload not in found:
+            found.append(payload)
+    return found
+
+
 def _segment_bypasses_import_guard(segment: str, depth: int) -> str | None:
     if depth > _MAX_COMMAND_DEPTH:
         return None
     text = segment.strip()
     if not text:
         return None
+    if _PS_PYTHONPATH_ASSIGN_SEARCH_RE.search(text):
+        return _PYTHONPATH_BYPASS_REASON
     grouped = _strip_outer_grouping(text)
     if grouped != text:
         return _command_bypasses_import_guard(grouped, depth + 1)
+    leading = _leading_group_body(text)
+    if leading is not None:
+        return _command_bypasses_import_guard(leading, depth + 1)
     for inner in _command_substitutions(text):
         inner_text = inner.strip()
         if inner_text:
             reason = _command_bypasses_import_guard(inner_text, depth + 1)
             if reason is not None:
                 return reason
+    for payload in _env_split_payloads(text):
+        payload_text = payload.strip()
+        if not payload_text:
+            continue
+        # `env -S "-u PYTHONPATH python"` is the same argv as `env -u PYTHONPATH python`.
+        reason = _command_bypasses_import_guard(payload_text, depth + 1)
+        if reason is None:
+            reason = _command_bypasses_import_guard(f"env {payload_text}", depth + 1)
+        if reason is not None:
+            return reason
     tokens = _segment_tokens(text)
     if tokens:
         reason = _pythonpath_bypass_reason(tokens)
@@ -831,9 +1094,10 @@ def _segment_bypasses_import_guard(segment: str, depth: int) -> str | None:
         if reason is not None:
             return reason
     if depth < 4:
-        unwrapped = _unwrap_shell_command(text)
-        if unwrapped is not None and unwrapped.strip() and unwrapped.strip() != text:
-            return _command_bypasses_import_guard(unwrapped.strip(), depth + 1)
+        for unwrapped in _shell_payloads(text):
+            reason = _command_bypasses_import_guard(unwrapped, depth + 1)
+            if reason is not None:
+                return reason
     return None
 
 
@@ -877,16 +1141,26 @@ def _segment_invokes_python(segment: str, depth: int) -> bool:
     grouped = _strip_outer_grouping(text)
     if grouped != text:
         return _command_invokes_python(grouped, depth + 1)
+    leading = _leading_group_body(text)
+    if leading is not None and _command_invokes_python(leading, depth + 1):
+        return True
     for inner in _command_substitutions(text):
         if inner.strip() and _command_invokes_python(inner.strip(), depth + 1):
+            return True
+    for payload in _env_split_payloads(text):
+        payload_text = payload.strip()
+        if payload_text and (
+            _command_invokes_python(payload_text, depth + 1)
+            or _command_invokes_python(f"env {payload_text}", depth + 1)
+        ):
             return True
     tokens = _segment_tokens(text)
     if tokens and _tokens_invoke_python(tokens):
         return True
     if depth < 4:
-        unwrapped = _unwrap_shell_command(text)
-        if unwrapped is not None and unwrapped.strip() and unwrapped.strip() != text:
-            return _command_invokes_python(unwrapped.strip(), depth + 1)
+        for unwrapped in _shell_payloads(text):
+            if _command_invokes_python(unwrapped, depth + 1):
+                return True
     return False
 
 
