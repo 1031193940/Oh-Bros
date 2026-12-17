@@ -24,6 +24,32 @@ def normalize_task_summary(value: Any, max_bytes: int = 192) -> str:
     return line.encode("utf-8", errors="replace")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
 
 
+def validate_replay_paths(value: list[str]) -> list[str]:
+    """Validate and normalize repo-relative replay path patterns."""
+    if not isinstance(value, list):
+        raise ValueError("replay_paths must be a list of strings")
+    normalized: list[str] = []
+    for raw in value:
+        if not isinstance(raw, str):
+            raise ValueError("replay_paths entries must be strings")
+        if not raw.strip() or any(ch in raw for ch in ("\x00", "\r", "\n")):
+            raise ValueError(f"invalid replay path: {raw!r}")
+        if raw[0] in ("/", "\\"):
+            raise ValueError(f"replay path must be repo-relative: {raw!r}")
+        item = raw.replace("\\", "/")
+        while item.startswith("./"):
+            item = item[2:]
+        item = re.sub(r"/{2,}", "/", item)
+        if not item or item == "." or item.startswith("/"):
+            raise ValueError(f"invalid replay path: {raw!r}")
+        if len(item) >= 2 and item[1] == ":":
+            raise ValueError(f"replay path must not contain a drive prefix: {raw!r}")
+        if any(segment == ".." for segment in item.split("/")):
+            raise ValueError(f"replay path must not contain '..': {raw!r}")
+        normalized.append(item)
+    return list(dict.fromkeys(normalized))
+
+
 class ExecutorKind(StrEnum):
     CLI = "cli"
     NATIVE = "native"
@@ -680,6 +706,12 @@ class FrozenCheckSpec(BaseModel):
     frozen_paths: list[str] = Field(default_factory=list)
     mode: CheckMode | None = None
     kind: CheckKind | None = None
+    replay_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("replay_paths", mode="before")
+    @classmethod
+    def _validate_replay_paths(cls, value: Any) -> list[str]:
+        return validate_replay_paths(value)
 
 
 class PathGateSpec(BaseModel):
@@ -689,6 +721,12 @@ class PathGateSpec(BaseModel):
     frozen_paths: list[str] = Field(default_factory=list)
     mode: CheckMode | None = None
     kind: CheckKind | None = None
+    replay_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("replay_paths", mode="before")
+    @classmethod
+    def _validate_replay_paths(cls, value: Any) -> list[str]:
+        return validate_replay_paths(value)
 
 
 class VerificationConfig(BaseModel):
@@ -708,6 +746,12 @@ class VerificationConfig(BaseModel):
         ]
     )
     max_parallel_writers: int | None = None
+    replay_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("replay_paths", mode="before")
+    @classmethod
+    def _validate_replay_paths(cls, value: Any) -> list[str]:
+        return validate_replay_paths(value)
 
 
 class ReviewContractConfig(BaseModel):

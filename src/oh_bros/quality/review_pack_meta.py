@@ -9,10 +9,11 @@ import stat
 import tempfile
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, Literal, NotRequired, TypeVar, TypedDict
 
-from oh_bros.contracts import TaskBrief
+from oh_bros.contracts import AcceptanceCriterion, TaskBrief, TaskRole, validate_replay_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import is_reparse_or_symlink
 
@@ -126,7 +127,7 @@ def build_delta_rereview_pack(
     omitted_files: Sequence[str] = (),
     p0_p1_omitted_files: Sequence[str] = (),
     approved_checks: Mapping[str, str] | None = None,
-    approved_check_specs: Mapping[str, Mapping[str, str]] | None = None,
+    approved_check_specs: Mapping[str, Mapping[str, Any]] | None = None,
     contract_sha256: str = "",
     threat_model: str = "",
     out_of_scope_assumptions: Sequence[str] = (),
@@ -254,23 +255,288 @@ def build_delta_rereview_pack(
 AC_INLINE_BYTES = 64_000
 
 
-def blinded_criteria(briefs: Sequence[TaskBrief]) -> tuple[list[str], list[dict[str, Any]]]:
+_CHECK_MODES = frozenset({"must_pass", "red_to_green", "expect_red", "no_regression"})
+_CHECK_KINDS = frozenset({"behavioral", "static"})
+_AC_CHECK_MAP_KEY_RE = re.compile(r"^AC-[0-9]{4,}$")
+_CRITERION_SEGMENT = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+_SAFE_CRITERION_ID_RE = re.compile(rf"^{_CRITERION_SEGMENT}(?:[:/]{_CRITERION_SEGMENT})*$")
+
+
+class ApprovedCheckSpec(TypedDict):
+    cmd: str
+    mode: str
+    kind: str
+    replay_paths: NotRequired[list[str]]
+
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class ParsedField(Generic[T]):
+    state: Literal["absent", "valid", "invalid"]
+    value: T | None = None
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_json_strict(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("invalid JSON") from exc
+
+
+def _decode_json_field(raw: Any) -> Any:
+    if isinstance(raw, str):
+        return _loads_json_strict(raw)
+    return raw
+
+
+def _parse_check_mode(value: Any) -> str | None:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return None
+    mode = value.strip()
+    if not mode:
+        return ""
+    return mode if mode in _CHECK_MODES else None
+
+
+def _parse_check_kind(value: Any) -> str | None:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return None
+    kind = value.strip()
+    if not kind:
+        return ""
+    return kind if kind in _CHECK_KINDS else None
+
+
+def parse_approved_check_specs_state(
+    review_meta: Mapping[str, str],
+) -> ParsedField[dict[str, ApprovedCheckSpec]]:
+    if review_meta.get("approved_check_specs_truncated") == "true":
+        return ParsedField("invalid")
+    if "approved_check_specs" not in review_meta:
+        return ParsedField("absent")
+    raw: Any = review_meta.get("approved_check_specs")
+    try:
+        decoded = _decode_json_field(raw)
+    except ValueError:
+        return ParsedField("invalid")
+    if not isinstance(decoded, Mapping):
+        return ParsedField("invalid")
+    out: dict[str, ApprovedCheckSpec] = {}
+    for raw_key, raw_spec in decoded.items():
+        if not isinstance(raw_key, str):
+            return ParsedField("invalid")
+        criterion_id = raw_key.strip()
+        if not criterion_id or criterion_id in out:
+            return ParsedField("invalid")
+        if not isinstance(raw_spec, Mapping):
+            return ParsedField("invalid")
+        cmd = raw_spec.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return ParsedField("invalid")
+        mode = _parse_check_mode(raw_spec.get("mode"))
+        if mode is None:
+            return ParsedField("invalid")
+        kind = _parse_check_kind(raw_spec.get("kind"))
+        if kind is None:
+            return ParsedField("invalid")
+        entry: ApprovedCheckSpec = {"cmd": cmd.strip(), "mode": mode, "kind": kind}
+        if "replay_paths" in raw_spec:
+            raw_paths = raw_spec["replay_paths"]
+            if not isinstance(raw_paths, list) or not raw_paths:
+                return ParsedField("invalid")
+            try:
+                entry["replay_paths"] = validate_replay_paths(raw_paths)
+            except ValueError:
+                return ParsedField("invalid")
+        out[criterion_id] = entry
+    return ParsedField("valid", out)
+
+
+def parse_approved_checks_state(review_meta: Mapping[str, str]) -> ParsedField[dict[str, str]]:
+    if review_meta.get("approved_checks_truncated") == "true":
+        return ParsedField("invalid")
+    if "approved_checks" not in review_meta:
+        return ParsedField("absent")
+    raw: Any = review_meta.get("approved_checks")
+    try:
+        decoded = _decode_json_field(raw)
+    except ValueError:
+        return ParsedField("invalid")
+    if not isinstance(decoded, Mapping):
+        return ParsedField("invalid")
+    out: dict[str, str] = {}
+    for raw_key, raw_value in decoded.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            return ParsedField("invalid")
+        criterion_id = raw_key.strip()
+        cmd = raw_value.strip()
+        if not criterion_id or not cmd or criterion_id in out:
+            return ParsedField("invalid")
+        out[criterion_id] = cmd
+    return ParsedField("valid", out)
+
+
+def parse_ac_catalog_state(review_meta: Mapping[str, str]) -> ParsedField[list[dict[str, Any]]]:
+    if review_meta.get("ac_catalog_truncated") == "true":
+        return ParsedField("invalid")
+    if "ac_catalog" not in review_meta:
+        return ParsedField("absent")
+    raw: Any = review_meta.get("ac_catalog")
+    try:
+        decoded = _decode_json_field(raw)
+    except ValueError:
+        return ParsedField("invalid")
+    if not isinstance(decoded, list):
+        return ParsedField("invalid")
+    out: list[dict[str, Any]] = []
+    for index, entry in enumerate(decoded):
+        if not isinstance(entry, Mapping) or set(entry.keys()) != {"id", "bytes"}:
+            return ParsedField("invalid")
+        expected_id = f"AC-{index + 1:04d}"
+        if entry.get("id") != expected_id:
+            return ParsedField("invalid")
+        size = entry.get("bytes")
+        if type(size) is not int or size <= 0:
+            return ParsedField("invalid")
+        out.append({"id": expected_id, "bytes": size})
+    return ParsedField("valid", out)
+
+
+def parse_ac_check_map_state(
+    review_meta: Mapping[str, str],
+    *,
+    valid_ac_ids: set[str] | None = None,
+) -> ParsedField[dict[str, list[str]]]:
+    if review_meta.get("ac_check_map_truncated") == "true":
+        return ParsedField("invalid")
+    if "ac_check_map" not in review_meta:
+        return ParsedField("absent")
+    raw: Any = review_meta.get("ac_check_map")
+    try:
+        decoded = _decode_json_field(raw)
+    except ValueError:
+        return ParsedField("invalid")
+    if not isinstance(decoded, Mapping):
+        return ParsedField("invalid")
+    out: dict[str, list[str]] = {}
+    for raw_key, raw_value in decoded.items():
+        if not isinstance(raw_key, str):
+            return ParsedField("invalid")
+        criterion_id = raw_key.strip()
+        if not criterion_id or criterion_id in out:
+            return ParsedField("invalid")
+        if not _AC_CHECK_MAP_KEY_RE.fullmatch(criterion_id):
+            return ParsedField("invalid")
+        if valid_ac_ids is not None and criterion_id not in valid_ac_ids:
+            return ParsedField("invalid")
+        if not isinstance(raw_value, list):
+            return ParsedField("invalid")
+        checks: list[str] = []
+        for item in raw_value:
+            if not isinstance(item, str):
+                return ParsedField("invalid")
+            check_id = item.strip()
+            if not check_id:
+                return ParsedField("invalid")
+            checks.append(check_id)
+        if checks != sorted(checks) or len(checks) != len(set(checks)):
+            return ParsedField("invalid")
+        out[criterion_id] = checks
+    if valid_ac_ids is not None and set(out.keys()) != valid_ac_ids:
+        return ParsedField("invalid")
+    return ParsedField("valid", out)
+
+
+def blinded_criteria_with_source(
+    pairs: Sequence[tuple[str, TaskBrief]],
+) -> tuple[list[str], list[dict[str, Any]], dict[str, list[tuple[str, AcceptanceCriterion]]]]:
     rows: list[str] = []
     catalog: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for brief in briefs:
+    sources: dict[str, list[tuple[str, AcceptanceCriterion]]] = {}
+    seen: dict[tuple[str, str, str], str] = {}
+    for task_id, brief in pairs:
         for ac in brief.acceptance_criteria:
             key = (ac.id, ac.text, ac.check or "")
-            if key in seen:
-                continue
-            seen.add(key)
-            blind_id = f"AC-{len(rows) + 1:04d}"
-            row = f"- **{blind_id}**: {_sanitize_spec_text(ac.text)}"
-            if ac.check:
-                row += f" (\x60{_sanitize_spec_text(ac.check)}\x60)"
-            rows.append(row)
-            catalog.append({"id": blind_id, "bytes": len(row.encode("utf-8"))})
+            blind_id = seen.get(key)
+            if blind_id is None:
+                blind_id = f"AC-{len(rows) + 1:04d}"
+                seen[key] = blind_id
+                row = f"- **{blind_id}**: {_sanitize_spec_text(ac.text)}"
+                if ac.check:
+                    row += f" (\x60{_sanitize_spec_text(ac.check)}\x60)"
+                rows.append(row)
+                catalog.append({"id": blind_id, "bytes": len(row.encode("utf-8"))})
+                sources[blind_id] = []
+            sources[blind_id].append((task_id, ac))
+    return rows, catalog, sources
+
+
+def blinded_criteria(briefs: Sequence[TaskBrief]) -> tuple[list[str], list[dict[str, Any]]]:
+    rows, catalog, _sources = blinded_criteria_with_source([("", brief) for brief in briefs])
     return rows, catalog
+
+
+def pack_ac_catalog_flag(review_meta: Mapping[str, str]) -> bool | None:
+    parsed = parse_ac_catalog_state(review_meta)
+    if parsed.state != "valid" or parsed.value is None:
+        return None
+    return bool(parsed.value)
+
+
+def is_safe_criterion_id(value: str) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return False
+    if "\\" in value or ".." in value:
+        return False
+    return _SAFE_CRITERION_ID_RE.fullmatch(value) is not None
+
+
+def review_declarative_criteria(
+    brief: TaskBrief,
+    *,
+    pack_has_ac_catalog: bool | None,
+) -> list[AcceptanceCriterion]:
+    if (
+        brief.role != TaskRole.VERIFY_REVIEW
+        or brief.review_target != "workspace_diff"
+        or pack_has_ac_catalog is not False
+    ):
+        return []
+    executable_ids = {
+        ac.id.strip()
+        for ac in brief.acceptance_criteria
+        if (ac.check or "").strip() and ac.id.strip()
+    }
+    out: list[AcceptanceCriterion] = []
+    seen: set[str] = set()
+    for ac in brief.acceptance_criteria:
+        criterion_id = ac.id.strip()
+        if not criterion_id or criterion_id in seen or criterion_id in executable_ids:
+            continue
+        if (ac.check or "").strip():
+            continue
+        if not ac.text.strip():
+            continue
+        if not is_safe_criterion_id(criterion_id):
+            continue
+        seen.add(criterion_id)
+        out.append(ac)
+    return out
 
 
 def ac_sidecar_path(pack: Path) -> Path:
