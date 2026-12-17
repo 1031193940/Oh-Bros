@@ -47,6 +47,7 @@ from oh_bros.workspace.isolation import (
     allocate_readonly_integration_view, verify_readonly_integration_view,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.ps_transcript import cleanup_windows_powershell_transcripts
 from oh_bros.workspace.scope_guard import _explicitly_allowed, _matches_protected, enforce_and_revert_out_of_scope
 from oh_bros.workspace.scope_lock import path_matches_pattern
 
@@ -2138,6 +2139,13 @@ def _refresh_git_native_worktree_from_integration(
     copied = set(hints.get("copied_env_files", [])).intersection(
         p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
     )
+    checks, patterns = _native_checks_and_frozen(brief, contract)
+    cleanup_windows_powershell_transcripts(
+        ws,
+        frozen_paths=patterns,
+        protected_paths=contract.protected_paths,
+        exclude_paths=tuple(copied),
+    )
     try:
         dirty_reason = _check_git_clean_head_and_index(work, expected_head=work_head)
     except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
@@ -2261,7 +2269,6 @@ def _refresh_git_native_worktree_from_integration(
             post_refresh_extra_files - pre_extra_post_co,
             copied_env_files=hydration.copied_env_files,
         )
-        checks, patterns = _native_checks_and_frozen(brief, contract)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
             freeze_dir = freeze_test_paths(
                 source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=target_tip,
@@ -2705,6 +2712,13 @@ def _refresh_native_worktree_from_integration_locked(
         copied = set(hints.get("copied_env_files", [])).intersection(
             p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
         )
+        checks, patterns = _native_checks_and_frozen(brief, contract)
+        cleanup_windows_powershell_transcripts(
+            ws,
+            frozen_paths=patterns,
+            protected_paths=contract.protected_paths,
+            exclude_paths=tuple(copied),
+        )
         changes = snapshot_evidence._observe_bounded_non_git_workspace(
             ws,
             read_only=False,
@@ -2728,7 +2742,6 @@ def _refresh_native_worktree_from_integration_locked(
             f"Native non-Git worktree '{work}' has local edits; refusing to overwrite.",
         )
 
-    checks, patterns = _native_checks_and_frozen(brief, contract)
     old_base_key = (
         baseline_identity(current_baseline, None)[0]
         if (contract.verification.baseline_required and checks)
@@ -3384,6 +3397,12 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         freeze_dir = resolve_freeze_dir(
             run_dir, base_commit=ws.base_commit, frozen_paths=patterns,
             allow_frozen_path_updates=brief.allow_frozen_path_updates,
+        )
+        cleanup_windows_powershell_transcripts(
+            ws,
+            frozen_paths=patterns,
+            protected_paths=contract.protected_paths,
+            exclude_paths=tuple(copied),
         )
         before, _, hydrated_unrestorable_violations = observe(check_hydrated_baseline=True)
         tampered = detect_test_tampering(
