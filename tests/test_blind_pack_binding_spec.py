@@ -168,6 +168,22 @@ def test_colliding_spec_unit_preserves_must_pass_mode() -> None:
     assert specs[namespaced]["mode"] == "must_pass"
 
 
+def test_integrator_collision_rename_pins_must_pass_mode() -> None:
+    from oh_bros.check_rules import resolve_check_mode
+    from oh_bros.workspace.integrator import _collect_integration_checks
+
+    writers = [
+        ({"task_id": "t-aaaaaaaaaa"}, _brief(_ac("spec-unit", "a", "pytest -q a"))),
+        ({"task_id": "t-bbbbbbbbbb"}, _brief(_ac("spec-unit", "b", "pytest -q b"))),
+    ]
+    checks, _frozen = _collect_integration_checks(writers, _contract(), changed_files=[])
+    namespaced = next(ac for ac in checks if ac.id == "t-bbbbbbbbbb:spec-unit")
+    assert namespaced.mode == "must_pass"
+    resolved = {ac.id: resolve_check_mode(ac.id, ac.mode) for ac in checks}
+    assert resolved["spec-unit"] == "must_pass"
+    assert resolved["t-bbbbbbbbbb:spec-unit"] == "must_pass"
+
+
 def test_expect_red_namespaced_preserves_expect_red_mode() -> None:
     pairs = [
         (
@@ -285,6 +301,41 @@ def test_ac_check_map_kind_matching_empty_wildcard_and_explicit_mismatch() -> No
     assert mapped == {"AC-0001": ["unit"]}
 
 
+def test_reconstruct_binds_only_canonical_id_and_rejects_renamed_spec() -> None:
+    task_id = "t-aaaaaaaaaa"
+    pairs = [(task_id, _brief(
+        _ac("unit", "same", "pytest -q", mode="must_pass"),
+        frozen_paths=["tests/unit/**"],
+    ))]
+    contract = _contract(replay_paths=["src/**"])
+    files = ["src/app.py"]
+    expected, attribution = blind._merged_approved_check_specs_with_attribution(
+        pairs, contract, files
+    )
+    renamed = f"{task_id}:unit"
+    assert blind.resolve_required_frozen_paths_for_check(
+        renamed, expected["unit"], contract, pairs, files
+    ) == []
+    assert blind.resolve_required_frozen_paths_for_check(
+        "unit", expected["unit"], contract, pairs, files
+    ) == ["tests/unit/**"]
+    with pytest.raises(ValueError, match=r"cannot map executable criterion AC-0001 \(unit\)"):
+        blind.reconstruct_ac_bindings(pairs, contract, files, {renamed: dict(expected["unit"])})
+    _rows, _catalog, bound = blind.reconstruct_ac_bindings(
+        pairs, contract, files, {**expected, renamed: dict(expected["unit"])}
+    )
+    assert bound == {"AC-0001": ["unit"]}
+    with pytest.raises(ValueError, match=r"cannot map executable criterion AC-0001 \(unit\)"):
+        blind._build_ac_check_map(
+            pairs, expected, source_check_ids=attribution,
+            strict_attribution=True, expected_specs={},
+        )
+    _rows, _catalog, legacy = blind._build_ac_check_map(
+        pairs, {renamed: dict(expected["unit"])}
+    )
+    assert legacy == {"AC-0001": [renamed]}
+
+
 # ── F11: truncation flags ───────────────────────────────────────────────────
 
 
@@ -397,6 +448,26 @@ def test_prompt_keeps_normal_ids_when_namespaced_id_hidden(tmp_path: Path) -> No
     assert 'approved_check_ids: ["FZ"]' in prompt
     assert "t-0123456789" not in prompt
     assert "Approved check IDs unavailable" not in prompt
+
+
+def test_prompt_projects_raw_id_colliding_with_blind_label(tmp_path: Path) -> None:
+    pack = _prompt_pack(tmp_path, "blind-collide.md", [
+        'approved_checks: {"unit":"pytest -q","AC-0001":"ruff check"}',
+        'ac_check_map: {"AC-0001":["unit"],"AC-0002":["AC-0001"]}',
+    ])
+    prompt = blind.render_blind_pack_for_prompt(pack)
+    ids = next(line for line in prompt.splitlines() if line.startswith("approved_check_ids:"))
+    assert ids == 'approved_check_ids: ["AC-0002", "unit"]'
+    hidden = _prompt_pack(tmp_path, "blind-frozen-label.md", [
+        'approved_checks: {"AC-0001":"pytest -q","FZ":"ruff check"}',
+        'ac_check_map: {"AC-0001":["unit"]}',
+    ])
+    hidden_prompt = blind.render_blind_pack_for_prompt(hidden)
+    hidden_ids = next(
+        line for line in hidden_prompt.splitlines() if line.startswith("approved_check_ids:")
+    )
+    assert hidden_ids == 'approved_check_ids: ["FZ"]'
+    assert "Approved check IDs unavailable" not in hidden_prompt
 
 
 # ── F25: delta pack honors ac_check_map in overhead/budget ──────────────────

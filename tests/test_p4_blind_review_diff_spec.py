@@ -284,3 +284,66 @@ def test_p4_missing_delete_permission_unreadable_and_blocked(tmp_path, monkeypat
     text_blocked, names_blocked = _workspace_diff_p4(root, ["src/link.py"], info=info)
     assert names_blocked == set()
     assert "deleted file mode" not in text_blocked
+
+
+def test_workspace_diff_p4_fail_closed_opened_fstat_and_where(tmp_path, monkeypatch):
+    root = _project(tmp_path, "failclosed")
+    fake = _install(monkeypatch, root)
+    info = P4WorkspaceInfo(True, root, "cli")
+
+    def opened_fail(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "opened" in args:
+            return subprocess.CompletedProcess(args, 1, "", "opened failed")
+        return fake(cwd, args, stdin_text=stdin_text, timeout=timeout)
+
+    monkeypatch.setattr(perforce, "_run_p4", opened_fail)
+    with pytest.raises(subprocess.SubprocessError, match="p4 opened failed"):
+        _workspace_diff_p4(root, ["src/app.py"], info=info)
+
+    def fstat_fail(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "fstat" in args:
+            return subprocess.CompletedProcess(args, 1, "", "fstat failed")
+        return fake(cwd, args, stdin_text=stdin_text, timeout=timeout)
+
+    monkeypatch.setattr(perforce, "_run_p4", fstat_fail)
+    with pytest.raises(P4DiffParseError, match="p4 fstat failed"):
+        _workspace_diff_p4(root, ["src/app.py"], info=info)
+
+    entry = perforce.P4OpenedEntry(
+        "//depot/src/old.py", "//cli/src/old.py", "move/delete", "1", "default", "text",
+        "//depot/src/new.py",
+    )
+    entry.rel_path = "src/old.py"
+
+    def where_fail(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "where" in args:
+            return subprocess.CompletedProcess(args, 1, "", "where failed")
+        return fake(cwd, args, stdin_text=stdin_text, timeout=timeout)
+
+    monkeypatch.setattr(blind_review, "list_p4_opened", lambda *_a, **_k: ([entry], True))
+    monkeypatch.setattr(perforce, "_run_p4", where_fail)
+    with pytest.raises(P4DiffParseError, match="p4 where failed"):
+        _workspace_diff_p4(root, None, info=info)
+
+
+def test_p4_non_utf8_edit_digest_changes_diff_sha256(tmp_path, monkeypatch):
+    root = _project(tmp_path, "nonutf8")
+    fake = _install(monkeypatch, root)
+    rel = "src/app.py"
+    fake.fstat[rel] = {
+        "depotFile": "//depot/src/app.py",
+        "haveRev": "2",
+        "path": str(root / "src" / "app.py"),
+    }
+    fake.sections[rel] = (
+        "--- //depot/src/app.py#1\n+++ //depot/src/app.py#2\n@@ -1 +1 @@\n-\ufffd\n+\ufffd\n"
+    )
+    info = P4WorkspaceInfo(True, root, "cli")
+    (root / "src" / "app.py").write_bytes(b"\x80")
+    text_a, names_a = _workspace_diff_p4(root, [rel], info=info)
+    (root / "src" / "app.py").write_bytes(b"\x81")
+    text_b, names_b = _workspace_diff_p4(root, [rel], info=info)
+    assert names_a == names_b == {rel}
+    assert "\\ content-sha256 " in text_a and "\\ content-sha256 " in text_b
+    assert text_a != text_b
+    assert compute_patch_diff_sha256(text_a, [rel]) != compute_patch_diff_sha256(text_b, [rel])

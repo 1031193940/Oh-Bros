@@ -86,6 +86,17 @@ def test_validate_replay_paths_rejects_invalid_entries(bad: str) -> None:
         validate_replay_paths([bad])
 
 
+def test_validate_replay_paths_strips_whitespace_before_slash_checks() -> None:
+    assert validate_replay_paths([" src/** ", " ./src//app.py ", "\tfrontend/\t", " src\\app.py "]) == [
+        "src/**",
+        "src/app.py",
+        "frontend/",
+    ]
+    for bad in (" /etc", " .", " ./", " ./ ", " \\abs", " c:/foo", " src/../x ", " src/app.py\n "):
+        with pytest.raises(ValueError):
+            validate_replay_paths([bad])
+
+
 def test_validate_replay_paths_rejects_non_list_and_non_str() -> None:
     for bad in ("src/app.py", None, ("src/app.py",)):
         with pytest.raises(ValueError):

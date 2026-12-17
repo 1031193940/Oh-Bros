@@ -5433,7 +5433,9 @@ def _collect_integration_checks(
                 if prev == (cmd, eff_mode):
                     continue
                 if int_ac.id not in project_ids:
-                    int_ac = int_ac.model_copy(update={"id": f"{task['task_id']}:{int_ac.id}"})
+                    int_ac = int_ac.model_copy(
+                        update={"id": f"{task['task_id']}:{int_ac.id}", "mode": eff_mode}
+                    )
             seen[int_ac.id] = (cmd, eff_mode)
             task_checks.append(int_ac)
     merged, contract_frozen = merge_effective_checks(

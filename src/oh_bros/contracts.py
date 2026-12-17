@@ -32,11 +32,12 @@ def validate_replay_paths(value: list[str]) -> list[str]:
     for raw in value:
         if not isinstance(raw, str):
             raise ValueError("replay_paths entries must be strings")
-        if not raw.strip() or any(ch in raw for ch in ("\x00", "\r", "\n")):
+        stripped = raw.strip()
+        if not stripped or any(ch in raw for ch in ("\x00", "\r", "\n")):
             raise ValueError(f"invalid replay path: {raw!r}")
-        if raw[0] in ("/", "\\"):
+        if stripped[0] in ("/", "\\"):
             raise ValueError(f"replay path must be repo-relative: {raw!r}")
-        item = raw.replace("\\", "/")
+        item = stripped.replace("\\", "/")
         while item.startswith("./"):
             item = item[2:]
         item = re.sub(r"/{2,}", "/", item)

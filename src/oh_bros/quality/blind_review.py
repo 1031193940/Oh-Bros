@@ -31,9 +31,9 @@ from oh_bros.contracts import (
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
 from oh_bros.quality.report_parser import _escape_upstream_close
 from oh_bros.quality.review_pack_meta import (
-    AC_INLINE_BYTES, ApprovedCheckSpec, _sanitize_spec_text, _sanitize_text, ac_metadata,
-    blinded_criteria_with_source, build_delta_rereview_pack, parse_ac_check_map_state,
-    verified_ac_body, write_ac_sidecar,
+    AC_INLINE_BYTES, ApprovedCheckSpec, _reject_duplicate_json_keys, _sanitize_spec_text,
+    _sanitize_text, ac_metadata, blinded_criteria_with_source, build_delta_rereview_pack,
+    parse_ac_check_map_state, verified_ac_body, write_ac_sidecar,
     sanitize_blind_review_text as sanitize_blind_review_text,
 )
 from oh_bros.host_family import resolve_host_native_family
@@ -416,8 +416,10 @@ def _read_pack_manifest(pack_path: Path, limit: int) -> Mapping[str, Any] | None
             data = _read_bounded(stream, limit)
         if len(data) > limit:
             return None
-        decoded = json.loads(data.decode("utf-8", errors="replace"))
-    except (OSError, ValueError, RecursionError):
+        decoded = json.loads(
+            data.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys
+        )
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     return decoded if isinstance(decoded, Mapping) else None
 
@@ -541,8 +543,11 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
                 continue
             if prompt and key not in needed:
                 continue
-            manifest_value = manifest.get(key)
+            if key not in manifest:
+                continue
+            manifest_value = manifest[key]
             if manifest_value is None:
+                unavailable.add(key)
                 continue
             fields[key] = (
                 manifest_value
@@ -607,8 +612,22 @@ def render_blind_pack_for_prompt(
                 reverse_map.setdefault(check_id, set()).add(blind_id)
     projected: set[str] = set()
     hidden_namespaced = False
+    check_map = (
+        parsed_map.value
+        if parsed_map.state == "valid" and isinstance(parsed_map.value, Mapping)
+        else None
+    )
     for check_id in approved_ids:
         if ":" in check_id:
+            mapped = reverse_map.get(check_id)
+            if mapped:
+                projected.update(mapped)
+            else:
+                hidden_namespaced = True
+            continue
+        # A raw id that is also a blind label (and not bound to itself) is ambiguous.
+        bound = check_map.get(check_id) if check_map is not None else None
+        if isinstance(bound, list) and check_id not in bound:
             mapped = reverse_map.get(check_id)
             if mapped:
                 projected.update(mapped)
@@ -1224,6 +1243,8 @@ def _build_ac_check_map(
     approved_specs: Mapping[str, Mapping[str, Any]],
     *,
     source_check_ids: Mapping[tuple[str, str, str, str, str], str] | None = None,
+    strict_attribution: bool = False,
+    expected_specs: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], dict[str, list[str]]]:
     rows, catalog, sources = blinded_criteria_with_source(pairs)
     ac_check_map: dict[str, list[str]] = {}
@@ -1242,14 +1263,10 @@ def _build_ac_check_map(
             eff_mode = str(resolve_check_mode(ac_id, ac.mode))
             kind_norm = _normalize_check_kind(ac.kind)
             raw_kind = ac.kind.strip() if isinstance(ac.kind, str) and ac.kind.strip() else ""
-            candidates: list[str] = []
-            for candidate in (ac_id, f"{task_id}:{ac_id}"):
-                if candidate and candidate not in candidates:
-                    candidates.append(candidate)
+            mapped: str | None = None
             if source_check_ids is not None:
                 raw_mode = str(ac.mode or "")
                 text = str(ac.text or "")
-                mapped = None
                 for key in (
                     (task_id, ac_id, cmd, eff_mode, kind_norm),
                     (task_id, ac_id, cmd, raw_mode, kind_norm),
@@ -1264,8 +1281,17 @@ def _build_ac_check_map(
                     if isinstance(found, str) and found.strip():
                         mapped = found.strip()
                         break
-                if mapped and mapped not in candidates:
-                    candidates.append(mapped)
+            if strict_attribution:
+                if mapped is None or expected_specs is None or mapped not in expected_specs:
+                    raise ValueError(f"cannot map executable criterion {blind_id} ({ac.id})")
+                candidates = [mapped]
+            elif mapped is not None:
+                candidates = [mapped]
+            else:
+                candidates = []
+                for candidate in (ac_id, f"{task_id}:{ac_id}"):
+                    if candidate and candidate not in candidates:
+                        candidates.append(candidate)
             source_matched: list[str] = []
             for candidate in candidates:
                 spec = approved_specs.get(candidate)
@@ -1303,19 +1329,27 @@ def reconstruct_ac_bindings(
     *,
     task_scoped: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]], dict[str, list[str]]]:
+    expected_specs: Mapping[str, Any]
     if task_scoped:
         if not pairs:
+            expected_specs = {}
             attribution: dict[tuple[str, str, str, str, str], str] = {}
         else:
             task_id, target_brief = pairs[0]
-            _specs, attribution = _task_scoped_approved_check_specs_with_attribution(
+            expected_specs, attribution = _task_scoped_approved_check_specs_with_attribution(
                 task_id, target_brief, contract, target_files
             )
     else:
-        _specs, attribution = _merged_approved_check_specs_with_attribution(
+        expected_specs, attribution = _merged_approved_check_specs_with_attribution(
             pairs, contract, target_files
         )
-    return _build_ac_check_map(pairs, approved_specs, source_check_ids=attribution)
+    return _build_ac_check_map(
+        pairs,
+        approved_specs,
+        source_check_ids=attribution,
+        strict_attribution=True,
+        expected_specs=expected_specs,
+    )
 
 
 def _is_probably_binary(data: bytes) -> bool:
@@ -1779,6 +1813,8 @@ def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None
     if not saw_new:
         insert_at = 2 if any(line.startswith("--- ") for line in out) else 1
         out.insert(insert_at, f"+++ b/{rel}")
+    if not is_binary and digest:
+        out.append(f"\\ content-sha256 {digest}")
     return "\n".join(out).rstrip("\n") + "\n"
 
 
@@ -1868,7 +1904,10 @@ def _workspace_diff_p4(
                 by_key[fold(key.replace("\\", "/"))] = entry
 
     move_specs = [e.moved_file for e in opened if e.moved_file]
-    where = resolve_p4_where_paths(project_root, move_specs) if move_specs else {}
+    where = (
+        resolve_p4_where_paths(project_root, move_specs, raise_on_error=True)
+        if move_specs else {}
+    )
 
     def mapped_rel(entry: P4OpenedEntry | None, spec: str | None) -> str | None:
         if entry is not None and entry.rel_path:
@@ -1968,7 +2007,9 @@ def _workspace_diff_p4(
         extra_probe[rel] = status
         extra.append(rel)
     inspected = (
-        inspect_p4_concrete_paths(project_root, extra, case_insensitive=case_insensitive)
+        inspect_p4_concrete_paths(
+            project_root, extra, case_insensitive=case_insensitive, raise_on_error=True,
+        )
         if extra else {}
     )
     extra_tracked = [
@@ -2041,7 +2082,10 @@ def _workspace_diff_p4(
             section = _p4_delete_section(rel, data, truncated=truncated or (bool(depot and have) and budget <= 0))
         else:
             blob, is_binary = extra_diffs[rel] if rel in extra_diffs else diffs.get(rel, ("", False))
-            digest = _p4_live_digest(project_root, project_resolved, rel) if is_binary else None
+            digest = (
+                _p4_live_digest(project_root, project_resolved, rel)
+                if (is_binary or "\ufffd" in blob) else None
+            )
             body = _p4_edit_section(rel, blob, is_binary=is_binary, digest=digest)
             empty = not blob.strip() and not is_binary
             if kind == "integrate" and (opened_entry is None or not opened_entry.have_rev or empty):
@@ -3257,10 +3301,10 @@ def _git_delta_pack_payload(
         spec_truncated = len(full) > _MAX_SPEC_CHARS
         summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
         ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
-    regression_proof = _integration_evidence(
+    regression_proof = _sanitize_spec_text(_integration_evidence(
         ledger, run_id, state_id, spec_digest,
         omit_cmds_for_ids=_inline_check_ids(integrated_briefs, spec_truncated),
-    )
+    ))
     ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
     ac_headers = (
         f"run_id: {run_id}\n"
@@ -3320,6 +3364,8 @@ def _git_delta_pack_payload(
         max_chars_override=1_000_000_000,
     )
     overhead = len(probe) - len("(empty delta)") + len(policy_line) + len(ac_section) + len("diff_truncated: false\n")
+    if overhead > max_chars:
+        raise ValueError("delta review pack overhead exceeds max_chars budget")
     remaining = max(0, max_chars - overhead)
     omitted_set: set[str] = set(target_diff_files).difference(patches)
     delta_parts: list[str] = []

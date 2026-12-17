@@ -742,3 +742,86 @@ def test_ac_check_map_emitted_in_standard_and_delta_packs_and_stripped_from_prom
         )
     )
     assert "ac_check_map" not in empty_manifest
+
+
+def test_manifest_duplicate_keys_and_explicit_null_fail_closed(tmp_path):
+    from oh_bros.quality.review_pack_meta import parse_approved_check_specs_state
+
+    pack = tmp_path / "blind-manifest-strict.md"
+    pack.write_text("# Blind\nreview_target: integration\n\nbody\n", encoding="utf-8")
+    manifest = blind.pack_manifest_path(pack)
+    manifest.write_text(
+        '{"approved_checks": {"A": "pytest", "A": "other"}, '
+        '"approved_check_specs": {"A": {"cmd": "pytest", "mode": "must_pass", "kind": ""}}}',
+        encoding="utf-8",
+    )
+    meta = blind.parse_blind_review_pack_metadata(pack, max_stream_bytes=10_000)
+    assert meta.get("approved_checks_truncated") == "true"
+    assert meta.get("approved_check_specs_truncated") == "true"
+    assert "approved_checks" not in meta and "approved_check_specs" not in meta
+
+    manifest.write_text(
+        json.dumps({"approved_checks": {"A": "pytest"}, "approved_check_specs": None}),
+        encoding="utf-8",
+    )
+    meta = blind.parse_blind_review_pack_metadata(pack, max_stream_bytes=10_000)
+    assert json.loads(meta["approved_checks"]) == {"A": "pytest"}
+    assert meta.get("approved_check_specs_truncated") == "true"
+    assert "approved_check_specs" not in meta
+    assert parse_approved_check_specs_state(meta).state == "invalid"
+
+    manifest.write_bytes(b'{"approved_checks": "\xff"}')
+    meta = blind.parse_blind_review_pack_metadata(pack, max_stream_bytes=10_000)
+    assert meta.get("approved_checks_truncated") == "true"
+    assert "approved_checks" not in meta
+
+
+def _delta_with_task(tmp_path: Path, run_id: str, request_id: str):
+    root, base = _delta_repo(tmp_path)
+    ledger = _ledger()
+    ledger.ensure_run(run_id, str(root), base_commit=base)
+    branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    ledger.set_run_integration_info(run_id, branch=branch, worktree=str(root))
+    brief = TaskBrief(
+        goal="Delta proof", access=AccessMode.WRITE, write_scope=["src/**"],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="fixed", check="pytest -q")],
+    )
+    row, _ = ledger.prepare_task(
+        run_id=run_id, request_id=request_id, project_root=str(root), brief=brief,
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET integrated=1, state='accepted' WHERE task_id=?",
+            (str(row["task_id"]),),
+        )
+    (root / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(root, "commit", "-am", "delta")
+    return ledger, root, base
+
+
+def test_delta_regression_proof_redacts_task_ids(tmp_path, paths):
+    run_id = "r-m3-delta-redact"
+    ledger, root, base = _delta_with_task(tmp_path, run_id, "delta-redact")
+    ledger.record_integration_verification(
+        run_id, integration_state_id="git:historical", spec_digest="digest", passed=True,
+        checks=[{
+            "id": "t-0123456789:spec-unit", "cmd": "pytest -q", "exit_code": 0, "excerpt": "ok",
+        }],
+    )
+    pack = blind.build_git_delta_review_pack_bundle(
+        ledger, run_id, root, f"git:{base}", paths=paths
+    )
+    proof = pack.pack_path.read_text(encoding="utf-8").split("## Red-to-Green Regression Proof", 1)[1]
+    proof = proof.split("##", 1)[0]
+    assert "t-0123456789" not in proof
+    assert "[REDACTED_TASK]:spec-unit" in proof
+
+
+def test_delta_pack_rejects_when_overhead_exceeds_max_chars(tmp_path, paths):
+    run_id = "r-m3-delta-overhead"
+    ledger, root, base = _delta_with_task(tmp_path, run_id, "delta-overhead")
+    with pytest.raises(ValueError, match="delta review pack overhead exceeds max_chars budget"):
+        blind.build_git_delta_review_pack(
+            ledger, run_id, root, f"git:{base}", paths=paths, max_chars=64
+        )
