@@ -7181,6 +7181,8 @@ def _run_claimed_attempt(
             return finish_attempt(state=TaskState.FAILED, obs=obs)
 
         try:
+            if revert_res.reverted_files:
+                _cleanup_windows_ps_transcripts()
             ws_obs = _observe_workspace() if revert_res.reverted_files or revert_failures else pre_obs
         except WorkspaceSnapshotError as exc:
             poisoned_workspace = True

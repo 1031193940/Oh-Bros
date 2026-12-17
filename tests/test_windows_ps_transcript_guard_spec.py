@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -11,14 +12,18 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+import test_m1_win_sandbox_failfast_spec as fallback
+import test_p2a_write_fresh_reuse_and_carry_spec as takeover
 from oh_bros import mcp_server, native_verify, runner
 from oh_bros.contracts import TaskState
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace import integrator
 from oh_bros.workspace import ps_transcript as ps
+from oh_bros.workspace.hydrate import HydrationResult
 from oh_bros.workspace.isolation import PreparedWorkspace
 
+lab, worker = takeover.lab, takeover.worker
 RUN = "r-ps-transcript"
 FILENAME = "PowerShell_transcript.HOST.ABCDEF.20240101120000.txt"
 FILENAME2 = "PowerShell_transcript.HOST.GHIJKL.20240101120001.txt"
@@ -120,6 +125,10 @@ def test_transcript_relative_path_and_filename_validation():
         assert matches(prefix + FILENAME, empty)
     assert not matches(f"frontend/{FILENAME}", empty)
     assert not matches(f"202401/{FILENAME}", empty)
+    assert not matches(FILENAME, ps.WindowsPowerShellTranscriptPolicy(enabled=True))
+    for prefix in (" fixtures", " .venv", " .git", " ", "PS_Logs .", "nested/dot.", "nested/space ", "nested/\tname"):
+        assert not matches(f"{prefix}/{LOG}", DEFAULT_POLICY), prefix
+    assert not matches(LOG + " ", DEFAULT_POLICY)
 
 
 def test_header_validation_accepts_real_forms_and_rejects_spoof_or_padding():
@@ -283,13 +292,44 @@ def test_cleanup_rejects_tracked_and_staged_files(repo):
 def test_cleanup_rejects_frozen_protected_and_excluded_paths(snapshot):
     target = _put(snapshot.work_dir / LOG)
     for options in (dict(frozen_paths=["PS_Logs/**"]), dict(protected_paths=[FILENAME]),
-                    dict(exclude_paths=[LOG]), dict(exclude_paths=["PS_Logs/**"])):
+                    dict(frozen_paths=["/PS_Logs/**"]), dict(protected_paths=[r"\PS_Logs\**"]),
+                    dict(exclude_paths=[LOG]), dict(exclude_paths=["PS_Logs/**"]), dict(exclude_paths=["/PS_Logs/**"])):
         assert cleanup(snapshot, **options) == [] and target.exists(), options
-    assert cleanup(snapshot, frozen_paths=["", "   "]) == [LOG]
-    assert not target.exists()
+    literal = LOG.replace("HOST", "HOST[a]")
+    kept = _put(snapshot.work_dir / literal)
+    assert cleanup(snapshot, frozen_paths=["", "   ", "/"], protected_paths=["./"],
+                   exclude_paths=["/", f" /.//./{literal.lower()}/// "]) == [LOG]
+    assert not target.exists() and kept.exists()
 
 
-def test_cleanup_rejects_symlink_and_junction(snapshot, tmp_path, monkeypatch):
+def test_cleanup_requires_known_mode_and_skips_unreadable_entries(snapshot, monkeypatch):
+    target = _put(snapshot.work_dir / LOG)
+    assert cleanup(PreparedWorkspace("unknown", snapshot.work_dir, snapshot.project_root)) == []
+    blocked = _put(snapshot.work_dir / SECOND_LOG)
+    detect = ps.is_reparse_or_symlink
+
+    def deny_one(path):
+        if path == blocked:
+            raise PermissionError
+        return detect(path)
+
+    monkeypatch.setattr(ps, "is_reparse_or_symlink", deny_one)
+    assert cleanup(snapshot) == [LOG] and not target.exists() and blocked.exists()
+
+
+def test_cleanup_rejects_rewritten_paths_before_reading(snapshot):
+    target = _put(snapshot.work_dir / LOG)
+    with patch.object(ps.os, "open", side_effect=AssertionError("unsafe path opened")):
+        assert not ps._try_cleanup_candidate(snapshot.work_dir, " /" + LOG)
+        with patch.object(ps, "resolve_inside", return_value=target):
+            assert not ps._try_cleanup_candidate(snapshot.work_dir, SECOND_LOG)
+    with patch.object(ps, "_win32_final_path_for_fd", return_value=str(snapshot.work_dir / SECOND_LOG)):
+        with patch.object(ps.os, "read") as read:
+            assert cleanup(snapshot) == [] and target.exists()
+            read.assert_not_called()
+
+
+def test_cleanup_rejects_symlink_and_junction(snapshot, tmp_path, monkeypatch, request):
     outside = tmp_path / "outside"
     target = _put(outside / "20240101" / FILENAME)
     snapshot.work_dir.mkdir()
@@ -297,8 +337,10 @@ def test_cleanup_rejects_symlink_and_junction(snapshot, tmp_path, monkeypatch):
     if os.name == "nt":
         import _winapi
         _winapi.CreateJunction(str(outside), str(link))
+        request.addfinalizer(link.rmdir)
     else:
         link.symlink_to(outside, target_is_directory=True)
+        request.addfinalizer(link.unlink)
     assert cleanup(snapshot) == [] and target.exists()
     leaf = _put(snapshot.work_dir / "frontend" / LOG)
     detect = ps.is_reparse_or_symlink
@@ -320,6 +362,50 @@ def test_cleanup_rechecks_file_identity_before_retry(snapshot):
         with patch.object(ps.time, "sleep", side_effect=lambda seconds: replacement.replace(target)):
             assert cleanup(snapshot) == []
     assert unlink.call_count == 1 and target.read_bytes() == b"real edit"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 directory sharing semantics")
+def test_cleanup_pins_parents_through_retry_and_releases_only_current_dir(snapshot, monkeypatch):
+    work = snapshot.work_dir
+    target = _put(work / LOG)
+    remove = Path.rmdir
+    checked = []
+
+    def assert_pinned(directory):
+        with pytest.raises(PermissionError):
+            directory.rename(directory.with_name("moved"))
+        checked.append(directory)
+
+    def prune(directory):
+        assert_pinned(directory.parent)
+        remove(directory)
+
+    unlink = os.unlink
+    with patch.object(ps.os, "unlink", side_effect=PermissionError) as attempt:
+        def retry(_):
+            for parent in (work, target.parent.parent, target.parent):
+                assert_pinned(parent)
+            attempt.side_effect = unlink
+
+        monkeypatch.setattr(ps.time, "sleep", retry)
+        monkeypatch.setattr(Path, "rmdir", prune)
+        assert cleanup(snapshot) == [LOG]
+    assert checked == [work, target.parent.parent, target.parent, target.parent.parent, work]
+    assert not target.parent.parent.exists()
+    work.rename(work.with_name("released"))
+
+
+@pytest.mark.parametrize("during_retry", [True, False])
+def test_cleanup_rechecks_ancestor_reparse_before_retry_and_pruning(snapshot, during_retry):
+    target = _put(snapshot.work_dir / LOG)
+    detect, unlink = ps.is_reparse_or_symlink, os.unlink
+    with patch.object(ps.os, "unlink", side_effect=[PermissionError(), None] if during_retry else unlink) as attempt:
+        def reparse(path):
+            return (attempt.called and path == target.parent.parent) or detect(path)
+
+        with patch.object(ps, "is_reparse_or_symlink", reparse), patch.object(ps.time, "sleep"):
+            assert cleanup(snapshot) == ([] if during_retry else [LOG])
+        assert attempt.call_count == 1 and target.parent.is_dir()
 
 
 def _add_mock_agent(tmp_path: Path, script: Path, agent_id: str, family: str) -> None:
@@ -352,11 +438,40 @@ def _assert_clean_patch(path):
     assert "PowerShell_transcript" not in patch_text and "PS_Logs" not in patch_text
 
 
-def test_runner_cleanup_excludes_transcript_from_wide_scope_diff(repo, tmp_path):
+def test_runner_cleanup_before_takeover(lab, worker, tmp_path, monkeypatch, windows_policy):
+    task_id, work = takeover._resume_writer(lab, tmp_path, monkeypatch)
+    transcript = _put(work / LOG)
+    result = runner.execute_task(task_id, paths=lab.paths)
+    assert result.state == TaskState.SUCCEEDED and result.observed.context.workspace_reused
+    assert worker.turns and not transcript.exists()
+
+
+def test_runner_cleanup_before_codex_fallback(tmp_path, monkeypatch, windows_policy):
+    fallback._configure_windows_codex(tmp_path, monkeypatch)
+    paths = fallback._paths(tmp_path, monkeypatch)
+    _, _, task_id = fallback._prepare_runner_task(paths, tmp_path / "project", monkeypatch)
+    calls = []
+
+    def spawn(argv, *, cwd, **kwargs):
+        calls.append(argv)
+        if len(calls) == 1:
+            _put(Path(cwd) / LOG)
+            return fallback._ExitedWorker(fallback._codex_events([(fallback._SPAWN_FAILURE, 1)] * 3))
+        assert not (Path(cwd) / LOG).exists()
+        return fallback._ExitedWorker(fallback._codex_events([("ok", 0)]))
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn)
+    result = runner.execute_task(task_id, paths=paths)
+    assert result.state == TaskState.SUCCEEDED and len(calls) == 2
+
+
+@pytest.mark.parametrize("revert_ignore", [False, True])
+def test_runner_cleanup_excludes_transcript_from_wide_scope_diff(repo, tmp_path, revert_ignore):
     worker = tmp_path / "ps_worker.py"
     worker.write_text(
         "import pathlib\n"
         "root = pathlib.Path.cwd()\n"
+        f"if {revert_ignore}: (root / '.gitignore').write_text('PS_Logs/\\n')\n"
         "(root / 'src' / 'math_mod.py').write_text("
         "'def add(a, b):\\n    return a + b\\n', encoding='utf-8')\n"
         f"p = root / 'PS_Logs' / '20240101' / {FILENAME!r}\n"
@@ -367,16 +482,17 @@ def test_runner_cleanup_excludes_transcript_from_wide_scope_diff(repo, tmp_path)
     )
     _add_mock_agent(tmp_path, worker, "mock-ps", "fam_ps")
 
-    prep = _prepare_write(repo, ["**"], "mock-ps", safety_override_reason="wide scope transcript regression")
+    scope = ["src/**", "PS_Logs/**"] if revert_ignore else ["**"]
+    prep = _prepare_write(repo, scope, "mock-ps", safety_override_reason="wide scope transcript regression")
     result = runner.execute_task(prep["task_id"])
 
     assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
     obs = result.observed
-    assert obs.scope_violations == []
-    assert obs.reverted_violations == []
+    assert obs.scope_violations == obs.reverted_violations == ([".gitignore"] if revert_ignore else [])
     assert not [p for p in obs.untracked_files if "PowerShell_transcript" in p]
-    assert "T1" not in obs.matched_ratchet_triggers
-    assert obs.risk_effective in ("low", "medium")
+    if not revert_ignore:
+        assert "T1" not in obs.matched_ratchet_triggers
+        assert obs.risk_effective in ("low", "medium")
     assert obs.diff_artifact_ref is not None
     _assert_clean_patch(Path(obs.diff_artifact_ref))
     worktree = Path(obs.cwd)
@@ -438,12 +554,50 @@ def test_native_verify_and_release_gate_cleanup_and_integration_review(repo, tmp
     assert "PowerShell_transcript" not in Path(pack_path).read_text(encoding="utf-8")
 
 
-def test_native_git_refresh_cleanup_prevents_dirty_conflict(repo):
+@pytest.fixture
+def hydrate_log(monkeypatch):
+    def hydrate(*, work_dir, **kwargs):
+        _put(work_dir / SECOND_LOG)
+        return HydrationResult(steps_run=["custom:hydrate"])
+
+    monkeypatch.setattr(native_verify, "hydrate_workspace", hydrate)
+
+
+def test_native_verify_preserves_legacy_hydrated_log_and_cleans_after_revert(repo, hydrate_log, windows_policy):
+    windows_policy.return_value = ps.WindowsPowerShellTranscriptPolicy()
+    # Only .gitignore is out of scope. The re-exposed log would otherwise enter the patch.
+    prep = _prepare_write(repo, ["src/**", LOG])
+    windows_policy.return_value = DEFAULT_POLICY
+    work = Path(prep["worktree_path"])
+    _put(work / "src/math_mod.py", b"def add(a, b):\n    return a + b\n")
+    _put(work / ".gitignore", FILENAME.encode())
+    exposed = _put(work / LOG)
+    submitted = json.loads(mcp_server.oh_bros_report_submit(
+        run_id=RUN, task_id=prep["task_id"], raw_report=REPORT, files_touched=["src/math_mod.py"],
+        duration_s=0.1, succeeded=True, lease_token=prep["lease_token"],
+    ))
+    row = Ledger(resolve_paths().db_path).get_task(prep["task_id"])
+    obs = json.loads(row["result_json"])["observed"]
+    assert submitted["ok"] and submitted["state"] == TaskState.SUCCEEDED.value, submitted
+    assert obs["reverted_violations"] == [".gitignore"]
+    assert not obs["untracked_files"] and not exposed.exists()
+    assert (work / SECOND_LOG).read_bytes() == PS5 and not obs["revert_failures"]
+    _assert_clean_patch(Path(obs["diff_artifact_ref"]))
+
+
+def test_native_git_refresh_cleanup_prevents_dirty_conflict(repo, hydrate_log):
     original_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     prep = _prepare_write(repo, ["src/math_mod.py"])
     task_id = prep["task_id"]
     worktree = Path(prep["worktree_path"])
     transcript = _put(worktree / LOG)
+    meta = resolve_paths().runs_dir / RUN / "tasks" / task_id / "native_workspace.json"
+    hints = json.loads(meta.read_text(encoding="utf-8"))
+    assert SECOND_LOG not in hints["hydrated_file_hashes"] and not (worktree / SECOND_LOG).exists()
+    legacy = f"legacy/{LOG}"
+    _put(worktree / legacy)
+    hints["hydrated_file_hashes"][legacy] = hashlib.sha256(PS5).hexdigest()
+    meta.write_text(json.dumps(hints), encoding="utf-8")
 
     _git(repo, "checkout", "-b", "ps-integration")
     (repo / "src" / "other.py").write_text("VAL = 2\n", encoding="utf-8")
@@ -458,19 +612,26 @@ def test_native_git_refresh_cleanup_prevents_dirty_conflict(repo):
 
     assert status == "refreshed", detail
     assert not transcript.exists()
+    assert not (worktree / SECOND_LOG).exists()
+    assert SECOND_LOG not in json.loads(meta.read_text(encoding="utf-8"))["hydrated_file_hashes"]
     assert (worktree / "src" / "other.py").read_text(encoding="utf-8") == "VAL = 2\n"
 
 
-def test_native_snapshot_refresh_distinguishes_real_edits_from_transcripts(tmp_path, windows_policy, monkeypatch):
+def test_native_snapshot_refresh_distinguishes_real_edits_from_transcripts(tmp_path, windows_policy, monkeypatch, hydrate_log):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     project = tmp_path / "project"
     _put(project / "app.txt", b"before")
+    _put(project / "old" / LOG)
     prep = _prepare_write(project, ["app.txt"])
     work = Path(prep["worktree_path"])
+    assert (work / "old" / LOG).exists() and not (work / SECOND_LOG).exists()
+    baseline = work.with_name(work.name + ".baseline")
+    assert (baseline / "old" / LOG).exists() and not (baseline / SECOND_LOG).exists()
     paths = resolve_paths()
     ledger = Ledger(paths.db_path)
     integration = paths.runs_dir / RUN / "integration/snapshot"
     _put(integration / "app.txt", b"after")
+    _put(integration / "new" / LOG)
     ledger.set_run_integration_info(RUN, worktree=str(integration))
 
     candidate = _put(work / LOG, b"real edit")
@@ -481,3 +642,5 @@ def test_native_snapshot_refresh_distinguishes_real_edits_from_transcripts(tmp_p
     status, detail = native_verify.refresh_native_worktree_from_integration(RUN, prep["task_id"], ledger, paths)
     assert status == "refreshed", detail
     assert not candidate.exists() and (work / "app.txt").read_bytes() == b"after"
+    assert (work / "new" / LOG).exists() and not (work / SECOND_LOG).exists()
+    assert (baseline / "new" / LOG).exists() and not (baseline / SECOND_LOG).exists()

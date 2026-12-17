@@ -7,12 +7,17 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from oh_bros.workspace.hydrate import resolve_inside
-from oh_bros.workspace.isolation import _ENV_MANAGED_DIRS, _same_or_contains_root, _run_git, _win32_final_path_for_fd, is_reparse_or_symlink
+from oh_bros.workspace.isolation import (
+    _ENV_MANAGED_DIRS, _run_git, _same_or_contains_root, _strip_extended_fs_prefix,
+    _win32_final_path_for_fd, is_reparse_or_symlink,
+)
 from oh_bros.workspace.scope_lock import path_matches_any
 
 IS_WINDOWS = sys.platform == "win32"
@@ -35,6 +40,13 @@ _UNLINK_RETRIES, _UNLINK_DELAY_S = 3, 0.05
 class WindowsPowerShellTranscriptPolicy:
     enabled: bool = False
     relative_output_dirs: tuple[tuple[str, ...], ...] = ()
+
+
+def _safe_segment(part: str) -> bool:
+    return (
+        part not in ("", ".", "..") and part == part.strip() and part == part.rstrip(" .")
+        and ":" not in part and "\x00" not in part and part.casefold() not in _UNSAFE_DIR_NAMES
+    )
 
 
 def _normalize_output_directory(raw: object) -> tuple[str, ...] | None:
@@ -62,10 +74,8 @@ def _normalize_output_directory(raw: object) -> tuple[str, ...] | None:
     normalized = normalized.rstrip("/")
     if not normalized:
         return None
-    for part in tuple(normalized.split("/")):
-        if part in ("", ".", "..") or ":" in part or part.casefold() in _UNSAFE_DIR_NAMES or part != part.rstrip(" ."):
-            return None
-    return tuple(normalized.split("/"))
+    parts = tuple(normalized.split("/"))
+    return parts if all(map(_safe_segment, parts)) else None
 
 
 def get_windows_powershell_transcript_policy() -> WindowsPowerShellTranscriptPolicy:
@@ -111,18 +121,16 @@ def get_windows_powershell_transcript_policy() -> WindowsPowerShellTranscriptPol
 
 
 def is_windows_powershell_transcript_rel(rel: str, policy: WindowsPowerShellTranscriptPolicy) -> bool:
-    if not policy.enabled or not isinstance(rel, str) or not rel or "\x00" in rel or ":" in rel:
-        return False
-    if rel.startswith(("/", "\\")):
+    if not policy.enabled or not isinstance(rel, str) or rel != rel.strip():
         return False
     parts = tuple(rel.replace("\\", "/").split("/"))
-    if any(part in ("", ".", "..") or ":" in part or part.casefold() in _UNSAFE_DIR_NAMES for part in parts):
+    if not all(map(_safe_segment, parts)):
         return False
     directory, filename = parts[:-1], parts[-1]
     if ".." in filename or not _TRANSCRIPT_RE.fullmatch(filename):
         return False
     folded_dir = tuple(part.casefold() for part in directory)
-    for raw_out in policy.relative_output_dirs or ((),):
+    for raw_out in policy.relative_output_dirs:
         out = (raw_out,) if isinstance(raw_out, str) else tuple(raw_out)
         if not out:
             if not directory or _DATE_RE.fullmatch(directory[-1]):
@@ -194,6 +202,13 @@ def _candidates(ws: Any, work: Path, policy: WindowsPowerShellTranscriptPolicy) 
         indexed_cf = {entry.replace("\\", "/").casefold() for entry in indexed}
         tree_cf = {path.replace("\\", "/").casefold() for entry in tree if (path := entry.partition("\t")[2])}
         return [rel for rel in untracked if rel.casefold() not in indexed_cf and rel.casefold() not in tree_cf]
+    elif ws.mode == "dir_snapshot":
+        return _snapshot_candidates(work, policy)
+    else:
+        return []
+
+
+def _snapshot_candidates(work: Path, policy: WindowsPowerShellTranscriptPolicy) -> list[str]:
     candidates: list[str] = []
     stack: list[tuple[Path, str]] = [(work, "")]
     while stack:
@@ -206,9 +221,9 @@ def _candidates(ws: Any, work: Path, policy: WindowsPowerShellTranscriptPolicy) 
         for entry in entries:
             rel = f"{prefix}/{entry.name}" if prefix else entry.name
             full = Path(entry.path)
-            if is_reparse_or_symlink(full) or entry.name.casefold() in _UNSAFE_DIR_NAMES:
-                continue
             try:
+                if not _safe_segment(entry.name) or is_reparse_or_symlink(full):
+                    continue
                 is_dir = entry.is_dir(follow_symlinks=False)
                 is_file = not is_dir and entry.is_file(follow_symlinks=False)
             except OSError:
@@ -250,10 +265,63 @@ def _is_baseline_path(ws: Any, rel: str) -> bool:
     return True
 
 
-def _try_cleanup_candidate(work_dir: Path, rel: str) -> bool:
-    path = resolve_inside(work_dir, rel)
-    if path is None or is_reparse_or_symlink(path):
-        return False
+def _pin_windows_parents(parents: list[Path], root: str, releases: list[Callable[[], object]]) -> None:
+    """Deny directory rename/delete while permitting file changes inside each directory."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class FileInformation(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD), ("times", wintypes.FILETIME * 3),
+            ("volume", wintypes.DWORD), ("size", wintypes.DWORD * 2), ("links", wintypes.DWORD),
+            ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(FileInformation)]
+    kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    final = ctypes.create_unicode_buffer(32768)
+    expected = root
+    for directory in parents:
+        if directory != parents[0]:
+            expected = os.path.join(expected, os.path.normcase(directory.name))
+        # LIST_DIRECTORY | READ_ATTRIBUTES, SHARE_READ | SHARE_WRITE, OPEN_EXISTING,
+        # BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Never share DELETE on a pinned directory.
+        handle = wintypes.HANDLE(create(str(directory), 0x81, 0x3, None, 3, 0x02200000, None))
+        if not handle.value or handle.value == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        releases.append(partial(kernel.CloseHandle, handle))
+        info = FileInformation()
+        if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        entry = os.lstat(directory)
+        length = kernel.GetFinalPathNameByHandleW(handle, final, len(final), 0)
+        if (
+            not info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY or not stat.S_ISDIR(entry.st_mode)
+            or (info.attributes | entry.st_file_attributes) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or info.volume != (entry.st_dev & 0xFFFFFFFF)
+            or (info.index_high << 32 | info.index_low) != entry.st_ino
+            or not 0 < length < len(final) or os.path.normcase(_strip_extended_fs_prefix(final.value)) != expected
+        ):
+            raise OSError(f"Unverified transcript directory: {directory}")
+
+
+def _safe_chain(chain: list[Path]) -> bool:
+    root, path = chain[0], chain[-1]
+    return (resolve_inside(root, path.relative_to(root).as_posix()) == path
+            and not any(is_reparse_or_symlink(entry) for entry in chain))
+
+
+def _unlink_transcript(chain: list[Path], root: str, parts: tuple[str, ...]) -> bool:
+    path = chain[-1]
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(path, flags)
@@ -264,15 +332,13 @@ def _try_cleanup_candidate(work_dir: Path, rel: str) -> bool:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return False
-            final_path = _win32_final_path_for_fd(fd) if IS_WINDOWS else None
             if IS_WINDOWS:
-                try:
-                    root = os.path.normcase(os.path.realpath(os.fspath(work_dir)))
-                    candidate = os.path.normcase(os.path.realpath(final_path or ""))
-                    contained = final_path is not None and candidate != root and os.path.commonpath([root, candidate]) == root
-                except (OSError, ValueError):
-                    contained = False
-                if not contained or not os.path.samestat(st, os.lstat(path)):
+                candidate = os.path.normcase(_strip_extended_fs_prefix(_win32_final_path_for_fd(fd) or ""))
+                if (
+                    candidate != os.path.normcase(os.path.join(root, *parts))
+                    or candidate == root or os.path.commonpath([root, candidate]) != root
+                    or not os.path.samestat(st, os.lstat(path))
+                ):
                     return False
             raw = os.read(fd, _HEADER_LIMIT + 1)
             truncated = len(raw) > _HEADER_LIMIT
@@ -288,13 +354,13 @@ def _try_cleanup_candidate(work_dir: Path, rel: str) -> bool:
     retries = _UNLINK_RETRIES if IS_WINDOWS else 0
     for attempt in range(retries + 1):
         try:
-            if resolve_inside(work_dir, rel) != path or is_reparse_or_symlink(path):
+            if not _safe_chain(chain):
                 return False
             current_stat = os.lstat(path)
             if not stat.S_ISREG(current_stat.st_mode) or not os.path.samestat(st, current_stat):
                 return False
             os.unlink(path)
-            break
+            return True
         except FileNotFoundError:
             return False
         except PermissionError:
@@ -303,18 +369,51 @@ def _try_cleanup_candidate(work_dir: Path, rel: str) -> bool:
             time.sleep(_UNLINK_DELAY_S)
         except OSError:
             return False
-    else:
+    return False
+
+
+def _try_cleanup_candidate(work_dir: Path, rel: str) -> bool:
+    parts = tuple(rel.replace("\\", "/").split("/"))
+    if not all(map(_safe_segment, parts)):
         return False
-    for current in path.parents:
-        if current == work_dir:
-            break
-        try:
-            if not current.is_relative_to(work_dir) or is_reparse_or_symlink(current):
+    releases: list[Callable[[], object]] = []
+    try:
+        path = resolve_inside(work_dir, rel)
+        if path is None or path != work_dir.joinpath(*parts):
+            return False
+        root = os.path.normcase(_strip_extended_fs_prefix(os.path.realpath(work_dir)))
+        parents = list(reversed(path.parents[:len(parts)]))
+        _pin_windows_parents(parents, root, releases)
+        chain = [*parents, path]
+        if not _safe_chain(chain) or not _unlink_transcript(chain, root, parts):
+            return False
+        while len(parents) > 1:
+            current = parents[-1]
+            if releases:
+                release_current = releases.pop()
+                release_current()
+            try:
+                if not _safe_chain(parents) or not stat.S_ISDIR(os.lstat(current).st_mode):
+                    break
+                current.rmdir()
+            except OSError:
                 break
-            current.rmdir()
-        except OSError:
-            break
-    return True
+            parents.pop()
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        for release in reversed(releases):
+            release()
+
+
+def _clean_patterns(patterns: Iterable[str]) -> list[str]:
+    cleaned = []
+    for pattern in patterns:
+        value = re.sub(r"^(?:\./|/)+", "", str(pattern).strip().replace("\\", "/"))
+        if value:
+            cleaned.append(value.rstrip("/") + "/" if value.endswith("/") else value)
+    return cleaned
 
 
 def cleanup_windows_powershell_transcripts(
@@ -336,14 +435,17 @@ def cleanup_windows_powershell_transcripts(
         candidates = _candidates(ws, work_dir, policy)
     except Exception:
         return []
-    frozen = [text for pattern in frozen_paths if (text := str(pattern).strip())]
-    protected = [text for pattern in protected_paths if (text := str(pattern).strip())]
-    excluded = [text for pattern in exclude_paths if (text := str(pattern).strip())]
+    if not candidates:
+        return []
+    frozen = _clean_patterns(frozen_paths)
+    protected = _clean_patterns(protected_paths)
+    excluded = _clean_patterns(exclude_paths)
+    literals = {entry.rstrip("/").casefold() for entry in excluded}
     removed: list[str] = []
     for rel in sorted(set(candidates)):
         if not is_windows_powershell_transcript_rel(rel, policy):
             continue
-        if excluded and path_matches_any(rel, excluded):
+        if rel.casefold() in literals or path_matches_any(rel, excluded):
             continue
         if frozen and path_matches_any(rel, frozen):
             continue
