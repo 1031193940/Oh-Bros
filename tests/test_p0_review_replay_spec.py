@@ -2618,10 +2618,10 @@ def _m5b_spec(cmd: str, mode: str = "must_pass", paths: list[str] | None = None)
     return spec
 
 
-def _m5b_integrate(db, root: Path, brief: TaskBrief, run_id: str) -> str:
+def _m5b_integrate(db, root: Path, brief: TaskBrief, run_id: str, *, request_id: str | None = None) -> str:
     row, _ = db.prepare_task(
         run_id=run_id,
-        request_id=f"{run_id}-write",
+        request_id=request_id or f"{run_id}-write",
         project_root=str(root),
         brief=brief,
         agent_id="codex",
@@ -3472,12 +3472,16 @@ def test_replay_import_guard_pythonpath_bypass_and_violation(db, tmp_path, monke
             def __init__(self, inner):
                 self.guard_dir = inner.guard_dir
                 self.failure_marker = inner.failure_marker
+                self.loaded_marker = inner.loaded_marker
                 self._inner = inner
 
             def read_violation(self):
                 if mode["violation"]:
                     return ""
                 return self._inner.read_violation()
+
+            def was_loaded(self):
+                return self._inner.was_loaded()
 
             def cleanup(self):
                 self._inner.cleanup()
@@ -3568,4 +3572,195 @@ def test_replay_import_guard_pythonpath_bypass_and_violation(db, tmp_path, monke
     assert all(receipt.verdict == "inconclusive" for receipt in bypass)
     assert all("bypasses the replay import guard" in receipt.excerpt for receipt in bypass)
     assert ran["n"] == 0
+
+
+def test_replay_blind_label_collision_expands_mapped_check_not_raw_id(db, tmp_path):
+    """Citing AC-0001 runs `unit`; citing AC-0002 runs the raw check id AC-0001."""
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "collide")
+    unit_marker = tmp_path / "unit-cmd.txt"
+    raw_marker = tmp_path / "raw-ac-cmd.txt"
+    unit_cmd = _marker_cmd(unit_marker, 0)
+    raw_cmd = _marker_cmd(raw_marker, 0)
+    unit_id = _m5b_integrate(
+        db,
+        root,
+        TaskBrief(
+            goal="Unit check",
+            access=AccessMode.WRITE,
+            write_scope=["src/unit.py"],
+            acceptance_criteria=[
+                AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="must_pass")
+            ],
+        ),
+        run_id,
+        request_id=f"{run_id}-unit",
+    )
+    raw_id = _m5b_integrate(
+        db,
+        root,
+        TaskBrief(
+            goal="Raw AC id",
+            access=AccessMode.WRITE,
+            write_scope=["src/raw.py"],
+            acceptance_criteria=[
+                AcceptanceCriterion(
+                    id="AC-0001", text="raw id holds", check=raw_cmd, mode="must_pass"
+                )
+            ],
+        ),
+        run_id,
+        request_id=f"{run_id}-raw",
+    )
+    assert unit_id and raw_id
+    specs = {"unit": _m5b_spec(unit_cmd), "AC-0001": _m5b_spec(raw_cmd)}
+    catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
+    assert mapping["AC-0001"] == ["unit"]
+    assert mapping["AC-0002"] == ["AC-0001"]
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001 and AC-0002.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="AC-0001"),
+            ParsedFinding(severity="high", criterion_id="AC-0002"),
+        ],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_checks": "{}",
+            "approved_check_specs": json.dumps(specs),
+            "ac_catalog": json.dumps(catalog),
+            "ac_delivery_digest": digest,
+            "ac_check_map": json.dumps(mapping),
+        },
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in receipts] == ["unit", "AC-0001"]
+    assert [receipt.cmd for receipt in receipts] == [unit_cmd, raw_cmd]
+    assert [receipt.verdict for receipt in receipts] == ["reproduced", "reproduced"]
+    assert unit_marker.is_file()
+    assert raw_marker.is_file()
+
+
+def test_replay_frozen_check_named_like_blind_label_is_ambiguous_when_cited(db, tmp_path):
+    """A project frozen check named AC-0001 auto-runs; an explicit cite of that label is ambiguous."""
+    frozen_marker = tmp_path / "frozen-ac.txt"
+    unit_marker = tmp_path / "blind-unit.txt"
+    frozen_cmd = _marker_cmd(frozen_marker, 0)
+    unit_cmd = _marker_cmd(unit_marker, 0)
+    root = _plain_project(
+        tmp_path, _frozen_contract([{"id": "AC-0001", "cmd": frozen_cmd, "mode": "must_pass"}])
+    )
+    run_id = _m5b_run(db, root, tmp_path, "ambig")
+    _m5b_integrate(
+        db,
+        root,
+        TaskBrief(
+            goal="Blind unit",
+            access=AccessMode.WRITE,
+            write_scope=["src/app.py"],
+            acceptance_criteria=[
+                AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="must_pass")
+            ],
+        ),
+        run_id,
+    )
+    specs = {"AC-0001": _m5b_spec(frozen_cmd), "unit": _m5b_spec(unit_cmd)}
+    catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
+    assert mapping["AC-0001"] == ["unit"]
+    assert "AC-0001" not in {target for targets in mapping.values() for target in targets}
+    live = _live_workspace_sha(root, run_id)
+    meta = {
+        "diff_sha256": live,
+        "approved_checks": "{}",
+        "approved_check_specs": json.dumps(specs),
+        "ac_catalog": json.dumps(catalog),
+        "ac_delivery_digest": digest,
+        "ac_check_map": json.dumps(mapping),
+    }
+    auto = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nNo explicit citation.",
+        verdict="pass",
+        meta=meta,
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in auto] == ["AC-0001"]
+    assert auto[0].cmd == frozen_cmd
+    assert auto[0].verdict == "reproduced"
+    assert frozen_marker.is_file()
+    assert not unit_marker.exists()
+    frozen_marker.unlink()
+
+    cited = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: fail\ncriterion_id: AC-0001",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-0001")],
+        meta=meta,
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in cited] == ["AC-0001"]
+    assert cited[0].cmd == ""
+    assert cited[0].verdict == "inconclusive"
+    assert cited[0].excerpt == "criterion_id is ambiguous between blind AC label and approved check"
+    assert not frozen_marker.exists()
+    assert not unit_marker.exists()
+
+
+def test_replay_unloaded_import_guard_on_python_check_is_inconclusive(db, tmp_path, monkeypatch):
+    from oh_bros.quality import review_replay
+
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "unloaded")
+    marker = tmp_path / "unloaded-ran.txt"
+    cmd = _marker_cmd(marker, 0)
+    real_create = review_replay.create_replay_import_guard
+
+    def spy_create(**kwargs):
+        inner = real_create(**kwargs)
+
+        class _Proxy:
+            def __init__(self):
+                self.guard_dir = inner.guard_dir
+                self.failure_marker = inner.failure_marker
+                self.loaded_marker = inner.loaded_marker
+
+            def read_violation(self):
+                return inner.read_violation()
+
+            def was_loaded(self):
+                return False
+
+            def cleanup(self):
+                inner.cleanup()
+
+        return _Proxy()
+
+    monkeypatch.setattr(review_replay, "create_replay_import_guard", spy_create)
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\ngate.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_check_specs": json.dumps({"gate": _m5b_spec(cmd)}),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert receipts[0].cmd == cmd
+    assert receipts[0].exit_code is None
+    assert "replay import guard did not load for python check" in receipts[0].excerpt
+    assert marker.is_file()
 

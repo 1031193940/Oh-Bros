@@ -52,6 +52,7 @@ from oh_bros.quality.blind_review import (
 from oh_bros.quality.replay_import_guard import (
     build_isolated_pythonpath,
     command_bypasses_import_guard,
+    command_invokes_python,
     create_replay_import_guard,
 )
 from oh_bros.quality.review_pack_meta import (
@@ -89,9 +90,11 @@ from oh_bros.workspace.project_contract import (
 )
 from oh_bros.workspace.scope_lock import scopes_overlap
 
+_DEFAULT_RUN_TRUSTED_CHECK = run_trusted_check_command
 _REPLAY_TIMEOUT_S = 120.0
 _MAX_APPROVED_PASS_CHECKS = 5
 _MAX_UNKNOWN_CRITERIA = 10
+_ReplayItemKind = Literal["executable", "unknown", "ambiguous"]
 _READ_TOOL_NAMES = frozenset(
     {"read", "read_file", "view_file", "view_file_outline", "view_code_item", "get_file_content"}
 )
@@ -144,6 +147,7 @@ _CALL_ID_KEYS = (
 )
 _CHECK_MODES = frozenset({"must_pass", "red_to_green", "expect_red", "no_regression"})
 _UNKNOWN_CRITERION_EXCERPT = "criterion_id not in approved frozen catalog"
+_AMBIGUOUS_CRITERION_EXCERPT = "criterion_id is ambiguous between blind AC label and approved check"
 _INVALID_CHECK_METADATA_EXCERPT = "approved check metadata is invalid"
 _REPLAY_SCOPE_BINDING_EXCERPT = "replay_paths scope could not be verified against frozen paths"
 _STALE_PREFIX = "stale review target binding"
@@ -1225,6 +1229,52 @@ def _validated_ac_bindings(
     return cat_ids, {key: list(value) for key, value in effective_map.items()}, False
 
 
+def _requested_criteria_with_source(
+    *,
+    review_target: str,
+    review_text: str,
+    findings: Sequence[ParsedFinding],
+    review_verdict: str,
+    contract: ProjectContract,
+    check_modes: Mapping[str, str] | None = None,
+) -> list[tuple[str, bool]]:
+    """Return ``(criterion_id, from_frozen)`` in replay order.
+
+    ``from_frozen`` is true only for checks auto-added from the project frozen catalog on a passing
+    ``workspace_diff`` review. Explicit citations stay false so a blind AC label can be told apart
+    from a frozen check that reuses the same id.
+    """
+    verdict = review_verdict.strip().lower()
+    if verdict == "fail":
+        return [
+            (criterion_id, False)
+            for criterion_id in extract_cited_criterion_ids(review_text, findings)
+        ]
+    if review_target == "workspace_diff" and verdict == "pass":
+        requested: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+        for spec in contract.verification.frozen_checks:
+            criterion_id = str(spec.id or "").strip()
+            if not criterion_id or criterion_id in seen:
+                continue
+            # A pack-pinned `expect_red` check must never auto-run for a passing review; the mode is
+            # honored even when the live contract has since changed.
+            mode = (check_modes or {}).get(criterion_id) or resolve_check_mode(
+                criterion_id, spec.mode
+            )
+            if mode == "expect_red":
+                continue
+            seen.add(criterion_id)
+            requested.append((criterion_id, True))
+        for criterion_id in extract_cited_criterion_ids(review_text, findings):
+            if criterion_id in seen:
+                continue
+            seen.add(criterion_id)
+            requested.append((criterion_id, False))
+        return requested
+    return []
+
+
 def _requested_criteria(
     *,
     review_target: str,
@@ -1234,29 +1284,17 @@ def _requested_criteria(
     contract: ProjectContract,
     check_modes: Mapping[str, str] | None = None,
 ) -> list[str]:
-    verdict = review_verdict.strip().lower()
-    if verdict == "fail":
-        return extract_cited_criterion_ids(review_text, findings)
-    if review_target == "workspace_diff" and verdict == "pass":
-        requested: list[str] = []
-        for spec in contract.verification.frozen_checks:
-            criterion_id = str(spec.id or "").strip()
-            if not criterion_id:
-                continue
-            # A pack-pinned `expect_red` check must never auto-run for a passing review; the mode is
-            # honored even when the live contract has since changed.
-            mode = (check_modes or {}).get(criterion_id) or resolve_check_mode(
-                criterion_id, spec.mode
-            )
-            if mode == "expect_red":
-                continue
-            if criterion_id not in requested:
-                requested.append(criterion_id)
-        for criterion_id in extract_cited_criterion_ids(review_text, findings):
-            if criterion_id not in requested:
-                requested.append(criterion_id)
-        return requested
-    return []
+    return [
+        criterion_id
+        for criterion_id, _from_frozen in _requested_criteria_with_source(
+            review_target=review_target,
+            review_text=review_text,
+            findings=findings,
+            review_verdict=review_verdict,
+            contract=contract,
+            check_modes=check_modes,
+        )
+    ]
 
 
 def _is_safe_exec_dir(candidate: Path) -> bool:
@@ -1677,6 +1715,14 @@ def _run_replay_check(
                 raise ValueError(
                     f"replay import guard violation: {violation or 'blocked import'}"
                 )
+            if (
+                run_trusted_check_command is _DEFAULT_RUN_TRUSTED_CHECK
+                and command_invokes_python(cmd)
+                and rc != TIMEOUT_EXIT_CODE
+                and not is_launch_failure(rc, output)
+                and not guard.was_loaded()
+            ):
+                raise ValueError("replay import guard did not load for python check")
             return rc, output, []
         finally:
             guard.cleanup()
@@ -1793,7 +1839,7 @@ def replay_cited_frozen_checks(
         }
     else:
         pinned_modes = None
-    raw_requested = _requested_criteria(
+    requested_with_source = _requested_criteria_with_source(
         review_target=review_target,
         review_text=review_text,
         findings=findings,
@@ -1801,6 +1847,7 @@ def replay_cited_frozen_checks(
         contract=contract,
         check_modes=pinned_modes,
     )
+    raw_requested = [criterion_id for criterion_id, _from_frozen in requested_with_source]
     meta_state = str(review_meta.get("integration_state_id") or "").strip()
     meta_spec = str(review_meta.get("spec_digest") or "").strip()
     meta_diff = str(review_meta.get("diff_sha256") or "").strip()
@@ -1961,23 +2008,31 @@ def replay_cited_frozen_checks(
                 continue
             allowed_declarative.add(cid)
 
-    ordered_items: list[tuple[str, Literal["executable", "unknown"]]] = []
+    all_mapped_targets = {target for targets in validated_map.values() for target in targets}
+    ordered_items: list[tuple[str, _ReplayItemKind]] = []
     seen_ids: set[str] = set()
 
-    def _append_item(cid: str, kind: Literal["executable", "unknown"]) -> None:
+    def _catalog_has_cmd(cid: str) -> bool:
+        spec = catalog.get(cid)
+        return spec is not None and bool(str(spec.get("cmd") or "").strip())
+
+    def _append_item(cid: str, kind: _ReplayItemKind) -> None:
         if cid and cid not in seen_ids:
             seen_ids.add(cid)
             ordered_items.append((cid, kind))
 
-    for raw_cid in raw_requested:
+    for raw_cid, from_frozen in requested_with_source:
         cid = str(raw_cid).strip()
         if not cid or cid in seen_ids:
             continue
-        spec = catalog.get(cid)
-        if spec is not None and str(spec.get("cmd") or "").strip():
-            _append_item(cid, "executable")
+        if from_frozen:
+            _append_item(cid, "executable" if _catalog_has_cmd(cid) else "unknown")
             continue
         if cid in valid_ac_ids:
+            # An un-blinded project/frozen check that reuses a blind AC label is not either command.
+            if _catalog_has_cmd(cid) and cid not in all_mapped_targets:
+                _append_item(cid, "ambiguous")
+                continue
             mapped = validated_map.get(cid) or []
             if mapped:
                 for mapped_id_raw in mapped:
@@ -1986,13 +2041,16 @@ def replay_cited_frozen_checks(
                         _append_item(mapped_id, "executable")
             # A verified blind ID mapped to `[]` is declarative: emit NO receipt (and no run).
             continue
+        if _catalog_has_cmd(cid):
+            _append_item(cid, "executable")
+            continue
         if cid in allowed_declarative:
             # Host-authorized declarative criterion (workspace_diff with verified empty catalog).
             continue
         _append_item(cid, "unknown")
 
     if ordered_items:
-        capped_items: list[tuple[str, Literal["executable", "unknown"]]] = []
+        capped_items: list[tuple[str, _ReplayItemKind]] = []
         executable_used = 0
         unknown_used = 0
         pass_executable_cap = review_target == "workspace_diff" and verdict_text == "pass"
@@ -2029,23 +2087,7 @@ def replay_cited_frozen_checks(
             ]
         return []
 
-    executable_ids = [cid for cid, kind in ordered_items if kind == "executable"]
-    if not executable_ids:
-        return [
-            _receipt(
-                cid,
-                cmd="",
-                verdict="inconclusive",
-                meta_state=meta_state,
-                meta_spec=meta_spec,
-                meta_diff=meta_diff,
-                excerpt=_UNKNOWN_CRITERION_EXCERPT,
-            )
-            for cid, kind in ordered_items
-            if kind == "unknown"
-        ]
-
-    def _unknown_receipt(cid: str) -> ReviewReplayReceipt:
+    def _nonexec_receipt(cid: str, kind: _ReplayItemKind) -> ReviewReplayReceipt:
         return _receipt(
             cid,
             cmd="",
@@ -2053,8 +2095,20 @@ def replay_cited_frozen_checks(
             meta_state=meta_state,
             meta_spec=meta_spec,
             meta_diff=meta_diff,
-            excerpt=_UNKNOWN_CRITERION_EXCERPT,
+            excerpt=(
+                _AMBIGUOUS_CRITERION_EXCERPT
+                if kind == "ambiguous"
+                else _UNKNOWN_CRITERION_EXCERPT
+            ),
         )
+
+    executable_ids = [cid for cid, kind in ordered_items if kind == "executable"]
+    if not executable_ids:
+        return [
+            _nonexec_receipt(cid, kind)
+            for cid, kind in ordered_items
+            if kind != "executable"
+        ]
 
     def _check_receipt(
         criterion_id: str,
@@ -2115,8 +2169,8 @@ def replay_cited_frozen_checks(
     if review_target == "workspace_diff":
         if not _is_safe_exec_dir(project_root):
             for cid, kind in ordered_items:
-                if kind == "unknown":
-                    receipts_by_cid[cid] = _unknown_receipt(cid)
+                if kind != "executable":
+                    receipts_by_cid[cid] = _nonexec_receipt(cid, kind)
                 else:
                     cmd = str(catalog.get(cid, {}).get("cmd") or "")
                     receipts_by_cid[cid] = _receipt(
@@ -2133,8 +2187,8 @@ def replay_cited_frozen_checks(
         groups: dict[tuple[str, ...] | None, list[str]] = {}
         group_required: dict[tuple[str, ...] | None, set[str]] = {}
         for cid, kind in ordered_items:
-            if kind == "unknown":
-                receipts_by_cid[cid] = _unknown_receipt(cid)
+            if kind != "executable":
+                receipts_by_cid[cid] = _nonexec_receipt(cid, kind)
                 continue
             spec = catalog.get(cid, {})
             cmd = str(spec.get("cmd") or "")
@@ -2307,8 +2361,8 @@ def replay_cited_frozen_checks(
         ),
     )
     for cid, kind in ordered_items:
-        if kind == "unknown":
-            receipts_by_cid[cid] = _unknown_receipt(cid)
+        if kind != "executable":
+            receipts_by_cid[cid] = _nonexec_receipt(cid, kind)
     if freeze_required and freeze_dir is None:
         # A required snapshot that is missing/unreadable must NEVER degrade to running the
         # worktree's own (possibly tampered) test files.

@@ -17,6 +17,7 @@ from oh_bros.quality.replay_import_guard import (
     ReplayImportGuard,
     build_isolated_pythonpath,
     command_bypasses_import_guard,
+    command_invokes_python,
     create_replay_import_guard,
 )
 
@@ -701,10 +702,111 @@ def test_command_bypasses_import_guard_flags_explicit_python_flags(cmd: str) -> 
         "python -W ignore -m pytest",
         "py -3.11 script.py -I",
         "poetry run python -m pytest -q",
+        "env -u OTHER python -m pytest",
+        "uv --offline run python -m pytest",
+        "uv --directory x run pytest -q",
+        "(python -m pytest)",
+        "{ python -m unittest; }",
     ],
 )
 def test_command_bypasses_import_guard_allows_guarded_invocations(cmd: str) -> None:
     assert command_bypasses_import_guard(cmd) is None, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "(python -I -m pytest)",
+        "{ python -S -c 1; }",
+        "uv --offline run python -I -m pytest",
+        "uv --directory x run python -E",
+        "uv -q --frozen run python -S",
+        "poetry -C foo run python -I",
+        "echo $(python -I -m pytest)",
+    ],
+)
+def test_command_bypasses_import_guard_subshells_and_runner_globals(cmd: str) -> None:
+    reason = command_bypasses_import_guard(cmd)
+    assert reason is not None, cmd
+    assert "bypasses" in reason
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -u PYTHONPATH python -m unittest",
+        "env -uPYTHONPATH python -m unittest",
+        "env --unset PYTHONPATH python",
+        "env --unset=PYTHONPATH python",
+        "env -i python",
+        "env --ignore-environment python",
+        "PYTHONPATH= python",
+        "PYTHONPATH=/tmp python -m pytest",
+        "unset PYTHONPATH",
+        "export PYTHONPATH=",
+        "Remove-Item Env:PYTHONPATH",
+        "$env:PYTHONPATH=",
+        "del env:PYTHONPATH",
+        "set PYTHONPATH=",
+    ],
+)
+def test_command_bypasses_import_guard_pythonpath_overrides(cmd: str) -> None:
+    assert command_bypasses_import_guard(cmd) == (
+        "command clears or overrides PYTHONPATH, bypassing the replay import guard"
+    )
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        ("pytest -q", True),
+        ("py.test tests", True),
+        ("python -m pytest", True),
+        ("python3 -m unittest", True),
+        ("py -3.11 script.py", True),
+        ("mypy src", True),
+        ("unittest discover", True),
+        ("tox", True),
+        ("nox", True),
+        ("flake8 src", True),
+        ("coverage run -m pytest", True),
+        ("uv --offline run python -m pytest", True),
+        ("uv --directory x run pytest -q", True),
+        ("(pytest -q)", True),
+        ("{ python -m unittest; }", True),
+        ('sh -c "pytest -q"', True),
+        ("ruff check", False),
+        ("npm test", False),
+        ("node script.js", False),
+        ("cargo test", False),
+        ("git status", False),
+        ("echo hi", False),
+        ("true", False),
+        ("sh", False),
+        ('sh -c "echo hi"', False),
+        ("", False),
+    ],
+)
+def test_command_invokes_python(cmd: str, expected: bool) -> None:
+    assert command_invokes_python(cmd) is expected
+
+
+def test_was_loaded_is_false_until_sitecustomize_runs(tmp_path: Path) -> None:
+    project_root = tmp_path / "live"
+    exec_cwd = tmp_path / "replay"
+    project_root.mkdir()
+    exec_cwd.mkdir()
+    guard = create_replay_import_guard(project_root=project_root, exec_cwd=exec_cwd, base_dir=tmp_path)
+    try:
+        assert guard.loaded_marker == guard.guard_dir / ".import_guard_loaded"
+        assert guard.was_loaded() is False
+        result = _run_python("import sys", cwd=exec_cwd, env=_env(str(guard.guard_dir)))
+        assert result.returncode == 0, result.stderr
+        assert guard.was_loaded() is True
+        assert guard.loaded_marker.read_text(encoding="utf-8") == "ok"
+    finally:
+        guard.cleanup()
+    assert guard.was_loaded() is False
 
 
 def test_cleanup_removes_guard_dir_readonly_files_and_is_idempotent(tmp_path: Path) -> None:

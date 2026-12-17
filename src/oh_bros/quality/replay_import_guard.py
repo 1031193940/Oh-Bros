@@ -26,7 +26,7 @@ import os
 import re
 import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from oh_bros.check_rules import (
@@ -34,6 +34,7 @@ from oh_bros.check_rules import (
     _is_python_command,
     _skip_runner_options,
     _strip_ansi,
+    _strip_outer_grouping,
     _top_level_segments,
     _tokenize_command_spans,
     _unwrap_shell_command,
@@ -42,11 +43,78 @@ from oh_bros.workspace import isolation
 
 _GUARD_DIR_PREFIX = "ohbros-replay-guard-"
 _FAILURE_MARKER_NAME = ".import_guard_violation"
+_LOADED_MARKER_NAME = ".import_guard_loaded"
 _MAX_VIOLATION_CHARS = 300
+_MAX_COMMAND_DEPTH = 6
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_VALUE_OPTIONS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
 _PYTHON_BYPASS_FLAGS = frozenset({"I", "E", "S"})
 _PYTHON_VALUE_SHORT_OPTIONS = frozenset({"W", "X"})
+_RUNNER_NAMES = frozenset({"uv", "poetry", "pipenv"})
+# Global options that consume the next argv token. Boolean flags (`--offline`, `-q`, `--frozen`)
+# must NOT be listed here or `uv --offline run python -I` would swallow `run`.
+_RUNNER_GLOBAL_VALUE_OPTIONS = frozenset(
+    {
+        "--directory",
+        "--project",
+        "--python",
+        "--config-file",
+        "--cache-dir",
+        "-C",
+        "--cwd",
+        "-p",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "--keyring-provider",
+        "--prefix",
+        "--color",
+        "--python-preference",
+        "--link-mode",
+        "--exclude-newer",
+        "--allow-insecure-host",
+        "--config-setting",
+        "--config-settings",
+        "--package",
+        "--extra",
+        "--no-extra",
+        "--group",
+        "--no-group",
+        "--only-group",
+        "--resolution",
+        "--prerelease",
+        "--fork-strategy",
+        "--reinstall-package",
+        "--upgrade-package",
+        "--pypi-mirror",
+        "--managed-python",
+    }
+)
+_PYTHON_CLI_NAMES = frozenset(
+    {
+        "pytest",
+        "py.test",
+        "python",
+        "python3",
+        "py",
+        "mypy",
+        "unittest",
+        "tox",
+        "nox",
+        "flake8",
+        "coverage",
+    }
+)
+_PYTHONPATH_BYPASS_REASON = (
+    "command clears or overrides PYTHONPATH, bypassing the replay import guard"
+)
+_PS_PYTHONPATH_ASSIGN_RE = re.compile(r"(?i)^\$env:pythonpath=")
+_PS_PYTHONPATH_ITEM_RE = re.compile(r"(?i)^env:\\?pythonpath$")
 
 _SITECUSTOMIZE_TEMPLATE = r'''"""Host-generated oh-bros replay import isolation guard (sitecustomize)."""
 import os
@@ -57,6 +125,7 @@ _RAW_EXEC_CWD = __OHBROS_EXEC_CWD__
 _RAW_VENV_ROOT = __OHBROS_VENV_ROOT__
 _RAW_GUARD_DIR = __OHBROS_GUARD_DIR__
 _RAW_FAILURE_MARKER = __OHBROS_FAILURE_MARKER__
+_RAW_LOADED_MARKER = __OHBROS_LOADED_MARKER__
 _MAX_FAILURE_CHARS = 300
 _SENTINEL_ORIGINS = ("built-in", "frozen", "namespace")
 
@@ -70,6 +139,7 @@ EXEC_CWD = _norm(_RAW_EXEC_CWD)
 VENV_ROOT = _norm(_RAW_VENV_ROOT) if _RAW_VENV_ROOT is not None else None
 GUARD_DIR = _norm(_RAW_GUARD_DIR)
 FAILURE_MARKER = _norm(_RAW_FAILURE_MARKER)
+LOADED_MARKER = _norm(_RAW_LOADED_MARKER)
 
 
 def _is_within(child, parent):
@@ -303,6 +373,17 @@ def _install():
     _check_preloaded_modules()
     _install_meta_path_guard()
     _chain_sitecustomize()
+    temporary = LOADED_MARKER + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write("ok")
+        os.replace(temporary, LOADED_MARKER)
+    except Exception:
+        try:
+            with open(LOADED_MARKER, "w", encoding="utf-8") as handle:
+                handle.write("ok")
+        except Exception:
+            pass
 
 
 try:
@@ -351,6 +432,7 @@ def _render_sitecustomize(
     venv_root: str | None,
     guard_dir: str,
     failure_marker: str,
+    loaded_marker: str,
 ) -> str:
     replacements = {
         "__OHBROS_PROJECT_ROOT__": repr(project_root),
@@ -358,6 +440,7 @@ def _render_sitecustomize(
         "__OHBROS_VENV_ROOT__": "None" if venv_root is None else repr(venv_root),
         "__OHBROS_GUARD_DIR__": repr(guard_dir),
         "__OHBROS_FAILURE_MARKER__": repr(failure_marker),
+        "__OHBROS_LOADED_MARKER__": repr(loaded_marker),
     }
     return re.sub(
         r"__OHBROS_[A-Z_]+__",
@@ -366,26 +449,36 @@ def _render_sitecustomize(
     )
 
 
+def _unlink_marker_file(marker: Path) -> None:
+    if not marker.is_file():
+        return
+    try:
+        if os.name == "nt":
+            marker.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        marker.unlink()
+    except FileNotFoundError:
+        pass
+
+
 @dataclass(frozen=True)
 class ReplayImportGuard:
     """Handle for one generated replay import guard directory."""
 
     guard_dir: Path
     failure_marker: Path
+    loaded_marker: Path = field(default_factory=Path)
 
     def cleanup(self) -> None:
-        """Remove the guard directory and failure marker safely (idempotent)."""
+        """Remove the guard directory and markers safely (idempotent)."""
         try:
             isolation._remove_readonly_copy(self.guard_dir)
         except FileNotFoundError:
             pass
-        if self.failure_marker.is_file():
-            try:
-                if os.name == "nt":
-                    self.failure_marker.chmod(stat.S_IRUSR | stat.S_IWUSR)
-                self.failure_marker.unlink()
-            except FileNotFoundError:
-                pass
+        _unlink_marker_file(self.failure_marker)
+        _unlink_marker_file(self.loaded_marker)
+
+    def was_loaded(self) -> bool:
+        return self.loaded_marker.is_file()
 
     def read_violation(self) -> str | None:
         """Return the bounded UTF-8 violation reason written by the guard, if any."""
@@ -413,6 +506,7 @@ def create_replay_import_guard(
     parent = _choose_guard_parent(resolved_project_root, resolved_exec_cwd, base_dir)
     created = Path(os.path.realpath(tempfile.mkdtemp(prefix=_GUARD_DIR_PREFIX, dir=parent)))
     failure_marker = created / _FAILURE_MARKER_NAME
+    loaded_marker = created / _LOADED_MARKER_NAME
     try:
         source = _render_sitecustomize(
             project_root=resolved_project_root,
@@ -420,6 +514,7 @@ def create_replay_import_guard(
             venv_root=resolved_venv_root,
             guard_dir=str(created),
             failure_marker=str(failure_marker),
+            loaded_marker=str(loaded_marker),
         )
         (created / "sitecustomize.py").write_text(source, encoding="utf-8", newline="\n")
     except BaseException:
@@ -428,7 +523,9 @@ def create_replay_import_guard(
         except FileNotFoundError:
             pass
         raise
-    return ReplayImportGuard(guard_dir=created, failure_marker=failure_marker)
+    return ReplayImportGuard(
+        guard_dir=created, failure_marker=failure_marker, loaded_marker=loaded_marker
+    )
 
 
 def build_isolated_pythonpath(*, guard_dir: Path, exec_cwd: Path) -> str:
@@ -441,6 +538,47 @@ def build_isolated_pythonpath(*, guard_dir: Path, exec_cwd: Path) -> str:
     return os.pathsep.join(entries)
 
 
+def _consume_env_prefix(tokens: list[str]) -> list[str]:
+    """Drop a leading ``env`` invocation and its options, leaving the wrapped command."""
+    rest = tokens[1:]
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if _ENV_ASSIGNMENT_RE.match(token):
+            index += 1
+            continue
+        if token == "--":
+            index += 1
+            break
+        if token.startswith("-"):
+            index += 1
+            if token in _ENV_VALUE_OPTIONS and index < len(rest):
+                index += 1
+            continue
+        break
+    return rest[index:]
+
+
+def _consume_runner_invocation(tokens: list[str]) -> list[str] | None:
+    """Return argv after ``uv|poetry|pipenv [global opts] run [runner opts]``.
+
+    ``None`` when this is not a ``run`` invocation (``uv pip install`` stays intact).
+    """
+    index = 1
+    limit = len(tokens)
+    while index < limit:
+        token = tokens[index]
+        if token == "run":
+            return _skip_runner_options(tokens[index + 1 :])
+        if token == "--" or not token.startswith("-"):
+            return None
+        option, sep, _value = token.partition("=")
+        index += 1
+        if sep == "" and option in _RUNNER_GLOBAL_VALUE_OPTIONS and index < limit:
+            index += 1
+    return None
+
+
 def _peel_command_wrappers(tokens: list[str]) -> list[str]:
     current = list(tokens)
     for _ in range(8):
@@ -450,29 +588,111 @@ def _peel_command_wrappers(tokens: list[str]) -> list[str]:
             return []
         head = _command_basename(current[0])
         if head == "env":
-            rest = current[1:]
-            index = 0
-            while index < len(rest):
-                token = rest[index]
-                if _ENV_ASSIGNMENT_RE.match(token):
-                    index += 1
-                    continue
-                if token == "--":
-                    index += 1
-                    break
-                if token.startswith("-"):
-                    index += 1
-                    if token in _ENV_VALUE_OPTIONS and index < len(rest):
-                        index += 1
-                    continue
-                break
-            current = rest[index:]
+            current = _consume_env_prefix(current)
             continue
-        if head in {"uv", "poetry", "pipenv"} and len(current) > 1 and current[1] == "run":
-            current = _skip_runner_options(current[2:])
+        if head in _RUNNER_NAMES:
+            peeled = _consume_runner_invocation(current)
+            if peeled is None:
+                return current
+            current = peeled
             continue
         return current
     return current
+
+
+def _is_pythonpath_assignment(token: str) -> bool:
+    name, sep, _value = token.partition("=")
+    return sep == "=" and name.casefold() == "pythonpath"
+
+
+def _is_pythonpath_name(token: str) -> bool:
+    return token.casefold() == "pythonpath"
+
+
+def _env_overrides_pythonpath(tokens: list[str]) -> bool:
+    """True when an ``env`` argv clears or replaces ``PYTHONPATH``."""
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if _is_pythonpath_assignment(token):
+            return True
+        folded = token.casefold()
+        if folded in {"-i", "--ignore-environment"}:
+            return True
+        if folded.startswith("--unset="):
+            if token.split("=", 1)[1].casefold() == "pythonpath":
+                return True
+            index += 1
+            continue
+        if folded == "--unset" or folded == "-u":
+            name = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if _is_pythonpath_name(name):
+                return True
+            index += 2
+            continue
+        if (
+            token[:2].casefold() == "-u"
+            and not token.startswith("--")
+            and len(token) > 2
+            and token[2:].casefold() == "pythonpath"
+        ):
+            return True
+        if token == "--":
+            return False
+        if token.startswith("-"):
+            index += 1
+            option = token.split("=", 1)[0]
+            if "=" not in token and option in _ENV_VALUE_OPTIONS and index < len(tokens):
+                index += 1
+            continue
+        return False
+    return False
+
+
+def _layer_overrides_pythonpath(tokens: list[str]) -> bool:
+    if any(_PS_PYTHONPATH_ASSIGN_RE.match(token) for token in tokens):
+        return True
+    index = 0
+    while index < len(tokens) and _ENV_ASSIGNMENT_RE.match(tokens[index]):
+        if _is_pythonpath_assignment(tokens[index]):
+            return True
+        index += 1
+    if index >= len(tokens):
+        return False
+    head = _command_basename(tokens[index])
+    args = tokens[index + 1 :]
+    if head == "unset":
+        return any(_is_pythonpath_name(token) for token in args)
+    if head in {"export", "set"}:
+        return any(_is_pythonpath_assignment(token) for token in args)
+    if head in {"remove-item", "del"}:
+        return any(_PS_PYTHONPATH_ITEM_RE.fullmatch(token) for token in args)
+    if head == "env":
+        return _env_overrides_pythonpath(tokens[index:])
+    return False
+
+
+def _pythonpath_bypass_reason(tokens: list[str]) -> str | None:
+    current = list(tokens)
+    for _ in range(8):
+        if _layer_overrides_pythonpath(current):
+            return _PYTHONPATH_BYPASS_REASON
+        while current and _ENV_ASSIGNMENT_RE.match(current[0]):
+            current = current[1:]
+        if not current:
+            return None
+        head = _command_basename(current[0])
+        if head == "env":
+            current = _consume_env_prefix(current)
+            continue
+        if head in _RUNNER_NAMES:
+            peeled = _consume_runner_invocation(current)
+            if peeled is None:
+                return None
+            current = peeled
+            continue
+        return None
+    return None
 
 
 def _python_bypass_flag(tokens: list[str]) -> str | None:
@@ -512,27 +732,114 @@ def _python_bypass_flag(tokens: list[str]) -> str | None:
     return None
 
 
-def _segment_bypasses_import_guard(segment: str, depth: int) -> str | None:
+def _segment_tokens(segment: str) -> list[str]:
     tokens: list[str] = []
     for token, _start, _end in _tokenize_command_spans(segment):
         if token.startswith("#"):
             break
         tokens.append(token)
-    if not tokens:
+    return tokens
+
+
+def _command_substitutions(segment: str) -> list[str]:
+    """Inner text of unquoted or double-quoted ``$(...)`` command substitutions."""
+    found: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(segment)
+    while index < length:
+        char = segment[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+                index += 1
+                continue
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+        elif char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if segment.startswith("$(", index):
+            inner, end = _matching_paren(segment, index + 2)
+            if end is None:
+                index += 2
+                continue
+            found.append(inner)
+            index = end
+            continue
+        index += 1
+    return found
+
+
+def _matching_paren(text: str, start: int) -> tuple[str, int | None]:
+    depth = 1
+    quote: str | None = None
+    index = start
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            elif quote == '"' and char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:index], index + 1
+        index += 1
+    return "", None
+
+
+def _segment_bypasses_import_guard(segment: str, depth: int) -> str | None:
+    if depth > _MAX_COMMAND_DEPTH:
         return None
-    reason = _python_bypass_flag(_peel_command_wrappers(tokens))
-    if reason is not None:
-        return reason
+    text = segment.strip()
+    if not text:
+        return None
+    grouped = _strip_outer_grouping(text)
+    if grouped != text:
+        return _command_bypasses_import_guard(grouped, depth + 1)
+    for inner in _command_substitutions(text):
+        inner_text = inner.strip()
+        if inner_text:
+            reason = _command_bypasses_import_guard(inner_text, depth + 1)
+            if reason is not None:
+                return reason
+    tokens = _segment_tokens(text)
+    if tokens:
+        reason = _pythonpath_bypass_reason(tokens)
+        if reason is not None:
+            return reason
+        reason = _python_bypass_flag(_peel_command_wrappers(tokens))
+        if reason is not None:
+            return reason
     if depth < 4:
-        inner = _unwrap_shell_command(segment)
-        if inner is not None and inner.strip() and inner.strip() != segment.strip():
-            return _command_bypasses_import_guard(inner.strip(), depth + 1)
+        unwrapped = _unwrap_shell_command(text)
+        if unwrapped is not None and unwrapped.strip() and unwrapped.strip() != text:
+            return _command_bypasses_import_guard(unwrapped.strip(), depth + 1)
     return None
 
 
 def _command_bypasses_import_guard(cmd: str, depth: int) -> str | None:
     text = _strip_ansi(cmd)
-    if not text.strip():
+    if not text.strip() or depth > _MAX_COMMAND_DEPTH:
         return None
     for _separator, segment in _top_level_segments(text):
         stripped = segment.strip()
@@ -545,5 +852,54 @@ def _command_bypasses_import_guard(cmd: str, depth: int) -> str | None:
 
 
 def command_bypasses_import_guard(cmd: str) -> str | None:
-    """Return a reason when ``cmd`` explicitly launches Python with ``-I``/``-E``/``-S``."""
+    """Return a reason when ``cmd`` bypasses the replay import guard.
+
+    Detects Python ``-I``/``-E``/``-S``, shell grouping and ``$(...)`` substitutions, runner global
+    options before ``run``, and any clearing or overriding of ``PYTHONPATH``.
+    """
     return _command_bypasses_import_guard(cmd, 0)
+
+
+def _tokens_invoke_python(tokens: list[str]) -> bool:
+    peeled = _peel_command_wrappers(tokens)
+    if not peeled:
+        return False
+    head = _command_basename(peeled[0])
+    return _is_python_command(head) or head in _PYTHON_CLI_NAMES
+
+
+def _segment_invokes_python(segment: str, depth: int) -> bool:
+    if depth > _MAX_COMMAND_DEPTH:
+        return False
+    text = segment.strip()
+    if not text:
+        return False
+    grouped = _strip_outer_grouping(text)
+    if grouped != text:
+        return _command_invokes_python(grouped, depth + 1)
+    for inner in _command_substitutions(text):
+        if inner.strip() and _command_invokes_python(inner.strip(), depth + 1):
+            return True
+    tokens = _segment_tokens(text)
+    if tokens and _tokens_invoke_python(tokens):
+        return True
+    if depth < 4:
+        unwrapped = _unwrap_shell_command(text)
+        if unwrapped is not None and unwrapped.strip() and unwrapped.strip() != text:
+            return _command_invokes_python(unwrapped.strip(), depth + 1)
+    return False
+
+
+def _command_invokes_python(cmd: str, depth: int) -> bool:
+    text = _strip_ansi(cmd)
+    if not text.strip() or depth > _MAX_COMMAND_DEPTH:
+        return False
+    for _separator, segment in _top_level_segments(text):
+        if _segment_invokes_python(segment.strip(), depth):
+            return True
+    return False
+
+
+def command_invokes_python(cmd: str) -> bool:
+    """Return True when any segment launches Python or a Python test/lint entrypoint."""
+    return _command_invokes_python(cmd, 0)
