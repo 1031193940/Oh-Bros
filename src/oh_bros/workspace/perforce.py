@@ -431,16 +431,26 @@ def probe_p4_local_path(
     return "blocked"
 
 
-def resolve_p4_where_paths(project_root: Path, specs: Sequence[str], *, timeout: float = 10.0) -> dict[str, Path]:
+def resolve_p4_where_paths(
+    project_root: Path,
+    specs: Sequence[str],
+    *,
+    timeout: float = 10.0,
+    raise_on_error: bool = False,
+) -> dict[str, Path]:
     clean = [s for s in specs if s and "\r" not in s and "\n" not in s]
     if not clean:
         return {}
     try:
         res = _run_p4(project_root, ["-d", str(project_root), "-x", "-", "-ztag", "where"], stdin_text="\n".join(clean) + "\n", timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        if raise_on_error:
+            raise P4DiffParseError("p4 where failed") from exc
         return {}
     out: dict[str, Path] = {}
     if res.returncode != 0:
+        if raise_on_error:
+            raise P4DiffParseError("p4 where failed")
         return out
     for rec in parse_ztag_records(res.stdout or ""):
         local = rec.get("path")
@@ -475,7 +485,13 @@ def list_p4_opened(project_root: Path, *, timeout: float = 10.0) -> tuple[list[P
         resolved = Path(os.path.realpath(project_root))
     except OSError:
         resolved = Path(os.path.abspath(project_root))
-    where = resolve_p4_where_paths(project_root, specs, timeout=timeout)
+    if specs:
+        try:
+            where = resolve_p4_where_paths(project_root, specs, timeout=timeout, raise_on_error=True)
+        except (P4DiffParseError, subprocess.SubprocessError, OSError):
+            return [], False
+    else:
+        where = {}
     for entry in entries:
         local = where.get(entry.client_file) or where.get(entry.depot_file)
         rel = None if local is None else safe_p4_rel_path(project_root, resolved, local)
@@ -484,12 +500,22 @@ def list_p4_opened(project_root: Path, *, timeout: float = 10.0) -> tuple[list[P
     return entries, True
 
 
+def _p4_fstat_error_benign(stdout: str, stderr: str) -> bool:
+    """Missing files and paths outside the client root are not hard fstat failures."""
+    markers = ("no such file(s)", "not under client's root")
+    err_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if err_lines:
+        return all(any(marker in line.lower() for marker in markers) for line in err_lines)
+    return any(marker in stdout.lower() for marker in markers)
+
+
 def inspect_p4_concrete_paths(
     project_root: Path,
     rel_paths: Sequence[str],
     *,
     timeout: float = 10.0,
     case_insensitive: bool | None = None,
+    raise_on_error: bool = False,
 ) -> dict[str, dict[str, str]]:
     mapping: dict[str, str] = {}
     lines: list[str] = []
@@ -504,8 +530,12 @@ def inspect_p4_concrete_paths(
         return {}
     try:
         res = _run_p4(project_root, ["-d", str(project_root), "-x", "-", "-ztag", "fstat"], stdin_text="\n".join(lines) + "\n", timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        if raise_on_error:
+            raise P4DiffParseError("p4 fstat failed") from exc
         return {}
+    if res.returncode != 0 and raise_on_error and not _p4_fstat_error_benign(res.stdout or "", res.stderr or ""):
+        raise P4DiffParseError("p4 fstat failed")
     out: dict[str, dict[str, str]] = {}
     try:
         resolved = Path(os.path.realpath(project_root))
@@ -905,6 +935,43 @@ def _split_p4_diff_detailed(
             return None
         return res.target
 
+    def classify_binary(
+        files_match: re.Match[str] | None,
+        star_match: re.Match[str] | None,
+    ) -> _UnifiedResolution | None:
+        if files_match is not None:
+            left_cands = _extract_unified_path_candidates(files_match.group(1))
+            right_cands = _extract_unified_path_candidates(files_match.group(2))
+            if not left_cands or not right_cands:
+                return None
+            return _resolve_unified_pair_paths(
+                left_cands, right_cands,
+                wanted_fold=wanted_fold, fold_key=fold_key,
+                project_root=project_root, project_resolved=project_resolved,
+                depot_map=depot_map, depot_conflicts=depot_conflicts,
+            )
+        if star_match is None:
+            return None
+        cands = _extract_unified_path_candidates(star_match.group(1))
+        if not cands:
+            return None
+        labels: set[str]
+        if cands[0].startswith("//"):
+            matches, amb, labels = _depot_lookup(
+                cands, wanted_fold, fold_key, depot_map, depot_conflicts
+            )
+        else:
+            matches, labels = _local_lookup(
+                cands, project_root, project_resolved, wanted_fold, fold_key
+            )
+            amb = len(matches) > 1
+        if amb or len(matches) > 1:
+            return _UnifiedResolution(matches=matches, ambiguous=True, labels=set(labels) or {cands[0]})
+        if len(matches) == 1:
+            target = next(iter(matches))
+            return _UnifiedResolution(target=target, matches={target})
+        return _UnifiedResolution(unmatched=True, labels=set(labels) or {cands[0]})
+
     text_ends_nl = text.endswith("\n")
     raw_lines = text.split("\n")
     if text_ends_nl:
@@ -998,6 +1065,10 @@ def _split_p4_diff_detailed(
                     current_rel = None
                 elif aux_res.invalid:
                     result.unparsed = True
+                elif aux_res.matches and current_rel is not None and aux_res.matches != {current_rel}:
+                    result.ambiguous_paths.update(aux_res.matches | {current_rel})
+                    current_rel = None
+                    result.unparsed = True
                 continue
             flush()
             section_open = True
@@ -1062,12 +1133,29 @@ def _split_p4_diff_detailed(
                     continue
                 if right not in raw_labels:
                     raw_labels.append(right)
+                split_matches: set[str] = set()
+                split_mapped: set[str] = set()
                 for rhs in _header_rhs_candidates(right):
                     matches, mapped = _local_lookup(
                         [rhs], project_root, project_resolved, wanted_fold, fold_key
                     )
-                    union.update(matches)
-                    mapped_unmatched.update(mapped)
+                    split_matches.update(matches)
+                    split_mapped.update(mapped)
+                if left.startswith("//"):
+                    d_matches, d_amb, d_labels = _depot_lookup(
+                        [left], wanted_fold, fold_key, depot_map, depot_conflicts
+                    )
+                    if d_amb:
+                        result.ambiguous_paths.update(d_matches or d_labels or {left})
+                        continue
+                    if d_matches and split_matches and d_matches != split_matches:
+                        result.ambiguous_paths.update(d_matches | split_matches)
+                        continue
+                    if d_matches and not split_matches and split_mapped:
+                        _record_unmatched(result, split_mapped)
+                        continue
+                union.update(split_matches)
+                mapped_unmatched.update(split_mapped)
             if len(union) == 1:
                 current_rel = next(iter(union))
             elif len(union) > 1:
@@ -1097,8 +1185,17 @@ def _split_p4_diff_detailed(
                 result.unparsed = True
                 continue
             body.append(part)
-            old_left = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
-            new_left = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            old_raw = hunk_match.group(2)
+            new_raw = hunk_match.group(4)
+            if (old_raw is not None and len(old_raw) > 12) or (new_raw is not None and len(new_raw) > 12):
+                result.unparsed = True
+                continue
+            try:
+                old_left = int(old_raw) if old_raw is not None else 1
+                new_left = int(new_raw) if new_raw is not None else 1
+            except ValueError:
+                result.unparsed = True
+                continue
             saw_hunk = True
             in_hunk = old_left > 0 or new_left > 0
             continue
@@ -1119,7 +1216,30 @@ def _split_p4_diff_detailed(
         binary_files = _BIN_FILES_RE.match(syntax)
         binary_star = _BIN_STAR_RE.match(syntax) if binary_files is None else None
         if binary_files is not None or binary_star is not None:
-            if section_open and not saw_hunk:
+            attach = (
+                section_open
+                and not saw_hunk
+                and not binary_notice
+                and (has_p4_header or has_unified_pair)
+            )
+            if attach:
+                notice = classify_binary(binary_files, binary_star)
+                if notice is not None and current_rel is not None:
+                    same_target = (
+                        not notice.ambiguous
+                        and not notice.invalid
+                        and notice.matches == {current_rel}
+                    )
+                    if not same_target:
+                        attach = False
+                        if notice.ambiguous or (bool(notice.matches) and current_rel in notice.matches):
+                            result.ambiguous_paths.update(notice.matches or set(notice.labels) or {"?"})
+                        elif not notice.matches:
+                            result.unparsed = True
+                            _record_unmatched(result, notice.labels)
+                elif notice is not None and (notice.matches or notice.ambiguous):
+                    attach = False
+            if attach:
                 body.append(part)
                 binary_notice = True
                 continue

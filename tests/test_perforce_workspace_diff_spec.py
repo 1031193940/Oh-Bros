@@ -1287,3 +1287,202 @@ def test_m1_depot_map_and_probe_local_path(tmp_path, monkeypatch):
         mp.setattr(perforce.os, "lstat", denied_lstat)
         with pytest.raises(PermissionError):
             perforce.probe_p4_local_path(root, resolved, "src/denied.py")
+
+
+def test_r1_h1_consecutive_binary_notices_stay_separate(tmp_path, monkeypatch):
+    root = _proj(tmp_path)
+    _write(root, "a.dat", "a")
+    _write(root, "b.dat", "b")
+    rels = ["a.dat", "b.dat"]
+    depot_map = {"//depot/a.dat": "a.dat", "//depot/b.dat": "b.dat"}
+
+    star = "**** a.dat (binary)\n**** b.dat (binary)\n"
+    res_star = perforce._split_p4_diff_detailed(star, rels, root)
+    assert set(res_star.sections) == set(rels)
+    assert res_star.sections["a.dat"][1] is True and res_star.sections["b.dat"][1] is True
+    assert not res_star.unparsed and not res_star.ambiguous_paths
+
+    plain = "Binary files a.dat and a.dat differ\nBinary files b.dat and b.dat differ\n"
+    res_plain = perforce._split_p4_diff_detailed(plain, rels, root)
+    assert set(res_plain.sections) == set(rels) and not res_plain.unparsed
+
+    depot = (
+        "Binary files //depot/a.dat#1 and a.dat differ\n"
+        "Binary files //depot/b.dat#1 and b.dat differ\n"
+    )
+    res_depot = perforce._split_p4_diff_detailed(depot, rels, root, depot_to_rel=depot_map)
+    assert set(res_depot.sections) == set(rels) and not res_depot.unparsed
+    assert set(perforce._split_p4_diff(depot, rels, root, depot_to_rel=depot_map)) == set(rels)
+
+    local_a = root / "a.dat"
+    attached = f"==== {local_a} - {local_a} ====\nBinary files {local_a} and {local_a} differ\n"
+    res_attach = perforce._split_p4_diff_detailed(attached, ["a.dat"], root)
+    assert set(res_attach.sections) == {"a.dat"} and res_attach.sections["a.dat"][1] is True
+    assert not res_attach.unparsed and not res_attach.duplicate_paths
+
+    split_off = f"==== {local_a} - {local_a} ====\n**** b.dat (binary)\n"
+    res_split = perforce._split_p4_diff_detailed(split_off, rels, root)
+    assert set(res_split.sections) == {"b.dat"} and res_split.sections["b.dat"][1] is True
+
+    def stub(cwd, args, *, stdin_text=None, timeout=10.0):
+        return _cp(args, 0, star)
+
+    monkeypatch.setattr(perforce, "_run_p4", stub)
+    assert set(perforce.diff_p4_files(root, rels, raise_on_error=True)) == set(rels)
+
+
+def test_r1_h6_where_and_fstat_timeouts_fail_closed(tmp_path, monkeypatch):
+    root = _proj(tmp_path)
+    opened_out = (
+        "... depotFile //depot/src/app.py\n"
+        "... clientFile //cli/src/app.py\n"
+        "... action edit\n"
+        "... haveRev 1\n"
+    )
+
+    def boom(cwd, args, *, stdin_text=None, timeout=10.0):
+        raise subprocess.TimeoutExpired(cmd=["p4", *args], timeout=timeout)
+
+    monkeypatch.setattr(perforce, "_run_p4", boom)
+    assert perforce.resolve_p4_where_paths(root, ["//depot/src/app.py"]) == {}
+    with pytest.raises(perforce.P4DiffParseError, match="p4 where failed") as where_timeout:
+        perforce.resolve_p4_where_paths(root, ["//depot/src/app.py"], raise_on_error=True)
+    assert isinstance(where_timeout.value.__cause__, subprocess.TimeoutExpired)
+    assert perforce.inspect_p4_concrete_paths(root, ["src/app.py"]) == {}
+    with pytest.raises(perforce.P4DiffParseError, match="p4 fstat failed") as fstat_timeout:
+        perforce.inspect_p4_concrete_paths(root, ["src/app.py"], raise_on_error=True)
+    assert isinstance(fstat_timeout.value.__cause__, subprocess.TimeoutExpired)
+
+    def opened_then_where_fail(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "where" in args:
+            raise subprocess.TimeoutExpired(cmd=["p4", *args], timeout=timeout)
+        if "opened" in args:
+            return _cp(args, 0, opened_out)
+        return _cp(args, 1, "", "unhandled")
+
+    monkeypatch.setattr(perforce, "_run_p4", opened_then_where_fail)
+    entries, ok = perforce.list_p4_opened(root)
+    assert entries == [] and ok is False
+
+    def where_rc(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "where" in args:
+            return _cp(args, 1, "", "where failed")
+        if "opened" in args:
+            return _cp(args, 0, opened_out)
+        return _cp(args, 1, "", "unhandled")
+
+    monkeypatch.setattr(perforce, "_run_p4", where_rc)
+    assert perforce.resolve_p4_where_paths(root, ["//cli/src/app.py"]) == {}
+    with pytest.raises(perforce.P4DiffParseError, match="p4 where failed"):
+        perforce.resolve_p4_where_paths(root, ["//cli/src/app.py"], raise_on_error=True)
+    assert perforce.list_p4_opened(root) == ([], False)
+
+    local = str(root / "src" / "app.py")
+
+    def where_ok(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "opened" in args:
+            return _cp(args, 0, opened_out)
+        if "where" in args:
+            spec = (stdin_text or "").strip()
+            return _cp(args, 0, f"... clientFile {spec}\n... path {local}\n")
+        return _cp(args, 1, "", "unhandled")
+
+    monkeypatch.setattr(perforce, "_run_p4", where_ok)
+    mapped, mapped_ok = perforce.list_p4_opened(root)
+    assert mapped_ok is True and mapped and mapped[0].rel_path == "src/app.py"
+
+    def fstat_missing(cwd, args, *, stdin_text=None, timeout=10.0):
+        stdout = f"... depotFile //depot/src/app.py\n... path {local}\n... haveRev 3\n"
+        return _cp(args, 1, stdout, "src/missing.py - no such file(s).")
+
+    monkeypatch.setattr(perforce, "_run_p4", fstat_missing)
+    found = perforce.inspect_p4_concrete_paths(root, ["src/app.py"], raise_on_error=True)
+    assert found["src/app.py"]["haveRev"] == "3"
+
+    def fstat_outside(cwd, args, *, stdin_text=None, timeout=10.0):
+        return _cp(args, 1, "", "Path 'src/app.py' is not under client's root 'x'.")
+
+    monkeypatch.setattr(perforce, "_run_p4", fstat_outside)
+    assert perforce.inspect_p4_concrete_paths(root, ["src/app.py"], raise_on_error=True) == {}
+
+    def fstat_bad(cwd, args, *, stdin_text=None, timeout=10.0):
+        return _cp(args, 1, "", "Connect to server failed")
+
+    monkeypatch.setattr(perforce, "_run_p4", fstat_bad)
+    assert perforce.inspect_p4_concrete_paths(root, ["src/app.py"]) == {}
+    with pytest.raises(perforce.P4DiffParseError, match="p4 fstat failed") as fstat_err:
+        perforce.inspect_p4_concrete_paths(root, ["src/app.py"], raise_on_error=True)
+    assert fstat_err.value.__cause__ is None
+
+    def missing_p4(cwd, args, *, stdin_text=None, timeout=10.0):
+        raise FileNotFoundError("p4")
+
+    monkeypatch.setattr(perforce, "_run_p4", missing_p4)
+    with pytest.raises(perforce.P4DiffParseError, match="p4 where failed") as missing_where:
+        perforce.resolve_p4_where_paths(root, ["//depot/src/app.py"], raise_on_error=True)
+    assert isinstance(missing_where.value.__cause__, FileNotFoundError)
+    with pytest.raises(perforce.P4DiffParseError, match="p4 fstat failed") as missing_fstat:
+        perforce.inspect_p4_concrete_paths(root, ["src/app.py"], raise_on_error=True)
+    assert isinstance(missing_fstat.value.__cause__, FileNotFoundError)
+
+
+def test_r1_h7_depot_header_and_aux_mismatch_fail_closed(tmp_path):
+    root = _proj(tmp_path)
+    _write(root, "a.dat", "a\n")
+    _write(root, "b.dat", "b\n")
+    _write(root, "c.dat", "c\n")
+    local_a = root / "a.dat"
+    local_b = root / "b.dat"
+    depot_map = {"//depot/a.dat": "a.dat"}
+
+    agreed = "==== //depot/a.dat#1 - a.dat ====\n@@ -1 +1 @@\n-a\n+b\n"
+    res_ok = perforce._split_p4_diff_detailed(
+        agreed, ["a.dat", "b.dat"], root, depot_to_rel=depot_map
+    )
+    assert set(res_ok.sections) == {"a.dat"} and not res_ok.unparsed and not res_ok.ambiguous_paths
+
+    crossed = "==== //depot/a.dat#1 - b.dat ====\n@@ -1 +1 @@\n-a\n+b\n"
+    res_cross = perforce._split_p4_diff_detailed(
+        crossed, ["a.dat", "b.dat"], root, depot_to_rel=depot_map
+    )
+    assert res_cross.sections == {}
+    assert res_cross.ambiguous_paths == {"a.dat", "b.dat"}
+
+    elsewhere = "==== //depot/a.dat#1 - c.dat ====\n@@ -1 +1 @@\n-a\n+b\n"
+    res_else = perforce._split_p4_diff_detailed(elsewhere, ["a.dat"], root, depot_to_rel=depot_map)
+    assert res_else.sections == {} and "c.dat" in res_else.unmatched_paths
+
+    conflict_map = {"//depot/shared#1": "a.dat", "//depot/shared#9": "b.dat"}
+    conflicted = "==== //depot/shared#1 - a.dat ====\n@@ -1 +1 @@\n-a\n+b\n"
+    res_conflict = perforce._split_p4_diff_detailed(
+        conflicted, ["a.dat", "b.dat"], root, depot_to_rel=conflict_map
+    )
+    assert res_conflict.sections == {}
+    assert {"a.dat", "b.dat"} <= res_conflict.ambiguous_paths
+
+    aux = (
+        f"==== {local_a} - {local_a} ====\n"
+        f"--- {local_b}\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n"
+        "-b\n"
+    )
+    res_aux = perforce._split_p4_diff_detailed(aux, ["a.dat", "b.dat"], root)
+    assert res_aux.sections == {} and res_aux.unparsed is True
+    assert {"a.dat", "b.dat"} <= res_aux.ambiguous_paths
+
+    placeholder = f"==== {local_a} - {local_a} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n"
+    res_ph = perforce._split_p4_diff_detailed(placeholder, ["a.dat"], root)
+    assert set(res_ph.sections) == {"a.dat"} and not res_ph.unparsed and not res_ph.ambiguous_paths
+
+
+def test_r1_l1_huge_hunk_count_marks_unparsed(tmp_path):
+    root = _proj(tmp_path)
+    _write(root, "a.dat", "a\n")
+    huge = "9" * 4301
+    text = f"--- a.dat\n+++ a.dat\n@@ -1,{huge} +1,{huge} @@\n-a\n"
+    detailed = perforce._split_p4_diff_detailed(text, ["a.dat"], root)
+    assert detailed.unparsed is True and detailed.sections == {}
+    assert perforce._split_p4_diff(text, ["a.dat"], root) == {}
+    one_sided = f"--- a.dat\n+++ a.dat\n@@ -1,{huge} +1 @@\n-a\n"
+    assert perforce._split_p4_diff_detailed(one_sided, ["a.dat"], root).unparsed is True
