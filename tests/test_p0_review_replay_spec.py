@@ -2833,7 +2833,7 @@ def test_replay_verified_blind_id_expands_and_keeps_expect_red(db, tmp_path):
     run_id = _m5b_run(db, root, tmp_path, "expand")
     hits = tmp_path / "expect-red-hits.txt"
     unit_cmd = _m5b_hit_cmd(hits, 1)
-    brief = TaskBrief(
+    brief1 = TaskBrief(
         goal="Implement scoped checks",
         access=AccessMode.WRITE,
         write_scope=["src/app.py"],
@@ -2842,14 +2842,25 @@ def test_replay_verified_blind_id_expands_and_keeps_expect_red(db, tmp_path):
             AcceptanceCriterion(id="note", text="note only"),
         ],
     )
-    task_id = _m5b_integrate(db, root, brief, run_id)
+    task_id_1 = _m5b_integrate(db, root, brief1, run_id, request_id=f"{run_id}-1")
+    # Distinct write_scope: same-run WRITE tasks otherwise collide on scope leases.
+    brief2 = TaskBrief(
+        goal="Colliding expect_red check",
+        access=AccessMode.WRITE,
+        write_scope=["src/other.py"],
+        acceptance_criteria=[
+            AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="expect_red"),
+        ],
+    )
+    task_id_2 = _m5b_integrate(db, root, brief2, run_id, request_id=f"{run_id}-2")
+    assert task_id_1 != task_id_2
     specs = {
         "unit": _m5b_spec(unit_cmd, "expect_red"),
-        f"{task_id}:unit": _m5b_spec(unit_cmd, "expect_red"),
+        f"{task_id_2}:unit": _m5b_spec(unit_cmd, "expect_red"),
     }
     catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
     assert mapping["AC-0002"] == []
-    assert len(mapping["AC-0001"]) >= 2
+    assert mapping["AC-0001"] == sorted(["unit", f"{task_id_2}:unit"])
     cited = mapping["AC-0001"][0]
     receipts = _replay(
         db,
