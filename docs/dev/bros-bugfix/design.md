@@ -50,7 +50,7 @@ flowchart TD
 | S3 | [bros-arena](../../../plugins/oh-bros/skills/bros-arena/SKILL.md) | 用相同任务说明和 `competing_group` 派发至少两个不同家族的只读 `design`。候选匿名，独立交叉评判，评分细则只给评判者。即使已获修复授权也不在此阶段写代码 |
 | S4 | [bros-interrogate](../../../plugins/oh-bros/skills/bros-interrogate/SKILL.md) | 用独立只读 `verify_review`，不设置 `review_target`。验证所有实质反例，主控修订方案。方案评估不产生代码审查凭证 |
 | S5–S6 | [bros-orchestrate](../../../plugins/oh-bros/skills/bros-orchestrate/SKILL.md)、[验证器](../../../src/oh_bros/quality/verifier.py#L1626) | 以 `task_profile="bugfix"` 派发受限写任务。分离实现、验证和删减，按原始基线检查整体改动 |
-| S7–S8 | [bros-review](../../../plugins/oh-bros/skills/bros-review/SKILL.md)、[审查证据](../../../src/oh_bros/quality/review_orchestrator.py#L634) | 复用编排已有的首轮盲审，增加范围内 Medium 清零与实际验证报告，完成最终版本校验 |
+| S7–S8 | [bros-review](../../../plugins/oh-bros/skills/bros-review/SKILL.md)、[审查证据](../../../src/oh_bros/quality/review_orchestrator.py#L636) | 复用编排已有的首轮盲审，增加范围内 Medium 清零与实际验证报告，完成最终版本校验 |
 
 遵循现有 `oh_bros_prepare` 或 `oh_bros_prepare_dag` 的派发与恢复协议。CLI 任务由宿主按回执执行，原生任务使用 `oh_bros_native_ack` 和 `oh_bros_report_submit`。用 `oh_bros_status`、`oh_bros_artifact` 读取实际结果，用 `oh_bros_decide` 处理任务。不同 Worker 的 shell 能力可能不同，需要主控收集的原始数据不得交给无相应能力的 Worker 猜测。
 
@@ -99,7 +99,7 @@ S4 将每项计划改动对应到必须恢复的行为、必须保留的约束�
 | `review_target="integration"` | 已集成的实际最终差异，Git 或非 Git 快照 | 实际设备、性能和人工场景验证 |
 | `review_target="workspace_diff"` | 直接工作区差异，含 P4 支持 | 未覆盖的历史分支差异及集成发布审查 |
 
-当前[发布证据检查](../../../src/oh_bros/workspace/integrator.py#L5856)要求未分片的集成审查，且状态、规格、策略与作者独立性匹配。首次审查用完整目标。后续可用 `review_mode="auto"`，由[增量复审条件](../../../src/oh_bros/quality/review_orchestrator.py#L1110)决定能否复用已有覆盖。规格、更改范围或风险变化时，重新检查累计差异。
+当前[发布证据检查](../../../src/oh_bros/workspace/integrator.py#L5856)要求未分片的集成审查，且状态、规格、策略与作者独立性匹配。首次审查用完整目标。后续可用 `review_mode="auto"`，由[增量复审条件](../../../src/oh_bros/quality/review_orchestrator.py#L1112)决定能否复用已有覆盖。规格、更改范围或风险变化时，重新检查累计差异。
 
 主控在引擎结果之上按以下顺序裁决。下列伪代码描述控制规则，名称不表示已有接口。
 
@@ -118,7 +118,7 @@ S4 将每项计划改动对应到必须恢复的行为、必须保留的约束�
 
 原始 `pass` 可能仍有 Medium。检查全部已返回的发现及覆盖缺口，不能仅依赖 `review_ok`。必要时使用已有[问题裁决记录](../../../src/oh_bros/storage/sqlite_ledger.py#L61)保存排除依据。不得用 `accepted_risk` 或 `deferred` 替代范围内有效问题的修复。实现反馈中只传相关失败证据、允许修改位置和期望行为。
 
-沿用[审查收敛保护](../../../src/oh_bros/quality/review_orchestrator.py#L874)和[同因失败保护](../../../src/oh_bros/mcp_server.py#L2203)。基线实现对低/中风险与高/关键风险的完整集成审查分别设两轮和三轮上限。文件增长判定还考虑首轮新增量、是否为测试文件和最近两轮高严重度发现，不能将 2.5 倍简单套用到总 Diff。对于不经过集成路径的候选复审，主控也必须防止无界重试。
+沿用[审查收敛保护](../../../src/oh_bros/quality/review_orchestrator.py#L876)和[同因失败保护](../../../src/oh_bros/mcp_server.py#L2498)。当前默认对低/中风险与高/关键风险的完整集成审查分别设五轮和八轮上限（原基线为两轮和三轮）。对高/关键风险，若同一非测试文件在达到 8 轮上限前（如第 3 或第 7 轮）触发文件增长振荡，将通过 `file_growth_oscillation` 中止并阻止同一状态的 `same_open_round` 补齐；到第 8 轮时 `round_cap_high_critical` 优先，仍填充 `oscillating_files`，并允许完成 `same_open_round`。文件增长判定还考虑首轮新增量、是否为测试文件和最近两轮高严重度发现，不能将 2.5 倍简单套用到总 Diff。对于不经过集成路径的候选复审，主控也必须防止无界重试。
 
 ## 4. 版本控制与交付设计
 
