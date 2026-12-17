@@ -103,7 +103,42 @@ class FakeP4:
                 recs.append((f"... depotFile {depot}\n" if depot else "") + (f"... clientFile {client}\n" if client else "")
                             + f"... path {local}\n" + (f"... haveRev {rec['haveRev']}\n" if rec.get("haveRev") else ""))
             return _cp(args, 0, "\n".join(recs))
-        return _cp(args, 0 if "diff" in args else 1, self.diff_text if "diff" in args else "", "unhandled")
+        return _cp(args, 0 if "diff" in args else 1, self._diff_output(stdin_text) if "diff" in args else "", "unhandled")
+
+    def _diff_output(self, stdin_text):
+        if not self.diff_text:
+            return self.diff_text
+        requested = []
+        for line in (stdin_text or "").splitlines():
+            spec = line.strip()
+            if spec.startswith("./"):
+                spec = spec[2:]
+            if spec:
+                requested.append(perforce.unescape_p4_path(spec))
+        if not requested:
+            return ""
+        sections, current = [], []
+        for line in self.diff_text.splitlines(keepends=True):
+            if current and (line.startswith("====") or line.startswith("diff ")):
+                sections.append("".join(current))
+                current = [line]
+            else:
+                current.append(line)
+        if current:
+            sections.append("".join(current))
+        wanted = []
+        for rel in requested:
+            norm = rel.replace("\\", "/")
+            local = str(self.root.joinpath(*norm.split("/"))).replace("\\", "/")
+            wanted.append((norm, local))
+        kept = []
+        for section in sections:
+            lines = section.splitlines()
+            header = (lines[0] if lines else "").replace("\\", "/")
+            if any(local in header or f"/{norm}" in header or f" b/{norm}" in header or header.startswith(f"diff --git a/{norm} ")
+                   for norm, local in wanted):
+                kept.append(section)
+        return "".join(kept)
 
     def _local(self, spec):
         raw = spec.removeprefix("./")
@@ -910,3 +945,345 @@ def test_final_fix_containment_print_hooks_and_section_regressions(tmp_path, mon
 
     monkeypatch.setattr(perforce, "_run_p4", boom_diff)
     assert hooks_cmd._count_p4_changed_lines([str(root / "src" / "app.py")], root, confirmed_p4=True) == 51
+
+
+def _native(local, body):
+    return f"==== {local} - {local} ====\n{body}"
+
+
+def _hunk(old="-old", new="+new", header="@@ -1 +1 @@"):
+    return f"{header}\n{old}\n{new}\n"
+
+
+def test_m1_native_unified_mixed_and_header_only(tmp_path):
+    root = _proj(tmp_path)
+    local = root / "src" / "app.py"
+    other = root / "src" / "other.py"
+    _write(root, "src/other.py", "OTHER = 1\n")
+    rels = ["src/app.py", "src/other.py"]
+
+    plain_a = f"--- {local}\n+++ {local}\n{_hunk('-A', '+B')}"
+    plain_b = f"--- {other}\n+++ {other}\n{_hunk('-C', '+D')}"
+    res = perforce._split_p4_diff_detailed(plain_a + plain_b, rels, root)
+    assert set(res.sections) == set(rels) and not res.unparsed and not res.unterminated
+
+    git_a = ("diff --git a/src/app.py b/src/app.py\nindex 111..222 100644\n"
+             "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-A\n+B\n")
+    res_git = perforce._split_p4_diff_detailed(git_a, ["src/app.py"], root)
+    assert "src/app.py" in res_git.sections and not res_git.unparsed and not res_git.unterminated
+
+    mixed = _native(local, _hunk("-A", "+B")) + plain_b
+    res_mixed = perforce._split_p4_diff_detailed(mixed, rels, root)
+    assert set(res_mixed.sections) == set(rels) and not res_mixed.unparsed
+
+    native_direct = _native(local, _hunk())
+    res_direct = perforce._split_p4_diff_detailed(native_direct, ["src/app.py"], root)
+    assert "src/app.py" in res_direct.sections and not res_direct.unparsed
+
+    zero_hunk = f"--- {local}\n+++ {local}\n@@ -0,0 +0,0 @@\n"
+    res_zero = perforce._split_p4_diff_detailed(zero_hunk, ["src/app.py"], root)
+    assert "src/app.py" in res_zero.sections and not res_zero.unparsed and not res_zero.unterminated
+
+    for header_only in (
+        f"==== {local} - {local} ====\n",
+        f"--- {local}\n+++ {local}\n",
+        _native(local, f"--- {local}\n+++ {local}\n"),
+    ):
+        bad = perforce._split_p4_diff_detailed(header_only, ["src/app.py"], root)
+        assert bad.unparsed is True and bad.sections == {}
+
+
+def test_m1_binary_only_forms(tmp_path):
+    root = _proj(tmp_path)
+    local = root / "src" / "bin.dat"
+    for text in (
+        f"==== //depot/src/bin.dat#1 - {local} ==== (binary)\n",
+        "Binary files a/src/bin.dat and b/src/bin.dat differ\n",
+        f"**** {local} (binary)\n",
+    ):
+        res = perforce._split_p4_diff_detailed(text, ["src/bin.dat"], root)
+        assert "src/bin.dat" in res.sections and res.sections["src/bin.dat"][1] is True
+        assert not res.unparsed and not res.unterminated
+
+
+def test_m1_header_ambiguity_spoof_and_duplicates(tmp_path):
+    root = _proj(tmp_path)
+    local = root / "src" / "app.py"
+    _write(root, "q - r", "QR = 1\n")
+    _write(root, "r", "R = 1\n")
+    qr = root / "q - r"
+    line = f"==== {qr} - {qr} ===="
+    for header in (line, line + " (note)"):
+        ambiguous = perforce._split_p4_diff_detailed(
+            f"{header}\n@@ -1 +1 @@\n-a\n+b\n", ["q - r", "r"], root
+        )
+        assert ambiguous.sections == {}
+        assert ambiguous.ambiguous_paths == {"q - r", "r"}
+        unique = perforce._split_p4_diff_detailed(
+            f"{header}\n@@ -1 +1 @@\n-a\n+b\n", ["q - r"], root
+        )
+        assert set(unique.sections) == {"q - r"} and not unique.unparsed
+    copy_rel = "src/foo (copy)"
+    _write(root, copy_rel, "COPY = 1\n")
+    copy_local = root / "src" / "foo (copy)"
+    for header in (f"==== //depot/src/foo (copy)#1 - {copy_local} ====",
+                   f"==== //depot/src/foo (copy)#1 - {copy_local} ==== (note)"):
+        res_copy = perforce._split_p4_diff_detailed(header + "\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n", [copy_rel], root)
+        assert set(res_copy.sections) == {copy_rel} and not res_copy.unparsed
+
+    spoof = (
+        f"==== //depot/src/other.py - {root / 'src' / 'other.py'} ====\n"
+        "@@ -1,2 +1,2 @@\n line1\n"
+        f"==== {local} - {local} ====\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    res_spoof = perforce._split_p4_diff_detailed(spoof, ["src/app.py"], root)
+    assert res_spoof.sections == {} and res_spoof.unparsed is True
+    assert "src/other.py" in res_spoof.unmatched_paths
+
+    section = _native(local, _hunk())
+    dup = perforce._split_p4_diff_detailed(section * 3, ["src/app.py"], root)
+    assert dup.sections == {} and dup.duplicate_paths == {"src/app.py"}
+
+
+def test_m1_hunk_count_errors_and_orphan_prelude(tmp_path):
+    root = _proj(tmp_path)
+    local = root / "src" / "app.py"
+    pair = f"--- {local}\n+++ {local}\n"
+    extra_minus = pair + "@@ -1 +1 @@\n-a\n-b\n+c\n"
+    res_extra = perforce._split_p4_diff_detailed(extra_minus, ["src/app.py"], root)
+    assert res_extra.unparsed is True
+    short = pair + "@@ -1,2 +1,2 @@\n-a\n"
+    res_short = perforce._split_p4_diff_detailed(short, ["src/app.py"], root)
+    assert res_short.unterminated is True and res_short.sections == {}
+    spacing = pair + "@@ -1,1 +1,2 @@\n-a\n+b\n+c\n"
+    assert perforce._split_p4_diff_detailed(spacing, ["src/app.py"], root).unparsed is False
+
+    prelude_only = "diff --git a/src/app.py b/src/app.py\nindex 1..2 100644\n"
+    res_pre = perforce._split_p4_diff_detailed(prelude_only, ["src/app.py"], root)
+    assert res_pre.unterminated is True and res_pre.sections == {}
+    double = prelude_only + "diff --git a/x b/x\n"
+    assert perforce._split_p4_diff_detailed(double, ["src/app.py"], root).unparsed is True
+    orphan_index = perforce._split_p4_diff_detailed("index 1..2 100644\n", ["src/app.py"], root)
+    assert orphan_index.unparsed is True
+
+
+def test_m1_crlf_single_pass_and_raw_byte_cap(tmp_path, monkeypatch):
+    root = _proj(tmp_path)
+    local = root / "src" / "app.py"
+    double_cr = _native(local, _hunk("-a", "+x"))[:-1] + "\r\r\n"
+    res_double = perforce._split_p4_diff_detailed(double_cr, ["src/app.py"], root)
+    blob_double = res_double.sections["src/app.py"][0]
+    assert "+x\r\r\n" in blob_double
+    assert "+x\r\n" in blob_double.replace("\r\n", "\n")
+    normal_cr = _native(local, _hunk("-a", "+x"))[:-1] + "\r\n"
+    blob_normal = perforce._split_p4_diff_detailed(normal_cr, ["src/app.py"], root).sections["src/app.py"][0]
+    assert "+x\r\n" in blob_normal and "\r" not in blob_normal.replace("\r\n", "\n")
+
+    raw = (f"==== {local} - {local} ====\r\n--- {local}\r\n+++ {local}\r\n"
+           "@@ -1 +1 @@\r\n-old\r\n+new").encode("utf-8") + b"\x80\r\n"
+    calls = []
+
+    def stub(cwd, args, *, stdin_text=None, timeout=10.0):
+        calls.append((tuple(args), stdin_text))
+        return subprocess.CompletedProcess(list(args), 0, raw, b"")
+
+    monkeypatch.setattr(perforce, "_run_p4", stub)
+    exact = perforce.diff_p4_files(root, ["src/app.py"], max_bytes=len(raw))
+    assert "src/app.py" in exact
+    with pytest.raises(perforce.P4DiffParseError, match="truncated"):
+        perforce.diff_p4_files(root, ["src/app.py"], max_bytes=len(raw) - 1, raise_on_error=True)
+    assert perforce.diff_p4_files(root, ["src/app.py"], max_bytes=len(raw) - 1) == {}
+    assert perforce.diff_p4_files(root, ["src/app.py"], max_bytes=-1) == {}
+    with pytest.raises(perforce.P4DiffParseError):
+        perforce.diff_p4_files(root, ["src/app.py"], max_bytes=-1, raise_on_error=True)
+    assert calls
+
+    other = root / "src" / "other.py"
+    sec_a = _native(local, _hunk("-a", "+b")).encode("utf-8")
+    sec_b = _native(other, _hunk("-c", "+d")).encode("utf-8")
+    two = sec_a + sec_b
+    cutoff = len(sec_a) + len(f"==== {other} - {other} ====\n") + 10
+    two_calls = []
+
+    def stub_two(cwd, args, *, stdin_text=None, timeout=10.0):
+        two_calls.append(1)
+        return subprocess.CompletedProcess(list(args), 0, two, b"")
+
+    monkeypatch.setattr(perforce, "_run_p4", stub_two)
+    partial = perforce.diff_p4_files(root, ["src/app.py", "src/other.py"], max_bytes=cutoff)
+    assert set(partial) == {"src/app.py"}
+
+
+def test_m1_env_scrub_and_default_bytes_runner(tmp_path, monkeypatch):
+    root = _proj(tmp_path)
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = list(cmd)
+        seen["env"] = kwargs.get("env")
+        seen["input"] = kwargs.get("input")
+        seen["cwd"] = kwargs.get("cwd")
+        seen["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(cmd, 0, b"out", b"err")
+
+    monkeypatch.setenv("P4DIFF", "evil")
+    monkeypatch.setenv("p4diffunicode", "evil")
+    monkeypatch.setenv("P4Pager", "evil")
+    with monkeypatch.context() as mp:
+        mp.setattr(perforce.subprocess, "run", fake_run)
+        res = perforce._run_p4_diff_bytes(root, ["diff", "-du"], stdin_text="./src/app.py\n", timeout=3.5)
+    assert res.stdout == b"out" and res.stderr == b"err"
+    assert seen["cmd"] == ["p4", "diff", "-du"] and seen["input"] == b"./src/app.py\n"
+    assert seen["cwd"] == str(root) and seen["timeout"] == 3.5
+    env = seen["env"]
+    assert env is not None
+    assert all(k.upper() not in {"P4DIFF", "P4DIFFUNICODE", "P4PAGER"} for k in env)
+    assert "P4DIFF" in os.environ and "p4diffunicode" in os.environ and "P4Pager" in os.environ
+
+    captured = []
+
+    def fake_bytes(project_root, args, *, stdin_text, timeout):
+        captured.append((tuple(args), stdin_text, timeout))
+        local = root / "src" / "app.py"
+        text = _native(local, _hunk("-a", "+b"))
+        return subprocess.CompletedProcess(["p4", *args], 0, text.encode("utf-8"), b"")
+
+    monkeypatch.setattr(perforce, "_run_p4", perforce._DEFAULT_RUN_P4)
+    monkeypatch.setattr(perforce, "_run_p4_diff_bytes", fake_bytes)
+    assert "src/app.py" in perforce.diff_p4_files(root, ["src/app.py"])
+    assert captured and captured[0][1] == "./src/app.py\n" and "-du" in captured[0][0]
+
+
+def test_m1_concrete_paths_unicode_and_ambiguity(tmp_path, monkeypatch):
+    root = _proj(tmp_path)
+    for rel, allow in (("src/data[1].py", True), ("src/---x", True), ("src/a*b", True),
+                       ("src/a?b", True), ("src/foo...bar.py", False), ("src/a:b", False),
+                       ("../x", False), ("/abs", False), ("C:/x", False), ("a\0b", False)):
+        assert (perforce._safe_rel(rel, allow_concrete=True) is not None) is allow, rel
+    assert perforce._safe_rel("src/data[1].py") is None
+    assert perforce._safe_rel("src/---x") is None
+    assert perforce._safe_rel("src/a*b") is None
+
+    calls = []
+
+    def stub(cwd, args, *, stdin_text=None, timeout=10.0):
+        calls.append((tuple(args), stdin_text))
+        return subprocess.CompletedProcess(list(args), 0, b"", b"")
+
+    monkeypatch.setattr(perforce, "_run_p4", stub)
+    assert perforce.diff_p4_files(root, ["src/foo...bar.py"]) == {}
+    with pytest.raises(perforce.P4DiffParseError, match="unsafe concrete"):
+        perforce.diff_p4_files(root, ["src/foo...bar.py"], raise_on_error=True)
+    assert not calls
+    perforce.diff_p4_files(root, ["src/data[1].py", "src/---x", "src/a*b"], raise_on_error=False)
+    assert calls and calls[-1][1] == "./src/data[1].py\n./src/---x\n./src/a%2Ab\n"
+
+    _write(root, "src/foo%40bar.py", "P = 1\n")
+    _write(root, "src/foo@bar.py", "A = 1\n")
+    escaped_at = str(root / "src" / "foo@bar.py").replace("@", "%40")
+    hdr = f"==== //depot/src/foo%40bar.py#1 - {escaped_at} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"
+    amb = perforce._split_p4_diff_detailed(hdr, ["src/foo%40bar.py", "src/foo@bar.py"], root)
+    assert amb.sections == {} and amb.ambiguous_paths == {"src/foo%40bar.py", "src/foo@bar.py"}
+    only_at = perforce._split_p4_diff_detailed(hdr, ["src/foo@bar.py"], root)
+    assert set(only_at.sections) == {"src/foo@bar.py"}
+    escaped_pct = perforce.escape_p4_path(str(root / "src" / "foo%40bar.py"))
+    hdr2 = f"==== //depot/src/foo%2540bar.py#1 - {escaped_pct} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"
+    single = perforce._split_p4_diff_detailed(hdr2, ["src/foo%40bar.py", "src/foo@bar.py"], root)
+    assert set(single.sections) == {"src/foo%40bar.py"} and not single.ambiguous_paths
+
+    outside = tmp_path / "escape" / "src" / "app.py"
+    _write(tmp_path / "escape", "src/app.py", "OUT = 1\n")
+    depot_map = {"//depot/src/app.py": "src/app.py"}
+    hdr_out = f"==== //depot/src/app.py#1 - {outside} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"
+    res_hdr = perforce._split_p4_diff_detailed(hdr_out, ["src/app.py"], root, depot_to_rel=depot_map)
+    assert res_hdr.sections == {} and res_hdr.unmatched_paths
+    uni_out = f"--- //depot/src/app.py#1\n+++ {outside}\n@@ -1 +1 @@\n-a\n+b\n"
+    res_uni = perforce._split_p4_diff_detailed(uni_out, ["src/app.py"], root, depot_to_rel=depot_map)
+    assert res_uni.sections == {} and res_uni.unmatched_paths
+
+    _write(root, "src/caf\u00e9.py", "E = 1\n")
+    quoted = ('--- "a/src/caf\\303\\251.py"\n+++ "b/src/caf\\303\\251.py"\n'
+              "@@ -1 +1 @@\n-a\n+b\n")
+    res_quoted = perforce._split_p4_diff_detailed(quoted, ["src/caf\u00e9.py"], root)
+    assert set(res_quoted.sections) == {"src/caf\u00e9.py"} and not res_quoted.unparsed
+    assert perforce._extract_unified_path(r'"src/caf\303\251.py"') == "src/caf\u00e9.py"
+    assert perforce._extract_unified_path('"src/unclosed.py') is None
+    assert perforce._extract_unified_path(r'"src/bad\q.py"') is None
+    assert perforce._extract_unified_path('""') is None
+    assert perforce._extract_unified_path("src/my file.py 2024-01-01 12:00:00 +0000") == "src/my file.py"
+    assert perforce._extract_unified_path("src/my file.py") == "src/my file.py"
+    assert perforce._extract_unified_path('"a/src/foo\\tbar.py"\t2024-01-01 12:00:00') == "a/src/foo\tbar.py"
+
+    pair_prefix = ("--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n")
+    assert set(perforce._split_p4_diff_detailed(pair_prefix, ["src/app.py"], root).sections) == {"src/app.py"}
+    non_pair = ("--- src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n")
+    res_nonpair = perforce._split_p4_diff_detailed(non_pair, ["src/app.py"], root)
+    assert res_nonpair.sections == {} and res_nonpair.unmatched_paths
+    amb_prefix = perforce._split_p4_diff_detailed(pair_prefix, ["src/app.py", "a/src/app.py"], root)
+    assert amb_prefix.sections == {} and amb_prefix.ambiguous_paths == {"src/app.py", "a/src/app.py"}
+    zero = _native(root / "src" / "app.py", _hunk())
+    fold_amb = perforce._split_p4_diff_detailed(zero, ["src/App.py", "src/app.py"], root, case_insensitive=True)
+    assert fold_amb.sections == {} and fold_amb.ambiguous_paths == {"src/App.py", "src/app.py"}
+
+    unsafe_uni = ("--- a/src/new.py\n+++ b/src/new.py\n@@ -1 +1 @@\n-a\n+b\n")
+    assert set(perforce._split_p4_diff_detailed(unsafe_uni, ["src/new.py"], root).sections) == {"src/new.py"}
+
+
+def test_m1_depot_map_and_probe_local_path(tmp_path, monkeypatch):
+    opened = [P4OpenedEntry("//depot/Src/App.py#3", "//cli/Src/App.py", "edit", rel_path="src/app.py")]
+    inspected = {"src/app.py": {"depotFile": "//depot/src/app.py", "clientFile": "//cli/src/app.py"}}
+    mapping = perforce.build_p4_depot_map(opened, inspected, ["src/App.py"], case_insensitive=True)
+    folded = str.casefold
+    assert mapping[folded("//depot/src/app.py")] == "src/App.py"
+    assert mapping[folded("//cli/src/app.py")] == "src/App.py"
+    assert folded("//depot/Src/App.py") in mapping
+    assert perforce.build_p4_depot_map(
+        [P4OpenedEntry("//depot/a", "//cli/a", "edit", rel_path="other.py")], {}, ["src/app.py"], case_insensitive=True
+    ) == {}
+    with pytest.raises(perforce.P4DiffParseError, match="ambiguous depot mapping"):
+        perforce.build_p4_depot_map(
+            [P4OpenedEntry("//depot/shared", "//cli/shared", "edit", rel_path="a.py"),
+             P4OpenedEntry("//depot/shared", "//cli/shared", "edit", rel_path="b.py")],
+            {}, ["a.py", "b.py"], case_insensitive=True,
+        )
+    with pytest.raises(perforce.P4DiffParseError, match="ambiguous depot mapping"):
+        perforce.build_p4_depot_map(
+            [P4OpenedEntry("//depot/x", "//cli/x", "edit", rel_path="APP.py")],
+            {}, ["APP.py", "app.py"], case_insensitive=True,
+        )
+
+    root = tmp_path / "probe"
+    _write(root, "src/app.py", "V = 1\n")
+    (root / "src" / "sub").mkdir(parents=True, exist_ok=True)
+    resolved = root.resolve()
+    assert perforce.probe_p4_local_path(root, resolved, "src/app.py") == "regular"
+    assert perforce.probe_p4_local_path(root, resolved, "src/missing.py") == "missing"
+    assert perforce.probe_p4_local_path(root, resolved, "src/sub") == "directory"
+    assert perforce.probe_p4_local_path(root, resolved, "src/app.py/more") == "missing"
+    for bad in ("", "../x", "/abs", "C:/x", "a/../b", "a\0b", "a\rb", "a\nb"):
+        assert perforce.probe_p4_local_path(root, resolved, bad) == "blocked", repr(bad)
+    assert perforce.probe_p4_local_path(root, resolved, "src/app.py", is_blocked=lambda p: p == "src") == "blocked"
+    link_target = root / "src" / "link.py"
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(link_target):
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(perforce.os, "lstat", fake_lstat)
+        assert perforce.probe_p4_local_path(root, resolved, "src/link.py") == "blocked"
+
+    denied = root / "src" / "denied.py"
+
+    def denied_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(denied):
+            raise PermissionError("denied")
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(perforce.os, "lstat", denied_lstat)
+        with pytest.raises(PermissionError):
+            perforce.probe_p4_local_path(root, resolved, "src/denied.py")

@@ -9,9 +9,10 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _UNESC = {"25": "%", "40": "@", "23": "#", "2A": "*", "2a": "*"}
@@ -19,7 +20,44 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _DIFF_HDR_P4 = re.compile(r"^==== (//.+?(?:#\S+)?) - (.+?) ====(?: \(([^()]*)\))?$")
 _DIFF_HDR_P4_REV = re.compile(r"^==== (//.+#\S+) - (.+?) ====(?: \(([^()]*)\))?$")
 _DIFF_HDR = re.compile(r"^==== (.+?) - (.+?) ====(?: \((.*)\))?$")
+_DIFF_HDR_ANY = re.compile(r"^==== (.+) ====(?: \((.*)\))?$")
+_BIN_FILES_RE = re.compile(r"^Binary files (.+?) and (.+?) differ$")
+_BIN_STAR_RE = re.compile(r"^\*\*\*\* (.+?) \(binary\)$")
+_PRELUDE_PREFIXES = (
+    "index ", "old mode ", "new mode ", "new file mode ", "deleted file mode ",
+    "similarity index ", "rename from ", "rename to ",
+)
+_PAREN_SUFFIX_RE = re.compile(r"^(.*\S)\s+\([^()]*\)$")
+_TS_BODY = (
+    r"(?:"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"(?:\s*(?:[+-]\d{4}|[+-]\d{2}:?\d{2}|Z|UTC|GMT))?"
+    r"|[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{1,2}:\d{2}:\d{2}"
+    r"(?:\s+(?:[+-]\d{4}|[+-]\d{2}:?\d{2}))?\s+\d{4}"
+    r")"
+)
+_TS_FULL_RE = re.compile(r"^" + _TS_BODY + r"$")
+_TS_SUFFIX_RE = re.compile(r"\s+" + _TS_BODY + r"\s*$")
+_C_ESCAPES = {
+    "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A, "r": 0x0D,
+    "t": 0x09, "v": 0x0B, "\\": 0x5C, '"': 0x22,
+}
 _HINTS = (".p4config", "p4config.txt", ".p4ignore", ".p4settings")
+
+
+class P4DiffParseError(subprocess.SubprocessError, ValueError):
+    """Raised when p4 diff output cannot be parsed or verified safely."""
+
+
+@dataclass
+class _P4DiffResult:
+    sections: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    unparsed: bool = False
+    unmatched_paths: set[str] = field(default_factory=set)
+    duplicate_paths: set[str] = field(default_factory=set)
+    ambiguous_paths: set[str] = field(default_factory=set)
+    unterminated: bool = False
+    truncated: bool = False
 
 
 @dataclass
@@ -56,6 +94,29 @@ def _run_p4(cwd: Path, args: Sequence[str], *, stdin_text: str | None = None, ti
 
 
 _DEFAULT_RUN_P4 = _run_p4
+
+
+def _run_p4_diff_bytes(
+    project_root: Path, args: Sequence[str], *, stdin_text: str, timeout: float
+) -> subprocess.CompletedProcess[bytes]:
+    env = os.environ.copy()
+    for key in list(env):
+        if key.upper() in {"P4DIFF", "P4DIFFUNICODE", "P4PAGER"}:
+            del env[key]
+    payload = stdin_text.encode("utf-8")
+    if sys.platform == "win32":
+        raw = subprocess.run(
+            ["p4", *args], cwd=str(project_root), env=env, capture_output=True,
+            timeout=timeout, creationflags=_CREATE_NO_WINDOW, input=payload,
+        )
+    else:
+        raw = subprocess.run(
+            ["p4", *args], cwd=str(project_root), env=env, capture_output=True,
+            timeout=timeout, input=payload,
+        )
+    stdout = raw.stdout if isinstance(raw.stdout, bytes) else (raw.stdout or "").encode("utf-8")
+    stderr = raw.stderr if isinstance(raw.stderr, bytes) else (raw.stderr or "").encode("utf-8")
+    return subprocess.CompletedProcess(raw.args, raw.returncode, stdout, stderr)
 
 
 def escape_p4_path(path: str) -> str:
@@ -233,14 +294,141 @@ def detect_p4_repo(project_root: Path, *, timeout: float = 3.0) -> tuple[bool, P
     return info.is_p4, info.client_root, info.client_name
 
 
-def _safe_rel(rel: str) -> str | None:
-    if not rel or "\r" in rel or "\n" in rel or rel.startswith("-") or any(ch in rel for ch in "*?[") or "..." in rel.replace("\\", "/"):
+def _safe_rel(rel: str, *, allow_concrete: bool = False) -> str | None:
+    if not rel or "\0" in rel or "\r" in rel or "\n" in rel:
         return None
     norm = rel.replace("\\", "/")
+    if "..." in norm:
+        return None
     if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
         return None
     parts = [p for p in norm.split("/") if p not in ("", ".")]
-    return None if (not parts or any(p == ".." or p.startswith("-") for p in parts)) else "/".join(parts)
+    if not parts:
+        return None
+    for part in parts:
+        if part == ".." or ":" in part:
+            return None
+        if not allow_concrete and (part.startswith("-") or any(ch in part for ch in "*?[")):
+            return None
+    return "/".join(parts)
+
+
+def _casefold(text: str) -> str:
+    return text.casefold()
+
+
+def _make_folder(case_insensitive: bool | None) -> Callable[[str], str]:
+    return _casefold if (bool(case_insensitive) or sys.platform == "win32") else (lambda text: text)
+
+
+def _strip_rev(spec: str) -> str:
+    return spec.split("#", 1)[0] if "#" in spec else spec
+
+
+def _dedup(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def build_p4_depot_map(
+    opened: Sequence[P4OpenedEntry],
+    inspected: Mapping[str, Mapping[str, str]],
+    wanted: Sequence[str],
+    *,
+    case_insensitive: bool,
+) -> dict[str, str]:
+    fold = _make_folder(case_insensitive)
+    wanted_by_fold: dict[str, list[str]] = {}
+    for rel in wanted:
+        if not rel:
+            continue
+        norm = rel.replace("\\", "/")
+        bucket = wanted_by_fold.setdefault(fold(norm), [])
+        if rel not in bucket:
+            bucket.append(rel)
+    mapping: dict[str, str] = {}
+
+    def target_for(rel_path: str | None) -> str | None:
+        if not rel_path:
+            return None
+        bucket = wanted_by_fold.get(fold(rel_path.replace("\\", "/")))
+        if not bucket:
+            return None
+        if len(bucket) > 1:
+            raise P4DiffParseError("ambiguous depot mapping")
+        return bucket[0]
+
+    def bind(spec: str | None, target: str | None) -> None:
+        if not spec or not target:
+            return
+        stripped = _strip_rev(spec)
+        if not stripped:
+            return
+        key = fold(stripped)
+        prev = mapping.get(key)
+        if prev is not None and prev != target:
+            raise P4DiffParseError("ambiguous depot mapping")
+        mapping[key] = target
+
+    for entry in opened:
+        target = target_for(entry.rel_path)
+        if target is None:
+            continue
+        bind(entry.depot_file, target)
+        bind(entry.client_file, target)
+    for rel, rec in inspected.items():
+        target = target_for(rel)
+        if target is None or not isinstance(rec, Mapping):
+            continue
+        bind(rec.get("depotFile"), target)
+        bind(rec.get("clientFile"), target)
+    return mapping
+
+
+def probe_p4_local_path(
+    project_root: Path,
+    project_resolved: Path,
+    rel: str,
+    *,
+    is_blocked: Callable[[str], bool] | None = None,
+) -> Literal["regular", "missing", "directory", "blocked"]:
+    if not rel or "\0" in rel or "\r" in rel or "\n" in rel:
+        return "blocked"
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return "blocked"
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return "blocked"
+    cur = project_root
+    last_index = len(parts) - 1
+    for index, part in enumerate(parts):
+        if is_blocked is not None and is_blocked(part):
+            return "blocked"
+        cur = cur / part
+        if not _inside(cur, project_resolved, equal=True):
+            return "blocked"
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing"
+        if stat.S_ISLNK(st.st_mode) or (
+            sys.platform == "win32" and bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+        ):
+            return "blocked"
+        if index < last_index:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            return "directory"
+        if stat.S_ISREG(st.st_mode):
+            return "regular"
+        return "blocked"
+    return "blocked"
 
 
 def resolve_p4_where_paths(project_root: Path, specs: Sequence[str], *, timeout: float = 10.0) -> dict[str, Path]:
@@ -296,11 +484,17 @@ def list_p4_opened(project_root: Path, *, timeout: float = 10.0) -> tuple[list[P
     return entries, True
 
 
-def inspect_p4_concrete_paths(project_root: Path, rel_paths: Sequence[str], *, timeout: float = 10.0) -> dict[str, dict[str, str]]:
+def inspect_p4_concrete_paths(
+    project_root: Path,
+    rel_paths: Sequence[str],
+    *,
+    timeout: float = 10.0,
+    case_insensitive: bool | None = None,
+) -> dict[str, dict[str, str]]:
     mapping: dict[str, str] = {}
     lines: list[str] = []
     for rel in rel_paths:
-        safe = _safe_rel(rel)
+        safe = _safe_rel(rel, allow_concrete=True)
         if safe is None:
             continue
         spec = "./" + escape_p4_path(safe)
@@ -318,122 +512,826 @@ def inspect_p4_concrete_paths(project_root: Path, rel_paths: Sequence[str], *, t
     except OSError:
         resolved = Path(os.path.abspath(project_root))
     wanted = set(mapping.values())
-    fold = (lambda s: s.lower()) if sys.platform == "win32" else (lambda s: s)
-    wanted_fold = {fold(rel): rel for rel in wanted}
+    fold = _make_folder(case_insensitive)
+    wanted_fold: dict[str, set[str]] = {}
+    for rel in wanted:
+        wanted_fold.setdefault(fold(rel), set()).add(rel)
     for rec in parse_ztag_records(res.stdout or ""):
-        matched = None
+        matched_set: set[str] = set()
         local = rec.get("path")
         if local:
             mapped_rel = safe_p4_rel_path(project_root, resolved, Path(unescape_p4_path(local)))
-            if mapped_rel is None or fold(mapped_rel) not in wanted_fold:
+            if mapped_rel is None:
                 continue
-            matched = wanted_fold[fold(mapped_rel)]
-        else:
+            matched_set = wanted_fold.get(fold(mapped_rel), set())
+        if not matched_set and not local:
             best = ""
             for cand in (rec.get("clientFile"), rec.get("depotFile")):
                 if not cand:
                     continue
                 posix = unescape_p4_path(cand.replace("\\", "/"))
-                for rel in wanted:
+                for rel in sorted(wanted):
                     key = fold(rel)
                     if (fold(posix) == key or fold(posix).endswith("/" + key)) and len(rel) > len(best):
                         best = rel
-            matched = best or None
-        if matched:
-            out[matched] = rec
+            if best:
+                matched_set = {best}
+        if len(matched_set) == 1:
+            out[next(iter(matched_set))] = rec
     return out
 
 
-def _split_p4_diff(text: str, rels: Sequence[str], project_root: Path) -> dict[str, tuple[str, bool]]:
+def _decode_c_quoted_path(value: str) -> str | None:
+    out = bytearray()
+    i = 1
+    n = len(value)
+    closed = False
+    while i < n:
+        ch = value[i]
+        if ch == '"':
+            closed = True
+            i += 1
+            break
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                return None
+            esc = value[i]
+            if esc in _C_ESCAPES:
+                out.append(_C_ESCAPES[esc])
+                i += 1
+            elif esc in "01234567":
+                start = i
+                while i < n and i < start + 3 and value[i] in "01234567":
+                    i += 1
+                val = int(value[start:i], 8)
+                if val > 0xFF:
+                    return None
+                out.append(val)
+            else:
+                return None
+            continue
+        out.extend(ch.encode("utf-8", errors="replace"))
+        i += 1
+    if not closed:
+        return None
+    if i < n and not value[i].isspace():
+        return None
     try:
-        resolved = Path(os.path.realpath(project_root))
+        decoded = out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not decoded or "\0" in decoded or "\r" in decoded or "\n" in decoded:
+        return None
+    return decoded
+
+
+def _extract_unified_path_candidates(header_value: str) -> list[str]:
+    value = header_value
+    if not value or "\0" in value or "\r" in value or "\n" in value:
+        return []
+    if value.startswith('"'):
+        decoded = _decode_c_quoted_path(value)
+        return [decoded] if decoded else []
+    candidates: list[str] = []
+    if "\t" in value:
+        first = value.split("\t", 1)[0]
+        if first:
+            candidates.append(first)
+        if value.count("\t") >= 2:
+            before_last, _sep, last = value.rpartition("\t")
+            if before_last and _TS_FULL_RE.match(last.strip()) and before_last not in candidates:
+                candidates.append(before_last)
+        return _dedup(candidates)
+    match = _TS_SUFFIX_RE.search(value)
+    if match and match.start() > 0:
+        prefix = value[: match.start()]
+        if prefix:
+            candidates.append(prefix)
+    candidates.append(value)
+    return _dedup(candidates)
+
+
+def _extract_unified_path(header_value: str) -> str | None:
+    candidates = _extract_unified_path_candidates(header_value)
+    return candidates[0] if candidates else None
+
+
+def _header_rhs_candidates(right: str) -> list[str]:
+    out = [right] if right else []
+    match = _PAREN_SUFFIX_RE.match(right)
+    if match:
+        stripped = match.group(1).rstrip()
+        if stripped and stripped not in out:
+            out.append(stripped)
+    return out
+
+
+def _local_lookup(
+    raw_paths: Sequence[str],
+    project_root: Path,
+    project_resolved: Path,
+    wanted_fold: Mapping[str, set[str]],
+    fold_key: Callable[[str], str],
+) -> tuple[set[str], set[str]]:
+    matches: set[str] = set()
+    mapped_rels: set[str] = set()
+    seen_candidates: set[str] = set()
+    for raw in raw_paths:
+        if not raw:
+            continue
+        for cand in (raw, unescape_p4_path(raw)):
+            if cand in seen_candidates:
+                continue
+            seen_candidates.add(cand)
+            if not cand or "\0" in cand or "\r" in cand or "\n" in cand:
+                continue
+            try:
+                mapped = safe_p4_rel_path(project_root, project_resolved, Path(cand))
+            except (OSError, ValueError):
+                mapped = None
+            if mapped is None:
+                continue
+            mapped_rels.add(mapped)
+            targets = wanted_fold.get(fold_key(mapped))
+            if targets:
+                matches.update(targets)
+    return matches, mapped_rels
+
+
+def _depot_lookup(
+    raw_paths: Sequence[str],
+    wanted_fold: Mapping[str, set[str]],
+    fold_key: Callable[[str], str],
+    depot_map: Mapping[str, str],
+    depot_conflicts: Mapping[str, set[str]],
+) -> tuple[set[str], bool, set[str]]:
+    matches: set[str] = set()
+    ambiguous = False
+    mapped_nonwanted: set[str] = set()
+    seen_variants: set[str] = set()
+    for raw in raw_paths:
+        if not raw:
+            continue
+        stripped = _strip_rev(raw)
+        variants = (raw, unescape_p4_path(raw), stripped, unescape_p4_path(stripped))
+        for variant in variants:
+            if not variant or variant in seen_variants:
+                continue
+            seen_variants.add(variant)
+            key = fold_key(variant)
+            if key in depot_conflicts:
+                ambiguous = True
+                for conflict_val in depot_conflicts[key]:
+                    targets = wanted_fold.get(fold_key(conflict_val.replace("\\", "/")))
+                    if targets:
+                        matches.update(targets)
+                continue
+            val = depot_map.get(key)
+            if val is None:
+                continue
+            targets = wanted_fold.get(fold_key(val.replace("\\", "/")))
+            if targets:
+                matches.update(targets)
+                if len(targets) > 1:
+                    ambiguous = True
+            else:
+                mapped_nonwanted.add(val)
+    if len(matches) > 1:
+        ambiguous = True
+    return matches, ambiguous, mapped_nonwanted
+
+
+@dataclass
+class _UnifiedResolution:
+    target: str | None = None
+    matches: set[str] = field(default_factory=set)
+    ambiguous: bool = False
+    invalid: bool = False
+    unmatched: bool = False
+    labels: set[str] = field(default_factory=set)
+
+
+def _is_null_path(path: str) -> bool:
+    return path.casefold() in {"/dev/null", "nul"}
+
+
+def _resolve_unified_pair_paths(
+    old_candidates: Sequence[str],
+    new_candidates: Sequence[str],
+    *,
+    wanted_fold: Mapping[str, set[str]],
+    fold_key: Callable[[str], str],
+    project_root: Path,
+    project_resolved: Path,
+    depot_map: Mapping[str, str],
+    depot_conflicts: Mapping[str, set[str]],
+) -> _UnifiedResolution:
+    old_list = [p for p in old_candidates if p]
+    new_list = [p for p in new_candidates if p]
+    if not old_list or not new_list:
+        return _UnifiedResolution(invalid=True)
+    old_primary, new_primary = old_list[0], new_list[0]
+    old_missing = _is_null_path(old_primary)
+    new_missing = _is_null_path(new_primary)
+    if old_missing and new_missing:
+        return _UnifiedResolution(invalid=True)
+
+    old_variants: list[str] = []
+    if not old_missing:
+        old_variants.extend(old_list)
+        if old_primary.startswith("a/") and (new_missing or new_primary.startswith("b/")):
+            for cand in old_list:
+                if cand.startswith("a/") and len(cand) > 2:
+                    old_variants.append(cand[2:])
+    new_variants: list[str] = []
+    if not new_missing:
+        new_variants.extend(new_list)
+        if new_primary.startswith("b/") and (old_missing or old_primary.startswith("a/")):
+            for cand in new_list:
+                if cand.startswith("b/") and len(cand) > 2:
+                    new_variants.append(cand[2:])
+    old_variants = _dedup(old_variants)
+    new_variants = _dedup(new_variants)
+
+    def eval_local(paths: Sequence[str]) -> tuple[set[str], bool, set[str]]:
+        matches, mapped = _local_lookup(paths, project_root, project_resolved, wanted_fold, fold_key)
+        return matches, len(matches) > 1, mapped
+
+    def eval_depot(paths: Sequence[str]) -> tuple[set[str], bool, set[str]]:
+        return _depot_lookup(paths, wanted_fold, fold_key, depot_map, depot_conflicts)
+
+    if new_missing:
+        if old_primary.startswith("//"):
+            matches, amb, labels = eval_depot(old_variants)
+        else:
+            matches, amb, labels = eval_local(old_variants)
+        if amb or len(matches) > 1:
+            return _UnifiedResolution(matches=matches, ambiguous=True, labels=labels or {old_primary})
+        if len(matches) == 1:
+            target = next(iter(matches))
+            return _UnifiedResolution(target=target, matches={target})
+        return _UnifiedResolution(unmatched=True, labels=labels or {old_primary})
+    if old_missing:
+        if new_primary.startswith("//"):
+            matches, amb, labels = eval_depot(new_variants)
+        else:
+            matches, amb, labels = eval_local(new_variants)
+        if amb or len(matches) > 1:
+            return _UnifiedResolution(matches=matches, ambiguous=True, labels=labels or {new_primary})
+        if len(matches) == 1:
+            target = next(iter(matches))
+            return _UnifiedResolution(target=target, matches={target})
+        return _UnifiedResolution(unmatched=True, labels=labels or {new_primary})
+
+    if new_primary.startswith("//"):
+        new_matches, new_amb, new_labels = eval_depot(new_variants)
+    else:
+        new_matches, new_amb, new_labels = eval_local(new_variants)
+    if new_amb or len(new_matches) > 1:
+        return _UnifiedResolution(matches=new_matches, ambiguous=True, labels=new_labels or {new_primary})
+    if not new_matches:
+        return _UnifiedResolution(unmatched=True, labels=new_labels or {new_primary})
+    new_target = next(iter(new_matches))
+    if old_primary.startswith("//"):
+        old_matches, old_amb, _old_labels = eval_depot(old_variants)
+    else:
+        old_matches, old_amb, _old_labels = eval_local(old_variants)
+    if old_amb or (old_matches and old_matches != new_matches):
+        combined = old_matches | new_matches
+        return _UnifiedResolution(matches=combined, ambiguous=True, labels=combined)
+    return _UnifiedResolution(target=new_target, matches={new_target})
+
+
+def _record_unmatched(result: _P4DiffResult, labels: Iterable[str]) -> None:
+    added = False
+    for label in sorted(labels):
+        if not label:
+            continue
+        text = label.replace("\r", "").replace("\n", "")
+        if not text:
+            continue
+        result.unmatched_paths.add(text[:200])
+        added = True
+    if not added:
+        result.unmatched_paths.add("?")
+
+
+def _split_p4_diff_detailed(
+    text: str,
+    rels: Sequence[str],
+    project_root: Path,
+    *,
+    depot_to_rel: Mapping[str, str] | None = None,
+    case_insensitive: bool | None = None,
+    truncated: bool = False,
+) -> _P4DiffResult:
+    result = _P4DiffResult(truncated=truncated)
+    try:
+        project_resolved = Path(os.path.realpath(project_root))
     except OSError:
-        resolved = Path(os.path.abspath(project_root))
-    wanted = [r.replace("\\", "/") for r in rels]
-    fold = (lambda s: s.lower()) if sys.platform == "win32" else (lambda s: s)
-    wanted_fold = {fold(rel): rel for rel in wanted}
-    result: dict[str, tuple[str, bool]] = {}
-    current, body, old_left, new_left, in_hunk = None, [], 0, 0, False
-    header_note = ""
+        project_resolved = Path(os.path.abspath(project_root))
+    fold_key = _make_folder(case_insensitive)
+    wanted_fold: dict[str, set[str]] = {}
+    for rel in rels:
+        norm = rel.replace("\\", "/")
+        if not norm:
+            continue
+        wanted_fold.setdefault(fold_key(norm), set()).add(norm)
+    depot_map: dict[str, str] = {}
+    depot_conflicts: dict[str, set[str]] = {}
+    for key, value in (depot_to_rel or {}).items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        norm_key = fold_key(_strip_rev(key))
+        prev = depot_map.get(norm_key)
+        if prev is not None and prev != value:
+            depot_conflicts.setdefault(norm_key, set()).update((prev, value))
+        else:
+            depot_map[norm_key] = value
+
+    section_open = False
+    current_rel: str | None = None
+    has_p4_header = False
+    has_unified_pair = False
+    pending_old_header: tuple[str, str] | None = None
+    pending_diff_prelude = False
+    saw_hunk = False
+    binary_notice = False
+    old_left = 0
+    new_left = 0
+    in_hunk = False
+    body: list[str] = []
+    seen_rels: set[str] = set()
 
     def flush() -> None:
-        nonlocal current, body, header_note
-        if current is None:
+        nonlocal section_open, current_rel, has_p4_header, has_unified_pair
+        nonlocal pending_diff_prelude, saw_hunk, binary_notice, old_left, new_left, in_hunk
+        if not section_open:
             return
-        blob = "\n".join(body)
-        is_binary = "binary" in header_note.lower() or "\0" in blob
-        if not is_binary:
-            for line in body:
-                if line.startswith(("+", "-", " ")) and not line.startswith(("---", "+++")):
-                    continue
-                if re.match(r"^Binary files .* differ$", line) or re.match(r"^\*\*\*\* .* \(binary\)$", line):
-                    is_binary = True
-                    break
-        result[current] = (blob, is_binary)
-        current, body, header_note = None, [], ""
-
-    for line in text.split("\n"):
-        header = None if in_hunk and (old_left > 0 or new_left > 0) else (
-            _DIFF_HDR_P4.match(line) or _DIFF_HDR.match(line)
-        )
-        if header:
-            flush()
-            local = unescape_p4_path(header.group(2))
-            mapped = safe_p4_rel_path(project_root, resolved, Path(local))
-            if mapped is None or fold(mapped) not in wanted_fold:
-                alt = _DIFF_HDR_P4_REV.match(line)
-                if alt is not None:
-                    header = alt
-                    local = unescape_p4_path(header.group(2))
-                    mapped = safe_p4_rel_path(project_root, resolved, Path(local))
-            current = wanted_fold[fold(mapped)] if mapped is not None and fold(mapped) in wanted_fold else None
-            header_note = header.group(3) or ""
-            body, in_hunk, old_left, new_left = [line], False, 0, 0
-            continue
-        if current is None:
-            continue
-        body.append(line)
-        m = _HUNK_RE.match(line)
-        if m:
-            old_left = int(m.group(2) if m.group(2) is not None else "1")
-            new_left = int(m.group(4) if m.group(4) is not None else "1")
-            in_hunk = True
-            continue
-        if in_hunk and (old_left > 0 or new_left > 0) and not line.startswith("\\"):
-            if line.startswith("+"):
-                new_left = max(0, new_left - 1)
-            elif line.startswith("-"):
-                old_left = max(0, old_left - 1)
+        blob = "".join(body)
+        is_binary = binary_notice or ("\0" in blob)
+        if not is_binary and not saw_hunk:
+            result.unparsed = True
+        elif current_rel is not None:
+            if current_rel in seen_rels or current_rel in result.sections:
+                result.duplicate_paths.add(current_rel)
+                result.sections.pop(current_rel, None)
+                seen_rels.add(current_rel)
             else:
-                old_left, new_left = max(0, old_left - 1), max(0, new_left - 1)
+                result.sections[current_rel] = (blob, is_binary)
+                seen_rels.add(current_rel)
+        section_open = False
+        current_rel = None
+        has_p4_header = False
+        has_unified_pair = False
+        pending_diff_prelude = False
+        saw_hunk = False
+        binary_notice = False
+        old_left = 0
+        new_left = 0
+        in_hunk = False
+        body.clear()
+
+    def apply_resolution(res: _UnifiedResolution) -> str | None:
+        if res.invalid:
+            result.unparsed = True
+            return None
+        if res.ambiguous:
+            result.ambiguous_paths.update(res.matches or res.labels or {"?"})
+            return None
+        if res.unmatched:
+            _record_unmatched(result, res.labels)
+            return None
+        return res.target
+
+    text_ends_nl = text.endswith("\n")
+    raw_lines = text.split("\n")
+    if text_ends_nl:
+        raw_lines = raw_lines[:-1]
+    line_count = len(raw_lines)
+    for index, raw_line in enumerate(raw_lines):
+        ended_nl = text_ends_nl or index < line_count - 1
+        syntax = raw_line[:-1] if (ended_nl and raw_line.endswith("\r")) else raw_line
+        part = raw_line + ("\n" if ended_nl else "")
+
+        if pending_old_header is not None and not syntax.startswith("+++ "):
+            result.unparsed = True
+            pending_old_header = None
+
+        if in_hunk and (old_left > 0 or new_left > 0):
+            if section_open:
+                body.append(part)
+            if syntax.startswith("\\"):
+                pass
+            elif syntax.startswith("-"):
+                if old_left > 0:
+                    old_left -= 1
+                else:
+                    result.unparsed = True
+            elif syntax.startswith("+"):
+                if new_left > 0:
+                    new_left -= 1
+                else:
+                    result.unparsed = True
+            elif syntax.startswith(" "):
+                if old_left > 0 and new_left > 0:
+                    old_left -= 1
+                    new_left -= 1
+                else:
+                    result.unparsed = True
+            elif syntax == "":
+                if old_left > 0 and new_left > 0:
+                    old_left -= 1
+                    new_left -= 1
+                else:
+                    result.unparsed = True
+            else:
+                result.unparsed = True
             in_hunk = old_left > 0 or new_left > 0
-    flush()
+            continue
+
+        if pending_old_header is not None:
+            pending_part, pending_syntax = pending_old_header
+            pending_old_header = None
+            old_candidates = _extract_unified_path_candidates(pending_syntax[4:])
+            new_candidates = _extract_unified_path_candidates(syntax[4:])
+            if not old_candidates or not new_candidates:
+                result.unparsed = True
+                continue
+            attach_aux = False
+            if section_open and has_p4_header and not has_unified_pair and not saw_hunk:
+                old_primary_c = old_candidates[0]
+                new_primary_c = new_candidates[0]
+                old_miss_c = _is_null_path(old_primary_c)
+                new_miss_c = _is_null_path(new_primary_c)
+                new_vars = list(new_candidates)
+                if not new_miss_c and new_primary_c.startswith("b/") and (
+                    old_miss_c or old_primary_c.startswith("a/")
+                ):
+                    for cand in new_candidates:
+                        if cand.startswith("b/") and len(cand) > 2:
+                            new_vars.append(cand[2:])
+                new_vars = _dedup(new_vars)
+                if new_primary_c.startswith("//"):
+                    n_matches, _n_amb, _n_labels = _depot_lookup(
+                        new_vars, wanted_fold, fold_key, depot_map, depot_conflicts
+                    )
+                else:
+                    n_matches, _n_labels = _local_lookup(
+                        new_vars, project_root, project_resolved, wanted_fold, fold_key
+                    )
+                attach_aux = not (n_matches and n_matches != {current_rel})
+            if attach_aux:
+                body.append(pending_part)
+                body.append(part)
+                has_unified_pair = True
+                pending_diff_prelude = False
+                aux_res = _resolve_unified_pair_paths(
+                    old_candidates, new_candidates,
+                    wanted_fold=wanted_fold, fold_key=fold_key,
+                    project_root=project_root, project_resolved=project_resolved,
+                    depot_map=depot_map, depot_conflicts=depot_conflicts,
+                )
+                if aux_res.ambiguous:
+                    result.ambiguous_paths.update(aux_res.matches or aux_res.labels or {"?"})
+                    current_rel = None
+                elif aux_res.invalid:
+                    result.unparsed = True
+                continue
+            flush()
+            section_open = True
+            current_rel = None
+            has_p4_header = False
+            has_unified_pair = True
+            pending_diff_prelude = False
+            saw_hunk = False
+            binary_notice = False
+            old_left = 0
+            new_left = 0
+            in_hunk = False
+            body.clear()
+            body.append(pending_part)
+            body.append(part)
+            resolution = _resolve_unified_pair_paths(
+                old_candidates, new_candidates,
+                wanted_fold=wanted_fold, fold_key=fold_key,
+                project_root=project_root, project_resolved=project_resolved,
+                depot_map=depot_map, depot_conflicts=depot_conflicts,
+            )
+            current_rel = apply_resolution(resolution)
+            continue
+
+        if syntax.startswith("diff "):
+            already_prelude = pending_diff_prelude
+            flush()
+            if already_prelude:
+                result.unparsed = True
+            pending_diff_prelude = True
+            continue
+
+        header_match = _DIFF_HDR_ANY.match(syntax)
+        if header_match is not None:
+            flush()
+            inner = header_match.group(1)
+            note = header_match.group(2) or ""
+            section_open = True
+            current_rel = None
+            has_p4_header = True
+            has_unified_pair = False
+            pending_diff_prelude = False
+            saw_hunk = False
+            binary_notice = "binary" in note.lower()
+            old_left = 0
+            new_left = 0
+            in_hunk = False
+            body.clear()
+            body.append(part)
+            union: set[str] = set()
+            mapped_unmatched: set[str] = set()
+            raw_labels: list[str] = []
+            search_start = 0
+            while True:
+                pos = inner.find(" - ", search_start)
+                if pos < 0:
+                    break
+                search_start = pos + 1
+                left = inner[:pos]
+                right = inner[pos + 3:]
+                if not left or not right:
+                    continue
+                if right not in raw_labels:
+                    raw_labels.append(right)
+                for rhs in _header_rhs_candidates(right):
+                    matches, mapped = _local_lookup(
+                        [rhs], project_root, project_resolved, wanted_fold, fold_key
+                    )
+                    union.update(matches)
+                    mapped_unmatched.update(mapped)
+            if len(union) == 1:
+                current_rel = next(iter(union))
+            elif len(union) > 1:
+                result.ambiguous_paths.update(union)
+            elif mapped_unmatched:
+                _record_unmatched(result, mapped_unmatched)
+            elif raw_labels:
+                _record_unmatched(result, raw_labels[:1])
+            else:
+                _record_unmatched(result, [inner])
+            continue
+
+        if pending_diff_prelude and syntax.startswith(_PRELUDE_PREFIXES):
+            continue
+
+        if syntax.startswith("--- "):
+            pending_old_header = (part, syntax)
+            continue
+
+        if syntax.startswith("+++ "):
+            result.unparsed = True
+            continue
+
+        hunk_match = _HUNK_RE.match(syntax)
+        if hunk_match is not None:
+            if not section_open:
+                result.unparsed = True
+                continue
+            body.append(part)
+            old_left = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            new_left = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            saw_hunk = True
+            in_hunk = old_left > 0 or new_left > 0
+            continue
+
+        if syntax.startswith("@@"):
+            if section_open:
+                body.append(part)
+            result.unparsed = True
+            continue
+
+        if syntax.startswith("\\"):
+            if section_open:
+                body.append(part)
+            if not (section_open and saw_hunk):
+                result.unparsed = True
+            continue
+
+        binary_files = _BIN_FILES_RE.match(syntax)
+        binary_star = _BIN_STAR_RE.match(syntax) if binary_files is None else None
+        if binary_files is not None or binary_star is not None:
+            if section_open and not saw_hunk:
+                body.append(part)
+                binary_notice = True
+                continue
+            flush()
+            section_open = True
+            current_rel = None
+            has_p4_header = False
+            has_unified_pair = False
+            pending_diff_prelude = False
+            saw_hunk = False
+            binary_notice = True
+            old_left = 0
+            new_left = 0
+            in_hunk = False
+            body.clear()
+            body.append(part)
+            if binary_files is not None:
+                left_cands = _extract_unified_path_candidates(binary_files.group(1))
+                right_cands = _extract_unified_path_candidates(binary_files.group(2))
+                if left_cands and right_cands:
+                    resolution = _resolve_unified_pair_paths(
+                        left_cands, right_cands,
+                        wanted_fold=wanted_fold, fold_key=fold_key,
+                        project_root=project_root, project_resolved=project_resolved,
+                        depot_map=depot_map, depot_conflicts=depot_conflicts,
+                    )
+                    current_rel = apply_resolution(resolution)
+                else:
+                    result.unparsed = True
+            else:
+                assert binary_star is not None
+                cands = _extract_unified_path_candidates(binary_star.group(1))
+                if not cands:
+                    result.unparsed = True
+                elif cands[0].startswith("//"):
+                    matches, amb, labels = _depot_lookup(
+                        cands, wanted_fold, fold_key, depot_map, depot_conflicts
+                    )
+                    if amb or len(matches) > 1:
+                        result.ambiguous_paths.update(matches or labels or {cands[0]})
+                    elif len(matches) == 1:
+                        current_rel = next(iter(matches))
+                    else:
+                        _record_unmatched(result, labels or {cands[0]})
+                else:
+                    matches, labels = _local_lookup(
+                        cands, project_root, project_resolved, wanted_fold, fold_key
+                    )
+                    if len(matches) > 1:
+                        result.ambiguous_paths.update(matches)
+                    elif len(matches) == 1:
+                        current_rel = next(iter(matches))
+                    else:
+                        _record_unmatched(result, labels or {cands[0]})
+            continue
+
+        if syntax == "":
+            continue
+
+        if section_open and not saw_hunk and syntax.startswith(("index ", "old mode ", "new mode ")):
+            body.append(part)
+            continue
+
+        if section_open:
+            body.append(part)
+        result.unparsed = True
+
+    eof_unterminated = (
+        pending_old_header is not None
+        or pending_diff_prelude
+        or (section_open and in_hunk and (old_left > 0 or new_left > 0))
+    )
+    if eof_unterminated:
+        result.unterminated = True
+    if truncated:
+        return result
+    if section_open and not eof_unterminated:
+        flush()
     return result
 
 
-def diff_p4_files(project_root: Path, files: Sequence[str], *, force_unopened: bool = False, max_bytes: int | None = None, timeout: float = 10.0, raise_on_error: bool = False) -> dict[str, tuple[str, bool]]:
-    safe_files, lines = [], []
+def _split_p4_diff(
+    text: str,
+    rels: Sequence[str],
+    project_root: Path,
+    *,
+    depot_to_rel: Mapping[str, str] | None = None,
+    case_insensitive: bool | None = None,
+) -> dict[str, tuple[str, bool]]:
+    return _split_p4_diff_detailed(
+        text, rels, project_root, depot_to_rel=depot_to_rel, case_insensitive=case_insensitive
+    ).sections
+
+
+def _safe_reason_paths(paths: Iterable[str], *, limit: int = 8) -> list[str]:
+    out: list[str] = []
+    for raw in sorted({p for p in paths if isinstance(p, str)}):
+        clean = _safe_rel(raw, allow_concrete=True)
+        if clean is None:
+            continue
+        if len(clean) > 160:
+            clean = clean[:160]
+        if clean not in out:
+            out.append(clean)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _diff_parse_error(result: _P4DiffResult, text: str) -> P4DiffParseError:
+    reasons: list[str] = []
+    if result.truncated:
+        reasons.append("truncated output")
+    if result.unparsed:
+        reasons.append("unparsed output")
+    if result.unterminated:
+        reasons.append("unterminated section")
+    for label, values in (
+        ("ambiguous", result.ambiguous_paths),
+        ("duplicate", result.duplicate_paths),
+        ("unmatched", result.unmatched_paths),
+    ):
+        safe_paths = _safe_reason_paths(values)
+        if safe_paths:
+            reasons.append(f"{label}: {', '.join(safe_paths)}")
+        elif values:
+            reasons.append(label)
+    if text.strip() and not result.sections:
+        reasons.append("no matching sections")
+    if not reasons:
+        reasons.append("invalid diff output")
+    return P4DiffParseError("p4 diff parse error: " + "; ".join(reasons))
+
+
+def diff_p4_files(
+    project_root: Path,
+    files: Sequence[str],
+    *,
+    force_unopened: bool = False,
+    max_bytes: int | None = None,
+    timeout: float = 10.0,
+    raise_on_error: bool = False,
+    depot_to_rel: Mapping[str, str] | None = None,
+    case_insensitive: bool | None = None,
+) -> dict[str, tuple[str, bool]]:
+    if max_bytes is not None and max_bytes < 0:
+        if raise_on_error:
+            raise P4DiffParseError("max_bytes must be non-negative")
+        return {}
+    safe_files: list[str] = []
+    lines: list[str] = []
+    unsafe = False
     for rel in files:
-        safe = _safe_rel(rel)
+        safe = _safe_rel(rel, allow_concrete=True)
         if safe is None:
+            unsafe = True
             continue
         safe_files.append(safe)
         lines.append("./" + escape_p4_path(safe))
+    if unsafe and raise_on_error:
+        raise P4DiffParseError("unsafe concrete p4 path")
     if not lines:
         return {}
     args = ["-d", str(project_root), "-x", "-", "diff", *(["-f"] if force_unopened else []), "-du"]
+    stdin_text = "\n".join(lines) + "\n"
+    res: subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]
     try:
-        res = _run_p4(project_root, args, stdin_text="\n".join(lines) + "\n", timeout=timeout)
+        if _run_p4 is _DEFAULT_RUN_P4:
+            res = _run_p4_diff_bytes(project_root, args, stdin_text=stdin_text, timeout=timeout)
+        else:
+            res = _run_p4(project_root, args, stdin_text=stdin_text, timeout=timeout)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         if raise_on_error:
-            raise subprocess.SubprocessError("p4 diff failed") from exc
+            raise P4DiffParseError("p4 diff failed") from exc
         return {}
-    if raise_on_error and res.returncode != 0:
-        raise subprocess.SubprocessError("p4 diff failed")
-    text = (res.stdout or "").replace("\r\n", "\n")
-    if max_bytes is not None and len(text.encode("utf-8")) > max_bytes:
-        text = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="replace")
-    return _split_p4_diff(text, safe_files, project_root)
+    if res.returncode != 0:
+        if raise_on_error:
+            raise P4DiffParseError("p4 diff failed")
+        return {}
+    stdout_value = res.stdout
+    if isinstance(stdout_value, bytes):
+        raw_bytes = stdout_value
+    else:
+        raw_bytes = (stdout_value or "").encode("utf-8")
+    truncated = max_bytes is not None and len(raw_bytes) > max_bytes
+    if truncated:
+        if raise_on_error:
+            raise P4DiffParseError("p4 diff output truncated")
+        assert max_bytes is not None
+        text = raw_bytes[:max_bytes].decode("utf-8", errors="replace")
+    else:
+        text = raw_bytes.decode("utf-8", errors="replace")
+    result = _split_p4_diff_detailed(
+        text,
+        safe_files,
+        project_root,
+        depot_to_rel=depot_to_rel,
+        case_insensitive=case_insensitive,
+        truncated=truncated,
+    )
+    if raise_on_error:
+        if (
+            (text.strip() and not result.sections)
+            or result.unparsed
+            or result.unmatched_paths
+            or result.duplicate_paths
+            or result.ambiguous_paths
+            or result.unterminated
+            or result.truncated
+        ):
+            raise _diff_parse_error(result, text)
+    return result.sections
 
 
 def print_p4_revision_bytes(project_root: Path, depot_or_client_spec: str, rev: str | None = None, *, max_bytes: int | None = None, timeout: float = 10.0) -> tuple[bytes | None, bool]:
