@@ -8,12 +8,11 @@ acceptance criteria) and runs ONLY those commands, bound to the exact reviewed s
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
-import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -47,6 +46,20 @@ from oh_bros.quality.blind_review import (
     compute_patch_diff_sha256,
     compute_spec_digest,
     parse_blind_review_pack_metadata,
+    reconstruct_ac_bindings,
+    resolve_required_frozen_paths_for_check,
+)
+from oh_bros.quality.replay_import_guard import (
+    build_isolated_pythonpath,
+    command_bypasses_import_guard,
+    create_replay_import_guard,
+)
+from oh_bros.quality.review_pack_meta import (
+    is_safe_criterion_id,
+    parse_ac_catalog_state,
+    parse_ac_check_map_state,
+    parse_approved_check_specs_state,
+    parse_approved_checks_state,
 )
 from oh_bros.quality.review_orchestrator import extract_cited_criterion_ids
 from oh_bros.quality.verifier import (
@@ -60,9 +73,11 @@ from oh_bros.quality.verifier import (
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError,
-    _is_excluded,
-    _normalize_excludes,
+    _remove_readonly_copy,
     _run_git,
+    _same_or_contains_root,
+    _verify_snapshot_manifest,
+    copy_tree_without_links,
     is_reparse_or_symlink,
     preflight_snapshot_budget,
     snapshot_directory_hashes,
@@ -76,6 +91,7 @@ from oh_bros.workspace.scope_lock import scopes_overlap
 
 _REPLAY_TIMEOUT_S = 120.0
 _MAX_APPROVED_PASS_CHECKS = 5
+_MAX_UNKNOWN_CRITERIA = 10
 _READ_TOOL_NAMES = frozenset(
     {"read", "read_file", "view_file", "view_file_outline", "view_code_item", "get_file_content"}
 )
@@ -128,6 +144,8 @@ _CALL_ID_KEYS = (
 )
 _CHECK_MODES = frozenset({"must_pass", "red_to_green", "expect_red", "no_regression"})
 _UNKNOWN_CRITERION_EXCERPT = "criterion_id not in approved frozen catalog"
+_INVALID_CHECK_METADATA_EXCERPT = "approved check metadata is invalid"
+_REPLAY_SCOPE_BINDING_EXCERPT = "replay_paths scope could not be verified against frozen paths"
 _STALE_PREFIX = "stale review target binding"
 _FROZEN_SNAPSHOT_MISSING_EXCERPT = "frozen-test snapshot missing or unreadable"
 _BINDING_CRITERION_ID = "workspace_diff:binding"
@@ -1109,6 +1127,104 @@ def _approved_catalog(
     }
 
 
+def _select_binding_pairs(
+    tasks: Sequence[Mapping[str, Any]],
+    review_target: str,
+    target_row: Mapping[str, Any] | None,
+) -> tuple[list[tuple[str, TaskBrief]], bool]:
+    """The `(task_id, brief)` pairs the blind-review pack bound ACs against.
+
+    Integration/`workspace_diff` packs use every integrated WRITE task in ledger order; a task-id
+    pack uses ONLY the reviewed target brief (regardless of integrated state/access). An unparseable
+    integrated/target brief fails closed (`False`) so no AC alias is trusted.
+    """
+    if review_target in ("integration", "workspace_diff"):
+        pairs: list[tuple[str, TaskBrief]] = []
+        for task in tasks:
+            if not task.get("integrated"):
+                continue
+            brief = _brief_or_none(task)
+            if brief is None:
+                return [], False
+            if brief.access == AccessMode.WRITE:
+                pairs.append((str(task.get("task_id") or ""), brief))
+        return pairs, True
+    if target_row is None:
+        return [], False
+    brief = _brief_or_none(target_row)
+    if brief is None:
+        return [], False
+    return [(review_target, brief)], True
+
+
+def _validated_ac_bindings(
+    *,
+    review_meta: Mapping[str, str],
+    review_target: str,
+    tasks: Sequence[Mapping[str, Any]],
+    target_row: Mapping[str, Any] | None,
+    contract: ProjectContract,
+    target_files: Sequence[str] | None,
+    approved_specs: Mapping[str, Mapping[str, Any]],
+) -> tuple[set[str], dict[str, list[str]], bool]:
+    """Verify pack-pinned blinded AC bindings against the live ledger/contract.
+
+    Returns `(valid_ac_ids, validated_map, catalog_verified_empty)`. Any malformed, truncated,
+    tampered or unprovable catalog/map/digest yields `(set(), {}, False)`: blind aliases and the
+    empty-catalog declarative exemption are denied (direct approved IDs still work).
+    """
+    if review_meta.get("ac_catalog_truncated") == "true":
+        return set(), {}, False
+    cat_state = parse_ac_catalog_state(review_meta)
+    if cat_state.state != "valid" or cat_state.value is None:
+        return set(), {}, False
+    parsed_catalog = cat_state.value
+    cat_ids = {str(entry["id"]) for entry in parsed_catalog}
+    if review_meta.get("ac_check_map_truncated") == "true":
+        return set(), {}, False
+    map_state = parse_ac_check_map_state(review_meta, valid_ac_ids=cat_ids)
+    if map_state.state == "invalid":
+        return set(), {}, False
+    pairs, pairs_ok = _select_binding_pairs(tasks, review_target, target_row)
+    if not pairs_ok:
+        return set(), {}, False
+    if not pairs:
+        if not parsed_catalog and (map_state.state == "absent" or map_state.value == {}):
+            return set(), {}, True
+        return set(), {}, False
+    delivery_digest = str(review_meta.get("ac_delivery_digest") or "").strip()
+    if not delivery_digest:
+        return set(), {}, False
+    task_scoped = review_target not in ("integration", "workspace_diff")
+    try:
+        rows, reconstructed_catalog, reconstructed_map = reconstruct_ac_bindings(
+            pairs,
+            contract,
+            list(target_files or ()),
+            approved_specs,
+            task_scoped=task_scoped,
+        )
+    except ValueError:
+        return set(), {}, False
+    if reconstructed_catalog != parsed_catalog:
+        return set(), {}, False
+    if hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest() != delivery_digest:
+        return set(), {}, False
+    effective_map = reconstructed_map if map_state.state == "absent" else (map_state.value or {})
+    if reconstructed_map != effective_map:
+        return set(), {}, False
+    if set(effective_map.keys()) != cat_ids:
+        return set(), {}, False
+    for mapped_ids in effective_map.values():
+        for check_id in mapped_ids:
+            spec = approved_specs.get(check_id)
+            if not isinstance(spec, Mapping) or not str(spec.get("cmd") or "").strip():
+                return set(), {}, False
+    if not parsed_catalog:
+        return set(), {}, True
+    return cat_ids, {key: list(value) for key, value in effective_map.items()}, False
+
+
 def _requested_criteria(
     *,
     review_target: str,
@@ -1139,7 +1255,7 @@ def _requested_criteria(
         for criterion_id in extract_cited_criterion_ids(review_text, findings):
             if criterion_id not in requested:
                 requested.append(criterion_id)
-        return requested[:_MAX_APPROVED_PASS_CHECKS]
+        return requested
     return []
 
 
@@ -1174,69 +1290,119 @@ def _git_worktree_clean(candidate: Path) -> bool:
     return result.returncode == 0 and not (result.stdout or "").strip()
 
 
-def _materialize_isolated_workspace(project_root: Path) -> Path:
+def _resolve_replay_tmp_dir(project_root: Path) -> Path | None:
+    """Resolve an explicit `OH_BROS_REPLAY_TMP_DIR` override; invalid values fail closed.
+
+    The directory must be absolute, existing, a regular directory without any symlink/reparse point
+    on itself or an existing ancestor, writable, and must neither equal nor contain/be contained by
+    `project_root`. Never falls back to the system temp directory when the variable is set.
+    """
+    raw = os.environ.get("OH_BROS_REPLAY_TMP_DIR")
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        raise WorkspaceSnapshotError("OH_BROS_REPLAY_TMP_DIR must not be empty")
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        raise WorkspaceSnapshotError("OH_BROS_REPLAY_TMP_DIR must be an absolute path")
+    try:
+        if is_reparse_or_symlink(candidate) or not candidate.is_dir():
+            raise WorkspaceSnapshotError(
+                "OH_BROS_REPLAY_TMP_DIR must be an existing regular directory"
+            )
+        for ancestor in candidate.parents:
+            if ancestor.exists() and is_reparse_or_symlink(ancestor):
+                raise WorkspaceSnapshotError(
+                    "OH_BROS_REPLAY_TMP_DIR must not traverse a symlink or reparse point"
+                )
+    except OSError as exc:
+        raise WorkspaceSnapshotError(f"OH_BROS_REPLAY_TMP_DIR is unreadable: {exc}") from exc
+    if _same_or_contains_root(candidate, project_root):
+        raise WorkspaceSnapshotError("OH_BROS_REPLAY_TMP_DIR must not overlap project_root")
+    if not os.access(candidate, os.W_OK | os.X_OK):
+        raise WorkspaceSnapshotError("OH_BROS_REPLAY_TMP_DIR is not writable")
+    return candidate
+
+
+def _materialize_isolated_workspace(
+    project_root: Path,
+    *,
+    include_paths: Sequence[str] | None = None,
+    record_hashes: dict[str, str] | None = None,
+    required_frozen_paths: Sequence[str] = (),
+) -> Path:
     """Copy `project_root` regular files into a throw-away temp tree for `workspace_diff` replay.
 
     Only regular non-symlink files are copied; build/VCS/cache directories (`.git`, `.venv`,
     `node_modules`, `__pycache__`, pytest/mypy/ruff/tox/nox caches) and all symlinks/reparse points
-    are skipped, so the copy can neither escape the source tree nor expose link targets. The live
-    project root is only READ -- replay commands and tree restoration never touch it.
+    are skipped, so the copy can neither escape the source tree nor expose link targets. An optional
+    `include_paths` scope bounds the copy to the check's `replay_paths` (plus any required frozen
+    paths); the copy is descriptor-verified against a source manifest before it is returned. The
+    live project root is only READ -- replay commands and tree restoration never touch it.
     """
     root = Path(project_root)
-    destination = Path(tempfile.mkdtemp(prefix="ohbros-review-replay-"))
+    if not _is_safe_exec_dir(root):
+        raise WorkspaceSnapshotError("replay source is missing or not a directory")
+    parent_dir = _resolve_replay_tmp_dir(root)
+    destination = Path(
+        tempfile.mkdtemp(
+            prefix="ohbros-review-replay-",
+            dir=str(parent_dir) if parent_dir is not None else None,
+        )
+    )
+    safe_to_delete = False
     try:
+        if is_reparse_or_symlink(destination):
+            raise WorkspaceSnapshotError("replay workspace destination is a symlink or reparse point")
+        if _same_or_contains_root(destination, root):
+            raise WorkspaceSnapshotError("replay workspace destination overlaps project_root")
+        safe_to_delete = True
         contract = load_project_contract(root)
-        extra_patterns = _normalize_excludes(contract.snapshot_exclude)
+        extra_excludes = [
+            *contract.snapshot_exclude,
+            *sorted(_ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD),
+        ]
+        eff_include = tuple(include_paths) if include_paths is not None else None
+        eff_required = tuple(required_frozen_paths) if eff_include is not None else ()
         preflight_snapshot_budget(
             root,
             destination.parent,
-            extra_excludes=[*contract.snapshot_exclude, *sorted(_ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD)],
+            extra_excludes=extra_excludes,
             max_bytes=contract.max_snapshot_bytes,
             max_files=contract.max_snapshot_files,
             copies=1,
+            include_paths=eff_include,
         )
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            current = Path(dirpath)
-            rel_dir = current.relative_to(root)
-            is_top = rel_dir == Path(".")
-            rel_prefix = "" if is_top else rel_dir.as_posix()
-            kept: list[str] = []
-            for name in dirnames:
-                if name.casefold() in _ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD:
-                    continue
-                rel_child = name if is_top else f"{rel_prefix}/{name}"
-                if _is_excluded(name, rel_child, extra_patterns, is_top=is_top):
-                    continue
-                child = current / name
-                try:
-                    if is_reparse_or_symlink(child):
-                        continue
-                except OSError:
-                    continue
-                kept.append(name)
-            dirnames[:] = sorted(kept)
-            target_dir = destination / rel_dir
-            if rel_dir != Path("."):
-                target_dir.mkdir(parents=True, exist_ok=True)
-            for name in filenames:
-                if name.casefold() == ".git":
-                    # A linked worktree's root `.git` is a FILE pointing at the real gitdir. Copying
-                    # it would let a replayed check (`git add`) mutate the real worktree index.
-                    continue
-                rel_child = name if is_top else f"{rel_prefix}/{name}"
-                if _is_excluded(name, rel_child, extra_patterns, is_top=is_top):
-                    continue
-                source = current / name
-                try:
-                    if is_reparse_or_symlink(source) or not stat.S_ISREG(os.lstat(source).st_mode):
-                        continue
-                    target = target_dir / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, target)
-                except (OSError, ValueError):
-                    continue
+        copied_hashes: dict[str, str] = {}
+        copy_tree_without_links(
+            root,
+            destination,
+            extra_excludes=extra_excludes,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+            include_paths=eff_include,
+            strict_fd=True,
+            record_hashes=copied_hashes,
+            required_frozen_paths=eff_required,
+        )
+        _verify_snapshot_manifest(
+            root,
+            destination,
+            copied_hashes,
+            include_paths=eff_include,
+            extra_excludes=extra_excludes,
+            max_files=contract.max_snapshot_files,
+            max_bytes=contract.max_snapshot_bytes,
+        )
+        if record_hashes is not None:
+            record_hashes.update(copied_hashes)
     except BaseException:
-        shutil.rmtree(destination, ignore_errors=True)
+        if safe_to_delete:
+            try:
+                _remove_readonly_copy(destination)
+            except OSError:
+                pass
         raise
     return destination
 
@@ -1460,29 +1626,60 @@ def _run_replay_check(
     Returns `(exit_code, output, tampered_files)`. When `isolated_workspace` is true (`workspace_diff`)
     the tree is a throw-away copy: it is deleted by the caller, the live project root is never a
     capture/restore target, and the replay env is built by `verifier._replay_env` so `UV_NO_SYNC=1`
-    is forced, the repo `.venv` is reused read-only, and `PYTHONPATH` prefers the copy over the live
-    root. Otherwise `exec_cwd` is captured before the command and restored afterwards, so
+    is forced and the repo `.venv` is reused read-only. `PYTHONPATH` is replaced by the isolated
+    replay import guard (`guard_dir` + replay copy only, never the live `project_root`), explicit
+    Python `-I/-E/-S` bypasses are rejected, and any guard violation marker fails closed. Otherwise
+    `exec_cwd` is captured before the command and restored afterwards, so
     check-created artifacts (`.coverage`, caches, temp files) and edits the check makes never leak
     into the reviewed tree. When a pre-dispatch frozen snapshot exists,
     `verify_with_frozen_overlay` swaps the frozen test bytes back in for the run, so a tampered test
     in the tree can never produce a false green.
     """
     if isolated_workspace:
+        bypass = command_bypasses_import_guard(cmd)
+        if bypass is not None:
+            raise ValueError(bypass)
         replay_env = _replay_env(
             work_dir=exec_cwd,
             project_root=project_root,
             tree=exec_cwd,
-            extra_env={"PYTHONPATH": str(project_root)},
+            extra_env=None,
         )
-        rc, output, _failed_cases = run_trusted_check_command(
-            cmd,
-            cwd=exec_cwd,
+        venv_raw = ""
+        for key, value in replay_env.items():
+            if key.casefold() == "virtual_env":
+                venv_raw = value
+                break
+        venv_root = Path(venv_raw) if venv_raw else None
+        guard = create_replay_import_guard(
             project_root=project_root,
-            env_allowlist=list(contract.verification.env_allowlist),
-            extra_env=replay_env,
-            timeout_s=_REPLAY_TIMEOUT_S,
+            exec_cwd=exec_cwd,
+            venv_root=venv_root,
+            base_dir=_resolve_replay_tmp_dir(project_root),
         )
-        return rc, output, []
+        try:
+            for key in [key for key in replay_env if key.casefold() == "pythonpath"]:
+                replay_env.pop(key, None)
+            replay_env["PYTHONPATH"] = build_isolated_pythonpath(
+                guard_dir=guard.guard_dir,
+                exec_cwd=exec_cwd,
+            )
+            rc, output, _failed_cases = run_trusted_check_command(
+                cmd,
+                cwd=exec_cwd,
+                project_root=project_root,
+                env_allowlist=list(contract.verification.env_allowlist),
+                extra_env=replay_env,
+                timeout_s=_REPLAY_TIMEOUT_S,
+            )
+            violation = guard.read_violation()
+            if violation is not None:
+                raise ValueError(
+                    f"replay import guard violation: {violation or 'blocked import'}"
+                )
+            return rc, output, []
+        finally:
+            guard.cleanup()
     state = capture_tree_state(exec_cwd)
     try:
         if freeze_dir is not None:
@@ -1560,30 +1757,43 @@ def replay_cited_frozen_checks(
     project_root: Path,
     work_dir: Path | None = None,
     review_paths: Sequence[str] | None = None,
+    review_declarative_ids: Sequence[str] = (),
 ) -> list[ReviewReplayReceipt]:
     """Replay ONLY host-approved frozen checks cited by a review verdict.
 
     Scope: failing reviews replay explicitly cited criterion IDs; passing `workspace_diff` reviews
-    replay the approved frozen catalog plus cited IDs (capped at 5). Passing `integration` and
-    task-ID reviews already ran hub verification, so they return no receipts. Every requested ID is
-    bound to the pack's state BEFORE any command runs: stale or unknown IDs are `inconclusive`.
+    replay the approved frozen catalog plus cited IDs (executable items capped at 5). Passing
+    `integration` and task-ID reviews already ran hub verification, so they return no receipts.
+    Every requested ID is bound to the pack's state BEFORE any command runs: stale or unknown IDs
+    are `inconclusive`.
 
     `review_paths` is the same path scope the blind-review pack was built with (`None` for legacy
     unscoped packs), so the live/canonical diff hash binds to the exact reviewed view. Commands are
-    resolved ONLY from the pack-pinned `approved_checks` catalog when present (legacy packs fall back
-    to a strictly target-scoped live catalog). `workspace_diff` replay runs inside an isolated
-    temporary copy of the live tree; task-ID/integration targets overlay their pre-dispatch
+    resolved ONLY from the pack-pinned `approved_check_specs`/`approved_checks` metadata; a
+    present-but-invalid field fails closed without falling back to the live catalog. Blinded AC IDs
+    are admitted only when their pinned catalog, delivery digest and check map are re-provable
+    against the live ledger/contract. `workspace_diff` replay runs inside isolated temporary copies
+    scoped by each check's `replay_paths`; task-ID/integration targets overlay their pre-dispatch
     frozen-test snapshot so tampered tests cannot fake a passing check.
     """
     contract = load_project_contract(project_root)
-    approved_specs = parse_approved_check_specs(review_meta)
-    approved_checks = parse_approved_checks(review_meta)
-    pinned_modes = (
-        {criterion_id: spec.get("mode", "") for criterion_id, spec in approved_specs.items()}
-        if approved_specs is not None
-        else None
+    spec_state = parse_approved_check_specs_state(review_meta)
+    checks_state = parse_approved_checks_state(review_meta)
+    exec_invalid = (
+        spec_state.state == "invalid"
+        or checks_state.state == "invalid"
+        or review_meta.get("approved_check_specs_truncated") == "true"
+        or review_meta.get("approved_checks_truncated") == "true"
     )
-    requested = _requested_criteria(
+    if spec_state.state == "valid":
+        pinned_specs = spec_state.value or {}
+        pinned_modes: dict[str, str] | None = {
+            criterion_id: str(spec.get("mode", ""))
+            for criterion_id, spec in pinned_specs.items()
+        }
+    else:
+        pinned_modes = None
+    raw_requested = _requested_criteria(
         review_target=review_target,
         review_text=review_text,
         findings=findings,
@@ -1633,27 +1843,8 @@ def replay_cited_frozen_checks(
 
     verdict_text = review_verdict.strip().lower()
     failing_review = verdict_text == "fail"
-    if not requested:
-        # A passing `workspace_diff` review with an EMPTY frozen-check list still must be bound to
-        # the reviewed state: otherwise a stale/unbound `pass` would silently approve the workspace.
-        if review_target == "workspace_diff" and verdict_text == "pass":
-            stale_reason = _binding_staleness()
-            if stale_reason is not None:
-                return [
-                    _receipt(
-                        _BINDING_CRITERION_ID,
-                        cmd="",
-                        verdict="inconclusive",
-                        meta_state=meta_state,
-                        meta_spec=meta_spec,
-                        meta_diff=meta_diff,
-                        excerpt=f"{_STALE_PREFIX}: {stale_reason}",
-                    )
-                ]
-        return []
 
-    stale_reason = _binding_staleness()
-    if stale_reason is not None:
+    def _stale_receipts(criterion_ids: Sequence[str], reason: str) -> list[ReviewReplayReceipt]:
         return [
             _receipt(
                 criterion_id,
@@ -1662,10 +1853,48 @@ def replay_cited_frozen_checks(
                 meta_state=meta_state,
                 meta_spec=meta_spec,
                 meta_diff=meta_diff,
-                excerpt=f"{_STALE_PREFIX}: {stale_reason}",
+                excerpt=f"{_STALE_PREFIX}: {reason}",
             )
-            for criterion_id in requested
+            for criterion_id in criterion_ids
         ]
+
+    if exec_invalid:
+        stale_reason = _binding_staleness()
+        if raw_requested:
+            if stale_reason is not None:
+                return _stale_receipts(raw_requested, stale_reason)
+            return [
+                _receipt(
+                    criterion_id,
+                    cmd="",
+                    verdict="inconclusive",
+                    meta_state=meta_state,
+                    meta_spec=meta_spec,
+                    meta_diff=meta_diff,
+                    excerpt=_INVALID_CHECK_METADATA_EXCERPT,
+                )
+                for criterion_id in raw_requested
+            ]
+        # A passing `workspace_diff` review with an EMPTY requested list still must be bound to the
+        # reviewed state: otherwise a stale/unbound `pass` would silently approve the workspace.
+        if review_target == "workspace_diff" and verdict_text == "pass":
+            excerpt = (
+                f"{_STALE_PREFIX}: {stale_reason}"
+                if stale_reason is not None
+                else _INVALID_CHECK_METADATA_EXCERPT
+            )
+            return [
+                _receipt(
+                    _BINDING_CRITERION_ID,
+                    cmd="",
+                    verdict="inconclusive",
+                    meta_state=meta_state,
+                    meta_spec=meta_spec,
+                    meta_diff=meta_diff,
+                    excerpt=excerpt,
+                )
+            ]
+        return []
 
     tasks = ledger.list_tasks(run_id)
     run_row = ledger.get_run(run_id) or {}
@@ -1674,10 +1903,14 @@ def replay_cited_frozen_checks(
         if review_target not in ("integration", "workspace_diff")
         else None
     )
-    if approved_specs is not None:
+    catalog: dict[str, dict[str, Any]]
+    if spec_state.state == "valid":
         # Pack-pinned commands AND semantics: never re-resolve a cited ID against the live contract.
-        catalog = {criterion_id: dict(spec) for criterion_id, spec in approved_specs.items()}
-    elif approved_checks is not None:
+        catalog = {
+            criterion_id: dict(spec)
+            for criterion_id, spec in (spec_state.value or {}).items()
+        }
+    elif checks_state.state == "valid":
         # Legacy pack: commands are pinned, but mode/kind must come from target-scoped metadata.
         live_specs = _approved_catalog_specs(
             contract,
@@ -1687,7 +1920,7 @@ def replay_cited_frozen_checks(
             target_files=meta_target_files,
         )
         catalog = {}
-        for criterion_id, cmd in approved_checks.items():
+        for criterion_id, cmd in (checks_state.value or {}).items():
             live = live_specs.get(criterion_id, {})
             catalog[criterion_id] = {
                 "cmd": cmd,
@@ -1704,115 +1937,190 @@ def replay_cited_frozen_checks(
         )
     target_brief = _brief_or_none(target_row) if target_row is not None else None
 
-    def _cmd_for(criterion_id: str) -> str:
-        return str(catalog.get(criterion_id, {}).get("cmd") or "")
+    valid_ac_ids, validated_map, catalog_verified_empty = _validated_ac_bindings(
+        review_meta=review_meta,
+        review_target=review_target,
+        tasks=tasks,
+        target_row=target_row,
+        contract=contract,
+        target_files=meta_target_files,
+        approved_specs=catalog,
+    )
+    allowed_declarative: set[str] = set()
+    if review_target == "workspace_diff" and catalog_verified_empty:
+        for raw_id in review_declarative_ids:
+            if not isinstance(raw_id, str):
+                continue
+            cid = raw_id.strip()
+            if not cid or not is_safe_criterion_id(cid):
+                continue
+            if cid in valid_ac_ids:
+                continue
+            spec = catalog.get(cid)
+            if spec is not None and str(spec.get("cmd") or "").strip():
+                continue
+            allowed_declarative.add(cid)
 
-    isolated_workspace: Path | None = None
+    ordered_items: list[tuple[str, Literal["executable", "unknown"]]] = []
+    seen_ids: set[str] = set()
+
+    def _append_item(cid: str, kind: Literal["executable", "unknown"]) -> None:
+        if cid and cid not in seen_ids:
+            seen_ids.add(cid)
+            ordered_items.append((cid, kind))
+
+    for raw_cid in raw_requested:
+        cid = str(raw_cid).strip()
+        if not cid or cid in seen_ids:
+            continue
+        spec = catalog.get(cid)
+        if spec is not None and str(spec.get("cmd") or "").strip():
+            _append_item(cid, "executable")
+            continue
+        if cid in valid_ac_ids:
+            mapped = validated_map.get(cid) or []
+            if mapped:
+                for mapped_id_raw in mapped:
+                    mapped_id = str(mapped_id_raw).strip()
+                    if mapped_id:
+                        _append_item(mapped_id, "executable")
+            # A verified blind ID mapped to `[]` is declarative: emit NO receipt (and no run).
+            continue
+        if cid in allowed_declarative:
+            # Host-authorized declarative criterion (workspace_diff with verified empty catalog).
+            continue
+        _append_item(cid, "unknown")
+
+    if ordered_items:
+        capped_items: list[tuple[str, Literal["executable", "unknown"]]] = []
+        executable_used = 0
+        unknown_used = 0
+        pass_executable_cap = review_target == "workspace_diff" and verdict_text == "pass"
+        for cid, kind in ordered_items:
+            if kind == "executable":
+                if pass_executable_cap and executable_used >= _MAX_APPROVED_PASS_CHECKS:
+                    continue
+                executable_used += 1
+                capped_items.append((cid, kind))
+            else:
+                if unknown_used >= _MAX_UNKNOWN_CRITERIA:
+                    continue
+                unknown_used += 1
+                capped_items.append((cid, kind))
+        ordered_items = capped_items
+
+    stale_reason = _binding_staleness()
+    if stale_reason is not None:
+        if ordered_items:
+            return _stale_receipts([cid for cid, _kind in ordered_items], stale_reason)
+        # A passing `workspace_diff` review with an EMPTY execution set still must be bound to the
+        # reviewed state: otherwise a stale/unbound `pass` would silently approve the workspace.
+        if review_target == "workspace_diff" and verdict_text == "pass":
+            return [
+                _receipt(
+                    _BINDING_CRITERION_ID,
+                    cmd="",
+                    verdict="inconclusive",
+                    meta_state=meta_state,
+                    meta_spec=meta_spec,
+                    meta_diff=meta_diff,
+                    excerpt=f"{_STALE_PREFIX}: {stale_reason}",
+                )
+            ]
+        return []
+
+    executable_ids = [cid for cid, kind in ordered_items if kind == "executable"]
+    if not executable_ids:
+        return [
+            _receipt(
+                cid,
+                cmd="",
+                verdict="inconclusive",
+                meta_state=meta_state,
+                meta_spec=meta_spec,
+                meta_diff=meta_diff,
+                excerpt=_UNKNOWN_CRITERION_EXCERPT,
+            )
+            for cid, kind in ordered_items
+            if kind == "unknown"
+        ]
+
+    def _unknown_receipt(cid: str) -> ReviewReplayReceipt:
+        return _receipt(
+            cid,
+            cmd="",
+            verdict="inconclusive",
+            meta_state=meta_state,
+            meta_spec=meta_spec,
+            meta_diff=meta_diff,
+            excerpt=_UNKNOWN_CRITERION_EXCERPT,
+        )
+
+    def _check_receipt(
+        criterion_id: str,
+        cmd: str,
+        spec: Mapping[str, Any],
+        rc: int,
+        output: str,
+        tampered_files: list[str],
+    ) -> ReviewReplayReceipt:
+        check_mode = str(spec.get("mode") or resolve_check_mode(criterion_id, None))
+        raw_kind = str(spec.get("kind") or "")
+        pinned_kind: CheckKind | None = (
+            "behavioral" if raw_kind == "behavioral" else ("static" if raw_kind == "static" else None)
+        )
+        effective_kind = classify_check_kind(cmd, explicit_kind=pinned_kind, excerpt=output)
+        verdict: Literal["reproduced", "contradicted", "inconclusive"]
+        if rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
+            verdict = "inconclusive"
+        elif effective_kind == "vacuous":
+            # A no-op / zero-test command cannot carry evidence: it must never PASS a review,
+            # and on a failing review it can never prove the claimed failure either.
+            verdict = "contradicted" if not failing_review else "inconclusive"
+        elif tampered_files and failing_review:
+            # A green cited check under a tampered tree proves nothing either way: tampering
+            # elsewhere can hide a real failure, so it must never be recorded as `reproduced`.
+            verdict = "reproduced" if rc != 0 else "inconclusive"
+        elif check_mode == "expect_red":
+            # `expect_red` inverts the exit-code semantics: a CLEAN RED exit means the check
+            # PASSED, while `rc == 0` means the expected failure did not occur (check FAILED).
+            check_passed = is_clean_red_exit(rc, output)
+            if failing_review:
+                if check_passed:
+                    verdict = "contradicted"
+                else:
+                    verdict = "reproduced" if rc == 0 else "inconclusive"
+            else:
+                verdict = "reproduced" if check_passed else "contradicted"
+        elif failing_review:
+            verdict = "reproduced" if rc != 0 else "contradicted"
+        else:
+            verdict = "contradicted" if rc != 0 else "reproduced"
+        excerpt = " ".join(output.split())[:400]
+        if tampered_files and verdict in ("reproduced", "inconclusive"):
+            note = "frozen-test tampering detected: " + ", ".join(tampered_files)
+            excerpt = f"{excerpt} [{note}]"[:400] if excerpt else f"[{note}]"[:400]
+        return _receipt(
+            criterion_id,
+            cmd=cmd,
+            verdict=verdict,
+            meta_state=meta_state,
+            meta_spec=meta_spec,
+            meta_diff=meta_diff,
+            exit_code=rc,
+            excerpt=excerpt,
+        )
+
+    receipts_by_cid: dict[str, ReviewReplayReceipt] = {}
     if review_target == "workspace_diff":
         if not _is_safe_exec_dir(project_root):
-            return [
-                _receipt(
-                    criterion_id,
-                    cmd=catalog.get(criterion_id, {}).get("cmd", ""),
-                    verdict="inconclusive",
-                    meta_state=meta_state,
-                    meta_spec=meta_spec,
-                    meta_diff=meta_diff,
-                    excerpt="replay working directory is missing or not a directory",
-                )
-                for criterion_id in requested
-            ]
-        try:
-            isolated_workspace = _materialize_isolated_workspace(project_root)
-        except (WorkspaceSnapshotError, OSError, ValueError) as exc:
-            return [
-                _receipt(
-                    criterion_id,
-                    cmd=catalog.get(criterion_id, {}).get("cmd", ""),
-                    verdict="inconclusive",
-                    meta_state=meta_state,
-                    meta_spec=meta_spec,
-                    meta_diff=meta_diff,
-                    excerpt=f"replay could not create an isolated workspace: {exc}"[:400],
-                )
-                for criterion_id in requested
-            ]
-        exec_cwd: Path | None = isolated_workspace
-        freeze_dir: Path | None = None
-        freeze_required = False
-    else:
-        exec_cwd = _resolve_exec_cwd(
-            review_target=review_target,
-            run_row=run_row,
-            project_root=project_root,
-            work_dir=work_dir,
-            target_row=target_row,
-            meta_state=meta_state,
-        )
-        freeze_dir, freeze_required = _resolve_replay_freeze_dir(
-            review_target=review_target,
-            run_id=run_id,
-            paths=paths,
-            run_row=run_row,
-            tasks=tasks,
-            target_row=target_row,
-            target_brief=target_brief,
-            contract=contract,
-            # The integrator's snapshot covers the FULL batch, never just this shard's pack files.
-            changed_files=(
-                _integration_batch_changed_files(
-                    run_id=run_id,
-                    paths=paths,
-                    run_row=run_row,
-                    tasks=tasks,
-                    meta_target_files=meta_target_files,
-                )
-                if review_target == "integration"
-                else meta_target_files
-            ),
-        )
-    try:
-        if freeze_required and freeze_dir is None:
-            # A required snapshot that is missing/unreadable must NEVER degrade to running the
-            # worktree's own (possibly tampered) test files.
-            return [
-                _receipt(
-                    criterion_id,
-                    cmd=catalog.get(criterion_id, {}).get("cmd", ""),
-                    verdict="inconclusive",
-                    meta_state=meta_state,
-                    meta_spec=meta_spec,
-                    meta_diff=meta_diff,
-                    excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
-                )
-                for criterion_id in requested
-            ]
-        receipts: list[ReviewReplayReceipt] = []
-        for criterion_id in requested:
-            spec = catalog.get(criterion_id, {})
-            cmd = str(spec.get("cmd") or "")
-            if not cmd:
-                receipts.append(
-                    _receipt(
-                        criterion_id,
-                        cmd="",
-                        verdict="inconclusive",
-                        meta_state=meta_state,
-                        meta_spec=meta_spec,
-                        meta_diff=meta_diff,
-                        excerpt=_UNKNOWN_CRITERION_EXCERPT,
-                    )
-                )
-                continue
-            check_mode = str(spec.get("mode") or resolve_check_mode(criterion_id, None))
-            raw_kind = str(spec.get("kind") or "")
-            pinned_kind: CheckKind | None = (
-                "behavioral" if raw_kind == "behavioral" else ("static" if raw_kind == "static" else None)
-            )
-            if exec_cwd is None:
-                receipts.append(
-                    _receipt(
-                        criterion_id,
+            for cid, kind in ordered_items:
+                if kind == "unknown":
+                    receipts_by_cid[cid] = _unknown_receipt(cid)
+                else:
+                    cmd = str(catalog.get(cid, {}).get("cmd") or "")
+                    receipts_by_cid[cid] = _receipt(
+                        cid,
                         cmd=cmd,
                         verdict="inconclusive",
                         meta_state=meta_state,
@@ -1820,78 +2128,242 @@ def replay_cited_frozen_checks(
                         meta_diff=meta_diff,
                         excerpt="replay working directory is missing or not a directory",
                     )
-                )
+            return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+        pairs, pairs_ok = _select_binding_pairs(tasks, review_target, target_row)
+        groups: dict[tuple[str, ...] | None, list[str]] = {}
+        group_required: dict[tuple[str, ...] | None, set[str]] = {}
+        for cid, kind in ordered_items:
+            if kind == "unknown":
+                receipts_by_cid[cid] = _unknown_receipt(cid)
                 continue
-            try:
-                rc, output, tampered_files = _run_replay_check(
-                    criterion_id=criterion_id,
-                    cmd=cmd,
-                    exec_cwd=exec_cwd,
-                    project_root=project_root,
-                    contract=contract,
-                    freeze_dir=freeze_dir,
-                    isolated_workspace=isolated_workspace is not None,
+            spec = catalog.get(cid, {})
+            cmd = str(spec.get("cmd") or "")
+            raw_replay_paths = spec.get("replay_paths")
+            scope_key: tuple[str, ...] | None = None
+            if (
+                isinstance(raw_replay_paths, Sequence)
+                and not isinstance(raw_replay_paths, (str, bytes))
+                and raw_replay_paths
+            ):
+                normalized_scope = tuple(
+                    sorted({str(path) for path in raw_replay_paths if str(path)})
                 )
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                receipts.append(
-                    _receipt(
-                        criterion_id,
+                scope_key = normalized_scope or None
+            if scope_key is not None:
+                if not pairs_ok:
+                    receipts_by_cid[cid] = _receipt(
+                        cid,
                         cmd=cmd,
                         verdict="inconclusive",
                         meta_state=meta_state,
                         meta_spec=meta_spec,
                         meta_diff=meta_diff,
-                        excerpt=f"replay could not run: {exc}"[:400],
+                        excerpt=_REPLAY_SCOPE_BINDING_EXCERPT,
                     )
-                )
-                continue
-            effective_kind = classify_check_kind(cmd, explicit_kind=pinned_kind, excerpt=output)
-            verdict: Literal["reproduced", "contradicted", "inconclusive"]
-            if rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
-                verdict = "inconclusive"
-            elif effective_kind == "vacuous":
-                # A no-op / zero-test command cannot carry evidence: it must never PASS a review,
-                # and on a failing review it can never prove the claimed failure either.
-                verdict = "contradicted" if not failing_review else "inconclusive"
-            elif tampered_files and failing_review:
-                # A green cited check under a tampered tree proves nothing either way: tampering
-                # elsewhere can hide a real failure, so it must never be recorded as `reproduced`.
-                verdict = "reproduced" if rc != 0 else "inconclusive"
-            elif check_mode == "expect_red":
-                # `expect_red` inverts the exit-code semantics: a CLEAN RED exit means the check
-                # PASSED, while `rc == 0` means the expected failure did not occur (check FAILED).
-                check_passed = is_clean_red_exit(rc, output)
-                if failing_review:
-                    if check_passed:
-                        verdict = "contradicted"
-                    else:
-                        verdict = "reproduced" if rc == 0 else "inconclusive"
+                    continue
+                try:
+                    required = resolve_required_frozen_paths_for_check(
+                        cid,
+                        spec,
+                        contract,
+                        pairs,
+                        meta_target_files,
+                        task_scoped=False,
+                    )
+                except ValueError as exc:
+                    receipts_by_cid[cid] = _receipt(
+                        cid,
+                        cmd=cmd,
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt=f"{_REPLAY_SCOPE_BINDING_EXCERPT}: {exc}"[:400],
+                    )
+                    continue
+                if not set(required).issubset(set(scope_key)):
+                    receipts_by_cid[cid] = _receipt(
+                        cid,
+                        cmd=cmd,
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt=_REPLAY_SCOPE_BINDING_EXCERPT,
+                    )
+                    continue
+                group_required.setdefault(scope_key, set()).update(required)
+            groups.setdefault(scope_key, []).append(cid)
+
+        for scope_key, group_cids in groups.items():
+            required_frozen = tuple(sorted(group_required.get(scope_key, set())))
+            try:
+                if scope_key is None and not required_frozen:
+                    workspace = _materialize_isolated_workspace(project_root)
                 else:
-                    verdict = "reproduced" if check_passed else "contradicted"
-            elif failing_review:
-                verdict = "reproduced" if rc != 0 else "contradicted"
-            else:
-                verdict = "contradicted" if rc != 0 else "reproduced"
-            excerpt = " ".join(output.split())[:400]
-            if tampered_files and verdict in ("reproduced", "inconclusive"):
-                note = "frozen-test tampering detected: " + ", ".join(tampered_files)
-                excerpt = f"{excerpt} [{note}]"[:400] if excerpt else f"[{note}]"[:400]
-            receipts.append(
-                _receipt(
-                    criterion_id,
+                    workspace = _materialize_isolated_workspace(
+                        project_root,
+                        include_paths=scope_key,
+                        required_frozen_paths=required_frozen,
+                    )
+            except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+                for cid in group_cids:
+                    cmd = str(catalog.get(cid, {}).get("cmd") or "")
+                    receipts_by_cid[cid] = _receipt(
+                        cid,
+                        cmd=cmd,
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt=f"replay could not create an isolated workspace: {exc}"[:400],
+                    )
+                continue
+            try:
+                post_stale = _binding_staleness()
+                if post_stale is not None:
+                    return _stale_receipts(
+                        [cid for cid, _kind in ordered_items], post_stale
+                    )
+                for cid in group_cids:
+                    spec = catalog.get(cid, {})
+                    cmd = str(spec.get("cmd") or "")
+                    bypass = command_bypasses_import_guard(cmd)
+                    if bypass is not None:
+                        receipts_by_cid[cid] = _receipt(
+                            cid,
+                            cmd=cmd,
+                            verdict="inconclusive",
+                            meta_state=meta_state,
+                            meta_spec=meta_spec,
+                            meta_diff=meta_diff,
+                            excerpt=f"replay could not run: {bypass}"[:400],
+                        )
+                        continue
+                    try:
+                        rc, output, tampered_files = _run_replay_check(
+                            criterion_id=cid,
+                            cmd=cmd,
+                            exec_cwd=workspace,
+                            project_root=project_root,
+                            contract=contract,
+                            freeze_dir=None,
+                            isolated_workspace=True,
+                        )
+                    except (
+                        OSError,
+                        ValueError,
+                        subprocess.SubprocessError,
+                        WorkspaceSnapshotError,
+                    ) as exc:
+                        receipts_by_cid[cid] = _receipt(
+                            cid,
+                            cmd=cmd,
+                            verdict="inconclusive",
+                            meta_state=meta_state,
+                            meta_spec=meta_spec,
+                            meta_diff=meta_diff,
+                            excerpt=f"replay could not run: {exc}"[:400],
+                        )
+                        continue
+                    receipts_by_cid[cid] = _check_receipt(
+                        cid, cmd, spec, rc, output, tampered_files
+                    )
+            finally:
+                try:
+                    _remove_readonly_copy(workspace)
+                except FileNotFoundError:
+                    pass
+        return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+
+    exec_cwd = _resolve_exec_cwd(
+            review_target=review_target,
+            run_row=run_row,
+            project_root=project_root,
+            work_dir=work_dir,
+            target_row=target_row,
+            meta_state=meta_state,
+        )
+    freeze_dir, freeze_required = _resolve_replay_freeze_dir(
+        review_target=review_target,
+        run_id=run_id,
+        paths=paths,
+        run_row=run_row,
+        tasks=tasks,
+        target_row=target_row,
+        target_brief=target_brief,
+        contract=contract,
+        # The integrator's snapshot covers the FULL batch, never just this shard's pack files.
+        changed_files=(
+            _integration_batch_changed_files(
+                run_id=run_id,
+                paths=paths,
+                run_row=run_row,
+                tasks=tasks,
+                meta_target_files=meta_target_files,
+            )
+            if review_target == "integration"
+            else meta_target_files
+        ),
+    )
+    for cid, kind in ordered_items:
+        if kind == "unknown":
+            receipts_by_cid[cid] = _unknown_receipt(cid)
+    if freeze_required and freeze_dir is None:
+        # A required snapshot that is missing/unreadable must NEVER degrade to running the
+        # worktree's own (possibly tampered) test files.
+        for cid, kind in ordered_items:
+            if kind == "executable":
+                cmd = str(catalog.get(cid, {}).get("cmd") or "")
+                receipts_by_cid[cid] = _receipt(
+                    cid,
                     cmd=cmd,
-                    verdict=verdict,
+                    verdict="inconclusive",
                     meta_state=meta_state,
                     meta_spec=meta_spec,
                     meta_diff=meta_diff,
-                    exit_code=rc,
-                    excerpt=excerpt,
+                    excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
                 )
+        return [receipts_by_cid[cid] for cid, _kind in ordered_items]
+    for cid, kind in ordered_items:
+        if kind != "executable":
+            continue
+        spec = catalog.get(cid, {})
+        cmd = str(spec.get("cmd") or "")
+        if exec_cwd is None:
+            receipts_by_cid[cid] = _receipt(
+                cid,
+                cmd=cmd,
+                verdict="inconclusive",
+                meta_state=meta_state,
+                meta_spec=meta_spec,
+                meta_diff=meta_diff,
+                excerpt="replay working directory is missing or not a directory",
             )
-        return receipts
-    finally:
-        if isolated_workspace is not None:
-            shutil.rmtree(isolated_workspace, ignore_errors=True)
+            continue
+        try:
+            rc, output, tampered_files = _run_replay_check(
+                criterion_id=cid,
+                cmd=cmd,
+                exec_cwd=exec_cwd,
+                project_root=project_root,
+                contract=contract,
+                freeze_dir=freeze_dir,
+                isolated_workspace=False,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            receipts_by_cid[cid] = _receipt(
+                cid,
+                cmd=cmd,
+                verdict="inconclusive",
+                meta_state=meta_state,
+                meta_spec=meta_spec,
+                meta_diff=meta_diff,
+                excerpt=f"replay could not run: {exc}"[:400],
+            )
+            continue
+        receipts_by_cid[cid] = _check_receipt(cid, cmd, spec, rc, output, tampered_files)
+    return [receipts_by_cid[cid] for cid, _kind in ordered_items]
 
 
 __all__ = [

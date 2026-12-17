@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -157,6 +158,7 @@ def _replay(
     findings: list[ParsedFinding] | None = None,
     work_dir: Path | None = None,
     review_paths: list[str] | None = None,
+    review_declarative_ids: list[str] | None = None,
     run_id: str = RUN,
 ):
     from oh_bros.paths import resolve_paths
@@ -174,6 +176,7 @@ def _replay(
         project_root=root,
         work_dir=work_dir,
         review_paths=review_paths,
+        review_declarative_ids=list(review_declarative_ids or ()),
     )
 
 
@@ -2596,4 +2599,973 @@ def test_replay_legacy_pack_without_contract_key_skips_contract_staleness(db, tm
     assert [receipt.verdict for receipt in receipts] == ["reproduced"]
     assert not receipts[0].excerpt.startswith("stale review target binding:")
     assert marker.is_file()
+
+
+# ── M5-b: tri-state metadata, AC bindings, replay scope, import guard ────────
+
+
+def _m5b_run(db, root: Path, tmp_path: Path, salt: str) -> str:
+    token = hashlib.sha256(f"{salt}:{tmp_path}".encode()).hexdigest()[:20]
+    run_id = f"m5b{salt[:16]}{token}"
+    db.ensure_run(run_id, str(root))
+    return run_id
+
+
+def _m5b_spec(cmd: str, mode: str = "must_pass", paths: list[str] | None = None) -> dict:
+    spec = {"cmd": cmd, "mode": mode, "kind": ""}
+    if paths is not None:
+        spec["replay_paths"] = paths
+    return spec
+
+
+def _m5b_integrate(db, root: Path, brief: TaskBrief, run_id: str) -> str:
+    row, _ = db.prepare_task(
+        run_id=run_id,
+        request_id=f"{run_id}-write",
+        project_root=str(root),
+        brief=brief,
+        agent_id="codex",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    db.mark_task_integrated(run_id=run_id, task_id=task_id, status="merged", commit_sha="0" * 40)
+    return task_id
+
+
+def _m5b_bindings(db, root: Path, specs: dict, run_id: str):
+    from oh_bros.quality.blind_review import reconstruct_ac_bindings
+    from oh_bros.quality.review_replay import _select_binding_pairs
+    from oh_bros.workspace.project_contract import load_project_contract
+
+    tasks = db.list_tasks(run_id)
+    pairs, ok = _select_binding_pairs(tasks, "workspace_diff", None)
+    assert ok and pairs
+    rows, catalog, mapping = reconstruct_ac_bindings(
+        pairs, load_project_contract(root), [], specs, task_scoped=False
+    )
+    digest = hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+    return catalog, mapping, digest
+
+
+def _m5b_hit_cmd(marker: Path, exit_code: int) -> str:
+    code = (
+        "from pathlib import Path; "
+        f"p = Path({str(marker)!r}); "
+        "prev = p.read_text() if p.exists() else '0'; "
+        "p.write_text(str(int(prev) + 1)); "
+        f"raise SystemExit({exit_code})"
+    )
+    return f'"{sys.executable}" -c {json.dumps(code)}'
+
+
+def test_replay_invalid_execution_metadata_never_falls_back(db, tmp_path, monkeypatch):
+    """Present-but-invalid specs/checks never fall back to the other field or the live catalog."""
+    from oh_bros.quality import review_replay
+
+    live_marker = tmp_path / "live.txt"
+    pinned_marker = tmp_path / "pinned.txt"
+    root = _plain_project(
+        tmp_path, _frozen_contract([{"id": "gate", "cmd": _marker_cmd(live_marker, 0)}])
+    )
+    live = _live_workspace_sha(root)
+    pinned = _marker_cmd(pinned_marker, 0)
+    valid_specs = json.dumps({"gate": _m5b_spec(pinned)})
+    valid_checks = json.dumps({"gate": pinned})
+    cases = [
+        {"approved_check_specs": "{", "approved_checks": valid_checks},
+        {"approved_check_specs": valid_specs, "approved_check_specs_truncated": "true"},
+        {"approved_checks": "null"},
+        {"approved_checks": valid_checks, "approved_checks_truncated": "true"},
+        {"approved_check_specs": valid_specs, "approved_checks": "[]"},
+    ]
+    calls = {"n": 0}
+
+    def forbid(*_args, **_kwargs):
+        calls["n"] += 1
+        raise AssertionError("isolated workspace was materialized")
+
+    monkeypatch.setattr(review_replay, "_materialize_isolated_workspace", forbid)
+    for extra in cases:
+        receipts = _replay(
+            db,
+            root,
+            review_target="workspace_diff",
+            review_text="Verdict: pass\nInspected src/app.py:1.",
+            verdict="pass",
+            meta={"diff_sha256": live, **extra},
+        )
+        assert [receipt.criterion_id for receipt in receipts] == ["gate"]
+        assert receipts[0].verdict == "inconclusive"
+        assert receipts[0].cmd == ""
+        assert receipts[0].excerpt == "approved check metadata is invalid"
+    assert calls["n"] == 0
+    assert not live_marker.exists()
+    assert not pinned_marker.exists()
+
+
+def test_replay_valid_empty_approved_checks_stays_pinned(db, tmp_path):
+    """`approved_checks: {}` is valid and empty: it does not fall back to the live catalog."""
+    live_marker = tmp_path / "live-empty.txt"
+    root = _plain_project(
+        tmp_path, _frozen_contract([{"id": "gate", "cmd": _marker_cmd(live_marker, 0)}])
+    )
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        meta={"diff_sha256": _live_workspace_sha(root), "approved_checks": "{}"},
+    )
+    assert [receipt.criterion_id for receipt in receipts] == ["gate"]
+    assert receipts[0].verdict == "inconclusive"
+    assert receipts[0].cmd == ""
+    assert receipts[0].excerpt == "criterion_id not in approved frozen catalog"
+    assert not live_marker.exists()
+
+    red_marker = tmp_path / "red-empty.txt"
+    red_cmd = _marker_cmd(red_marker, 1)
+    compatible = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: fail\nred-gate broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="red-gate")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root),
+            "approved_checks": "{}",
+            "approved_check_specs": json.dumps({"red-gate": _m5b_spec(red_cmd, "expect_red")}),
+        },
+    )
+    assert [receipt.criterion_id for receipt in compatible] == ["red-gate"]
+    assert compatible[0].verdict == "contradicted"
+    assert compatible[0].cmd == red_cmd
+    assert red_marker.is_file()
+    assert not live_marker.exists()
+
+
+def test_replay_empty_execution_set_never_materializes(db, tmp_path, monkeypatch):
+    """Declarative-only and unknown-only reviews never copy a workspace or spawn a shell."""
+    from oh_bros.quality import review_replay
+
+    calls = {"mat": 0, "run": 0}
+
+    def forbid_mat(*_args, **_kwargs):
+        calls["mat"] += 1
+        raise AssertionError("materialize")
+
+    def forbid_run(*_args, **_kwargs):
+        calls["run"] += 1
+        raise AssertionError("run")
+
+    monkeypatch.setattr(review_replay, "_materialize_isolated_workspace", forbid_mat)
+    monkeypatch.setattr(review_replay, "run_trusted_check_command", forbid_run)
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "empty")
+    live = _live_workspace_sha(root, run_id)
+    meta = {"diff_sha256": live, "ac_catalog": "[]"}
+
+    unknown = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nNOPE is unmet.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="NOPE")],
+        meta=meta,
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in unknown] == ["NOPE"]
+    assert unknown[0].cmd == ""
+    assert unknown[0].excerpt == "criterion_id not in approved frozen catalog"
+
+    declarative = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nDOC-1 holds.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="DOC-1")],
+        meta=meta,
+        review_declarative_ids=["DOC-1"],
+        run_id=run_id,
+    )
+    assert declarative == []
+
+    (root / "drift.txt").write_text("changed\n", encoding="utf-8")
+    stale_declarative = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nDOC-1 holds.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="DOC-1")],
+        meta=meta,
+        review_declarative_ids=["DOC-1"],
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in stale_declarative] == ["workspace_diff:binding"]
+    assert stale_declarative[0].cmd == ""
+    assert stale_declarative[0].excerpt.startswith("stale review target binding:")
+
+    stale_unknown = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nNOPE is unmet.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="NOPE")],
+        meta=meta,
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in stale_unknown] == ["NOPE"]
+    assert stale_unknown[0].cmd == ""
+    assert stale_unknown[0].excerpt.startswith("stale review target binding:")
+    assert calls == {"mat": 0, "run": 0}
+
+
+def test_replay_verified_blind_id_expands_and_keeps_expect_red(db, tmp_path):
+    """A verified blind id expands to every mapped exec id; `[]` emits no receipt."""
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "expand")
+    hits = tmp_path / "expect-red-hits.txt"
+    unit_cmd = _m5b_hit_cmd(hits, 1)
+    brief = TaskBrief(
+        goal="Implement scoped checks",
+        access=AccessMode.WRITE,
+        write_scope=["src/app.py"],
+        acceptance_criteria=[
+            AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="expect_red"),
+            AcceptanceCriterion(id="note", text="note only"),
+        ],
+    )
+    task_id = _m5b_integrate(db, root, brief, run_id)
+    specs = {
+        "unit": _m5b_spec(unit_cmd, "expect_red"),
+        f"{task_id}:unit": _m5b_spec(unit_cmd, "expect_red"),
+    }
+    catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
+    assert mapping["AC-0002"] == []
+    assert len(mapping["AC-0001"]) >= 2
+    cited = mapping["AC-0001"][0]
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001 and AC-0002 and DOC-1.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="AC-0001"),
+            ParsedFinding(severity="high", criterion_id=cited),
+            ParsedFinding(severity="high", criterion_id="AC-0002"),
+            ParsedFinding(severity="high", criterion_id="DOC-1"),
+        ],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_checks": "{}",
+            "approved_check_specs": json.dumps(specs),
+            "ac_catalog": json.dumps(catalog),
+            "ac_delivery_digest": digest,
+            "ac_check_map": json.dumps(mapping),
+        },
+        review_declarative_ids=["DOC-1"],
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in receipts] == list(mapping["AC-0001"]) + ["DOC-1"]
+    assert [receipt.verdict for receipt in receipts[:-1]] == ["reproduced"] * len(mapping["AC-0001"])
+    assert receipts[-1].verdict == "inconclusive"
+    assert receipts[-1].excerpt == "criterion_id not in approved frozen catalog"
+    assert hits.read_text(encoding="utf-8") == str(len(mapping["AC-0001"]))
+
+
+def test_replay_ac_binding_tamper_denies_alias_keeps_direct_id(db, tmp_path):
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "tamper")
+    gate_marker = tmp_path / "direct-gate.txt"
+    unit_marker = tmp_path / "aliased-unit.txt"
+    gate_cmd = _marker_cmd(gate_marker, 0)
+    unit_cmd = _marker_cmd(unit_marker, 0)
+    brief = TaskBrief(
+        goal="Implement unit",
+        access=AccessMode.WRITE,
+        write_scope=["src/app.py"],
+        acceptance_criteria=[
+            AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="must_pass")
+        ],
+    )
+    task_id = _m5b_integrate(db, root, brief, run_id)
+    specs = {"gate": _m5b_spec(gate_cmd), "unit": _m5b_spec(unit_cmd)}
+    catalog, mapping, digest = _m5b_bindings(db, root, specs, run_id)
+    live = _live_workspace_sha(root, run_id)
+    base = {
+        "diff_sha256": live,
+        "approved_checks": "{}",
+        "approved_check_specs": json.dumps(specs),
+        "ac_catalog": json.dumps(catalog),
+        "ac_delivery_digest": digest,
+        "ac_check_map": json.dumps(mapping),
+    }
+    bad_catalog = [dict(entry) for entry in catalog]
+    bad_catalog[0]["bytes"] = int(bad_catalog[0]["bytes"]) + 1
+    bad_map = {key: list(value) for key, value in mapping.items()}
+    bad_map["AC-0001"] = ["missing-check"]
+    variants = [
+        {**base, "ac_catalog": json.dumps(bad_catalog)},
+        {**base, "ac_delivery_digest": ("0" if digest[0] != "0" else "1") + digest[1:]},
+        {**base, "ac_check_map": json.dumps(bad_map)},
+    ]
+    findings = [
+        ParsedFinding(severity="high", criterion_id="gate"),
+        ParsedFinding(severity="high", criterion_id="AC-0001"),
+        ParsedFinding(severity="high", criterion_id="DOC-X"),
+    ]
+    for meta in variants:
+        if gate_marker.exists():
+            gate_marker.unlink()
+        receipts = _replay(
+            db,
+            root,
+            review_target="workspace_diff",
+            review_text="Verdict: pass\ngate AC-0001 DOC-X.",
+            verdict="pass",
+            findings=findings,
+            meta=meta,
+            review_declarative_ids=["DOC-X"],
+            run_id=run_id,
+        )
+        by_id = {receipt.criterion_id: receipt for receipt in receipts}
+        assert by_id["gate"].verdict == "reproduced"
+        assert by_id["gate"].cmd == gate_cmd
+        assert by_id["AC-0001"].verdict == "inconclusive"
+        assert by_id["AC-0001"].excerpt == "criterion_id not in approved frozen catalog"
+        assert by_id["DOC-X"].excerpt == "criterion_id not in approved frozen catalog"
+        assert "unit" not in by_id
+        assert not unit_marker.exists()
+    tampered = brief.model_copy(
+        update={
+            "acceptance_criteria": [
+                AcceptanceCriterion(id="unit", text="unit holds", check="echo TAMPERED", mode="must_pass")
+            ]
+        }
+    )
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET brief_json=? WHERE task_id=?", (tampered.model_dump_json(), task_id)
+        )
+    if gate_marker.exists():
+        gate_marker.unlink()
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\ngate AC-0001 DOC-X.",
+        verdict="pass",
+        findings=findings,
+        meta=base,
+        review_declarative_ids=["DOC-X"],
+        run_id=run_id,
+    )
+    by_id = {receipt.criterion_id: receipt for receipt in receipts}
+    assert by_id["gate"].verdict == "reproduced"
+    assert by_id["AC-0001"].excerpt == "criterion_id not in approved frozen catalog"
+    assert by_id["DOC-X"].excerpt == "criterion_id not in approved frozen catalog"
+    assert not unit_marker.exists()
+
+
+def test_replay_legacy_absent_check_map_reconstructs_binding(db, tmp_path):
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "legacy")
+    unit_marker = tmp_path / "legacy-unit.txt"
+    gate_marker = tmp_path / "legacy-gate.txt"
+    unit_cmd = _marker_cmd(unit_marker, 0)
+    gate_cmd = _marker_cmd(gate_marker, 0)
+    brief = TaskBrief(
+        goal="Legacy unit",
+        access=AccessMode.WRITE,
+        write_scope=["src/app.py"],
+        acceptance_criteria=[
+            AcceptanceCriterion(id="unit", text="unit holds", check=unit_cmd, mode="must_pass")
+        ],
+    )
+    _m5b_integrate(db, root, brief, run_id)
+    good_specs = {"gate": _m5b_spec(gate_cmd), "unit": _m5b_spec(unit_cmd)}
+    catalog, _mapping, digest = _m5b_bindings(db, root, good_specs, run_id)
+    live = _live_workspace_sha(root, run_id)
+    legacy = {
+        "diff_sha256": live,
+        "approved_checks": "{}",
+        "approved_check_specs": json.dumps(good_specs),
+        "ac_catalog": json.dumps(catalog),
+        "ac_delivery_digest": digest,
+    }
+    restored = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-0001")],
+        meta=legacy,
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in restored] == ["unit"]
+    assert restored[0].verdict == "reproduced"
+    assert unit_marker.is_file()
+    unit_marker.unlink()
+
+    bad_digest = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001 gate.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="gate"),
+            ParsedFinding(severity="high", criterion_id="AC-0001"),
+        ],
+        meta={**legacy, "ac_delivery_digest": ("0" if digest[0] != "0" else "1") + digest[1:]},
+        run_id=run_id,
+    )
+    bad_by_id = {receipt.criterion_id: receipt for receipt in bad_digest}
+    assert bad_by_id["gate"].verdict == "reproduced"
+    assert bad_by_id["AC-0001"].excerpt == "criterion_id not in approved frozen catalog"
+    assert not unit_marker.exists()
+    gate_marker.unlink()
+
+    mismatched = {
+        **legacy,
+        "approved_check_specs": json.dumps(
+            {"gate": _m5b_spec(gate_cmd), "unit": _m5b_spec(unit_cmd, "expect_red")}
+        ),
+    }
+    mode_mismatch = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nAC-0001 gate.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="gate"),
+            ParsedFinding(severity="high", criterion_id="AC-0001"),
+        ],
+        meta=mismatched,
+        run_id=run_id,
+    )
+    mismatch_by_id = {receipt.criterion_id: receipt for receipt in mode_mismatch}
+    assert mismatch_by_id["gate"].verdict == "reproduced"
+    assert mismatch_by_id["AC-0001"].excerpt == "criterion_id not in approved frozen catalog"
+    assert not unit_marker.exists()
+
+
+def test_replay_declarative_ids_require_verified_empty_workspace_diff(db, tmp_path):
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "decl")
+    live = _live_workspace_sha(root, run_id)
+    admitted = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nDOC-1 and AC-9999.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="DOC-1"),
+            ParsedFinding(severity="high", criterion_id="AC-9999"),
+        ],
+        meta={"diff_sha256": live, "ac_catalog": "[]"},
+        review_declarative_ids=["DOC-1", "gate"],
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in admitted] == ["AC-9999"]
+    assert admitted[0].excerpt == "criterion_id not in approved frozen catalog"
+
+    direct_marker = tmp_path / "direct-doc.txt"
+    direct_cmd = _marker_cmd(direct_marker, 0)
+    direct = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nDOC-1.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="DOC-1")],
+        meta={
+            "diff_sha256": live,
+            "ac_catalog": "[]",
+            "approved_check_specs": json.dumps({"DOC-1": _m5b_spec(direct_cmd)}),
+            "approved_checks": "{}",
+        },
+        review_declarative_ids=["DOC-1"],
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in direct] == ["DOC-1"]
+    assert direct[0].verdict == "reproduced"
+    assert direct_marker.is_file()
+
+    reject_metas = [
+        {"diff_sha256": live},
+        {"diff_sha256": live, "ac_catalog": "{"},
+        {"diff_sha256": live, "ac_catalog": "[]", "ac_catalog_truncated": "true"},
+        {"diff_sha256": live, "ac_catalog": json.dumps([{"id": "AC-0001", "bytes": 8}])},
+    ]
+    for meta in reject_metas:
+        receipts = _replay(
+            db,
+            root,
+            review_target="workspace_diff",
+            review_text="Verdict: pass\nDOC-1.",
+            verdict="pass",
+            findings=[ParsedFinding(severity="high", criterion_id="DOC-1")],
+            meta=meta,
+            review_declarative_ids=["DOC-1"],
+            run_id=run_id,
+        )
+        assert [receipt.criterion_id for receipt in receipts] == ["DOC-1"]
+        assert receipts[0].excerpt == "criterion_id not in approved frozen catalog"
+
+    for target in ("integration", "missing-task"):
+        receipts = _replay(
+            db,
+            root,
+            review_target=target,
+            review_text="Verdict: fail\nDOC-1.",
+            verdict="fail",
+            findings=[ParsedFinding(severity="high", criterion_id="DOC-1")],
+            meta={"ac_catalog": "[]"},
+            review_declarative_ids=["DOC-1"],
+            run_id=run_id,
+        )
+        assert [receipt.criterion_id for receipt in receipts] == ["DOC-1"]
+        assert receipts[0].cmd == ""
+        assert receipts[0].excerpt.startswith("stale review target binding:")
+
+
+def test_replay_workspace_diff_pass_budget_skips_declarative_slots(db, tmp_path):
+    markers = {index: tmp_path / f"budget-{index}.txt" for index in (5, 6)}
+    checks = []
+    for index in range(7):
+        cmd = _marker_cmd(markers[index], 0) if index in markers else _py_cmd(0)
+        checks.append({"id": f"gate-{index}", "cmd": cmd})
+    root = _plain_project(tmp_path, _frozen_contract(checks))
+    run_id = _m5b_run(db, root, tmp_path, "budget")
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nNOPE-1 NOPE-2 DOC-1.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="NOPE-1"),
+            ParsedFinding(severity="high", criterion_id="NOPE-2"),
+            ParsedFinding(severity="high", criterion_id="DOC-1"),
+        ],
+        meta={"diff_sha256": _live_workspace_sha(root, run_id), "ac_catalog": "[]"},
+        review_declarative_ids=["DOC-1"],
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in receipts] == [
+        *[f"gate-{index}" for index in range(5)],
+        "NOPE-1",
+        "NOPE-2",
+    ]
+    assert [receipt.verdict for receipt in receipts[:5]] == ["reproduced"] * 5
+    assert [receipt.verdict for receipt in receipts[5:]] == ["inconclusive", "inconclusive"]
+    assert all(receipt.cmd == "" for receipt in receipts[5:])
+    assert not markers[5].exists()
+    assert not markers[6].exists()
+
+
+def test_replay_workspace_diff_groups_scopes_and_unbounded_is_one_arg(db, tmp_path, monkeypatch):
+    from oh_bros.quality import review_replay
+    from oh_bros.workspace.isolation import WorkspaceSnapshotError
+
+    root = _plain_project(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    run_id = _m5b_run(db, root, tmp_path, "group")
+    a_code = "from pathlib import Path; Path('cross-group.txt').write_text('a'); raise SystemExit(0)"
+    a_cmd = f'"{sys.executable}" -c {json.dumps(a_code)}'
+    b_code = "from pathlib import Path; raise SystemExit(1 if Path('cross-group.txt').exists() else 0)"
+    b_cmd = f'"{sys.executable}" -c {json.dumps(b_code)}'
+    specs = {
+        "A1": _m5b_spec(a_cmd, paths=["src/a.py"]),
+        "A2": _m5b_spec(a_cmd, paths=["src/a.py"]),
+        "B": _m5b_spec(b_cmd, paths=["src/b.py"]),
+    }
+    calls: list[tuple] = []
+    real = review_replay._materialize_isolated_workspace
+
+    def spy(project_root, *args, **kwargs):
+        calls.append((args, kwargs.get("include_paths"), kwargs.get("required_frozen_paths")))
+        return real(project_root, *args, **kwargs)
+
+    monkeypatch.setattr(review_replay, "_materialize_isolated_workspace", spy)
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nA1 A2 B.",
+        verdict="pass",
+        findings=[
+            ParsedFinding(severity="high", criterion_id="A1"),
+            ParsedFinding(severity="high", criterion_id="A2"),
+            ParsedFinding(severity="high", criterion_id="B"),
+        ],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_check_specs": json.dumps(specs),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in receipts] == ["A1", "A2", "B"]
+    assert [receipt.verdict for receipt in receipts] == ["reproduced", "reproduced", "reproduced"]
+    assert [call[1] for call in calls] == [("src/a.py",), ("src/b.py",)]
+    assert all(call[0] == () and call[2] == () for call in calls)
+
+    plain = tmp_path / "unbounded"
+    plain.mkdir()
+    plain_run = _m5b_run(db, plain, plain, "unbounded")
+    boomed: list[Path] = []
+
+    def boom(_root):
+        boomed.append(Path(_root))
+        raise WorkspaceSnapshotError("snapshot exceeds safety limits")
+
+    monkeypatch.setattr(review_replay, "_materialize_isolated_workspace", boom)
+    unbounded = _replay(
+        db,
+        plain,
+        review_target="workspace_diff",
+        review_text="Verdict: fail\ngate broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": _live_workspace_sha(plain, plain_run),
+            "approved_checks": json.dumps({"gate": _py_cmd(0)}),
+        },
+        run_id=plain_run,
+    )
+    assert boomed == [plain]
+    assert unbounded[0].verdict == "inconclusive"
+    assert "safety limits" in unbounded[0].excerpt
+
+
+def test_replay_group_materialize_drift_aborts_with_empty_cmd(db, tmp_path, monkeypatch):
+    from oh_bros.quality import review_replay
+
+    real = review_replay._materialize_isolated_workspace
+
+    def _one(name: str, mutate_on: int) -> None:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "src").mkdir()
+        (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+        run_id = _m5b_run(db, root, root, name)
+        marker_a = tmp_path / f"{name}-a.txt"
+        marker_b = tmp_path / f"{name}-b.txt"
+        specs = {
+            "A": _m5b_spec(_marker_cmd(marker_a, 0), paths=["src/a.py"]),
+            "B": _m5b_spec(_marker_cmd(marker_b, 0), paths=["src/b.py"]),
+        }
+        state = {"n": 0}
+
+        def spy(project_root, *args, **kwargs):
+            state["n"] += 1
+            workspace = real(project_root, *args, **kwargs)
+            if state["n"] == mutate_on:
+                (project_root / "drift.txt").write_text("drift\n", encoding="utf-8")
+            return workspace
+
+        monkeypatch.setattr(review_replay, "_materialize_isolated_workspace", spy)
+        receipts = _replay(
+            db,
+            root,
+            review_target="workspace_diff",
+            review_text="Verdict: pass\nA B.",
+            verdict="pass",
+            findings=[
+                ParsedFinding(severity="high", criterion_id="A"),
+                ParsedFinding(severity="high", criterion_id="B"),
+            ],
+            meta={
+                "diff_sha256": _live_workspace_sha(root, run_id),
+                "approved_check_specs": json.dumps(specs),
+                "approved_checks": "{}",
+            },
+            run_id=run_id,
+        )
+        assert [receipt.criterion_id for receipt in receipts] == ["A", "B"]
+        assert all(receipt.cmd == "" for receipt in receipts)
+        assert all(receipt.verdict == "inconclusive" for receipt in receipts)
+        assert all(receipt.excerpt.startswith("stale review target binding:") for receipt in receipts)
+        assert state["n"] == mutate_on
+        assert marker_a.exists() is (mutate_on == 2)
+        assert not marker_b.exists()
+
+    _one("group1", 1)
+    _one("group2", 2)
+
+
+def test_replay_tmp_dir_rejects_unsafe_targets(tmp_path, monkeypatch):
+    from oh_bros.quality import review_replay
+    from oh_bros.workspace.isolation import WorkspaceSnapshotError
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    calls = {"n": 0}
+
+    def forbid_mkdtemp(*_args, **_kwargs):
+        calls["n"] += 1
+        raise AssertionError("fell back to system temp")
+
+    monkeypatch.setattr(review_replay.tempfile, "mkdtemp", forbid_mkdtemp)
+    descendant = root / "nested-tmp"
+    descendant.mkdir()
+    (tmp_path / "not-a-dir.txt").write_text("x", encoding="utf-8")
+    unsafe = {
+        "empty": "  ",
+        "relative": "replay-tmp",
+        "root": str(root),
+        "ancestor": str(root.parent),
+        "descendant": str(descendant),
+        "missing": str(tmp_path / "missing-tmp"),
+        "file": str(tmp_path / "not-a-dir.txt"),
+    }
+    link = tmp_path / "link-tmp"
+    link_target = tmp_path / "link-target"
+    link_target.mkdir()
+    try:
+        link.symlink_to(link_target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        link = None
+    else:
+        unsafe["symlink"] = str(link)
+    for label, value in unsafe.items():
+        monkeypatch.setenv("OH_BROS_REPLAY_TMP_DIR", value)
+        with pytest.raises(WorkspaceSnapshotError):
+            review_replay._materialize_isolated_workspace(root)
+        assert calls["n"] == 0, label
+
+
+def test_replay_tmp_dir_external_directory_is_cleaned_up(db, tmp_path, monkeypatch):
+    external = tmp_path / "replay-tmp"
+    external.mkdir()
+    root = tmp_path / "live-proj"
+    root.mkdir()
+    (root / "keep.py").write_text("keep = 1\n", encoding="utf-8")
+    run_id = _m5b_run(db, root, root, "tmpdir")
+    record = tmp_path / "replay-cwd.txt"
+    monkeypatch.setenv("OH_BROS_REPLAY_TMP_DIR", str(external))
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\ngate.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_check_specs": json.dumps({"gate": _m5b_spec(_cwd_record_cmd(0, record))}),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    recorded = Path(record.read_text(encoding="utf-8").strip())
+    assert _path_within(recorded, external)
+    assert not recorded.exists()
+    assert list(external.iterdir()) == []
+
+
+def _path_within(child: Path, parent: Path) -> bool:
+    import os
+
+    try:
+        child_real = os.path.normcase(os.path.realpath(child))
+        parent_real = os.path.normcase(os.path.realpath(parent))
+        return os.path.commonpath([child_real, parent_real]) == parent_real
+    except ValueError:
+        return False
+
+
+def test_materialize_skips_nested_git_and_scoped_replay_skips_huge_dir(db, tmp_path):
+    import shutil
+
+    from oh_bros.quality.review_replay import _materialize_isolated_workspace
+    from oh_bros.workspace.isolation import WorkspaceSnapshotError, preflight_snapshot_budget
+
+    nested = tmp_path / "nested-git"
+    (nested / "vendor" / "pkg").mkdir(parents=True)
+    (nested / "vendor" / "pkg" / ".git").write_text("gitdir: C:/real/.git\n", encoding="utf-8")
+    (nested / "vendor" / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    copied = _materialize_isolated_workspace(nested)
+    try:
+        assert not (copied / "vendor" / "pkg" / ".git").exists()
+        assert (copied / "vendor" / "pkg" / "mod.py").read_text(encoding="utf-8") == "x = 1\n"
+    finally:
+        shutil.rmtree(copied, ignore_errors=True)
+
+    root = tmp_path / "scoped-huge"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src" / "keep.py").write_text("keep = 1\n", encoding="utf-8")
+    (root / "unrelated").mkdir()
+    (root / "unrelated" / "blob.bin").write_bytes(b"x" * 80_000)
+    (root / ".oh-bros.yaml").write_text(
+        json.dumps(
+            {
+                "hydration": {"mode": "none"},
+                "max_snapshot_bytes": 4096,
+                "verification": {"baseline_required": False, "frozen_checks": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkspaceSnapshotError):
+        preflight_snapshot_budget(root, tmp_path, max_bytes=4096, copies=1)
+    run_id = _m5b_run(db, root, root, "huge")
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\ngate.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root, run_id),
+            "approved_check_specs": json.dumps({"gate": _m5b_spec(_py_cmd(0), paths=["src/keep.py"])}),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+
+
+def test_replay_import_guard_pythonpath_bypass_and_violation(db, tmp_path, monkeypatch):
+    import os
+
+    from oh_bros.quality import review_replay
+
+    root = _plain_project(tmp_path)
+    run_id = _m5b_run(db, root, tmp_path, "guard")
+    live = _live_workspace_sha(root, run_id)
+    record = tmp_path / "pythonpath.txt"
+    code = (
+        "import os; from pathlib import Path; "
+        f"Path({str(record)!r}).write_text(os.environ.get('PYTHONPATH', ''))"
+    )
+    created: list[Path] = []
+    real_create = review_replay.create_replay_import_guard
+    mode = {"violation": False}
+
+    def spy_create(**kwargs):
+        guard = real_create(**kwargs)
+        created.append(guard.guard_dir)
+
+        class _Proxy:
+            def __init__(self, inner):
+                self.guard_dir = inner.guard_dir
+                self.failure_marker = inner.failure_marker
+                self._inner = inner
+
+            def read_violation(self):
+                if mode["violation"]:
+                    return ""
+                return self._inner.read_violation()
+
+            def cleanup(self):
+                self._inner.cleanup()
+
+        return _Proxy(guard)
+
+    monkeypatch.setattr(review_replay, "create_replay_import_guard", spy_create)
+    path_receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\ngate.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": live,
+            "approved_check_specs": json.dumps(
+                {"gate": _m5b_spec(f'"{sys.executable}" -c {json.dumps(code)}')}
+            ),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert path_receipts[0].verdict == "reproduced"
+    assert created and all(not path.exists() for path in created)
+    pythonpath = record.read_text(encoding="utf-8")
+    assert "ohbros-replay-guard-" in pythonpath
+    root_real = os.path.normcase(os.path.realpath(root))
+    for entry in pythonpath.split(os.pathsep):
+        if not entry.strip():
+            continue
+        resolved = os.path.normcase(os.path.realpath(entry))
+        try:
+            inside = os.path.commonpath([resolved, root_real]) == root_real
+        except ValueError:
+            inside = False
+        assert not inside
+
+    mode["violation"] = True
+    red_marker = tmp_path / "guard-red.txt"
+    red_cmd = _marker_cmd(red_marker, 1)
+    violation = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nred-gate.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="red-gate")],
+        meta={
+            "diff_sha256": live,
+            "approved_check_specs": json.dumps({"red-gate": _m5b_spec(red_cmd, "expect_red")}),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert violation[0].verdict == "inconclusive"
+    assert violation[0].exit_code is None
+    assert violation[0].cmd == red_cmd
+    assert "import guard" in violation[0].excerpt
+    assert all(not path.exists() for path in created)
+
+    ran = {"n": 0}
+
+    def fail_run(**_kwargs):
+        ran["n"] += 1
+        raise AssertionError("replay check invoked for a bypass command")
+
+    monkeypatch.setattr(review_replay, "_run_replay_check", fail_run)
+    bypass_specs = {
+        flag: _m5b_spec(f'"{sys.executable}" -{flag} -c "raise SystemExit(0)"')
+        for flag in ("I", "E", "S")
+    }
+    bypass = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: fail\nbypass.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id=flag) for flag in ("I", "E", "S")],
+        meta={
+            "diff_sha256": live,
+            "approved_check_specs": json.dumps(bypass_specs),
+            "approved_checks": "{}",
+        },
+        run_id=run_id,
+    )
+    assert [receipt.criterion_id for receipt in bypass] == ["I", "E", "S"]
+    assert all(receipt.verdict == "inconclusive" for receipt in bypass)
+    assert all("bypasses the replay import guard" in receipt.excerpt for receipt in bypass)
+    assert ran["n"] == 0
 
