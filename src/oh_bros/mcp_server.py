@@ -995,7 +995,7 @@ def _effective_run_write_risk(
 def _evaluate_run_review_convergence(
     run_id: str, ledger: Ledger, contract: ProjectContract
 ) -> ConvergenceDecision:
-    """Decision 3: tiered 2/3-round cap plus 2.5x non-test file-growth oscillation."""
+    """Decision 3: tiered 5/8-round cap plus 2.5x non-test file-growth oscillation."""
     tasks = ledger.list_tasks(run_id)
     risk_effective = _effective_run_write_risk(ledger, run_id, tasks)
     reviews = _completed_integration_reviews(tasks)

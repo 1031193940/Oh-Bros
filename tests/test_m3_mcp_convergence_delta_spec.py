@@ -172,8 +172,9 @@ def _write_pack(path: Path, fields: dict[str, str]) -> Path:
 
 
 @pytest.mark.parametrize(("risk", "rounds", "limit", "trigger"),
-                         [("medium", 2, 2, "round_cap_low_medium"),
-                          ("high", 3, 3, "round_cap_high_critical")])
+                         [("medium", 5, 5, "round_cap_low_medium"),
+                          ("high", 8, 8, "round_cap_high_critical"),
+                          ("critical", 8, 8, "round_cap_high_critical")])
 def test_convergence_round_cap_blocks_prepare(project, monkeypatch, risk, rounds, limit, trigger):
     ledger = _db()
     run_id = f"m3s2c-conv-{risk}"
@@ -194,7 +195,7 @@ def test_convergence_override_and_status_projection(project, monkeypatch, tmp_pa
     ledger = _db()
     run_id = "m3s2c-conv-override"
     head, _ = _seed_integration(ledger, project, run_id)
-    for index in range(2):
+    for index in range(5):
         _seed_review(ledger, project, run_id, f"review-{index}")
     monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
     monkeypatch.setattr(mcp, "build_blind_review_pack", lambda run_id, **kwargs: _fake_pack(tmp_path))
@@ -207,9 +208,11 @@ def test_convergence_override_and_status_projection(project, monkeypatch, tmp_pa
     assert stored.override_reason == "explicit extra round"
     replay = _prepare(project, run_id, "override-review", override_reason="explicit extra round")
     assert replay["task_id"] == reply["task_id"]
-    status = json.loads(mcp.oh_bros_status(run_id))
+    raw_status = mcp.oh_bros_status(run_id)
+    assert len(raw_status.encode("utf-8")) <= mcp.MCP_MAX_BYTES
+    status = json.loads(raw_status)
     assert status["review_convergence"] == {"should_halt": True, "trigger": "round_cap_low_medium",
-                                            "round_count": 2, "round_limit": 2, "oscillating_files": []}
+                                            "round_count": 5, "round_limit": 5, "oscillating_files": []}
 
 
 @pytest.mark.parametrize("pin", ["strict", "prefer"])
@@ -217,7 +220,7 @@ def test_extra_round_cannot_authorize_the_writer_as_reviewer(project, monkeypatc
     ledger = _db()
     run_id = "review-override-pin"
     head, _ = _seed_integration(ledger, project, run_id)
-    for index in range(2):
+    for index in range(5):
         _seed_review(ledger, project, run_id, f"prior-{index}")
     monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
     monkeypatch.setattr(mcp, "build_blind_review_pack", lambda *args, **kwargs: _fake_pack(tmp_path))
@@ -576,7 +579,7 @@ def test_same_state_second_reviewer_allowed_on_final_critical_round(project, mon
     ledger = _db()
     run_id = "m3s2c-same-state-reviewer"
     head, _ = _seed_integration(ledger, project, run_id, risk="critical")
-    for index in range(2):
+    for index in range(7):
         _seed_review(ledger, project, run_id, f"critical-round-{index}",
                      state_id=f"git:{str(index) * 40}")
     _seed_review(ledger, project, run_id, "critical-final-first", state_id=f"git:{head}",
@@ -585,9 +588,29 @@ def test_same_state_second_reviewer_allowed_on_final_critical_round(project, mon
     monkeypatch.setattr(mcp, "build_blind_review_pack",
                         lambda run_id, **kwargs: _fake_pack(tmp_path))
 
-    reply = _prepare(project, run_id, "critical-final-second", review_mode="full")
+    reply = _prepare(project, run_id, "critical-final-second", risk="critical",
+                     exclude_families=["google"], review_mode="full")
     assert reply["ok"] is True, reply
     assert reply["review_pack_mode"] == "full"
+    assert reply["family"] not in {"openai", "google"}
+    assert reply["effort"] == "xhigh"
+
+    negative_run = "m3s2c-same-state-reviewer-mismatch"
+    negative_head, _ = _seed_integration(ledger, project, negative_run, risk="critical")
+    for index in range(7):
+        _seed_review(ledger, project, negative_run, f"neg-round-{index}",
+                     state_id=f"git:{str(index) * 40}")
+    _seed_review(ledger, project, negative_run, "neg-final", state_id=f"git:{'f' * 40}")
+    monkeypatch.setattr(mcp, "_evaluate_release_gate",
+                        lambda *args, **kwargs: _gate(f"git:{negative_head}"))
+    negative = _prepare(project, negative_run, "critical-final-mismatch", risk="critical",
+                        exclude_families=["google"], review_mode="full")
+    assert negative["ok"] is False, negative
+    assert negative["error"] == "review_convergence_needs_decision"
+    assert negative["convergence"]["trigger"] == "round_cap_high_critical"
+    assert negative["convergence"]["round_count"] == 8
+    assert negative["convergence"]["round_limit"] == 8
+    assert "8/8" in negative["detail"]
 
 
 def test_observed_file_additions_parses_diff_artifact_per_file(tmp_path):
@@ -664,3 +687,136 @@ def test_report_submit_persists_contract_and_policy_digest(project, paths):
     submitted = json.loads(ledger.get_task(str(row["task_id"]))["result_json"])  # type: ignore[index]
     assert submitted["observed"]["contract_sha256"] == "contract-sha"
     assert submitted["observed"]["review_policy_digest"] == "policy-sha"
+
+
+def test_high_three_clean_rounds_allows_round_four(project, monkeypatch, tmp_path):
+    ledger = _db()
+    run_id = "m3s2c-high-three-clean"
+    head, _ = _seed_integration(ledger, project, run_id, risk="high")
+    for index in range(3):
+        _seed_review(ledger, project, run_id, f"high-clean-{index}",
+                     state_id=f"git:{str(index) * 40}")
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda *args, **kwargs: _fake_pack(tmp_path))
+
+    reply = _prepare(project, run_id, "high-clean-round-four", risk="high", review_mode="full")
+    assert reply["ok"] is True, reply
+    status = json.loads(mcp.oh_bros_status(run_id))
+    assert "review_convergence" not in status
+    convergence = mcp._evaluate_run_review_convergence(
+        run_id, ledger, load_project_contract(project)
+    )
+    assert convergence.round_count == 3
+    assert convergence.round_limit == 8
+    assert convergence.trigger == "none"
+
+
+@pytest.mark.parametrize(("risk", "rounds"), [("medium", 5), ("high", 8)])
+def test_blank_override_reason_at_cap_still_blocks(project, monkeypatch, risk, rounds):
+    ledger = _db()
+    run_id = f"m3s2c-blank-override-{risk}"
+    head, _ = _seed_integration(ledger, project, run_id, risk=risk)
+    for index in range(rounds):
+        _seed_review(ledger, project, run_id, f"blank-review-{index}")
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    reply = _prepare(project, run_id, "blank-override", override_reason="   ")
+    assert reply["ok"] is False, reply
+    assert reply["error"] == "review_convergence_needs_decision"
+
+
+def test_mcp_oscillation_before_cap_and_cap_precedence(project, monkeypatch, tmp_path):
+    ledger = _db()
+    run_id = "m3s2c-oscillation-c4"
+    head, first_write = _seed_integration(ledger, project, run_id, risk="critical")
+
+    def ts(seq: int) -> str:
+        return f"2030-01-01T00:00:{seq:02d}.000000+00:00"
+
+    def stamp(task_id: str, seq: int) -> None:
+        _sql(ledger.db_path, "UPDATE tasks SET created_at=?, updated_at=? WHERE task_id=?",
+             (ts(seq), ts(seq), task_id))
+
+    stamp(first_write, 0)
+    first_review = _seed_review(ledger, project, run_id, "osc-review-0",
+                                state_id=f"git:{'a' * 40}")
+    stamp(first_review, 1)
+
+    second_brief = TaskBrief(goal="edit source again", access=AccessMode.WRITE,
+                             write_scope=["value.py"], risk=RiskLevel.CRITICAL)
+    second_row = _prepare_row(ledger, run_id, project, "impl-2", second_brief, base_commit=head)
+    second_result = {
+        "claimed": {"status": "done", "findings": []},
+        "observed": {"diff_files": ["value.py"], "added_lines": 8,
+                     "file_additions": {"value.py": 8}},
+    }
+    _sql(ledger.db_path,
+         "UPDATE tasks SET integrated=1, state='accepted', result_json=?, created_at=?, updated_at=? "
+         "WHERE task_id=?",
+         (json.dumps(second_result), ts(2), ts(2), str(second_row["task_id"])))
+
+    seq = 2
+
+    def add_review(request_id: str, state_id: str,
+                   findings: list[dict[str, Any]] | None = None) -> str:
+        nonlocal seq
+        task_id = _seed_review(ledger, project, run_id, request_id, state_id=state_id,
+                               findings=findings)
+        seq += 1
+        stamp(task_id, seq)
+        return task_id
+
+    high_finding = [{"severity": "high", "location": "value.py:1", "detail": "growth finding"}]
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda *args, **kwargs: _fake_pack(tmp_path))
+
+    add_review("osc-review-1", f"git:{'b' * 40}", high_finding)
+    add_review("osc-review-2", f"git:{head}", high_finding)
+    convergence3 = mcp._evaluate_run_review_convergence(
+        run_id, ledger, load_project_contract(project)
+    )
+    assert convergence3.round_count == 3
+    assert convergence3.trigger == "file_growth_oscillation"
+    blocked3 = _prepare(project, run_id, "osc-attempt-r3", risk="critical",
+                        exclude_families=["google"], review_mode="full")
+    assert blocked3["ok"] is False, blocked3
+    assert blocked3["error"] == "review_convergence_needs_decision"
+    assert blocked3["convergence"]["trigger"] == "file_growth_oscillation"
+    status = json.loads(mcp.oh_bros_status(run_id))
+    assert status["review_convergence"]["trigger"] == "file_growth_oscillation"
+
+    add_review("osc-review-3", f"git:{'c' * 40}", high_finding)
+    add_review("osc-review-4", f"git:{'d' * 40}", high_finding)
+    add_review("osc-review-5", f"git:{'e' * 40}", high_finding)
+    round7_id = add_review("osc-review-6", f"git:{head}", high_finding)
+    convergence7 = mcp._evaluate_run_review_convergence(
+        run_id, ledger, load_project_contract(project)
+    )
+    assert convergence7.round_count == 7
+    assert convergence7.trigger == "file_growth_oscillation"
+    blocked7 = _prepare(project, run_id, "osc-attempt-r7", risk="critical",
+                        exclude_families=["google"], review_mode="full")
+    assert blocked7["ok"] is False, blocked7
+    assert blocked7["error"] == "review_convergence_needs_decision"
+    assert blocked7["convergence"]["trigger"] == "file_growth_oscillation"
+
+    round7_task = ledger.get_task(round7_id)
+    assert round7_task is not None
+    round7_result = json.loads(round7_task["result_json"])
+    round7_result["observed"]["integration_state_id"] = f"git:{'f' * 40}"
+    _sql(ledger.db_path, "UPDATE tasks SET result_json=? WHERE task_id=?",
+         (json.dumps(round7_result), round7_id))
+    add_review("osc-review-7", f"git:{head}", high_finding)
+    convergence8 = mcp._evaluate_run_review_convergence(
+        run_id, ledger, load_project_contract(project)
+    )
+    assert convergence8.round_count == 8
+    assert convergence8.round_limit == 8
+    assert convergence8.trigger == "round_cap_high_critical"
+    assert convergence8.oscillating_files == ["value.py"]
+
+    reply = _prepare(project, run_id, "osc-final-allowed", risk="critical",
+                     exclude_families=["google"], review_mode="full")
+    assert reply["ok"] is True, reply
+    assert reply["review_pack_mode"] == "full"
+    assert reply["family"] not in {"openai", "google"}
+    assert reply["effort"] == "xhigh"

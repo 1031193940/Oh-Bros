@@ -42,6 +42,8 @@ _BAD_HEALTH = frozenset({"", "absent", "broken", "down"})
 _HIGH_AST_TRIGGERS = frozenset({"A1", "A2", "A3", "A5", "A7", "A8"})
 _DELTA_MAX_LOC = 60
 _DELTA_MAX_FINDINGS = 3
+_ROUND_LIMIT_LOW_MEDIUM = 5
+_ROUND_LIMIT_HIGH_CRITICAL = 8
 _DEFAULT_TEST_PATH_PATTERNS = (
     "tests/**",
     "test/**",
@@ -149,7 +151,7 @@ class ConvergenceDecision(BaseModel):
     ] = "none"
     reason: str = ""
     round_count: int = 0
-    round_limit: int = 3
+    round_limit: int = _ROUND_LIMIT_HIGH_CRITICAL
     oscillating_files: list[str] = Field(default_factory=list)
     recommended_options: list[str] = Field(default_factory=list)
 
@@ -883,7 +885,8 @@ def evaluate_review_convergence(
 ) -> ConvergenceDecision:
     """Halt open-ended review loops: tiered round caps plus non-test file-growth oscillation."""
     risk = RiskLevel(risk_effective)
-    round_limit = 2 if risk in (RiskLevel.LOW, RiskLevel.MEDIUM) else 3
+    low_medium = risk in (RiskLevel.LOW, RiskLevel.MEDIUM)
+    round_limit = _ROUND_LIMIT_LOW_MEDIUM if low_medium else _ROUND_LIMIT_HIGH_CRITICAL
     patterns = (
         list(test_path_patterns)
         if test_path_patterns is not None
@@ -919,7 +922,6 @@ def evaluate_review_convergence(
         )
 
     if round_count >= round_limit:
-        low_medium = risk in (RiskLevel.LOW, RiskLevel.MEDIUM)
         trigger: Literal[
             "round_cap_low_medium", "round_cap_high_critical"
         ] = "round_cap_low_medium" if low_medium else "round_cap_high_critical"

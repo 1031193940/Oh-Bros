@@ -261,31 +261,34 @@ def test_delta_pack_without_new_metadata_keeps_legacy_shape() -> None:
 
 
 @pytest.mark.parametrize("risk", [RiskLevel.LOW, RiskLevel.MEDIUM])
-def test_convergence_low_medium_cap_is_two_rounds(risk: RiskLevel) -> None:
-    before = evaluate_review_convergence(risk_effective=risk, round_count=1)
+def test_convergence_low_medium_cap_is_five_rounds(risk: RiskLevel) -> None:
+    before = evaluate_review_convergence(risk_effective=risk, round_count=4)
     assert isinstance(before, ConvergenceDecision)
     assert before.should_halt is False
-    assert before.round_limit == 2
+    assert before.round_limit == 5
 
-    capped = evaluate_review_convergence(risk_effective=risk, round_count=2)
-    assert capped.should_halt is True
-    assert capped.trigger == "round_cap_low_medium"
-    assert capped.round_limit == 2
-    assert len(capped.recommended_options) == 3
-    assert all(option[:2] in {"A.", "B.", "C."} for option in capped.recommended_options)
+    for count in (5, 6):
+        capped = evaluate_review_convergence(risk_effective=risk, round_count=count)
+        assert capped.should_halt is True
+        assert capped.trigger == "round_cap_low_medium"
+        assert capped.round_limit == 5
+        assert len(capped.recommended_options) == 3
+        assert all(option[:2] in {"A.", "B.", "C."} for option in capped.recommended_options)
 
 
 @pytest.mark.parametrize("risk", [RiskLevel.HIGH, RiskLevel.CRITICAL])
-def test_convergence_high_critical_cap_is_three_rounds(risk: RiskLevel) -> None:
-    before = evaluate_review_convergence(risk_effective=risk, round_count=2)
+def test_convergence_high_critical_cap_is_eight_rounds(risk: RiskLevel) -> None:
+    assert ConvergenceDecision().round_limit == 8
+    before = evaluate_review_convergence(risk_effective=risk, round_count=7)
     assert before.should_halt is False
-    assert before.round_limit == 3
+    assert before.round_limit == 8
 
-    capped = evaluate_review_convergence(risk_effective=risk, round_count=3)
-    assert capped.should_halt is True
-    assert capped.trigger == "round_cap_high_critical"
-    assert capped.round_limit == 3
-    assert len(capped.recommended_options) == 3
+    for count in (8, 9):
+        capped = evaluate_review_convergence(risk_effective=risk, round_count=count)
+        assert capped.should_halt is True
+        assert capped.trigger == "round_cap_high_critical"
+        assert capped.round_limit == 8
+        assert len(capped.recommended_options) == 3
 
 
 def test_convergence_growth_oscillation_ignores_test_files() -> None:
@@ -346,11 +349,47 @@ def test_convergence_normalizes_backslashes_and_honors_custom_test_patterns() ->
 def test_convergence_round_cap_populates_oscillating_files() -> None:
     decision = evaluate_review_convergence(
         risk_effective=RiskLevel.MEDIUM,
-        round_count=2,
+        round_count=5,
         wave1_source_additions={"src/big.py": 10},
         current_source_additions={"src/big.py": 100},
         recent_rounds_high_files=[["src/big.py"], ["src/big.py"]],
     )
     assert decision.should_halt is True
     assert decision.trigger == "round_cap_low_medium"
+    assert decision.oscillating_files == ["src/big.py"]
+
+
+@pytest.mark.parametrize(("risk", "round_count"), [
+    (RiskLevel.MEDIUM, 4),
+    (RiskLevel.HIGH, 3),
+    (RiskLevel.CRITICAL, 3),
+    (RiskLevel.HIGH, 7),
+    (RiskLevel.CRITICAL, 7),
+])
+def test_convergence_oscillation_fires_before_cap_near_round_limit(
+    risk: RiskLevel, round_count: int
+) -> None:
+    decision = evaluate_review_convergence(
+        risk_effective=risk,
+        round_count=round_count,
+        wave1_source_additions={"src/big.py": 10},
+        current_source_additions={"src/big.py": 100},
+        recent_rounds_high_files=[["src/big.py"], ["src/big.py"]],
+    )
+    assert decision.should_halt is True
+    assert decision.trigger == "file_growth_oscillation"
+    assert decision.oscillating_files == ["src/big.py"]
+
+
+@pytest.mark.parametrize("risk", [RiskLevel.HIGH, RiskLevel.CRITICAL])
+def test_convergence_round_cap_takes_precedence_with_oscillating_files(risk: RiskLevel) -> None:
+    decision = evaluate_review_convergence(
+        risk_effective=risk,
+        round_count=8,
+        wave1_source_additions={"src/big.py": 10},
+        current_source_additions={"src/big.py": 100},
+        recent_rounds_high_files=[["src/big.py"], ["src/big.py"]],
+    )
+    assert decision.should_halt is True
+    assert decision.trigger == "round_cap_high_critical"
     assert decision.oscillating_files == ["src/big.py"]

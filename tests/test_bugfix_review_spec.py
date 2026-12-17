@@ -93,13 +93,16 @@ def test_t15_missing_finding_evidence_blocks_pass(missing_field):
 
 def test_t16_rechallenge_on_growth_and_honor_existing_stop_conditions():
     pending = [_review(_finding())]
-    assert _assess(reviews=pending, scope_growth=True)["action"] == "rechallenge"
-    for boundary in ({"round_count": 2}, {"risk": "high", "round_count": 3},
+    for before_cap in ({"round_count": 4}, {"risk": "high", "round_count": 7}):
+        assert _assess(reviews=pending, scope_growth=True, **before_cap)["action"] == "rechallenge"
+    for boundary in ({"round_count": 5}, {"risk": "high", "round_count": 8},
                      {"stop_reason": "same_root_cause_x2"}):
         result = _assess(reviews=pending, scope_growth=True, **boundary)
         assert result["action"] == "stop" and result["reasons"]
-    assert _assess(reviews=pending, round_count=2, risk="high")["action"] == "rework"
-    assert _assess(round_count=2)["action"] == "deliver"
+    for before_cap in ({"round_count": 4}, {"risk": "high", "round_count": 7}):
+        assert _assess(reviews=pending, **before_cap)["action"] == "rework"
+    for capped in ({"round_count": 5}, {"risk": "high", "round_count": 8}):
+        assert _assess(**capped)["action"] == "deliver"
 
 
 @pytest.mark.parametrize("reviews", [
