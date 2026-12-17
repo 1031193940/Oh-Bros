@@ -641,3 +641,104 @@ def test_replay_detects_empty_policy_drift_and_keeps_legacy_missing_key(tmp_path
         )
         is None
     )
+
+
+def test_ac_check_map_emitted_in_standard_and_delta_packs_and_stripped_from_prompt(tmp_path, paths):
+    contract = _contract()
+    root = _project(tmp_path, contract)
+    ledger = _ledger()
+    ledger.ensure_run(RUN, str(root))
+    brief = TaskBrief(
+        goal="Standard pack AC map",
+        access=AccessMode.WRITE,
+        write_scope=["src/**"],
+        acceptance_criteria=[
+            AcceptanceCriterion(id="unit", text="works", check="pytest -q"),
+            AcceptanceCriterion(id="doc", text="documented"),
+        ],
+    )
+    _prepare_task(ledger, root, brief, request_id="ac-map-standard", integrated=True)
+    pack = blind.build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=ledger, paths=paths, include_context_pack=False
+    )
+    assert pack.ac_check_map == {"AC-0001": ["unit"], "AC-0002": []}
+    on_disk = pack.pack_path.read_text(encoding="utf-8")
+    assert 'ac_check_map: {"AC-0001":["unit"],"AC-0002":[]}' in on_disk
+    assert on_disk.index("ac_catalog: ") < on_disk.index("ac_check_map: ")
+    manifest_path = pack.manifest_path
+    assert manifest_path is not None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["ac_check_map"] == pack.ac_check_map
+    prompt = blind.render_blind_pack_for_prompt(pack.pack_path)
+    assert "ac_check_map" not in prompt
+    assert "AC-0001" not in prompt or "approved_check_ids:" in prompt
+
+    # Delta pack with non-empty AC catalog also emits the map in both `.md` and manifest.
+    delta_root, base = _delta_repo(tmp_path / "delta")
+    delta_ledger = _ledger()
+    delta_run = "r-m3-ac-map-delta"
+    delta_ledger.ensure_run(delta_run, str(delta_root), base_commit=base)
+    branch = _git(delta_root, "rev-parse", "--abbrev-ref", "HEAD")
+    delta_ledger.set_run_integration_info(delta_run, branch=branch, worktree=str(delta_root))
+    delta_brief = TaskBrief(
+        goal="Delta pack AC map",
+        access=AccessMode.WRITE,
+        write_scope=["src/**"],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="fixed", check="pytest -q")],
+    )
+    delta_row, _ = delta_ledger.prepare_task(
+        run_id=delta_run, request_id="ac-map-delta", project_root=str(delta_root),
+        brief=delta_brief, agent_id="codex", family="openai", model=None, effort=None,
+    )
+    with closing(sqlite3.connect(delta_ledger.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET integrated=1, state='accepted' WHERE task_id=?",
+            (str(delta_row["task_id"]),),
+        )
+    (delta_root / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(delta_root, "commit", "-am", "delta change")
+    delta_pack = blind.build_git_delta_review_pack_bundle(
+        delta_ledger, delta_run, delta_root, f"git:{base}", paths=paths
+    )
+    assert delta_pack.ac_check_map == {"AC-0001": ["AC-1"]}
+    delta_content = delta_pack.pack_path.read_text(encoding="utf-8")
+    assert 'ac_check_map: {"AC-0001":["AC-1"]}' in delta_content
+    delta_manifest = json.loads(
+        (delta_pack.manifest_path or delta_pack.pack_path.with_suffix(".manifest.json")).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert delta_manifest["ac_check_map"] == delta_pack.ac_check_map
+    delta_prompt = blind.render_blind_pack_for_prompt(delta_pack.pack_path)
+    assert "ac_check_map" not in delta_prompt
+
+    # Empty-catalog delta keeps the map absent from both `.md` and manifest.
+    empty_brief = TaskBrief(goal="No ACs", access=AccessMode.WRITE, write_scope=["src/**"])
+    empty_root, empty_base = _delta_repo(tmp_path / "delta-empty")
+    empty_ledger = _ledger()
+    empty_run = "r-m3-ac-map-empty"
+    empty_ledger.ensure_run(empty_run, str(empty_root), base_commit=empty_base)
+    empty_branch = _git(empty_root, "rev-parse", "--abbrev-ref", "HEAD")
+    empty_ledger.set_run_integration_info(empty_run, branch=empty_branch, worktree=str(empty_root))
+    empty_row, _ = empty_ledger.prepare_task(
+        run_id=empty_run, request_id="ac-map-empty", project_root=str(empty_root),
+        brief=empty_brief, agent_id="codex", family="openai", model=None, effort=None,
+    )
+    with closing(sqlite3.connect(empty_ledger.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET integrated=1, state='accepted' WHERE task_id=?",
+            (str(empty_row["task_id"]),),
+        )
+    (empty_root / "src" / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    _git(empty_root, "commit", "-am", "empty delta")
+    empty_pack = blind.build_git_delta_review_pack_bundle(
+        empty_ledger, empty_run, empty_root, f"git:{empty_base}", paths=paths
+    )
+    assert empty_pack.ac_check_map == {}
+    assert "ac_check_map" not in empty_pack.pack_path.read_text(encoding="utf-8")
+    empty_manifest = json.loads(
+        (empty_pack.manifest_path or empty_pack.pack_path.with_suffix(".manifest.json")).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "ac_check_map" not in empty_manifest

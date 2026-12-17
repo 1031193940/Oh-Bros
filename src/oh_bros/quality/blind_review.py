@@ -26,12 +26,14 @@ from oh_bros.contracts import (
     CheckMode,
     TaskBrief,
     load_context_budget_config,
+    validate_replay_paths,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
 from oh_bros.quality.report_parser import _escape_upstream_close
 from oh_bros.quality.review_pack_meta import (
-    AC_INLINE_BYTES, _sanitize_spec_text, _sanitize_text, ac_metadata,
-    blinded_criteria, build_delta_rereview_pack, verified_ac_body, write_ac_sidecar,
+    AC_INLINE_BYTES, ApprovedCheckSpec, _sanitize_spec_text, _sanitize_text, ac_metadata,
+    blinded_criteria_with_source, build_delta_rereview_pack, parse_ac_check_map_state,
+    verified_ac_body, write_ac_sidecar,
     sanitize_blind_review_text as sanitize_blind_review_text,
 )
 from oh_bros.host_family import resolve_host_native_family
@@ -54,10 +56,13 @@ from oh_bros.workspace.isolation import (
 from oh_bros.workspace.perforce import (
     P4OpenedEntry,
     P4WorkspaceInfo,
+    P4DiffParseError,
+    build_p4_depot_map,
     diff_p4_files,
     inspect_p4_concrete_paths,
     list_p4_opened,
     print_p4_revision_bytes,
+    probe_p4_local_path,
     resolve_p4_where_paths,
     safe_p4_rel_path,
 )
@@ -344,6 +349,7 @@ class BlindReviewPack:
     # :func:`plan_review_shards` expects) so shard planning never re-parses the diff.
     file_patch_bytes: dict[str, int] = field(default_factory=dict)
     renames: dict[str, str] = field(default_factory=dict)
+    ac_check_map: dict[str, list[str]] = field(default_factory=dict, repr=False)
 
 
 def pack_manifest_path(pack_path: Path) -> Path:
@@ -353,7 +359,7 @@ def pack_manifest_path(pack_path: Path) -> Path:
 
 # Machine-only header keys that may be hydrated from the sidecar manifest when a pack omits them.
 _MANIFEST_HYDRATED_KEYS = (
-    "spec_truncated", "ac_catalog", "ac_delivery_digest", "diff_truncated",
+    "spec_truncated", "ac_catalog", "ac_check_map", "ac_delivery_digest", "diff_truncated",
     "approved_checks",
     "approved_check_specs",
     "target_diff_files",
@@ -367,6 +373,7 @@ _MANIFEST_HYDRATED_KEYS = (
 _PROMPT_STRIPPED_HEADER_KEYS = frozenset(
     {
         "ac_catalog",
+        "ac_check_map",
         "approved_checks",
         "approved_check_specs",
         "target_diff_files",
@@ -482,7 +489,8 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
             summary = key in ("approved_checks", _OMITTED_KEY)
             # A truncated spec also needs its inline catalog to verify the AC sidecar.
             need_catalog = key == "ac_catalog" and fields.get("spec_truncated") == "true"
-            keep = not prompt or not machine or summary or need_catalog
+            need_map = key == "ac_check_map"
+            keep = not prompt or not machine or summary or need_catalog or need_map
             if prompt and summary and key not in fields and key not in unavailable:
                 header.append((key, ""))
             budget = limit if machine else remaining
@@ -503,12 +511,26 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
             title = False
 
     preview = fields.get("p0_p1_omitted_truncated") == "true"
-    needed = {"approved_checks", _OMITTED_KEY, "spec_truncated"}
+    needed = {"approved_checks", _OMITTED_KEY, "spec_truncated", "ac_check_map"}
     if fields.get("spec_truncated") != "false":
         needed.update(("ac_catalog", "ac_delivery_digest"))
     # A complete inline prompt needs no machine-only lists from the JSON sidecar.
     need_manifest = not prompt or preview or bool(needed.difference(fields, unavailable))
     manifest = _read_pack_manifest(pack_path, limit) if need_manifest else None
+    if need_manifest and manifest is None and not prompt:
+        # A present-but-unreadable sidecar must never masquerade as an inline-complete pack.
+        try:
+            pack_manifest_path(pack_path).lstat()
+            manifest_present = True
+        except OSError:
+            manifest_present = False
+        if manifest_present:
+            for key in (
+                "approved_checks", "approved_check_specs", _OMITTED_KEY, "ac_catalog",
+                "ac_check_map",
+            ):
+                if key not in fields:
+                    unavailable.add(key)
     if preview:
         _restore_omissions(fields, manifest or {})
         if _OMITTED_KEY not in fields:
@@ -535,8 +557,9 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
             fields.pop(key, None)
         if _OMITTED_KEY in unavailable:
             fields["p0_p1_omitted_truncated"] = "true"
-        if "approved_checks" in unavailable:
-            fields["approved_checks_truncated"] = "true"
+        for key in ("approved_checks", "approved_check_specs", "ac_catalog", "ac_check_map"):
+            if key in unavailable:
+                fields[f"{key}_truncated"] = "true"
         if prompt and "header" in unavailable:
             header.append(("", "Review pack header truncated. Full coverage cannot pass.\n"))
     return fields, header, body
@@ -576,6 +599,24 @@ def render_blind_pack_for_prompt(
         if isinstance(decoded_checks, Mapping)
         else []
     )
+    parsed_map = parse_ac_check_map_state(metadata)
+    reverse_map: dict[str, set[str]] = {}
+    if parsed_map.state == "valid" and isinstance(parsed_map.value, Mapping):
+        for blind_id, check_ids in parsed_map.value.items():
+            for check_id in check_ids:
+                reverse_map.setdefault(check_id, set()).add(blind_id)
+    projected: set[str] = set()
+    hidden_namespaced = False
+    for check_id in approved_ids:
+        if ":" in check_id:
+            mapped = reverse_map.get(check_id)
+            if mapped:
+                projected.update(mapped)
+            else:
+                hidden_namespaced = True
+            continue
+        projected.add(check_id)
+    projected_ids = sorted(projected)
     try:
         decoded_omitted = json.loads(metadata.get("p0_p1_omitted_files") or "[]")
     except (TypeError, ValueError, RecursionError):
@@ -597,9 +638,14 @@ def render_blind_pack_for_prompt(
         omitted_summary += "omitted_p0_p1_truncated: true\n" + _OMITTED_NOTICE
         if not any(key == _OMITTED_KEY for key, _ in header):
             header.append((_OMITTED_KEY, ""))
-    approved_summary = f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n"
+    approved_summary = f"approved_check_ids: {json.dumps(projected_ids, ensure_ascii=False)}\n"
     if metadata.get("approved_checks_truncated") == "true":
         approved_summary = "Approved checks unavailable (stream limit exceeded). Full coverage cannot pass.\n"
+    elif approved_ids and hidden_namespaced and not projected_ids:
+        approved_summary = (
+            "Approved check IDs unavailable (mapping truncated/invalid). "
+            "Full coverage cannot pass.\n"
+        )
     if header and not any(key == "approved_checks" for key, _ in header):
         header.append(("approved_checks", ""))
     summaries = {"approved_checks": approved_summary, _OMITTED_KEY: omitted_summary}
@@ -618,11 +664,21 @@ def render_blind_pack_for_prompt(
     return "".join(rendered) + body
 
 
-def _visible(rel: str, paths: list[str] | None) -> bool:
+def _visible(
+    rel: str, paths: list[str] | None, *, literal_paths: Collection[str] | None = None
+) -> bool:
     # Every path segment is checked: `.env.d/values.py` is a secret directory even though its leaf
     # filename is innocuous.
     secret = any(is_secret_filename(part) for part in rel.replace("\\", "/").split("/") if part)
-    return not secret and (not paths or path_matches_any(rel, paths))
+    if secret:
+        return False
+    if literal_paths is not None and rel in literal_paths:
+        return True
+    if not paths:
+        return True
+    if path_matches_any(rel, paths):
+        return True
+    return any(rel == _normalize_target_path(pattern) for pattern in paths)
 
 
 def _resolve_git_state_ref(repo_root: Path, state_id: str | None) -> str | None:
@@ -663,51 +719,241 @@ def compute_contract_sha256(project_root: Path) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _ProjectCheckDef:
+    criterion_id: str
+    cmd: str
+    mode: CheckMode
+    kind: str
+    replay_paths: tuple[str, ...]
+    frozen_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _CheckSource:
+    task_id: str
+    brief: TaskBrief
+    ac: AcceptanceCriterion
+    ac_id: str
+    cmd: str
+    mode: str
+    kind: str
+    final_id: str = ""
+
+
+def _normalize_check_kind(kind: Any) -> str:
+    if not isinstance(kind, str):
+        return ""
+    text = kind.strip()
+    return text if text in ("behavioral", "static") else ""
+
+
+def _kinds_compatible(left: str, right: str) -> bool:
+    return not left or not right or left == right
+
+
+def _merge_kinds(left: str, right: str) -> str:
+    return left or right
+
+
+def _signatures_compatible(left: tuple[str, str, str], right: tuple[str, str, str]) -> bool:
+    return (
+        left[0] == right[0]
+        and left[1] == right[1]
+        and _kinds_compatible(left[2], right[2])
+    )
+
+
+def _merge_signatures(
+    left: tuple[str, str, str], right: tuple[str, str, str]
+) -> tuple[str, str, str]:
+    return (left[0], left[1], _merge_kinds(left[2], right[2]))
+
+
 def _check_spec(
-    criterion_id: str, cmd: str, mode: CheckMode | None, kind: CheckKind | None
-) -> dict[str, str] | None:
-    """One pinned `(cmd, mode, kind)` entry; `mode` is resolved exactly like verification does."""
+    criterion_id: str,
+    cmd: str,
+    mode: CheckMode | None,
+    kind: CheckKind | str | None,
+    *,
+    replay_paths: Sequence[str] | None = None,
+) -> ApprovedCheckSpec | None:
+    """One pinned `(cmd, mode, kind[, replay_paths])` entry; `mode` matches verification."""
     cid = str(criterion_id or "").strip()
     command = str(cmd or "").strip()
     if not cid or not command:
         return None
-    normalized_kind = str(kind or "").strip() if isinstance(kind, str) else ""
-    if normalized_kind not in ("behavioral", "static"):
-        normalized_kind = ""
-    return {
+    normalized_kind = _normalize_check_kind(kind)
+    spec: ApprovedCheckSpec = {
         "cmd": command,
         "mode": resolve_check_mode(cid, mode),
         "kind": normalized_kind,
     }
+    if replay_paths:
+        normalized = validate_replay_paths([str(path) for path in replay_paths])
+        if normalized:
+            spec["replay_paths"] = sorted(set(normalized))
+    return spec
+
+
+def _project_check_defs_for_scope(
+    contract: ProjectContract,
+    scope: Sequence[str],
+    *,
+    include_all_gates_when_empty: bool,
+) -> list[_ProjectCheckDef]:
+    defs: list[_ProjectCheckDef] = []
+    for spec in contract.verification.frozen_checks:
+        cid = str(spec.id or "").strip()
+        if not cid:
+            continue
+        defs.append(_ProjectCheckDef(
+            criterion_id=cid,
+            cmd=str(spec.cmd or "").strip(),
+            mode=resolve_check_mode(cid, spec.mode),
+            kind=_normalize_check_kind(spec.kind),
+            replay_paths=tuple(str(path) for path in spec.replay_paths),
+            frozen_paths=tuple(str(path) for path in spec.frozen_paths),
+        ))
+    scope_clean = [str(name).strip() for name in scope if str(name).strip()]
+    for gate in contract.verification.path_gates:
+        if scope_clean:
+            if not scopes_overlap(gate.paths, scope_clean):
+                continue
+        elif not include_all_gates_when_empty:
+            continue
+        cid = str(gate.id or "").strip()
+        if not cid:
+            continue
+        defs.append(_ProjectCheckDef(
+            criterion_id=cid,
+            cmd=str(gate.cmd or "").strip(),
+            mode=resolve_check_mode(cid, gate.mode),
+            kind=_normalize_check_kind(gate.kind),
+            replay_paths=tuple(str(path) for path in gate.replay_paths),
+            frozen_paths=tuple(str(path) for path in gate.frozen_paths),
+        ))
+    return defs
+
+
+def _project_def_signature(defs: Sequence[_ProjectCheckDef]) -> tuple[str, str, str]:
+    first = defs[0]
+    signature = (first.cmd, str(first.mode), first.kind)
+    for other in defs[1:]:
+        other_signature = (other.cmd, str(other.mode), other.kind)
+        if not _signatures_compatible(signature, other_signature):
+            raise ValueError(f"project_check_id_conflict: {first.criterion_id}")
+        signature = _merge_signatures(signature, other_signature)
+    return signature
+
+
+def _resolve_effective_replay_paths(
+    criterion_id: str,
+    contract: ProjectContract,
+    project_defs: Sequence[_ProjectCheckDef],
+    task_frozen_paths: Sequence[str],
+) -> list[str] | None:
+    explicit: list[list[str]] = []
+    frozen: list[str] = []
+    for check_def in project_defs:
+        frozen.extend(str(path) for path in check_def.frozen_paths if str(path).strip())
+        if check_def.replay_paths:
+            normalized = validate_replay_paths(list(check_def.replay_paths))
+            if normalized:
+                explicit.append(normalized)
+    frozen.extend(str(path) for path in task_frozen_paths if str(path).strip())
+    if project_defs:
+        distinct = {tuple(sorted(set(paths))) for paths in explicit}
+        if len(distinct) > 1:
+            raise ValueError(f"conflicting replay_paths for check: {criterion_id}")
+        base = list(explicit[0]) if explicit else list(contract.verification.replay_paths)
+    else:
+        base = list(contract.verification.replay_paths)
+    if not base:
+        return None
+    normalized = validate_replay_paths([*base, *frozen])
+    return sorted(set(normalized))
+
+
+def _task_scoped_approved_check_specs_with_attribution(
+    task_id: str,
+    target_brief: TaskBrief,
+    contract: ProjectContract,
+    target_files: Sequence[str],
+) -> tuple[dict[str, ApprovedCheckSpec], dict[tuple[str, str, str, str, str], str]]:
+    scope = [str(name).strip() for name in target_files if str(name).strip()]
+    scope.extend(str(name).strip() for name in target_brief.write_scope if str(name).strip())
+    project_defs = _project_check_defs_for_scope(
+        contract, scope, include_all_gates_when_empty=True
+    )
+    records: list[
+        tuple[str, str, CheckMode, str, _ProjectCheckDef | None, tuple[str, ...]]
+    ] = [
+        (check_def.criterion_id, check_def.cmd, check_def.mode, check_def.kind, check_def, ())
+        for check_def in project_defs
+    ]
+    attribution: dict[tuple[str, str, str, str, str], str] = {}
+    for criterion in target_brief.acceptance_criteria:
+        ac_id = str(criterion.id or "").strip()
+        cmd = (criterion.check or "").strip()
+        if not ac_id or not cmd:
+            continue
+        eff_mode = resolve_check_mode(ac_id, criterion.mode)
+        kind = _normalize_check_kind(criterion.kind)
+        records.append((
+            ac_id, cmd, eff_mode, kind, None,
+            tuple(str(path) for path in target_brief.frozen_paths),
+        ))
+        attribution[(task_id, ac_id, cmd, str(eff_mode), kind)] = ac_id
+    order: list[str] = []
+    accum: dict[str, dict[str, Any]] = {}
+    for cid, cmd, mode, kind, pdef, frozen in records:
+        state = accum.get(cid)
+        if state is None:
+            accum[cid] = {
+                "cmd": cmd,
+                "mode": mode,
+                "kind": kind,
+                "project_defs": [pdef] if pdef is not None else [],
+                "task_frozen": list(frozen),
+            }
+            order.append(cid)
+            continue
+        prev_sig = (str(state["cmd"]), str(state["mode"]), str(state["kind"]))
+        new_sig = (cmd, str(mode), kind)
+        if not _signatures_compatible(prev_sig, new_sig):
+            raise ValueError(f"project_check_id_conflict: {cid}")
+        state["kind"] = _merge_signatures(prev_sig, new_sig)[2]
+        if pdef is not None:
+            state["project_defs"].append(pdef)
+        state["task_frozen"].extend(frozen)
+    specs: dict[str, ApprovedCheckSpec] = {}
+    for cid in order:
+        state = accum[cid]
+        replay = _resolve_effective_replay_paths(
+            cid, contract, state["project_defs"], state["task_frozen"]
+        )
+        spec = _check_spec(
+            cid, str(state["cmd"]), state["mode"], state["kind"], replay_paths=replay
+        )
+        if spec is not None:
+            specs[cid] = spec
+    return specs, attribution
 
 
 def _task_scoped_approved_check_specs(
     target_brief: TaskBrief,
     contract: ProjectContract,
     target_files: Sequence[str],
-) -> dict[str, dict[str, str]]:
-    """`{criterion_id: {cmd, mode, kind}}` for exactly the checks a task-scoped review may replay.
+) -> dict[str, ApprovedCheckSpec]:
+    """`{criterion_id: ApprovedCheckSpec}` for exactly the checks a task-scoped review may replay.
 
     `expect_red` entries are deliberately kept: a FAILING review may cite one, and replay must then
     invert its exit-code semantics. Auto-passing `workspace_diff` runs filter them out by mode.
     """
-    specs: dict[str, dict[str, str]] = {}
-
-    def add(criterion_id: Any, cmd: Any, mode: Any, kind: Any) -> None:
-        spec = _check_spec(str(criterion_id or ""), str(cmd or ""), mode, kind)
-        if spec is not None:
-            specs.setdefault(str(criterion_id).strip(), spec)
-
-    for spec in contract.verification.frozen_checks:
-        add(spec.id, spec.cmd, spec.mode, spec.kind)
-    scope = [str(name).strip() for name in target_files if str(name).strip()]
-    scope.extend(str(name).strip() for name in target_brief.write_scope if str(name).strip())
-    for gate in contract.verification.path_gates:
-        if scope and not scopes_overlap(gate.paths, scope):
-            continue
-        add(gate.id, gate.cmd, gate.mode, gate.kind)
-    for criterion in target_brief.acceptance_criteria:
-        add(criterion.id, criterion.check, criterion.mode, criterion.kind)
+    specs, _attribution = _task_scoped_approved_check_specs_with_attribution(
+        "", target_brief, contract, target_files
+    )
     return specs
 
 
@@ -725,65 +971,185 @@ def _task_scoped_approved_checks(
     }
 
 
+def _merged_approved_check_specs_with_attribution(
+    integrated: Sequence[tuple[str, TaskBrief]],
+    contract: ProjectContract,
+    target_files: Sequence[str],
+) -> tuple[dict[str, ApprovedCheckSpec], dict[tuple[str, str, str, str, str], str]]:
+    """`merge_effective_checks(...)` pinned with semantics, replay paths, and source attribution."""
+    project_ids = {fc.id for fc in contract.verification.frozen_checks} | {
+        gate.id for gate in contract.verification.path_gates
+    }
+    scope = [str(name).strip() for name in target_files if str(name).strip()]
+    scope_paths = scope or None
+    project_defs = _project_check_defs_for_scope(
+        contract, scope, include_all_gates_when_empty=False
+    )
+    project_by_id: dict[str, list[_ProjectCheckDef]] = {}
+    for check_def in project_defs:
+        project_by_id.setdefault(check_def.criterion_id, []).append(check_def)
+    project_sig_by_id = {
+        cid: _project_def_signature(defs) for cid, defs in project_by_id.items()
+    }
+
+    brief_checks: list[AcceptanceCriterion] = []
+    source_records: list[_CheckSource] = []
+    attribution: dict[tuple[str, str, str, str, str], str] = {}
+    seen_original: dict[str, tuple[str, str, str]] = {}
+    chosen_sigs: dict[str, tuple[str, str, str]] = dict(project_sig_by_id)
+    non_expect_final_ids: set[str] = set()
+    expect_red_records: list[_CheckSource] = []
+    for task_id, brief in integrated:
+        for criterion in brief.acceptance_criteria:
+            ac_id = str(criterion.id or "").strip()
+            cmd = (criterion.check or "").strip()
+            if not ac_id or not cmd:
+                continue
+            eff_mode = resolve_check_mode(ac_id, criterion.mode)
+            kind_norm = _normalize_check_kind(criterion.kind)
+            sig = (cmd, str(eff_mode), kind_norm)
+            if eff_mode == "expect_red":
+                expect_red_records.append(_CheckSource(
+                    task_id=task_id, brief=brief, ac=criterion, ac_id=ac_id,
+                    cmd=cmd, mode="expect_red", kind=kind_norm,
+                ))
+                continue
+            prev_orig = seen_original.get(ac_id)
+            candidate_id = ac_id
+            if prev_orig is not None and not _signatures_compatible(prev_orig, sig):
+                if ac_id in project_ids:
+                    raise ValueError(f"project_check_id_conflict: {ac_id}")
+                candidate_id = f"{task_id}:{ac_id}"
+            if candidate_id in project_sig_by_id:
+                if not _signatures_compatible(project_sig_by_id[candidate_id], sig):
+                    raise ValueError(f"project_check_id_conflict: {candidate_id}")
+            prev_final = chosen_sigs.get(candidate_id)
+            if prev_final is not None and not _signatures_compatible(prev_final, sig):
+                raise ValueError(f"project_check_id_conflict: {candidate_id}")
+            merged_sig = (
+                _merge_signatures(prev_final, sig) if prev_final is not None else sig
+            )
+            chosen_sigs[candidate_id] = merged_sig
+            if prev_orig is None:
+                seen_original[ac_id] = merged_sig
+            elif _signatures_compatible(prev_orig, sig):
+                seen_original[ac_id] = _merge_signatures(prev_orig, sig)
+            source_records.append(_CheckSource(
+                task_id=task_id, brief=brief, ac=criterion, ac_id=ac_id,
+                cmd=cmd, mode=str(eff_mode), kind=kind_norm, final_id=candidate_id,
+            ))
+            attribution[(task_id, ac_id, cmd, str(eff_mode), kind_norm)] = candidate_id
+            non_expect_final_ids.add(candidate_id)
+            candidate = criterion
+            if candidate_id != ac_id:
+                candidate = criterion.model_copy(
+                    update={"id": candidate_id, "mode": eff_mode}
+                )
+            brief_checks.append(candidate)
+    merged, _frozen = merge_effective_checks(
+        brief_checks, contract, scope_paths=scope_paths
+    )
+
+    used_final_ids: set[str] = set(project_ids) | non_expect_final_ids
+    final_sigs: dict[str, tuple[str, str, str]] = dict(chosen_sigs)
+    expect_with_final: list[_CheckSource] = []
+    for rec in expect_red_records:
+        cid = rec.ac_id
+        sig = (rec.cmd, "expect_red", rec.kind)
+        if cid in used_final_ids:
+            cid = f"{rec.task_id}:{rec.ac_id}"
+        if cid in project_sig_by_id and not _signatures_compatible(project_sig_by_id[cid], sig):
+            raise ValueError(f"project_check_id_conflict: {cid}")
+        prev_final = final_sigs.get(cid)
+        if prev_final is not None and not _signatures_compatible(prev_final, sig):
+            raise ValueError(f"project_check_id_conflict: {cid}")
+        final_sigs[cid] = _merge_signatures(prev_final, sig) if prev_final is not None else sig
+        used_final_ids.add(cid)
+        expect_with_final.append(_CheckSource(
+            task_id=rec.task_id, brief=rec.brief, ac=rec.ac, ac_id=rec.ac_id,
+            cmd=rec.cmd, mode="expect_red", kind=rec.kind, final_id=cid,
+        ))
+        attribution[(rec.task_id, rec.ac_id, rec.cmd, "expect_red", rec.kind)] = cid
+
+    task_frozen_by_final: dict[str, list[str]] = {}
+    for rec in [*source_records, *expect_with_final]:
+        bucket = task_frozen_by_final.setdefault(rec.final_id, [])
+        bucket.extend(str(path) for path in rec.brief.frozen_paths)
+
+    specs: dict[str, ApprovedCheckSpec] = {}
+
+    def add_spec(cid: str, spec: ApprovedCheckSpec) -> None:
+        existing = specs.get(cid)
+        if existing is None:
+            specs[cid] = spec
+            return
+        existing_sig = (
+            str(existing.get("cmd") or ""),
+            str(existing.get("mode") or ""),
+            _normalize_check_kind(existing.get("kind")),
+        )
+        new_sig = (
+            str(spec.get("cmd") or ""),
+            str(spec.get("mode") or ""),
+            _normalize_check_kind(spec.get("kind")),
+        )
+        if not _signatures_compatible(existing_sig, new_sig):
+            raise ValueError(f"project_check_id_conflict: {cid}")
+        if not existing.get("kind") and spec.get("kind"):
+            existing["kind"] = spec["kind"]
+
+    for criterion in merged:
+        cid = str(criterion.id or "").strip()
+        cmd = str(criterion.check or "").strip()
+        if not cid or not cmd:
+            continue
+        mode = resolve_check_mode(cid, criterion.mode)
+        kind = _normalize_check_kind(criterion.kind)
+        replay = _resolve_effective_replay_paths(
+            cid, contract, project_by_id.get(cid, []), task_frozen_by_final.get(cid, [])
+        )
+        spec = _check_spec(cid, cmd, mode, kind, replay_paths=replay)
+        if spec is not None:
+            add_spec(cid, spec)
+
+    expect_groups: dict[str, list[_CheckSource]] = {}
+    for rec in expect_with_final:
+        group = expect_groups.setdefault(rec.final_id, [])
+        if group:
+            first = group[0]
+            if not _signatures_compatible(
+                (first.cmd, "expect_red", first.kind),
+                (rec.cmd, "expect_red", rec.kind),
+            ):
+                raise ValueError(f"project_check_id_conflict: {rec.final_id}")
+        group.append(rec)
+    for cid, group in expect_groups.items():
+        kind = ""
+        for rec in group:
+            kind = _merge_kinds(kind, rec.kind)
+        cmd = group[0].cmd
+        if cid in project_sig_by_id and not _signatures_compatible(
+            project_sig_by_id[cid], (cmd, "expect_red", kind)
+        ):
+            raise ValueError(f"project_check_id_conflict: {cid}")
+        replay = _resolve_effective_replay_paths(
+            cid, contract, project_by_id.get(cid, []), task_frozen_by_final.get(cid, [])
+        )
+        spec = _check_spec(cid, cmd, "expect_red", kind, replay_paths=replay)
+        if spec is not None:
+            add_spec(cid, spec)
+    return specs, attribution
+
+
 def _merged_approved_check_specs(
     integrated: Sequence[tuple[str, TaskBrief]],
     contract: ProjectContract,
     target_files: Sequence[str],
-) -> dict[str, dict[str, str]]:
-    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned with semantics.
-
-    Mirrors `integrator._collect_integration_checks`: empty criteria are skipped, identical
-    `(cmd, eff_mode, kind)` duplicates are merged, and a colliding NON-project task id is namespaced
-    as `<task_id>:<ac.id>` so two normal integrated tasks can reuse `unit`/`ac-1` without tripping
-    `merge_effective_checks`'s `project_check_id_conflict`. `expect_red` brief checks are excluded
-    from the merge (as upstream does) but ARE recorded in the specs catalog so a failing review can
-    replay them with inverted semantics; they are never in the backward-compatible `approved_checks`.
-    """
-    project_ids = {fc.id for fc in contract.verification.frozen_checks} | {
-        gate.id for gate in contract.verification.path_gates
-    }
-    brief_checks: list[AcceptanceCriterion] = []
-    expect_red_checks: list[tuple[str, AcceptanceCriterion]] = []
-    seen: dict[str, tuple[str, str, str]] = {}
-    for task_id, brief in integrated:
-        for ac in brief.acceptance_criteria:
-            cmd = (ac.check or "").strip()
-            eff_mode = resolve_check_mode(ac.id, ac.mode)
-            if not cmd:
-                continue
-            if eff_mode == "expect_red":
-                expect_red_checks.append((task_id, ac))
-                continue
-            candidate = ac
-            signature = (cmd, eff_mode, ac.kind or "")
-            prev = seen.get(candidate.id)
-            if prev is not None:
-                if prev == signature:
-                    continue
-                if candidate.id not in project_ids:
-                    candidate = candidate.model_copy(update={"id": f"{task_id}:{candidate.id}"})
-            seen[candidate.id] = signature
-            brief_checks.append(candidate)
-    merged, _frozen = merge_effective_checks(
-        brief_checks,
-        contract,
-        scope_paths=[str(name) for name in target_files if str(name).strip()] or None,
+) -> dict[str, ApprovedCheckSpec]:
+    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned with semantics."""
+    specs, _attribution = _merged_approved_check_specs_with_attribution(
+        integrated, contract, target_files
     )
-    specs: dict[str, dict[str, str]] = {}
-    for criterion in merged:
-        criterion_id = str(criterion.id or "").strip()
-        spec = _check_spec(criterion_id, str(criterion.check or ""), criterion.mode, criterion.kind)
-        if spec is not None:
-            specs.setdefault(criterion_id, spec)
-    for task_id, criterion in expect_red_checks:
-        criterion_id = str(criterion.id or "").strip()
-        if not criterion_id:
-            continue
-        if criterion_id in specs or criterion_id in project_ids:
-            criterion_id = f"{task_id}:{criterion_id}"
-        spec = _check_spec(criterion_id, str(criterion.check or ""), criterion.mode, criterion.kind)
-        if spec is not None:
-            specs.setdefault(criterion_id, spec)
     return specs
 
 
@@ -800,6 +1166,156 @@ def _merged_approved_checks(
         ).items()
         if spec.get("mode") != "expect_red"
     }
+
+
+def resolve_required_frozen_paths_for_check(
+    criterion_id: str,
+    spec: Mapping[str, Any],
+    contract: ProjectContract,
+    pairs: Sequence[tuple[str, TaskBrief]],
+    target_files: Sequence[str] | None,
+    *,
+    task_scoped: bool = False,
+) -> list[str]:
+    """Frozen path patterns that were unioned into a bounded check's effective `replay_paths`."""
+    if not spec.get("replay_paths"):
+        return []
+    cid = str(criterion_id or "").strip()
+    if not cid:
+        return []
+    files = [str(name).strip() for name in (target_files or []) if str(name).strip()]
+    if task_scoped:
+        if not pairs:
+            return []
+        task_id, target_brief = pairs[0]
+        _specs, attribution = _task_scoped_approved_check_specs_with_attribution(
+            task_id, target_brief, contract, files
+        )
+        scope = list(files)
+        scope.extend(str(name).strip() for name in target_brief.write_scope if str(name).strip())
+    else:
+        _specs, attribution = _merged_approved_check_specs_with_attribution(
+            pairs, contract, files
+        )
+        scope = list(files)
+    frozen: list[str] = []
+    for check_def in _project_check_defs_for_scope(
+        contract, scope, include_all_gates_when_empty=task_scoped
+    ):
+        if check_def.criterion_id == cid:
+            frozen.extend(str(path) for path in check_def.frozen_paths if str(path).strip())
+    for task_id, brief in pairs:
+        for criterion in brief.acceptance_criteria:
+            ac_id = str(criterion.id or "").strip()
+            cmd = (criterion.check or "").strip()
+            if not ac_id or not cmd:
+                continue
+            eff_mode = resolve_check_mode(ac_id, criterion.mode)
+            kind = _normalize_check_kind(criterion.kind)
+            if attribution.get((task_id, ac_id, cmd, str(eff_mode), kind)) == cid:
+                frozen.extend(str(path) for path in brief.frozen_paths if str(path).strip())
+    if not frozen:
+        return []
+    return sorted(set(validate_replay_paths(frozen)))
+
+
+def _build_ac_check_map(
+    pairs: Sequence[tuple[str, TaskBrief]],
+    approved_specs: Mapping[str, Mapping[str, Any]],
+    *,
+    source_check_ids: Mapping[tuple[str, str, str, str, str], str] | None = None,
+) -> tuple[list[str], list[dict[str, Any]], dict[str, list[str]]]:
+    rows, catalog, sources = blinded_criteria_with_source(pairs)
+    ac_check_map: dict[str, list[str]] = {}
+    for blind_id, source_list in sources.items():
+        executable = [
+            (task_id, ac, (ac.check or "").strip())
+            for task_id, ac in source_list
+            if (ac.check or "").strip()
+        ]
+        if not executable:
+            ac_check_map[blind_id] = []
+            continue
+        matched_ids: set[str] = set()
+        for task_id, ac, cmd in executable:
+            ac_id = str(ac.id or "").strip()
+            eff_mode = str(resolve_check_mode(ac_id, ac.mode))
+            kind_norm = _normalize_check_kind(ac.kind)
+            raw_kind = ac.kind.strip() if isinstance(ac.kind, str) and ac.kind.strip() else ""
+            candidates: list[str] = []
+            for candidate in (ac_id, f"{task_id}:{ac_id}"):
+                if candidate and candidate not in candidates:
+                    candidates.append(candidate)
+            if source_check_ids is not None:
+                raw_mode = str(ac.mode or "")
+                text = str(ac.text or "")
+                mapped = None
+                for key in (
+                    (task_id, ac_id, cmd, eff_mode, kind_norm),
+                    (task_id, ac_id, cmd, raw_mode, kind_norm),
+                    (task_id, ac_id, cmd, eff_mode, raw_kind),
+                    (task_id, ac_id, cmd, raw_mode, raw_kind),
+                    (task_id, ac_id, text, cmd, eff_mode),
+                    (task_id, ac_id, text, cmd, raw_mode),
+                    (task_id, ac_id, text, cmd, kind_norm),
+                    (task_id, ac_id, raw_mode, raw_kind, cmd),
+                ):
+                    found = source_check_ids.get(key)
+                    if isinstance(found, str) and found.strip():
+                        mapped = found.strip()
+                        break
+                if mapped and mapped not in candidates:
+                    candidates.append(mapped)
+            source_matched: list[str] = []
+            for candidate in candidates:
+                spec = approved_specs.get(candidate)
+                if not isinstance(spec, Mapping):
+                    continue
+                if spec.get("cmd") != cmd:
+                    continue
+                spec_mode = str(spec.get("mode") or resolve_check_mode(candidate, None))
+                if spec_mode != eff_mode:
+                    continue
+                if raw_kind and str(spec.get("kind") or "") != raw_kind:
+                    continue
+                source_matched.append(candidate)
+            if not source_matched:
+                raise ValueError(f"cannot map executable criterion {blind_id} ({ac.id})")
+            matched_ids.update(source_matched)
+        ac_check_map[blind_id] = sorted(matched_ids)
+    return rows, catalog, ac_check_map
+
+
+def build_ac_check_map_for_pairs(
+    pairs: Sequence[tuple[str, TaskBrief]],
+    approved_specs: Mapping[str, Mapping[str, Any]],
+    *,
+    source_check_ids: Mapping[tuple[str, str, str, str, str], str] | None = None,
+) -> tuple[list[str], list[dict[str, Any]], dict[str, list[str]]]:
+    return _build_ac_check_map(pairs, approved_specs, source_check_ids=source_check_ids)
+
+
+def reconstruct_ac_bindings(
+    pairs: Sequence[tuple[str, TaskBrief]],
+    contract: ProjectContract,
+    target_files: Sequence[str],
+    approved_specs: Mapping[str, Mapping[str, Any]],
+    *,
+    task_scoped: bool = False,
+) -> tuple[list[str], list[dict[str, Any]], dict[str, list[str]]]:
+    if task_scoped:
+        if not pairs:
+            attribution: dict[tuple[str, str, str, str, str], str] = {}
+        else:
+            task_id, target_brief = pairs[0]
+            _specs, attribution = _task_scoped_approved_check_specs_with_attribution(
+                task_id, target_brief, contract, target_files
+            )
+    else:
+        _specs, attribution = _merged_approved_check_specs_with_attribution(
+            pairs, contract, target_files
+        )
+    return _build_ac_check_map(pairs, approved_specs, source_check_ids=attribution)
 
 
 def _is_probably_binary(data: bytes) -> bool:
@@ -855,10 +1371,14 @@ def _select_patch_chunks(
     diff_text: str,
     diff_files: Sequence[str],
     review_paths: list[str] | None,
+    *,
+    literal_paths: Collection[str] | None = None,
 ) -> dict[str, str]:
     """Select verified per-file diff chunks (ONE selection algorithm for packing and hashing)."""
     patches: dict[str, str] = {}
-    visible_files = {name for name in diff_files if _visible(name, review_paths)}
+    visible_files = {
+        name for name in diff_files if _visible(name, review_paths, literal_paths=literal_paths)
+    }
     ordered_diff_files = sorted(visible_files, key=len, reverse=True)
     for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
         header = chunk.partition("\n")[0]
@@ -884,8 +1404,8 @@ def _select_patch_chunks(
                 is_rename = bool(meta_old and meta_new and cand_old != cand)
                 if (
                     (
-                        _visible(cand_old, review_paths)
-                        or (is_rename and _visible(cand_old, None))
+                        _visible(cand_old, review_paths, literal_paths=literal_paths)
+                        or (is_rename and _visible(cand_old, None, literal_paths=literal_paths))
                     )
                     and (not meta_old or cand_old in meta_old)
                     and (not meta_new or cand in meta_new)
@@ -900,8 +1420,8 @@ def _select_patch_chunks(
                 if (
                     cand_new in visible_files
                     and (
-                        _visible(cand_old, review_paths)
-                        or (is_rename and _visible(cand_old, None))
+                        _visible(cand_old, review_paths, literal_paths=literal_paths)
+                        or (is_rename and _visible(cand_old, None, literal_paths=literal_paths))
                     )
                     and all(name in (cand_old, cand_new) for name in aliases)
                 ):
@@ -950,13 +1470,19 @@ def compute_patch_diff_sha256(
     diff_text: str,
     diff_files: Sequence[str],
     review_paths: list[str] | None = None,
+    *,
+    literal_paths: Collection[str] | None = None,
 ) -> str:
     """Canonical SHA-256 over the exact per-file chunks embedded in a blind review pack.
 
     Shared by :func:`build_blind_review_pack` and review replay/live-workspace checks so the
     selection, ordering, and hashing algorithm can never drift between them.
     """
-    return _patch_items_sha256(_ordered_patch_items(_select_patch_chunks(diff_text, diff_files, review_paths)))
+    return _patch_items_sha256(
+        _ordered_patch_items(
+            _select_patch_chunks(diff_text, diff_files, review_paths, literal_paths=literal_paths)
+        )
+    )
 
 
 def compute_live_workspace_diff_sha256(
@@ -967,6 +1493,7 @@ def compute_live_workspace_diff_sha256(
 ) -> str | None:
     """Return the canonical live-workspace ``diff_sha256`` or ``None`` when it cannot be inspected."""
     root = Path(project_root)
+    literal_paths: set[str] | None = None
     try:
         if not root.is_dir():
             return None
@@ -977,6 +1504,7 @@ def compute_live_workspace_diff_sha256(
             p4_info = detect_p4_workspace(root)
             if p4_info.is_p4:
                 diff_text, diff_files = _workspace_diff_p4(root, review_paths, info=p4_info)
+                literal_paths = set(diff_files)
             else:
                 baseline = (Path(run_dir) / "baseline_snapshot") if run_dir is not None else None
                 if baseline is None or not baseline.is_dir():
@@ -984,7 +1512,9 @@ def compute_live_workspace_diff_sha256(
                 diff_text, diff_files = _workspace_diff_snapshot(root, baseline, review_paths)
     except (OSError, subprocess.SubprocessError):
         return None
-    return compute_patch_diff_sha256(diff_text, sorted(diff_files), review_paths)
+    return compute_patch_diff_sha256(
+        diff_text, sorted(diff_files), review_paths, literal_paths=literal_paths
+    )
 
 
 def _pathspec_batch_len(batch: list[str]) -> int:
@@ -1159,13 +1689,19 @@ def _p4_is_glob_path(raw: str) -> bool:
     return any(ch in norm for ch in "*?[") or "..." in norm
 
 
+def _p4_is_selector_glob(raw: str) -> bool:
+    """Only `*`/`?` are selector globs; brackets and `...` are concrete names to validate."""
+    norm = raw.replace("\\", "/")
+    return any(ch in norm for ch in "*?")
+
+
 def _p4_concrete_paths(paths: list[str] | None) -> list[str]:
     if not paths:
         return []
     out: list[str] = []
     seen: set[str] = set()
     for raw in paths:
-        if _p4_is_glob_path(raw) or str(raw).replace("\\", "/").endswith("/"):
+        if _p4_is_selector_glob(raw) or str(raw).replace("\\", "/").endswith("/"):
             continue
         rel = _normalize_target_path(raw)
         if not rel or rel in seen or ".." in rel.split("/"):
@@ -1176,7 +1712,13 @@ def _p4_concrete_paths(paths: list[str] | None) -> list[str]:
 
 
 def _p4_rel_ok(rel: str, paths: list[str] | None) -> bool:
-    return bool(rel) and rel.split("/", 1)[0] not in _SKIP_DIRS and _visible(rel, paths)
+    if not rel or rel.split("/", 1)[0] in _SKIP_DIRS or not _visible(rel, None):
+        return False
+    if not paths:
+        return True
+    return path_matches_any(rel, paths) or any(
+        rel == _normalize_target_path(p) for p in paths
+    )
 
 
 def _p4_normalize_text(text: str) -> str:
@@ -1186,7 +1728,10 @@ def _p4_normalize_text(text: str) -> str:
 def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None = None) -> str:
     if is_binary:
         return f"diff --git a/{rel} b/{rel}\nBinary file {rel} changed (sha256={digest or ''})\n"
-    lines = _p4_normalize_text(blob).split("\n")
+    normalized = blob.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    if normalized.endswith("\n") and lines and lines[-1] == "":
+        lines.pop()
     out = [f"diff --git a/{rel} b/{rel}"]
     saw_old = saw_new = saw_hunk = False
     in_hunk = False
@@ -1263,24 +1808,27 @@ def _p4_delete_section(rel: str, data: bytes | None, *, truncated: bool = False)
 def _p4_live_digest(root: Path, root_resolved: Path, rel: str) -> str:
     with _open_file_fd_safe(root, root_resolved, rel) as fd:
         if fd is None:
-            return ""
+            status = probe_p4_local_path(root, root_resolved, rel, is_blocked=is_secret_filename)
+            if status in {"missing", "blocked"}:
+                return ""
+            raise OSError("unreadable regular p4 file")
         return _fd_sha256(fd)
 
 
 def _p4_add_section(root: Path, root_resolved: Path, rel: str, budget: int) -> str | None:
-    try:
-        with _open_file_fd_safe(root, root_resolved, rel) as fd:
-            if fd is None:
+    with _open_file_fd_safe(root, root_resolved, rel) as fd:
+        if fd is None:
+            status = probe_p4_local_path(root, root_resolved, rel, is_blocked=is_secret_filename)
+            if status in {"missing", "blocked"}:
                 return None
-            data = _read_fd_bytes(fd, _MAX_UNTRACKED_FILE_BYTES + 1) if budget > 0 else b""
-            section = _add_file_section(rel, data)
-            if len(data) > _MAX_UNTRACKED_FILE_BYTES or budget <= 0:
-                os.lseek(fd, 0, os.SEEK_SET)
-                digest = _fd_sha256(fd)
-                section = section.removesuffix("\\ (truncated)\n") + f"\\ content-sha256 {digest}\n\\ (truncated)\n"
-            return section
-    except OSError:
-        return None
+            raise OSError("unreadable regular p4 file")
+        data = _read_fd_bytes(fd, _MAX_UNTRACKED_FILE_BYTES + 1) if budget > 0 else b""
+        section = _add_file_section(rel, data)
+        if len(data) > _MAX_UNTRACKED_FILE_BYTES or budget <= 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            digest = _fd_sha256(fd)
+            section = section.removesuffix("\\ (truncated)\n") + f"\\ content-sha256 {digest}\n\\ (truncated)\n"
+        return section
 
 
 def _p4_map_spec_rel(project_root: Path, project_resolved: Path, spec: str, where: Mapping[str, Path]) -> str | None:
@@ -1404,31 +1952,59 @@ def _workspace_diff_p4(
                 continue
             items.append(("add" if action == "move/add" else "delete", rel, entry, rel if action == "move/delete" else None, rel if action == "move/add" else None))
 
+    case_insensitive = insensitive or sys.platform == "win32"
+    extra_probe: dict[str, str] = {}
     extra: list[str] = []
     for rel in _p4_concrete_paths(paths):
         if fold(rel) in opened_rels or not _p4_rel_ok(rel, paths):
             continue
-        try:
-            if stat.S_ISDIR(os.lstat(project_root.joinpath(*rel.split("/"))).st_mode):
-                continue
-        except OSError:
-            pass
+        status = probe_p4_local_path(
+            project_root, project_resolved, rel, is_blocked=is_secret_filename
+        )
+        if status in {"directory", "blocked"}:
+            continue
+        if "..." in rel or ":" in rel:
+            raise P4DiffParseError("unsafe concrete p4 path")
+        extra_probe[rel] = status
         extra.append(rel)
-    inspected = inspect_p4_concrete_paths(project_root, extra) if extra else {}
-    extra_diffs = diff_p4_files(project_root, extra, force_unopened=True, raise_on_error=True) if extra else {}
+    inspected = (
+        inspect_p4_concrete_paths(project_root, extra, case_insensitive=case_insensitive)
+        if extra else {}
+    )
+    extra_tracked = [
+        rel for rel in extra
+        if extra_probe.get(rel) == "regular" and (inspected.get(rel) or {}).get("haveRev")
+    ]
+    extra_diffs: dict[str, tuple[str, bool]] = {}
+    if extra_tracked:
+        extra_depot = build_p4_depot_map(
+            opened, inspected, extra_tracked, case_insensitive=case_insensitive
+        )
+        extra_diffs = diff_p4_files(
+            project_root, extra_tracked, force_unopened=True, raise_on_error=True,
+            depot_to_rel=extra_depot, case_insensitive=case_insensitive,
+        )
     for rel in extra:
         rec = inspected.get(rel) or {}
-        blob, is_binary = extra_diffs.get(rel, ("", False))
-        exists = False
-        try:
+        current_status = extra_probe.get(rel, "missing")
+        if current_status == "regular":
             with _open_file_fd_safe(project_root, project_resolved, rel) as fd:
                 exists = fd is not None
-        except OSError:
-            exists = False
-        if not exists:
+            if not exists:
+                reprobe = probe_p4_local_path(
+                    project_root, project_resolved, rel, is_blocked=is_secret_filename
+                )
+                if reprobe == "missing":
+                    current_status = "missing"
+                else:
+                    raise OSError("unreadable regular p4 file")
+        if current_status == "missing":
             if rec.get("depotFile") and rec.get("haveRev"):
                 items.append(("delete", rel, None, rel, None))
             continue
+        if current_status != "regular":
+            continue
+        blob, is_binary = extra_diffs.get(rel, ("", False))
         if blob.strip() or is_binary:
             items.append(("edit", rel, None, rel, rel))
         elif not rec.get("depotFile") and not rec.get("haveRev"):
@@ -1436,7 +2012,16 @@ def _workspace_diff_p4(
 
     items.sort(key=lambda item: (_diff_risk_priority(item[1]), item[1]))
     edit_rels = [item[1] for item in items if item[0] in {"edit", "integrate", "rename"}]
-    diffs = diff_p4_files(project_root, edit_rels, raise_on_error=True) if edit_rels else {}
+    query_rels = [rel for rel in edit_rels if rel not in extra_diffs]
+    diffs: dict[str, tuple[str, bool]] = {}
+    if query_rels:
+        edit_depot = build_p4_depot_map(
+            opened, inspected, edit_rels, case_insensitive=case_insensitive
+        )
+        diffs = diff_p4_files(
+            project_root, query_rels, raise_on_error=True,
+            depot_to_rel=edit_depot, case_insensitive=case_insensitive,
+        )
     sections: list[str] = []
     files: set[str] = set()
     budget = _MAX_DIFF_CHARS
@@ -2487,7 +3072,7 @@ def _write_pack_manifest(
     omitted_files: Sequence[str],
     p0_p1_omitted_files: Sequence[str],
     approved_checks: Mapping[str, str],
-    approved_check_specs: Mapping[str, Mapping[str, str]],
+    approved_check_specs: Mapping[str, Mapping[str, Any]],
     ac_fields: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically write the sibling machine manifest consumed by replay/coverage tooling."""
@@ -2590,7 +3175,7 @@ def _git_delta_pack_payload(
     *,
     paths: OhBrosPaths,
     max_chars: int,
-) -> tuple[str, BlindReviewPack, dict[str, str], dict[str, dict[str, str]]]:
+) -> tuple[str, BlindReviewPack, dict[str, str], dict[str, ApprovedCheckSpec]]:
     """Render a delta re-review pack with the FULL standard blind-pack metadata header."""
     validate_run_id(run_id)
     run = ledger.get_run(run_id)
@@ -2642,7 +3227,7 @@ def _git_delta_pack_payload(
         spec_digest, contract_sha256, review_policy_digest,
         intent_revision=intent_rev, effective_objective_sha256=effective_hash,
     )
-    approved_check_specs = _merged_approved_check_specs(
+    approved_check_specs, spec_attribution = _merged_approved_check_specs_with_attribution(
         integrated, contract, target_diff_files
     )
     approved_checks = {
@@ -2659,7 +3244,9 @@ def _git_delta_pack_payload(
         rationale = _sanitize_spec_text(str(row.get("rationale") or "").strip())
         accepted_risks.append(f"[{disposition}] {finding_key}: {rationale}")
     state_id = f"git:{tip}"
-    criteria, catalog = blinded_criteria(integrated_briefs)
+    criteria, catalog, ac_check_map = _build_ac_check_map(
+        integrated, approved_check_specs, source_check_ids=spec_attribution
+    )
     full = "\n".join(criteria)
     amendments = _run_active_amendments_lines(paths.runs_dir / run_id, intent_rev)
     if amendments:
@@ -2679,6 +3266,11 @@ def _git_delta_pack_payload(
         f"run_id: {run_id}\n"
         f"spec_truncated: {json.dumps(spec_truncated)}\n"
         f"ac_catalog: {json.dumps(catalog, separators=(',', ':'))}\n"
+        + (
+            f"ac_check_map: {json.dumps(ac_check_map, ensure_ascii=False, separators=(',', ':'), sort_keys=True)}\n"
+            if catalog else ""
+        )
+        +
         f"ac_delivery_digest: {ac_binding['ac_delivery_digest']}\n"
         + ("full_ac_sidecar: sibling .ac.md\n" if spec_truncated else "")
     )
@@ -2783,6 +3375,7 @@ def _git_delta_pack_payload(
         contract_sha256=contract_sha256,
         file_patch_bytes=file_patch_bytes,
         renames=renames,
+        ac_check_map=ac_check_map if catalog else {},
     )
     return content, pack, approved_checks, approved_check_specs
 
@@ -2791,13 +3384,18 @@ def _persist_delta_pack(
     content: str,
     pack: BlindReviewPack,
     approved_checks: Mapping[str, str],
-    approved_check_specs: Mapping[str, Mapping[str, str]],
+    approved_check_specs: Mapping[str, Mapping[str, Any]],
 ) -> BlindReviewPack:
     binding = ac_metadata(pack.pack_path.parent.parent.name, pack.integration_state_id, pack.spec_digest,
                           pack._ac_rows, pack.ac_catalog, pack.spec_truncated)
     if pack.spec_truncated:
         write_ac_sidecar(pack.pack_path, binding, pack._ac_rows)
     write_text_atomic(pack.pack_path, content)
+    ac_fields: dict[str, Any] = {
+        key: binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")
+    }
+    if pack.ac_check_map:
+        ac_fields["ac_check_map"] = pack.ac_check_map
     pack.manifest_path = _write_pack_manifest(
         pack.pack_path,
         review_target="integration",
@@ -2812,7 +3410,7 @@ def _persist_delta_pack(
         p0_p1_omitted_files=pack.p0_p1_omitted_files,
         approved_checks=approved_checks,
         approved_check_specs=approved_check_specs,
-        ac_fields={key: binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")},
+        ac_fields=ac_fields,
     )
     return pack
 
@@ -3065,6 +3663,7 @@ def build_blind_review_pack(
     state_id = None
     context_git_ref: str | None = None
     context_root: Path | None = None
+    literal_paths: set[str] | None = None
 
     if target == "integration":
         from oh_bros.workspace.snapshot_evidence import _integration_state_id
@@ -3123,6 +3722,7 @@ def build_blind_review_pack(
             p4_info = detect_p4_workspace(project_root)
             if p4_info.is_p4:
                 diff_text, ws_files = _workspace_diff_p4(project_root, review_paths, info=p4_info)
+                literal_paths = set(ws_files)
             else:
                 diff_text, ws_files = _workspace_diff_snapshot(project_root, run_dir / "baseline_snapshot", review_paths)
         diff_files.update(ws_files)
@@ -3185,16 +3785,23 @@ def build_blind_review_pack(
             )
 
     reported = diff_files
-    diff_files = {name for name in reported if _visible(name, review_paths)}
+    diff_files = {
+        name for name in reported
+        if _visible(name, review_paths, literal_paths=literal_paths)
+    }
     # ONE patch selection/ordering/hash algorithm (shared with replay + live-workspace checks).
-    patches = _select_patch_chunks(diff_text, sorted(diff_files), review_paths)
+    patches = _select_patch_chunks(
+        diff_text, sorted(diff_files), review_paths, literal_paths=literal_paths
+    )
     # No unlabeled `+`-only fallback: raw text is never attached without a verified `diff --git` /
     # `+++ b/<file>` boundary matching the target file.
     diff_parts = []
     omitted = sorted(diff_files.difference(patches))
     remaining = _MAX_DIFF_CHARS
     ordered_patches = _ordered_patch_items(patches)
-    diff_sha256 = compute_patch_diff_sha256(diff_text, sorted(diff_files), review_paths)
+    diff_sha256 = compute_patch_diff_sha256(
+        diff_text, sorted(diff_files), review_paths, literal_paths=literal_paths
+    )
     shown_patches = []
     for name, patch in ordered_patches:
         section = _sanitize_text(patch)
@@ -3233,7 +3840,7 @@ def build_blind_review_pack(
         intent_revision=intent_rev, effective_objective_sha256=effective_hash,
     )
     if target in ("integration", "workspace_diff"):
-        approved_check_specs = _merged_approved_check_specs(
+        approved_check_specs, spec_attribution = _merged_approved_check_specs_with_attribution(
             selected_pairs, contract, target_diff_files
         )
         approved_checks = {
@@ -3242,8 +3849,11 @@ def build_blind_review_pack(
             if spec.get("mode") != "expect_red"
         }
     elif selected_briefs:
-        approved_check_specs = _task_scoped_approved_check_specs(
-            selected_briefs[0], contract, target_diff_files
+        task_id_for_specs = selected_pairs[0][0] if selected_pairs else ""
+        approved_check_specs, spec_attribution = (
+            _task_scoped_approved_check_specs_with_attribution(
+                task_id_for_specs, selected_briefs[0], contract, target_diff_files
+            )
         )
         approved_checks = {
             criterion_id: spec["cmd"]
@@ -3252,6 +3862,7 @@ def build_blind_review_pack(
     else:
         approved_checks = {}
         approved_check_specs = {}
+        spec_attribution = {}
     approved_checks_json = json.dumps(
         approved_checks, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
@@ -3279,7 +3890,9 @@ def build_blind_review_pack(
             hidden_goals += 1
     if hidden_goals:
         goals.append(f"- {hidden_goals} task goal(s) outside the displayed diff.")
-    criteria, catalog = blinded_criteria(selected_briefs)
+    criteria, catalog, ac_check_map = _build_ac_check_map(
+        selected_pairs, approved_check_specs, source_check_ids=spec_attribution
+    )
     amendments = _run_active_amendments_lines(run_dir, intent_rev)
     summary = _render_spec(objective, goals, criteria, list(non_goals), amendments)
     spec_truncated = "\n... [truncated]" in summary
@@ -3303,6 +3916,8 @@ def build_blind_review_pack(
         )
     ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
     ac_fields = {key: ac_binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")}
+    if catalog:
+        ac_fields["ac_check_map"] = ac_check_map
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
         f"review_target: {target}",
@@ -3314,6 +3929,9 @@ def build_blind_review_pack(
         f"spec_truncated: {json.dumps(spec_truncated)}",
         f"ac_delivery_digest: {ac_binding['ac_delivery_digest']}",
         f"ac_catalog: {json.dumps(catalog, separators=(',', ':'))}",
+        *([
+            f"ac_check_map: {json.dumps(ac_check_map, ensure_ascii=False, separators=(',', ':'), sort_keys=True)}"
+        ] if catalog else []),
         *(["full_ac_sidecar: sibling .ac.md"] if spec_truncated else []),
         f"omitted_files: {json.dumps(omitted[:20])}",
         *([f"omitted_files_total: {len(omitted)}"] if len(omitted) > 20 else []),
@@ -3386,6 +4004,7 @@ def build_blind_review_pack(
         manifest_path=manifest_path, contract_spec_digest=contract_spec_digest,
         review_policy_digest=review_policy_digest, contract_sha256=contract_sha256,
         file_patch_bytes=file_patch_bytes, renames=renames,
+        ac_check_map=ac_check_map if catalog else {},
     )
 
 
