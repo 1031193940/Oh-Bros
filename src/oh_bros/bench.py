@@ -34,6 +34,7 @@ from oh_bros.contracts import (
     AttemptPhaseTimings,
     AuthState,
     ClaimedReport,
+    ContextBudgetConfig,
     CredentialStatus,
     DecisionKind,
     FailureKind,
@@ -46,6 +47,7 @@ from oh_bros.contracts import (
     TaskExecutionResult,
     TaskState,
     VerificationCheckResult,
+    resolve_effective_context_policy,
 )
 from oh_bros.execution.acp_bridge import (
     ACPClientSession,
@@ -1851,7 +1853,7 @@ def _run_benchmark1_offline() -> dict[str, Any]:
             pack_kw: dict[str, Any] = dict(
                 work_dir=pack_repo, project_root=pack_repo, base_commit=pack_head, brief=pack_brief,
                 contract=ProjectContract(), all_checks=pack_checks, baseline_map=pack_baseline,
-                cache_dir=paths.cache_dir / "context_packs",
+                cache_dir=paths.cache_dir / "context_packs", include_callers=True,
             )
             t0 = time.perf_counter()
             cold_pack = context_pack_mod.build_context_pack(**pack_kw)
@@ -3539,7 +3541,7 @@ CONTEXT_GOVERNANCE_ARM_DESCRIPTIONS: dict[str, str] = {
     "D": "+ read-only / high-confidence fresh_epoch and inner-heal gate",
     "E": "+ write-task fresh + reuse_verified and carry_diff single-use binding",
 }
-_WINDOW_PEAK_SOURCES = ("claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript")
+_WINDOW_PEAK_SOURCES = ("claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript", "antigravity_step")
 
 
 def _finite_number(value: Any) -> float | None:
@@ -3566,9 +3568,68 @@ def _context_measurement(context: Mapping[str, Any], confidence: str) -> float |
     return None
 
 
+def _context_history(
+    database: sqlite3.Connection, include_attempt_history: bool, coverage: dict[str, int] | None,
+) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Prefer telemetry for identified attempts. Anonymous observations never collide."""
+    columns = {
+        table: {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
+        for table in ("tasks", "telemetry", "issued_attempts")
+    }
+    if not {"agent_id", "result_json"} <= columns["tasks"]:
+        raise sqlite3.OperationalError("missing tasks.agent_id or tasks.result_json")
+    issued = set()
+    if coverage is not None and {"task_id", "attempt"} <= columns["issued_attempts"]:
+        issued = set(database.execute("SELECT task_id, attempt FROM issued_attempts"))
+        coverage.update(issued_attempts=len(issued), observed_attempts=0)
+    seen = set()
+    fields = ["task_id", "attempt", "agent_id", "model", "resolved_model", "adapter_kind", "provider_channel"]
+    sources = [("tasks", "result_json")]
+    if include_attempt_history and "context_json" in columns["telemetry"]:
+        sources.insert(0, ("telemetry", "context_json"))
+    for table, payload in sources:
+        selected = [field for field in fields if field in columns[table]]
+        projection = [payload, *selected]
+        if (table == "telemetry" and "agent_id" not in selected
+                and "task_id" in selected and "task_id" in columns["tasks"]):
+            projection.append("(SELECT agent_id FROM tasks WHERE tasks.task_id = telemetry.task_id)")
+            selected.append("agent_id")
+        query = f"SELECT {', '.join(projection)} FROM {table} WHERE {payload} IS NOT NULL"
+        for raw, *values in database.execute(query):
+            metadata = dict(zip(selected, values, strict=True))
+            key = metadata.get("task_id"), metadata.get("attempt")
+            identified = bool(str(key[0] or "").strip()) and key[1] is not None
+            if identified and key in seen:
+                continue
+            if identified:
+                seen.add(key)
+            try:
+                context = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                context = None
+            if table == "tasks" and isinstance(context, dict):
+                observed = context.get("observed")
+                context = observed.get("context") if isinstance(observed, dict) else None
+                if isinstance(observed, dict):
+                    metadata.update({field: observed[field] for field in fields[3:] if observed.get(field)})
+            if not isinstance(context, dict):
+                yield metadata, None
+                continue
+            if coverage is not None and identified and key in issued:
+                coverage["observed_attempts"] += 1
+            yield metadata, context
+
+
+def _sample_stats(values: list[float]) -> dict[str, float | None]:
+    values.sort()
+    return {"p50": _quantile(values, .50), "p90": _quantile(values, .90), "max": values[-1]}
+
+
 def calibrate_context_budget_thresholds(
     db_path: Path, *, min_samples_per_adapter: int = 20, shadow_cut_rate_warn: float = 0.30,
     target_quantiles: tuple[float, float, float, float] = (0.50, 0.60, 0.75, 0.85),
+    include_diagnostics: bool = False, include_attempt_history: bool = False,
+    context_policy: ContextBudgetConfig | None = None, replay_windows: bool = False,
 ) -> dict[str, Any]:
     """Estimate advisory thresholds independently for each adapter and confidence level."""
     if type(min_samples_per_adapter) is not int or min_samples_per_adapter < 1:
@@ -3587,38 +3648,87 @@ def calibrate_context_budget_thresholds(
     report: dict[str, Any] = {"ok": True, "total_observations": 0, "adapters": {}, "recommended_default_mode": "shadow"}
     if not db_path.is_file():
         return {**report, "note": "ledger_missing"}
-    samples: dict[tuple[str, str], list[float]] = defaultdict(list)
-    counts: Counter[tuple[str, str]] = Counter()
-    cuts: Counter[tuple[str, str]] = Counter()
+    samples: dict[tuple[str, ...], list[float]] = defaultdict(list)
+    counts: Counter[tuple[str, ...]] = Counter()
+    cuts: Counter[tuple[str, ...]] = Counter()
+    diagnostics = dict.fromkeys((
+        "raw_observations", "eligible_observations", "missing_window", "untrusted_peak_source",
+        "missing_context", "invalid_measurement", "recomputed_window_observations",
+    ), 0)
+    missing_peaks: dict[str, list[float]] = defaultdict(list)
+    missing_models: dict[str, Counter[str]] = defaultdict(Counter)
+    coverage: dict[str, int] = {}
     try:
         with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as database:
-            for agent_id, raw in database.execute("SELECT agent_id, result_json FROM tasks WHERE result_json IS NOT NULL"):
-                try:
-                    result = json.loads(raw)
-                except (TypeError, ValueError, RecursionError):
-                    continue
-                observed = result.get("observed") if isinstance(result, dict) else None
-                context = observed.get("context") if isinstance(observed, dict) else None
-                if not isinstance(context, dict):
+            if not database.in_transaction:
+                database.execute("BEGIN")
+            for row, context in _context_history(database, include_attempt_history, coverage if include_diagnostics else None):
+                diagnostics["raw_observations"] += 1
+                if context is None:
+                    diagnostics["missing_context"] += 1
                     continue
                 confidence = context.get("confidence", "none")
                 if confidence not in ("reported_window", "per_step_total", "proxy_bytes", "none"):
+                    diagnostics["invalid_measurement"] += 1
                     continue
-                key = (str(agent_id or "").strip() or "unknown", confidence)
+                if confidence in ("reported_window", "per_step_total") and context.get("peak_source") not in _WINDOW_PEAK_SOURCES:
+                    diagnostics["untrusted_peak_source"] += 1
+                    continue
+                agent = str(row.get("agent_id") or context.get("agent_id") or "").strip() or "unknown"
+                measurement = context.get("measurement")
+                metadata = {**row, **context}
+                if isinstance(measurement, dict):
+                    metadata.update({field: value for field, value in measurement.items() if value is not None})
+                model = metadata.get("resolved_model") or metadata.get("model")
+                model = model if isinstance(model, str) and model.strip() else None
+                adapter = metadata.get("adapter_kind") or agent
+                source = str(metadata.get("window_source") or "unknown")
+                origin = "observed"
                 value = _context_measurement(context, confidence)
-                # Untrusted peaks must not make an undersampled bucket ready.
-                if value is not None:
-                    samples[key].append(value)
-                elif confidence != "none":
+                peak = _finite_number(context.get("peak_input_tokens"))
+                if (confidence in ("per_step_total", "reported_window") and context.get("context_size") is None
+                        and (context.get("peak_ratio") is None or value is not None) and peak is not None and peak >= 0):
+                    if replay_windows and context_policy is not None and confidence == "per_step_total":
+                        channel = metadata.get("provider_channel")
+                        policy = resolve_effective_context_policy(
+                            context_policy, agent_id=agent, adapter_kind=str(adapter), resolved_model=model,
+                            provider_channel=channel if isinstance(channel, str) else None,
+                        )
+                        if policy.context_window_tokens:
+                            value = peak / policy.context_window_tokens
+                            source, origin = policy.window_source, "recomputed"
+                            diagnostics["recomputed_window_observations"] += 1
+                    if value is None:
+                        diagnostics["missing_window"] += 1
+                        if include_diagnostics:
+                            missing_peaks[str(adapter)].append(peak)
+                            missing_models[str(adapter)][model or "unknown"] += 1
+                        continue
+                if value is None and confidence != "none":
+                    diagnostics["invalid_measurement"] += 1
                     continue
-                counts[key] += 1
-                cuts[key] += int(context.get("epoch_action") == "shadow_would_cut")
+                diagnostics["eligible_observations"] += int(value is not None)
+                keys: list[tuple[str, ...]] = [(agent, confidence)]
+                if include_diagnostics:
+                    keys.append((agent, confidence, model or "unknown", source, origin))
+                for key in keys:
+                    if value is not None:
+                        samples[key].append(value)
+                    counts[key] += 1
+                    cuts[key] += int(context.get("epoch_action") == "shadow_would_cut")
     except sqlite3.Error as error:
         return {**report, "ok": False, "error": str(error)}
 
-    report["total_observations"] = counts.total()
-    for (adapter, confidence), count in sorted(counts.items()):
-        cut_count = cuts[adapter, confidence]
+    if include_diagnostics:
+        report["attempt_coverage"] = coverage
+        report["diagnostics"] = {**diagnostics, "missing_window_by_adapter": {
+            adapter: {"count": len(peaks), "models": dict(missing_models[adapter]), "peak_input_tokens": _sample_stats(peaks)}
+            for adapter, peaks in sorted(missing_peaks.items())
+        }}
+        report["policy_buckets"] = []
+    for key, count in sorted(counts.items()):
+        agent, confidence, *policy_fields = key
+        cut_count = cuts[key]
         rate = cut_count / count
         ready = count >= min_samples_per_adapter
         bucket: dict[str, Any] = {
@@ -3626,14 +3736,20 @@ def calibrate_context_budget_thresholds(
             "shadow_would_cut_rate": round(rate, 4), "shadow_cut_rate_warning": rate > shadow_cut_rate_warn,
             "ready": ready, "reason": "ok" if ready else "insufficient_samples",
         }
-        report["adapters"].setdefault(adapter, {})[confidence] = bucket
+        if policy_fields:
+            model, source, origin = policy_fields
+            bucket.update(agent_id=agent, resolved_model=model, confidence=confidence, window_source=source,
+                          measurement_origin=origin, eligible_observations=len(samples[key]))
+            report["policy_buckets"].append(bucket)
+        else:
+            report["total_observations"] += count
+            report["adapters"].setdefault(agent, {})[confidence] = bucket
         if confidence == "none":
+            bucket.update(ready=False, reason="no_usable_measurement")
             continue
-        values = sorted(samples[adapter, confidence])
+        values = samples[key]
         proxy = confidence == "proxy_bytes"
-        bucket["visible_history_bytes" if proxy else "peak_ratio"] = {
-            "p50": _quantile(values, 0.50), "p90": _quantile(values, 0.90), "max": values[-1],
-        }
+        bucket["visible_history_bytes" if proxy else "peak_ratio"] = _sample_stats(values)
         if ready and proxy:
             bucket["recommended_proxy_history_bytes"] = {
                 name: max(1024, int(_quantile(values, quantile) or 0))
@@ -3813,6 +3929,143 @@ def summarize_context_governance_ablation(
     return {
         "ok": True, "baseline_present": baseline_present, "target_arm": target_arm, "arms": evaluated,
         "overall_recommended_mode": "enforce" if promote else "shadow",
+    }
+
+
+def _registered_baseline(registration: Mapping[str, Any] | None) -> bool:
+    return isinstance(registration, Mapping) and all(
+        isinstance(registration.get(field), str) and registration[field].strip()
+        for field in ("source_commit", "config_sha256")
+    )
+
+
+def _usage_incomplete(row: Mapping[str, Any]) -> bool:
+    return (
+        any(row.get(key, 0) != 0 for key in (
+            "host_usage_unattributed_count", "host_usage_conflict_count", "usage_conflict_count",
+            "host_calls_missing", "rounds_missing_usage", "worker_missing_field_rows",
+        ))
+        or any(row.get(key, True) is not True for key in (
+            "host_attribution_complete", "strict_end_to_end_complete", "promotion_evidence_complete",
+        ))
+        or any(type(row.get(key, 1)) is not int or row.get(key, 1) < 1
+               for key in ("host_usage_count", "host_usage_rows"))
+        or ("host_usage_attributed_count" in row and row.get("host_usage_count") != row["host_usage_attributed_count"])
+        or row.get("host_usage_status", "available") != "available"
+        or bool(row.get("promotion_blocking_reasons"))
+    )
+
+
+def validate_governance_evidence(
+    paired_report: Mapping[str, Any], *, registration: Mapping[str, Any] | None = None,
+    candidate_arm: str = "E", min_pairs: int = 20, min_absolute_success_rate: float = .80,
+    bootstrap_samples: int = 2000, seed: int = 42,
+) -> dict[str, Any]:
+    """Build the legacy gate input exclusively from paired observations and audited arm flags."""
+    if _finite_number(min_absolute_success_rate) is None or not 0 <= min_absolute_success_rate <= 1:
+        raise ValueError("min_absolute_success_rate must be in [0, 1]")
+    raw = paired_report.get("trials", paired_report.get("pairs"))
+    trials = raw if isinstance(raw, list) else []
+    count = paired_report.get("pair_count", len(trials))
+    checks = {
+        "baseline_registration": _registered_baseline(registration),
+        "pair_count": type(count) is int and count == len(trials),
+        "governance_metrics": bool(trials), "totals_match": True,
+        "promotion_evidence_complete": True,
+    }
+    pairs: list[dict[str, Any]] = []
+    identities: set[tuple[str, str]] = set()
+    for trial in trials:
+        pair = dict(trial) if isinstance(trial, Mapping) else {}
+        for field in ("pair_id", "delivery_unit_id"):
+            if field in pair:
+                identity = str(pair[field] or "").strip()
+                if not identity or (field, identity) in identities:
+                    checks["pair_count"] = False
+                identities.add((field, identity))
+        for name in _PAIR_ARMS:
+            row = pair.get(name)
+            if not isinstance(row, Mapping):
+                row = {}
+            if _usage_incomplete(row):
+                checks["promotion_evidence_complete"] = False
+            if isinstance(row.get("attempts"), list):
+                try:
+                    if any(_usage_incomplete(attempt) for attempt in row["attempts"]):
+                        checks["promotion_evidence_complete"] = False
+                    row = _trial_metrics(pair, name)
+                    if _usage_incomplete(row):
+                        checks["promotion_evidence_complete"] = False
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    row = {}
+            pair[name] = row
+        pairs.append(pair)
+
+    arms: dict[str, Mapping[str, Any]] = {}
+    for name in _PAIR_ARMS:
+        supplied = paired_report.get(name)
+        arms[name] = supplied if isinstance(supplied, Mapping) else {}
+    # The legacy extractor may override computed values. Only forward audited completeness flags.
+    verified = {name: {"strict_end_to_end_complete": arm.get("strict_end_to_end_complete") is True}
+                for name, arm in arms.items()}
+    metrics = extract_context_governance_report({**verified, "pairs": pairs}, arm=candidate_arm)
+    rates = {}
+    for name, supplied in arms.items():
+        if supplied.get("promotion_evidence_complete") is not True or _usage_incomplete(supplied):
+            checks["promotion_evidence_complete"] = False
+        totals = _governance_totals([pair[name] for pair in pairs])
+        if any(_finite_number(totals.get(key)) is None for key in _GOVERNANCE_METRICS):
+            checks["governance_metrics"] = False
+        if name == "candidate":
+            checks["candidate_security_gate_regressions"] = totals.get("security_gate_regressions") == 0
+        outcomes = [outcome[name + "_ok"] for outcome in metrics["pair_outcomes"]]
+        successes = sum(value is True for value in outcomes)
+        rates[name] = successes / len(pairs) if pairs else 0.0
+        checks[name + "_absolute_success_rate"] = successes > 0 and rates[name] >= min_absolute_success_rate
+        for field, kind, rate in (("unique_successes", "code", "success_rate"),
+                                  ("accepted_reports", "report", "accepted_report_rate")):
+            units = [(pair[name], passed) for pair, passed in zip(pairs, outcomes, strict=True)
+                     if pair.get("kind", "code") == kind]
+            if units:
+                totals[field] = sum(passed is True for _, passed in units)
+                totals[rate] = totals[field] / len(units)
+                if any(field in row and (type(row[field]) is not int or row[field] != passed) for row, passed in units):
+                    checks["totals_match"] = False
+        for external in (supplied, supplied.get("totals", {})):
+            if not isinstance(external, Mapping) or any(
+                key in external and (_finite_number(external[key]) is None or external[key] != value)
+                for key, value in totals.items()
+            ):
+                checks["totals_match"] = False
+    gate = evaluate_context_governance_promotion(
+        metrics, arm=candidate_arm, min_pairs=min_pairs, seed=seed, bootstrap_samples=bootstrap_samples,
+    )
+    checks.update(gate["checks"])
+    reasons = ["totals_mismatch" if key == "totals_match" else key for key, passed in checks.items() if not passed]
+    return {
+        **gate, "checks": checks, "blocking_reasons": reasons, "success_rates": rates,
+        "promote_to_enforce": not reasons, "recommended_mode": "shadow" if reasons else "enforce",
+    }
+
+
+def summarize_strict_context_governance_ablation(
+    arm_reports: Mapping[str, Mapping[str, Any]], *, target_arm: str = "E", min_pairs: int = 20,
+    min_absolute_success_rate: float = .80, bootstrap_samples: int = 2000, seed: int = 42,
+) -> dict[str, Any]:
+    registration = arm_reports.get("A")
+    evaluated = {
+        arm: validate_governance_evidence(
+            report, registration=registration, candidate_arm=arm, min_pairs=min_pairs,
+            min_absolute_success_rate=min_absolute_success_rate, seed=seed, bootstrap_samples=bootstrap_samples,
+        )
+        for arm, report in arm_reports.items() if arm != "A"
+    }
+    reasons = evaluated[target_arm]["blocking_reasons"] if target_arm in evaluated else ["missing_target_arm"]
+    mode = "shadow" if reasons else "enforce"
+    return {
+        "ok": True, "baseline_present": _registered_baseline(registration), "target_arm": target_arm, "arms": evaluated,
+        "overall_recommended_mode": mode, "recommended_mode": mode, "promote_to_enforce": not reasons,
+        "blocking_reasons": reasons,
     }
 
 

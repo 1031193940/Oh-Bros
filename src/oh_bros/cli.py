@@ -450,8 +450,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--json", action="store_true", dest="as_json")
 
     # calibrate
-    p_cal = sub.add_parser("calibrate", help="Calibrate an agent's live events and session resume.")
-    p_cal.add_argument("agent", choices=["dsh"])
+    p_cal = sub.add_parser("calibrate", help="Calibrate agent sessions or context budget thresholds.")
+    p_cal.add_argument("agent", nargs="?", choices=["dsh"], default=None)
+    p_cal.add_argument("--context", action="store_true", help="Read context observations from the ledger.")
+    p_cal.add_argument("--db", type=Path, help="Override the context ledger path.")
+    p_cal.add_argument("--min-samples", type=int, default=20)
+    p_cal.add_argument("--include-attempts", action="store_true", help="Include historical telemetry attempts.")
+    p_cal.add_argument("--replay-windows", action="store_true", help="Recompute missing windows from preferences.")
     p_cal.add_argument("--json", action="store_true", dest="as_json")
 
     # hook
@@ -782,6 +787,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "calibrate":
+        if bool(args.agent) == args.context:
+            print("calibrate requires exactly one of dsh or --context", file=sys.stderr)
+            return 2
+        if args.context:
+            from oh_bros.bench import calibrate_context_budget_thresholds
+            from oh_bros.contracts import load_context_budget_config_with_diagnostics
+
+            if args.min_samples < 1:
+                print("--min-samples must be positive", file=sys.stderr)
+                return 2
+            paths = resolve_paths()
+            cfg, warning = load_context_budget_config_with_diagnostics(paths)
+            report = calibrate_context_budget_thresholds(
+                args.db or paths.db_path, min_samples_per_adapter=args.min_samples, include_diagnostics=True,
+                include_attempt_history=args.include_attempts, context_policy=cfg if args.replay_windows else None,
+                replay_windows=args.replay_windows,
+            )
+            if warning:
+                report["config_warning"] = warning
+            if args.as_json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                if warning:
+                    print(warning, file=sys.stderr)
+                print(f"Context calibration ({report['recommended_default_mode']}), {report['total_observations']} observations")
+                if report.get("error") or report.get("note"):
+                    print(report.get("error") or report.get("note"))
+                for agent, buckets in report["adapters"].items():
+                    for confidence, bucket in buckets.items():
+                        print(f"  {agent} {confidence}  n={bucket['sample_count']}  {bucket['reason']}")
+            return 0 if report["ok"] else 1
         res = _calibrate_dsh()
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
