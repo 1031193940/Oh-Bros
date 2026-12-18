@@ -938,11 +938,13 @@ def _governance_warmup() -> None:
 def _governance_trial() -> None:
     """Internal subprocess entry. Only the committed fixture defines the scope and acceptance checks."""
     import time
+    from contextlib import suppress
 
     task = json.load(sys.stdin)
     fixture = _governance_fixture(task)
     from oh_bros import bench, mcp_server
     from oh_bros.audit import compute_run_token_kpis
+    from oh_bros.runner import _extract_context_peak_usage
     from oh_bros.runtime import AutonomousDagRuntime
     from oh_bros.storage.host_context import get_host_projection_bytes
     from oh_bros.storage.sqlite_ledger import Ledger
@@ -982,12 +984,24 @@ def _governance_trial() -> None:
         "host_usage_count", "host_attribution_complete", "host_usage_status", "host_usage_unattributed_count",
         "host_usage_conflict_count", "host_calls_missing", "rounds_missing_usage",
     ) if key in usage})
-    context = (json.loads(row.get("result_json") or "{}").get("observed") or {}).get("context") or {}
+    observed = json.loads(row.get("result_json") or "{}").get("observed") or {}
+    context = observed.get("context") or {}
+    peak_input_tokens = context.get("peak_input_tokens")
+    events_ref = observed.get("events_artifact_ref")
+    if peak_input_tokens is None and isinstance(events_ref, str) and events_ref:
+        transport = (observed.get("phase_timings") or {}).get("agent_transport") or ""
+        adapter = (context.get("measurement") or {}).get("adapter_kind") or transport or observed.get("agent_id")
+        with suppress(OSError, ValueError):
+            peak, _, source, _, _ = _extract_context_peak_usage(
+                Path(events_ref), adapter_kind=adapter or task["agent_id"], agent_transport=transport,
+            )
+            if source in bench._WINDOW_PEAK_SOURCES and type(peak) is int and peak >= 0:
+                peak_input_tokens = peak
     # No independent safety audit or usage attribution means no promotion. Never fill missing metrics with zeros.
     print(json.dumps({
         **usage, "attempts": [attempt], "wall_clock_s": time.perf_counter() - started,
         "host_status_bytes": get_host_projection_bytes(paths, run_id).get("status"),
-        "peak_input_tokens": context.get("peak_input_tokens"),
+        "peak_input_tokens": peak_input_tokens,
     }))
 
 

@@ -3733,18 +3733,21 @@ def _context_history(
         issued = set(database.execute("SELECT task_id, attempt FROM issued_attempts"))
         coverage.update(issued_attempts=len(issued), observed_attempts=0)
     seen = set()
-    fields = ["task_id", "attempt", "agent_id", "model", "resolved_model", "adapter_kind", "provider_channel"]
+    fields = ["task_id", "attempt", "agent_id", "model", "resolved_model", "adapter_kind", "provider_channel", "adapter"]
     sources = [("tasks", "result_json")]
     if include_attempt_history and "context_json" in columns["telemetry"]:
         sources.insert(0, ("telemetry", "context_json"))
     for table, payload in sources:
         selected = [field for field in fields if field in columns[table]]
-        projection = [payload, *selected]
-        if (table == "telemetry" and "agent_id" not in selected
-                and "task_id" in selected and "task_id" in columns["tasks"]):
-            projection.append("(SELECT agent_id FROM tasks WHERE tasks.task_id = telemetry.task_id)")
-            selected.append("agent_id")
-        query = f"SELECT {', '.join(projection)} FROM {table} WHERE {payload} IS NOT NULL"
+        projection = [f"{table}.{field}" for field in (payload, *selected)]
+        join = ""
+        if table == "telemetry" and "task_id" in selected and "task_id" in columns["tasks"]:
+            join = " LEFT JOIN tasks ON tasks.task_id = telemetry.task_id"
+            for field in ("agent_id", "provider_channel", "adapter_kind", "adapter"):
+                if field in columns["tasks"] and field not in selected:
+                    projection.append(f"tasks.{field}")
+                    selected.append(field)
+        query = f"SELECT {', '.join(projection)} FROM {table}{join} WHERE {table}.{payload} IS NOT NULL"
         for raw, *values in database.execute(query):
             metadata = dict(zip(selected, values, strict=True))
             key = metadata.get("task_id"), metadata.get("attempt")
@@ -3831,14 +3834,14 @@ def calibrate_context_budget_thresholds(
                     metadata.update({field: value for field, value in measurement.items() if value is not None})
                 model = metadata.get("resolved_model") or metadata.get("model")
                 model = model if isinstance(model, str) and model.strip() else None
-                adapter = metadata.get("adapter_kind") or agent
+                adapter = metadata.get("adapter_kind") or metadata.get("adapter") or agent
                 source = str(metadata.get("window_source") or "unknown")
                 origin = "observed"
                 value = _context_measurement(context, confidence)
                 peak = _finite_number(context.get("peak_input_tokens"))
                 if (confidence in ("per_step_total", "reported_window") and context.get("context_size") is None
                         and (context.get("peak_ratio") is None or value is not None) and peak is not None and peak >= 0):
-                    if replay_windows and context_policy is not None and confidence == "per_step_total":
+                    if replay_windows and context_policy is not None:
                         channel = metadata.get("provider_channel")
                         policy = resolve_effective_context_policy(
                             context_policy, agent_id=agent, adapter_kind=str(adapter), resolved_model=model,
@@ -4190,17 +4193,29 @@ def validate_governance_evidence(
                                   ("accepted_reports", "report", "accepted_report_rate")):
             units = [(pair[name], passed) for pair, passed in zip(pairs, outcomes, strict=True)
                      if pair.get("kind", "code") == kind]
+            totals[field] = sum(passed is True for _, passed in units)
             if units:
-                totals[field] = sum(passed is True for _, passed in units)
                 totals[rate] = totals[field] / len(units)
                 if any(field in row and (type(row[field]) is not int or row[field] != passed) for row, passed in units):
                     checks["totals_match"] = False
+        # _arm_totals emits a null code rate for report-only runs. External rates still need proof.
+        report_only = "success_rate" not in totals
+        if report_only:
+            totals["success_rate"] = rates[name]
         for external in (supplied, supplied.get("totals", {})):
-            if not isinstance(external, Mapping) or any(
-                key in external and (_finite_number(external[key]) is None or external[key] != value)
-                for key, value in totals.items()
-            ):
+            if not isinstance(external, Mapping):
                 checks["totals_match"] = False
+                continue
+            for key, value in totals.items():
+                if key not in external:
+                    continue
+                actual = external[key]
+                if report_only and external is supplied and key == "success_rate" and actual is None:
+                    continue
+                if _finite_number(actual) is None or (
+                    abs(actual - value) > 1e-9 if key.endswith("_rate") else actual != value
+                ):
+                    checks["totals_match"] = False
     gate = evaluate_context_governance_promotion(
         metrics, arm=candidate_arm, min_pairs=min_pairs, seed=seed, bootstrap_samples=bootstrap_samples,
     )

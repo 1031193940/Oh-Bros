@@ -104,6 +104,41 @@ USAGE = dict(host_attribution_complete=True, host_usage_status="available", host
              rounds_missing_usage=0)
 
 
+def test_reported_window_without_size_replays_configured_window(tmp_path):
+    path = tmp_path / "acp.sqlite"
+    context = dict(confidence="reported_window", peak_source="acp_context_used", peak_input_tokens=30,
+                   context_size=None, measurement={"resolved_model": "known"})
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("CREATE TABLE tasks(agent_id, result_json)")
+        database.execute("INSERT INTO tasks VALUES ('worker', ?)", (_result(context),))
+    config = ContextBudgetConfig.model_validate({
+        "agents": {"worker": {"models": {"known": {"context_window_tokens": 100}}}},
+    })
+    report = calibrate_context_budget_thresholds(
+        path, context_policy=config, replay_windows=True, include_diagnostics=True,
+    )
+    assert report["diagnostics"]["recomputed_window_observations"] == 1
+    assert report["adapters"]["worker"]["reported_window"]["peak_ratio"]["max"] == .3
+
+
+def test_telemetry_replays_task_channel_and_adapter(tmp_path):
+    path = tmp_path / "channel.sqlite"
+    context = dict(confidence="per_step_total", peak_source="dsh_step", peak_input_tokens=30)
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("CREATE TABLE tasks(task_id, agent_id, provider_channel, adapter, result_json)")
+        database.execute("INSERT INTO tasks VALUES ('a', 'worker', 'desktop', 'sdk', NULL)")
+        database.execute("CREATE TABLE telemetry(task_id, attempt, agent_id, model, context_json)")
+        database.execute("INSERT INTO telemetry VALUES ('a', 1, 'worker', 'known', ?)", (json.dumps(context),))
+    config = ContextBudgetConfig.model_validate({
+        "adapters": {"sdk": {"models": {"known": {"context_window_tokens": 500, "by_channel": {"desktop": 60}}}}},
+    })
+    report = calibrate_context_budget_thresholds(
+        path, context_policy=config, replay_windows=True, include_attempt_history=True, include_diagnostics=True,
+    )
+    assert report["diagnostics"]["recomputed_window_observations"] == 1
+    assert report["adapters"]["worker"]["per_step_total"]["peak_ratio"]["max"] == .5
+
+
 def test_sparse_telemetry_uses_task_identity(tmp_path):
     path = tmp_path / "minimal.sqlite"
     with closing(sqlite3.connect(path)) as database, database:
@@ -157,6 +192,21 @@ def test_aggregates_cannot_override_pair_metrics(evidence):
     result = validate_governance_evidence(evidence, registration=REGISTRATION)
     assert {"totals_mismatch", "host_status_bytes_reduction"} <= set(result["blocking_reasons"])
     assert result["recommended_mode"] == "shadow"
+
+
+@pytest.mark.parametrize("field, forged", [
+    ("success_rate", .99), ("success_rate", None), ("unique_successes", 1), ("accepted_reports", 19),
+])
+def test_report_only_external_totals_are_verified(evidence, field, forged):
+    for pair in evidence["trials"]:
+        pair["kind"] = "report"
+    totals = dict(success_rate=1 - 1e-10, unique_successes=0, accepted_reports=20)
+    evidence["candidate"]["totals"] = totals
+    assert validate_governance_evidence(evidence, registration=REGISTRATION)["promote_to_enforce"]
+    totals[field] = forged
+    result = validate_governance_evidence(evidence, registration=REGISTRATION)
+    assert "totals_mismatch" in result["blocking_reasons"]
+    assert not result["promote_to_enforce"]
 
 
 def test_duplicate_trial_and_forged_success_rate(evidence):

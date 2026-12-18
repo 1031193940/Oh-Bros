@@ -295,6 +295,34 @@ def isolated_arm(tmp_path, monkeypatch, manifest):
     return git, task
 
 
+@pytest.mark.parametrize("transport, context, expected", [
+    ("deepseek-harness", None, 35), ("codex", None, None),
+    ("deepseek-harness", {"peak_input_tokens": None}, 35), ("deepseek-harness", {"peak_input_tokens": 0}, 0),
+])
+def test_off_trial_reads_only_step_peaks_from_events(isolated_arm, monkeypatch, capsys, transport, context, expected):
+    from oh_bros import audit, runtime
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    assert bench.arm_runtime_spec("A")["mode"] == "off"
+    events = Path("events.ndjson")
+    events.write_text(
+        '{"type":"step_end","usage":{"inputTokens":30,"cacheReadTokens":5}}\n'
+        '{"type":"step_end","usage":{"inputTokens":12}}\n'
+        '{"type":"turn.completed","usage":{"input_tokens":900}}\n', encoding="utf-8",
+    )
+    observed = dict(context=context, events_artifact_ref=str(events), agent_id="worker",
+                    phase_timings={"agent_transport": transport}, input_tokens=900)
+    row = dict(attempt=1, state="accepted", result_json=json.dumps({"observed": observed}))
+    monkeypatch.setattr(Ledger, "get_task", lambda *args: row)
+    monkeypatch.setattr(mcp_server, "oh_bros_prepare", lambda **kwargs: '{"ok":true,"task_id":"t"}')
+    monkeypatch.setattr(mcp_server, "oh_bros_status", lambda *args, **kwargs: "{}")
+    monkeypatch.setattr(mcp_server, "oh_bros_artifact", lambda *args, **kwargs: "")
+    monkeypatch.setattr(runtime.AutonomousDagRuntime, "run_plan", lambda *args, **kwargs: None)
+    monkeypatch.setattr(audit, "compute_run_token_kpis", lambda *args: dict(agent_only_total_tokens=900, host_total_tokens=1))
+    cli._governance_trial()
+    assert json.loads(capsys.readouterr().out)["peak_input_tokens"] == expected
+
+
 def test_warmup_initializes_ledger_and_fixture_cache(isolated_arm):
     _, task = isolated_arm
     paths = cli.resolve_paths()
