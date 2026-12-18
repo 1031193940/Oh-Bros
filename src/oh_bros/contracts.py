@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utc_now_iso() -> str:
@@ -338,6 +338,44 @@ class AgentRecord(BaseModel):
 CheckMode = Literal["must_pass", "red_to_green", "expect_red", "no_regression"]
 CheckKind = Literal["behavioral", "static"]
 ObservedCheckKind = Literal["behavioral", "static", "vacuous", "unclassified", ""]
+NetworkPolicy = Literal["offline", "scoped", "web"]
+HostStateStatus = Literal["active", "finalized", "blocked", "pivoted"]
+
+
+def _reject_bool(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("expected an integer, got a boolean")
+    return value
+
+
+class HostStateSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["v1"] = "v1"
+    skill: str = ""
+    run_id: str
+    version: int = Field(default=1, ge=1)
+    round: int = Field(default=0, ge=0)
+    max_rounds: int = Field(default=2, ge=1, le=10)
+    status: HostStateStatus = "active"
+    source_policy: NetworkPolicy = "offline"
+    direction: str = ""
+    summary: str = ""
+    updated_at: str = Field(default_factory=utc_now_iso)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+    _validate_counters = field_validator("version", "round", "max_rounds", mode="before")(_reject_bool)
+
+    @field_validator("summary")
+    @classmethod
+    def _normalize_summary(cls, value: str) -> str:
+        return normalize_task_summary(value, max_bytes=500)
+
+    @model_validator(mode="after")
+    def _validate_round_cap(self) -> Self:
+        if self.round > self.max_rounds:
+            raise ValueError(f"round_cap_exceeded: round {self.round} exceeds max_rounds {self.max_rounds}")
+        return self
 
 
 class AcceptanceCriterion(BaseModel):
@@ -359,6 +397,8 @@ class TaskBrief(BaseModel):
     acceptance_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
     non_goals: list[str] = Field(default_factory=list)
     access: AccessMode = AccessMode.READ_ONLY
+    network_policy: NetworkPolicy | None = None
+    stage_round: int | None = Field(default=None, ge=1)
     write_scope: list[str] = Field(default_factory=list)
     max_changed_lines: int = 500
     max_changed_files: int | None = None
@@ -397,6 +437,8 @@ class TaskBrief(BaseModel):
     # M2 Wave 1: timeout salvage and cross-attempt author-family attribution.
     salvage_on_timeout: bool = True
     carried_author_families: list[str] = Field(default_factory=list)
+
+    _validate_stage_round = field_validator("stage_round", mode="before")(_reject_bool)
 
     @field_validator("summary", mode="before")
     @classmethod
