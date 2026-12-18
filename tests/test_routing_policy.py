@@ -217,9 +217,9 @@ def test_dsh_model_overrides_effort_ladder_and_floor(oh_env, tmp_path, providers
 def test_native_floors_and_metadata(oh_env, native_policy, agent_id, role, tier):
     agent = AgentRecord(agent_id=agent_id, display_name=agent_id, vendor="google", family="google",
                         executor="native", selected_binary="native", health="L3", efforts=["default"],
-                        capabilities=["ui_verify", "code_read"])
+                        capabilities=["ui_verify", "code_read", "code_write"])
     configure(oh_env, preset="flagship", native_policy=native_policy, on_effort_floor_unmet="strict")
-    decision = route(oh_env, [agent], role=role, risk="high")
+    decision = route(oh_env, [agent], role=role, access="write" if role == "implement" else "read_only", risk="high")
     assert decision.selected_tier == tier
     if tier:
         assert decision.selected_effort == "default"
@@ -228,9 +228,9 @@ def test_native_floors_and_metadata(oh_env, native_policy, agent_id, role, tier)
 def test_native_self_tier_exemption_requires_exempt_all(oh_env):
     agent = _agent("native:self", "google", [_tri_agent().model_options[1]], executor=ExecutorKind.NATIVE)
     configure(oh_env, preset="flagship", native_policy="exempt_specialized")
-    assert route(oh_env, [agent]).selected_agent is None
+    assert route(oh_env, [agent], role="implement", access="write").selected_agent is None
     configure(oh_env, preset="flagship", native_policy="exempt_all")
-    assert route(oh_env, [agent]).selected_tier == "workhorse"
+    assert route(oh_env, [agent], role="implement", access="write").selected_tier == "workhorse"
 
 
 def test_rejection_priority_and_flagship_hints(oh_env):

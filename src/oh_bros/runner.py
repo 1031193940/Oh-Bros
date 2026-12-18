@@ -66,7 +66,7 @@ from oh_bros.workspace.snapshot_evidence import (
     _sha256_regular_file_nofollow_bounded as _sha256_regular_file_nofollow_bounded, _snapshot_diff, export_task_patch_git,
 )
 from oh_bros.ports import read_chunk as _read_chunk
-from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides, is_offline_network_policy
 from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.registry import (
@@ -4436,6 +4436,7 @@ def _run_claimed_attempt(
             brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
             include_project_checks=not is_read_only, allow_frozen_path_updates=brief.allow_frozen_path_updates,
         )
+        has_executable_checks = any((c.check or "").strip() for c in all_checks)
         frozen_paths = list(dict.fromkeys([*brief.frozen_paths, *project_frozen]))
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
         hyd_span_start = time.monotonic()
@@ -4446,7 +4447,7 @@ def _run_claimed_attempt(
                 tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
                 hydration = HydrationResult(ok=True)
                 hydrate_s = 0.0
-            elif is_read_only and ws.mode == "git_worktree" and not all_checks:
+            elif is_read_only and ws.mode == "git_worktree" and not has_executable_checks:
                 hydration = HydrationResult(ok=True)
                 hydrate_s = 0.0
             else:
@@ -4458,7 +4459,9 @@ def _run_claimed_attempt(
                     read_only=is_read_only,
                     attempt_dir=attempt_dir,
                     contract=contract,
-                    **_supported_kwargs(hydrate_workspace, reused_worktree=(reuse_dir is not None)),
+                    **_supported_kwargs(
+                        hydrate_workspace, reused_worktree=(reuse_dir is not None), offline=is_offline_network_policy(brief),
+                    ),
                 )
                 phase_state.pop("_hyd_start", None)
                 hydrate_s = _non_neg_s(time.monotonic() - hyd_start)

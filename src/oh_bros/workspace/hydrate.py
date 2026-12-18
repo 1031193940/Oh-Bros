@@ -1174,6 +1174,7 @@ def hydrate_workspace(
     attempt_dir: Path,
     contract: ProjectContract | None = None,
     reused_worktree: bool = False,
+    offline: bool = False,
 ) -> HydrationResult:
     """Hydrate dependencies inside `work_dir` according to `.oh-bros.yaml` / lockfiles."""
     contract = contract or load_project_contract(project_root)
@@ -1200,6 +1201,9 @@ def hydrate_workspace(
 
     if hcfg.mode == "none":
         return result
+
+    if offline and hcfg.custom_commands:
+        return HydrationResult(ok=False, error="offline network_policy refuses unverified custom hydration commands.")
 
     if hcfg.mode != "custom":
         # 1. Python hydration (NEVER share .venv!)
@@ -1257,11 +1261,17 @@ def hydrate_workspace(
                     sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
                     try:
                         args = [uv_bin, "sync", *hcfg.python.extra_args]
+                        if offline:
+                            sync_env["UV_OFFLINE"] = "1"
+                            if "--offline" not in args:
+                                args.append("--offline")
                         res = _run_cmd(args, cwd=work_dir, env=sync_env, timeout=180.0)
                         if res.returncode != 0:
                             # Retry without --frozen if lockfile is absent
                             if "--frozen" in hcfg.python.extra_args and not (work_dir / "uv.lock").exists():
                                 fallback_args = [uv_bin, "sync"]
+                                if offline:
+                                    fallback_args.append("--offline")
                                 res = _run_cmd(fallback_args, cwd=work_dir, env=sync_env, timeout=180.0)
                     except subprocess.TimeoutExpired:
                         result.ok = False
@@ -1316,6 +1326,7 @@ def hydrate_workspace(
 
         # 2. Node hydration
         node_strat = hcfg.node.strategy
+        offline_flag = "--offline" if offline else "--prefer-offline"
         has_pnpm = (work_dir / "pnpm-lock.yaml").exists()
         has_npm = (work_dir / "package-lock.json").exists()
         node_hydration_active = (
@@ -1408,7 +1419,7 @@ def hydrate_workspace(
                     pnpm = shutil.which("pnpm")
                     if pnpm:
                         res = _run_cmd(
-                            [pnpm, "install", "--frozen-lockfile", "--prefer-offline"],
+                            [pnpm, "install", "--frozen-lockfile", offline_flag],
                             cwd=work_dir,
                             env=node_env,
                             timeout=180.0,
@@ -1424,7 +1435,7 @@ def hydrate_workspace(
                 elif node_strat == "npm_ci" or (node_strat == "auto" and has_npm):
                     npm = shutil.which("npm")
                     if npm:
-                        res = _run_cmd([npm, "ci", "--prefer-offline"], cwd=work_dir, env=node_env, timeout=180.0)
+                        res = _run_cmd([npm, "ci", offline_flag], cwd=work_dir, env=node_env, timeout=180.0)
                         if res.returncode != 0:
                             result.ok = False
                             result.error = f"npm ci failed: {(res.stderr or res.stdout).strip()[:300]}"

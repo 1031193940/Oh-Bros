@@ -333,7 +333,7 @@ def test_only_host_reported_flagship_effort_is_routable(discovery, observed, exp
 def test_native_critical_requires_verified_effort_or_explicit_opt_in(discovery):
     paths = discovery.paths
     router = Router(discovery.ledger, paths)
-    brief = TaskBrief(goal="review", role="verify_review", risk="critical")
+    brief = TaskBrief(goal="implement", role="implement", access="write", risk="critical")
 
     def route():
         host = next(r for r in discovery.discover(mode="quick") if r.agent_id == "native:self")
