@@ -157,7 +157,13 @@ from oh_bros.quality.blind_review import (
     render_blind_pack_for_prompt,
     sanitize_blind_review_text,
 )
-from oh_bros.quality.context_projection import deduplicate_context_pack_checks, format_delivery_notice, render_epoch_card
+from oh_bros.quality.context_projection import (
+    ComposedPrompt,
+    compose_worker_prompt,
+    deduplicate_context_pack_checks,
+    format_delivery_notice,
+    render_epoch_card,
+)
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
     _has_blind_pack,
@@ -5012,11 +5018,23 @@ def _run_claimed_attempt(
                 if len(epoch_card_text) + len(binding_line) <= ctx_cfg.worker.epoch_card_max_chars:
                     epoch_card_text += binding_line
 
+        composed_prompt: ComposedPrompt | None = None
+
+        def _pack_coverage(pack: ContextPack | None) -> tuple[int, bool]:
+            dropped = composed_prompt.dropped_sections if composed_prompt else ()
+            deliveries = composed_prompt.deliveries if composed_prompt else getattr(pack, "deliveries", ())
+            if "file_bodies" in dropped:
+                included_count = 0  # Also handle older packs without FileDelivery records.
+            elif deliveries:
+                included_count = sum(1 for delivery in deliveries if delivery.representation in ("full", "ranges"))
+            else:
+                included_count = len(getattr(pack, "included_files", ()) or ())
+            truncated = bool(getattr(pack, "truncated", False)) or "reverse_callers" in dropped or "file_bodies" in dropped
+            return included_count, truncated
+
         def _make_budget_ctx(pack: ContextPack | None, *, is_delta: bool, prompt_char_len: int) -> ToolBudgetContext:
             included_files = tuple(getattr(pack, "included_files", ()) or ())
-            included_count = len(included_files)
-            if pack is not None and (deliveries := getattr(pack, "deliveries", None)):
-                included_count = sum(1 for delivery in deliveries if delivery.representation in ("full", "ranges"))
+            included_count, truncated = _pack_coverage(pack)
             target_paths = build_budget_target_paths(
                 files=brief.files, write_scope=brief.write_scope, review_paths=brief.review_paths,
                 included_files=included_files, review_diff_files=review_diff_files,
@@ -5029,7 +5047,7 @@ def _run_claimed_attempt(
                 risk_effective=start_effective_risk.value, task_profile=brief.task_profile,
                 target_paths=target_paths, has_context_pack=pack is not None,
                 context_pack_included_count=included_count,
-                context_pack_truncated=bool(getattr(pack, "truncated", False)),
+                context_pack_truncated=truncated,
                 review_pack_truncated=review_pack_truncated, use_resume_delta=is_delta,
                 is_read_only=is_read_only, project_root=project_root, base_commit=ws.base_commit,
                 timeout_s=float(brief.timeout_s), adapter_kind=adapter_kind, prompt_char_len=prompt_char_len,
@@ -5056,8 +5074,13 @@ def _run_claimed_attempt(
                 prompt_text = render_fn(guidance)
                 if exceeds_limit(prompt_text):
                     return None
-                if len(prompt_text) == budget_ctx.prompt_char_len:
+                # Guidance can itself push a section over budget, changing the adaptive plan.
+                coverage = _pack_coverage(pack)
+                if len(prompt_text) == budget_ctx.prompt_char_len and coverage == (
+                    budget_ctx.context_pack_included_count, budget_ctx.context_pack_truncated,
+                ):
                     break
+                budget_ctx.context_pack_included_count, budget_ctx.context_pack_truncated = coverage
             return prompt_text, plan, budget_ctx
 
         # Only skip hydration once the delta fits with its compact budget guidance.
@@ -5154,13 +5177,31 @@ def _run_claimed_attempt(
                 full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
 
             deliveries = tuple(getattr(ctx_pack, "deliveries", ()) or ())
-            delivery_notice = format_delivery_notice(deliveries) if context_pack_markdown.strip() else ""
-            if not _has_blind_pack(effective_brief) and effective_brief.acceptance_criteria:
+            use_composer = ctx_cfg.mode != "off" and os.environ.get("OH_BROS_CTX_ARM_DISABLE_COMPOSER") != "1"
+            prompt_budget_bytes = ctx_cfg.worker.prompt_bytes_by_role.get(brief.role.value) if use_composer else None
+            # Match the actual dispatch after delta fallback or a forced workspace takeover.
+            if requires_takeover_bundle:
+                full_mode = "fresh_epoch"
+            elif brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
+                full_mode = "blind_review"
+            else:
+                full_mode = "resume_full_brief" if brief.session_mode == "resume" else "fresh_full"
+            if not use_composer and not _has_blind_pack(effective_brief) and effective_brief.acceptance_criteria:
                 context_pack_markdown = deduplicate_context_pack_checks(
                     context_pack_markdown, {ac.id for ac in effective_brief.acceptance_criteria if ac.id and ac.check},
                 )
 
             def _render_full(budget_guidance: str) -> str:
+                nonlocal composed_prompt
+                if use_composer:
+                    composed_prompt = compose_worker_prompt(
+                        effective_brief, task_id=task_id, attempt=attempt, workspace_dir=str(ws.work_dir),
+                        feedback=full_feedback, context_pack_markdown=context_pack_markdown, deliveries=deliveries,
+                        budget_guidance=budget_guidance, epoch_card=epoch_card_text, active_amendments=active_amendments,
+                        intent_revision=current_intent_rev, pack_has_ac_catalog=pack_has_ac_catalog,
+                        max_utf8_bytes=prompt_budget_bytes, prompt_mode=full_mode, renderer=render_worker_prompt,
+                    )
+                    return composed_prompt.prompt_text
                 return render_worker_prompt(
                     effective_brief,
                     task_id=task_id,
@@ -5170,7 +5211,7 @@ def _run_claimed_attempt(
                     **_supported_kwargs(
                         render_worker_prompt,
                         context_pack_markdown=context_pack_markdown,
-                        delivery_notice=delivery_notice,
+                        delivery_notice=format_delivery_notice(deliveries) if context_pack_markdown.strip() else "",
                         epoch_card=epoch_card_text,
                         active_amendments=active_amendments,
                         intent_revision=current_intent_rev,
@@ -5196,14 +5237,28 @@ def _run_claimed_attempt(
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
         summary_ref = None
-        if requires_takeover_bundle:
-            summary_ref = _write_context_summary(attempt_dir, {
+        if requires_takeover_bundle or composed_prompt is not None:
+            summary_payload: dict[str, Any] = {
                 "task_id": task_id, "attempt": attempt, "intent_revision": current_intent_rev,
                 "epoch_id": active_epoch_id, "epoch_reason": epoch_reason, "epoch_card": epoch_card_text,
-                "prompt_mode": "fresh_epoch", "workspace_action": continuation_plan.workspace_action,
+                "prompt_mode": composed_prompt.prompt_mode if composed_prompt else "fresh_epoch",
+                "workspace_action": continuation_plan.workspace_action,
                 "workspace_reused": workspace_reused, "workspace_binding": workspace_binding,
-            })
-            if summary_ref is None:
+            }
+            if composed_prompt is not None:
+                summary_payload.update(
+                    prompt_budget_bytes=prompt_budget_bytes, prompt_bytes=composed_prompt.utf8_bytes,
+                    trimmed_sections=composed_prompt.dropped_sections, mandatory_overflow=composed_prompt.mandatory_overflow,
+                    overflow_bytes=composed_prompt.overflow_bytes, context_gap=context_gap,
+                    context_pack_deliveries=[item.model_dump() for item in composed_prompt.deliveries],
+                )
+            summary_ref = _write_context_summary(attempt_dir, summary_payload)
+            if summary_ref is None and not requires_takeover_bundle:
+                logger.warning(
+                    "Could not write prompt budget summary for task %s attempt %s (budget=%s, bytes=%d)",
+                    task_id, attempt, prompt_budget_bytes, len(prompt_text.encode("utf-8")),
+                )
+            if summary_ref is None and requires_takeover_bundle:
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=_observed(
                     agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CANCELLED,

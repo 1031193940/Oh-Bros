@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
@@ -178,6 +178,7 @@ class ComposedPrompt:
     dropped_sections: tuple[str, ...] = ()
     mandatory_overflow: bool = False
     overflow_bytes: int = 0
+    deliveries: tuple[FileDelivery, ...] = ()
 
 
 def compose_worker_prompt(
@@ -186,18 +187,19 @@ def compose_worker_prompt(
     epoch_card: str = "", active_amendments: Sequence[Mapping[str, Any]] = (), intent_revision: int = 0,
     max_utf8_bytes: int | None = None, prompt_mode: str = "fresh_full",
     pack_has_ac_catalog: bool | None = None,
+    renderer: Callable[..., str] = render_worker_prompt,
 ) -> ComposedPrompt:
     blind = prompt_mode == "blind_review" or _has_blind_pack(brief)
     pack = context_pack_markdown
     if not blind:
         pack = deduplicate_context_pack_checks(pack, {ac.id for ac in brief.acceptance_criteria if ac.id and ac.check})
-    notice = format_delivery_notice(deliveries)
+    projected = tuple(deliveries)
     dropped: list[str] = []
 
     def render() -> str:
-        return render_worker_prompt(
+        return renderer(
             brief, task_id=task_id, attempt=attempt, workspace_dir=workspace_dir, feedback=feedback,
-            context_pack_markdown=pack, budget_guidance=budget_guidance, delivery_notice=notice,
+            context_pack_markdown=pack, budget_guidance=budget_guidance, delivery_notice=format_delivery_notice(projected),
             epoch_card=epoch_card, active_amendments=active_amendments, intent_revision=intent_revision,
             pack_has_ac_catalog=pack_has_ac_catalog,
         )
@@ -219,8 +221,16 @@ def compose_worker_prompt(
             if reduced.strip() == pack.strip():
                 continue
             pack = reduced
+            if section == "file_bodies":
+                # Only grading checks remain. Re-render and charge the new notice, leaving the cache intact.
+                projected = tuple(
+                    item.model_copy(update={
+                        "representation": "omitted", "rendered_bytes": 0, "reason": "prompt_budget_trimmed",
+                    }) if item.representation in ("full", "ranges", "outline") else item
+                    for item in projected
+                )
         dropped.append(section)
         text = render()
         size = len(text.encode())
     overflow = max(0, size - max_utf8_bytes) if max_utf8_bytes is not None else 0
-    return ComposedPrompt(text, size, prompt_mode, tuple(dropped), overflow > 0, overflow)
+    return ComposedPrompt(text, size, prompt_mode, tuple(dropped), overflow > 0, overflow, projected)
