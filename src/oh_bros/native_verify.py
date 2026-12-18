@@ -6,6 +6,7 @@ import errno
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,7 +28,11 @@ from oh_bros.workspace.snapshot_evidence import (
     _NON_GIT_INTEGRATION_EXCLUDES, _ensure_run_baseline_snapshot, _integrated_upstream_tip,
     _resolve_non_git_integration_snapshot, _snapshot_diff, _checked_worktree, _git, export_task_patch_git,
 )
-from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskState
+from oh_bros.contracts import (
+    AcceptanceCriterion, AccessMode, ContextMeasurement, ContextObservation, EffectiveContextPolicy,
+    FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskRole, TaskState,
+    load_context_budget_config_with_diagnostics, resolve_effective_context_policy,
+)
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.handoff import consume_carry_patch_bytes, mark_carry_patch_applied
@@ -3258,6 +3263,73 @@ def _record_native_ratchet(
     obs.gate_erosion_signals = list(ast_outcome.gate_erosion_signals)
 
 
+def _native_prompt_bytes(attempt_dir: Path, prompt_path: str | None) -> int | None:
+    candidates = [attempt_dir / "prompt.md"]
+    if prompt_path:
+        recorded = Path(prompt_path)
+        # Native workspace receipts also occupy prompt_path. A reroute can leave an older CLI prompt there.
+        previous_attempt = (
+            recorded.parent.parent == attempt_dir.parent and recorded.parent != attempt_dir
+            and re.fullmatch(r"a[0-9]+", recorded.parent.name) is not None
+        )
+        if recorded.name.casefold() != "native_workspace.json" and not previous_attempt:
+            candidates.append(recorded)
+    for candidate in candidates:
+        try:
+            if is_reparse_or_symlink(candidate.parent):
+                continue
+            info = candidate.lstat()
+        except (OSError, ValueError):
+            continue
+        reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if stat.S_ISREG(info.st_mode) and not reparse:
+            return info.st_size
+    return None
+
+
+def build_native_context_observation(
+    brief: TaskBrief, policy: EffectiveContextPolicy, *, prompt_bytes: int | None, report_bytes: int,
+    workspace_reused: bool,
+) -> ContextObservation:
+    """Artifact sizes provide diagnostics only. Native model usage and history are unobservable."""
+    return ContextObservation(
+        prompt_bytes=prompt_bytes,
+        prompt_mode="blind_review" if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target else "fresh_full",
+        confidence="none", peak_source="none", workspace_reused=workspace_reused,
+        measurement=ContextMeasurement(
+            adapter_kind="native", resolved_model=policy.resolved_model, provider_channel=policy.provider_channel,
+            effective_mode=policy.effective_mode, policy_sha256=policy.policy_sha256,
+            dispatch_bytes=prompt_bytes, report_bytes=report_bytes,
+        ),
+    )
+
+
+def native_submission_context(
+    task_row: Mapping[str, Any], brief: TaskBrief, *, paths: OhBrosPaths, attempt_dir: Path, raw_report: str,
+) -> ContextObservation | None:
+    config, diagnostic = load_context_budget_config_with_diagnostics(paths)
+    if diagnostic:
+        logging.getLogger(__name__).warning("Using default context budget: %s", diagnostic)
+    policy = resolve_effective_context_policy(
+        config, agent_id=task_row["agent_id"], adapter_kind="native", resolved_model=task_row.get("model"),
+        provider_channel=task_row.get("provider_channel"), access=brief.access.value,
+    )
+    if policy.effective_mode == "off":
+        return None
+    workspace_reused = False
+    # Continue preserves the prior result. A worktree path alone also occurs on the first attempt.
+    if task_row.get("worktree_path") and task_row.get("result_json"):
+        try:
+            previous = json.loads(task_row["result_json"])
+            workspace_reused = previous["observed"]["cwd"] == task_row["worktree_path"]
+        except (KeyError, TypeError, ValueError):
+            pass
+    return build_native_context_observation(
+        brief, policy, prompt_bytes=_native_prompt_bytes(attempt_dir, task_row.get("prompt_path")),
+        report_bytes=len(raw_report.encode("utf-8")), workspace_reused=workspace_reused,
+    )
+
+
 def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBrief, *, attempt: int,
                                    raw_report: str, files_touched: list[str], duration_s: float,
                                    claimed_succeeded: bool, ledger: Ledger, paths: OhBrosPaths,
@@ -3268,6 +3340,8 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
     project = Path(run_row["project_root"])
     obs = ObservedReport(agent_id=task_row["agent_id"], family=task_row["family"], model=task_row["model"],
                          effort=task_row["effort"], cwd=str(project), duration_s=round(duration_s, 2),
+                         context=native_submission_context(task_row, brief, paths=paths, attempt_dir=attempt_dir,
+                                                           raw_report=raw_report),
                          exit_code=0 if claimed_succeeded else 1, report_artifact_ref=str(attempt_dir / "report.md"))
     if not claimed_succeeded:
         obs.failure_kind = FailureKind.CRASH

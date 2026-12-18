@@ -3158,6 +3158,10 @@ def oh_bros_report_submit(
             )
         if state == TaskState.SUCCEEDED and observed.cwd == run_row["project_root"] and touched:
             self_edit = _verify_self_edits(Path(run_row["project_root"]), observed.diff_files)
+    else:
+        observed.context = native_verify.native_submission_context(
+            task_row, brief, paths=paths, attempt_dir=report_file.parent, raw_report=raw_report,
+        )
 
     if brief.role == TaskRole.VERIFY_REVIEW:
         review_meta: dict[str, str] = {}

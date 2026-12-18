@@ -264,7 +264,14 @@ def compute_run_token_kpis(
     """Agent-only and end-to-end token KPIs sharing one successful-delivery denominator."""
     with _audit_connection(ledger) as conn:
         worker_rows = _telemetry_rows(conn, run_id)
-        host_rows = _run_rows(conn, "SELECT input_tokens, output_tokens FROM host_usage WHERE run_id = ?", run_id)
+        host_rows = _run_rows(
+            conn, "SELECT input_tokens, output_tokens, attribution FROM host_usage WHERE run_id = ?", run_id,
+        )
+        conflicts = _run_rows(conn, """
+            SELECT COUNT(DISTINCT host_call_id) AS n FROM host_usage
+            WHERE run_id = ?1 AND host_call_id IN (SELECT host_call_id FROM host_usage WHERE run_id != ?1)
+        """, run_id)
+        host_conflicts = conflicts[0]["n"] if conflicts else 0
         access = _task_access_sql(conn)
         reports = _run_rows(conn, f"""
             SELECT count(DISTINCT task_id) FILTER (WHERE state IN ('accepted', 'findings_logged')) AS accepted,
@@ -292,8 +299,26 @@ def compute_run_token_kpis(
     lower_bound = agent_only_total + host_total
     rounds_total = sum(_nonneg_int(row.get("rounds_total")) for row in worker_rows)
     rounds_missing = sum(_nonneg_int(row.get("rounds_missing_usage")) for row in worker_rows)
-    worker_complete = bool(worker_rows) and rounds_missing == 0 and all(_host_row_complete(row) for row in worker_rows)
-    end_to_end_total = lower_bound if host_complete and worker_complete else None
+    worker_missing = sum(not _host_row_complete(row) for row in worker_rows)
+    worker_complete = bool(worker_rows) and rounds_missing == 0 and worker_missing == 0
+    strict_complete = host_complete and worker_complete
+    end_to_end_total = lower_bound if strict_complete else None
+
+    # Empty attribution is the legacy single-run marker. Promotion also requires unambiguous ownership.
+    attributed = sum(row["attribution"] != "unattributed" and _host_row_complete(row) for row in host_rows)
+    unattributed = sum(row["attribution"] == "unattributed" for row in host_rows)
+    attribution_complete = attributed > 0 and unattributed == 0 and host_conflicts == 0
+    usage_conflicts = sum(bool(row.get("usage_conflict_json")) for row in worker_rows)
+    blocking_reasons = [reason for reason, blocked in (
+        ("host_usage_missing", not host_rows),
+        ("host_usage_missing_fields", bool(host_rows) and not host_complete),
+        ("host_usage_unattributed", unattributed > 0),
+        ("host_usage_conflict", host_conflicts > 0),
+        ("worker_usage_missing", not worker_rows),
+        ("worker_missing_fields", worker_missing > 0),
+        ("rounds_missing_usage", rounds_missing > 0),
+        ("usage_conflict", usage_conflicts > 0),
+    ) if blocked]
     agent_only_kpi = agent_only_total / deliveries if deliveries > 0 else None
     end_to_end_kpi = (
         end_to_end_total / deliveries if deliveries > 0 and end_to_end_total is not None else None
@@ -306,7 +331,15 @@ def compute_run_token_kpis(
         "host_usage_status": "available" if host_complete else ("partial" if host_rows else "unavailable"),
         "end_to_end_total_tokens": end_to_end_total,
         "end_to_end_determinable": end_to_end_total is not None,
-        "strict_end_to_end_complete": bool(host_complete and worker_complete),
+        "strict_end_to_end_complete": strict_complete,
+        "host_usage_attributed_count": attributed,
+        "host_usage_unattributed_count": unattributed,
+        "host_usage_conflict_count": host_conflicts,
+        "worker_missing_field_rows": worker_missing,
+        "usage_conflict_count": usage_conflicts,
+        "host_attribution_complete": attribution_complete,
+        "promotion_evidence_complete": strict_complete and attribution_complete and usage_conflicts == 0,
+        "promotion_blocking_reasons": blocking_reasons,
         "end_to_end_kpi": end_to_end_kpi,
         "unique_successful_deliveries": deliveries,
         "branch_ready_runs": int(bool(run) and run[0]["applied_state"] == "branch_ready"),

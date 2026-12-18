@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, field_validator, model_serializer, model_validator
 
 
 def utc_now_iso() -> str:
@@ -525,6 +527,24 @@ class FileDelivery(BaseModel):
     reason: str | None = None
 
 
+_ContextMode = Literal["off", "shadow", "enforce"]
+_WindowSource = Literal["reported", "configured", "unknown"]
+
+
+class ContextMeasurement(BaseModel):
+    adapter_kind: str | None = None
+    resolved_model: str | None = None
+    provider_channel: str | None = None
+    window_source: _WindowSource = "unknown"
+    measurement_status: Literal[
+        "valid", "missing_window", "missing_peak", "invalid_usage", "ambiguous_model", "unavailable"
+    ] = "unavailable"
+    effective_mode: _ContextMode | None = None
+    policy_sha256: str | None = None
+    dispatch_bytes: int | None = None
+    report_bytes: int | None = None
+
+
 class ContextObservation(BaseModel):
     prompt_bytes: int | None = None
     prompt_mode: Literal["fresh_full", "resume_delta", "resume_full_brief", "fresh_epoch", "blind_review"] | None = None
@@ -533,7 +553,8 @@ class ContextObservation(BaseModel):
     context_size: int | None = None
     peak_ratio: float | None = None
     peak_source: Literal[
-        "claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript", "history_bytes", "none"
+        "claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript", "history_bytes",
+        "antigravity_step", "none"
     ] = "none"
     confidence: Literal["reported_window", "per_step_total", "proxy_bytes", "none"] = "none"
     visible_history_bytes: int = 0
@@ -546,6 +567,14 @@ class ContextObservation(BaseModel):
     workspace_reused: bool = False
     requires_context_decision: bool = False
     summary_ref: str | None = None
+    measurement: ContextMeasurement | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.measurement is None:
+            data.pop("measurement", None)
+        return data
 
 
 class ObservedReport(BaseModel):
@@ -865,30 +894,182 @@ class HostContextBudgetConfig(BaseModel):
         return self
 
 
+class _ContextOptions(BaseModel, extra="forbid"):
+    pressure_ratio: ContextPressureRatios | None = None
+    proxy_history_bytes: ContextProxyHistoryBytes | None = None
+    mode: _ContextMode | None = None
+    allow_write_fresh_reuse: bool | None = None
+    max_epochs_per_task: _BudgetLimit | None = None
+
+
+class ContextModelBudgetOverride(_ContextOptions):
+    context_window_tokens: _BudgetLimit | None = None
+    by_channel: dict[str, _BudgetLimit | None] = Field(default_factory=dict)
+
+
+class ContextScopeBudgetOverride(_ContextOptions):
+    models: dict[str, ContextModelBudgetOverride] = Field(default_factory=dict)
+
+
+class ContextRolloutRule(BaseModel, extra="forbid"):
+    agent_id: str = Field(pattern=r"\S")
+    model: str | None = None
+    access: Literal["read_only", "write"] = "read_only"
+    provider_channel: str | None = None
+
+
+class ContextRolloutConfig(BaseModel, extra="forbid"):
+    enforce: list[ContextRolloutRule] = Field(default_factory=list)
+    write_fresh_reuse: list[ContextRolloutRule] = Field(default_factory=list)
+
+
 class ContextBudgetConfig(BaseModel):
-    mode: Literal["off", "shadow", "enforce"] = "shadow"
+    mode: _ContextMode = "shadow"
     shadow_cut_rate_warn: float = Field(default=0.30, strict=True, ge=0, le=1)
     pressure_ratio: ContextPressureRatios = Field(default_factory=ContextPressureRatios)
     proxy_history_bytes: ContextProxyHistoryBytes = Field(default_factory=ContextProxyHistoryBytes)
     worker: WorkerContextBudgetConfig = Field(default_factory=WorkerContextBudgetConfig)
     host: HostContextBudgetConfig = Field(default_factory=HostContextBudgetConfig)
+    adapters: dict[str, ContextScopeBudgetOverride] = Field(default_factory=dict)
+    agents: dict[str, ContextScopeBudgetOverride] = Field(default_factory=dict)
+    rollout: ContextRolloutConfig | None = None
 
 
-def load_context_budget_config(paths: Any = None) -> ContextBudgetConfig:
-    """Read user preferences independently of the project contract and its digest."""
+def _normalize_context_modes(section: Any) -> None:
+    if not isinstance(section, dict):
+        return
+    if section.get("mode") is False:  # YAML 1.1 parses unquoted off as False.
+        section["mode"] = "off"
+    for key in ("adapters", "agents", "models"):
+        children = section.get(key)
+        if isinstance(children, dict):
+            for child in children.values():
+                _normalize_context_modes(child)
+
+
+def load_context_budget_config_with_diagnostics(paths: Any = None) -> tuple[ContextBudgetConfig, str | None]:
+    """Read preferences independently of the project contract and its digest."""
+    import yaml
+
     from oh_bros.paths import load_yaml_file, resolve_paths
 
     try:
-        preferences = load_yaml_file((paths or resolve_paths()).config_dir / "preferences.yaml")
-        section = preferences.get("context_budget")
-        if isinstance(section, Mapping):
-            data = dict(section)
-            if data.get("mode") is False:  # YAML 1.1 parses unquoted off as False.
-                data["mode"] = "off"
-            return ContextBudgetConfig.model_validate(data)
-    except (OSError, ValueError, RuntimeError):
-        pass
-    return ContextBudgetConfig()
+        path = (paths or resolve_paths()).config_dir / "preferences.yaml"
+        preferences = load_yaml_file(path)
+        if not preferences and path.exists():
+            # The shared loader also returns {} for parse and I/O failures.
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if loaded is not None and not isinstance(loaded, dict):
+                raise ValueError("preferences must be a mapping")
+            preferences = loaded or {}
+        section = preferences.get("context_budget", {})
+        _normalize_context_modes(section)
+        return ContextBudgetConfig.model_validate(section), None
+    except FileNotFoundError:
+        return ContextBudgetConfig(), None
+    except yaml.YAMLError as exc:
+        # Do not echo potentially unrelated preferences from the YAML source line.
+        return ContextBudgetConfig(), f"preferences.yaml: {getattr(exc, 'problem', None) or 'invalid YAML'}"
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ContextBudgetConfig(), f"preferences.yaml context_budget: {type(exc).__name__}: {exc}"
+
+
+def load_context_budget_config(paths: Any = None) -> ContextBudgetConfig:
+    return load_context_budget_config_with_diagnostics(paths)[0]
+
+
+@dataclass(frozen=True)
+class EffectiveContextPolicy:
+    agent_id: str
+    adapter_kind: str
+    resolved_model: str | None
+    provider_channel: str | None
+    access: str
+    context_window_tokens: int | None
+    window_source: _WindowSource
+    pressure_ratio: ContextPressureRatios
+    proxy_history_bytes: ContextProxyHistoryBytes
+    effective_mode: _ContextMode
+    allow_write_fresh_reuse: bool
+    max_epochs_per_task: int
+    threshold_scope: str
+    policy_sha256: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        payload = {**vars(self), "pressure_ratio": self.pressure_ratio.model_dump(),
+                   "proxy_history_bytes": self.proxy_history_bytes.model_dump()}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        object.__setattr__(self, "policy_sha256", hashlib.sha256(canonical.encode()).hexdigest())
+
+    def to_budget_config(self, base_cfg: ContextBudgetConfig) -> ContextBudgetConfig:
+        worker = base_cfg.worker.model_copy(update={
+            "max_epochs_per_task": self.max_epochs_per_task,
+            "allow_write_fresh_reuse": self.allow_write_fresh_reuse,
+        })
+        return base_cfg.model_copy(update={
+            "mode": self.effective_mode, "worker": worker,
+            "pressure_ratio": self.pressure_ratio.model_copy(),
+            "proxy_history_bytes": self.proxy_history_bytes.model_copy(),
+        })
+
+
+def resolve_effective_context_policy(
+    cfg: ContextBudgetConfig, *, agent_id: str = "", adapter_kind: str = "",
+    resolved_model: str | None = None, provider_channel: str | None = None,
+    access: str = "read_only", reported_window: int | None = None,
+) -> EffectiveContextPolicy:
+    model = resolved_model if resolved_model and resolved_model.strip().lower() not in ("", "auto", "default") else None
+    mode = cfg.mode
+    reuse = cfg.worker.allow_write_fresh_reuse
+    epochs = cfg.worker.max_epochs_per_task
+    ratios, history = cfg.pressure_ratio, cfg.proxy_history_bytes
+    threshold_scope = "global"
+    window: int | None = None
+    for name, scope in (("adapter", cfg.adapters.get(adapter_kind)), ("agent", cfg.agents.get(agent_id))):
+        if scope is None:
+            continue
+        override = scope.models.get(model) if model else None
+        for label, options in ((name, scope), (f"{name}_model", override)):
+            if options is None:
+                continue
+            if options.pressure_ratio or options.proxy_history_bytes:
+                threshold_scope = label
+                ratios = options.pressure_ratio or ratios
+                history = options.proxy_history_bytes or history
+            mode = options.mode or mode
+            epochs = options.max_epochs_per_task or epochs
+            if options.allow_write_fresh_reuse is not None:
+                reuse = options.allow_write_fresh_reuse
+        if override is not None:
+            if provider_channel is not None and provider_channel in override.by_channel:
+                window = override.by_channel[provider_channel]
+            elif "context_window_tokens" in override.model_fields_set:
+                window = override.context_window_tokens
+    source: _WindowSource = "configured" if window is not None else "unknown"
+    if type(reported_window) is int and reported_window > 0:
+        window, source = reported_window, "reported"
+
+    def matches(rules: list[ContextRolloutRule]) -> bool:
+        return any(
+            rule.agent_id == agent_id and rule.access == access
+            and (rule.model is None or rule.model == model)
+            and (rule.provider_channel is None or rule.provider_channel == provider_channel)
+            for rule in rules
+        )
+
+    if cfg.mode != "enforce":
+        mode = cfg.mode
+    elif cfg.rollout is not None:
+        if mode == "enforce" and not matches(cfg.rollout.enforce):
+            mode = "shadow"
+        reuse = reuse and access == "write" and matches(cfg.rollout.write_fresh_reuse)
+    return EffectiveContextPolicy(
+        agent_id=agent_id, adapter_kind=adapter_kind, resolved_model=resolved_model,
+        provider_channel=provider_channel, access=access, context_window_tokens=window, window_source=source,
+        pressure_ratio=ratios.model_copy(), proxy_history_bytes=history.model_copy(),
+        effective_mode=mode, allow_write_fresh_reuse=mode == "enforce" and reuse,
+        max_epochs_per_task=epochs, threshold_scope=threshold_scope,
+    )
 
 
 class ProjectContract(BaseModel):

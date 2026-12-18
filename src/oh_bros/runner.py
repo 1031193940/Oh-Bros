@@ -43,7 +43,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.runtime_primitives import (
@@ -66,8 +66,10 @@ from oh_bros.workspace.snapshot_evidence import (
     _sha256_regular_file_nofollow_bounded as _sha256_regular_file_nofollow_bounded, _snapshot_diff, export_task_patch_git,
 )
 from oh_bros.ports import read_chunk as _read_chunk
+from oh_bros.adapters.antigravity import AntigravityModelPolicyError, resolve_gemini_model
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
 from oh_bros.adapters.codex import _codex_home
+from oh_bros.adapters.cursor_agent import CursorModelPolicyError, resolve_grok_model
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.registry import (
     adapter_declares_direct_read_only,
@@ -85,7 +87,9 @@ from oh_bros.contracts import (
     BreakerState,
     ClaimedReport,
     ContextBudgetConfig,
+    ContextMeasurement,
     ContextObservation,
+    EffectiveContextPolicy,
     FailureKind,
     ObservedReport,
     ReviewReplayReceipt,
@@ -96,7 +100,8 @@ from oh_bros.contracts import (
     TaskState,
     ToolBudgetObservation,
     VerificationCheckResult,
-    load_context_budget_config,
+    load_context_budget_config_with_diagnostics,
+    resolve_effective_context_policy,
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
@@ -1972,6 +1977,28 @@ def _context_events(source: Path | Sequence[NormalizedEvent]) -> Iterator[Normal
                 yield NormalizedEvent(kind="other", raw=raw)
 
 
+_ANTIGRAVITY_FIELDS = ("input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens")
+
+
+def _antigravity_token(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def _antigravity_step(raw: dict[str, Any]) -> tuple[str | None, dict[str, Any]] | None:
+    if "step_update" not in (raw.get("event"), raw.get("type")):
+        return None
+    payload = raw.get("step_update") or raw
+    if (not isinstance(payload, dict) or payload.get("state") != "DONE"
+            or payload.get("step_type") not in ("agent_response", "checkpoint")):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    index = payload.get("step_index")
+    step_id = str(index).strip() if type(index) is int or isinstance(index, str) else None
+    return step_id or None, usage
+
+
 def _extract_context_peak_usage(
     events_path_or_events: Path | Sequence[NormalizedEvent], *, adapter_kind: str, agent_transport: str,
 ) -> tuple[int | None, int | None, str, str, int | None]:
@@ -1982,6 +2009,7 @@ def _extract_context_peak_usage(
     requests = 0
     source = "none"
     last_assistant = None
+    indexed_steps: dict[str, tuple[int | None, int | None] | None] = {}
     for event in _context_events(events_path_or_events):
         raw = event.raw or {}
         frame = str(raw.get("type") or raw.get("event") or event.kind).lower()
@@ -1993,6 +2021,23 @@ def _extract_context_peak_usage(
                 window_peak = max(window_peak or 0, used)
             if type(size) is int and size > 0:
                 context_size = size
+            continue
+
+        if adapter_kind == "antigravity" and (step := _antigravity_step(raw)):
+            step_id, step_usage = step
+            uncached = _antigravity_token(step_usage.get("input_tokens"))
+            cached = _antigravity_token(step_usage.get("cache_read_tokens"))
+            if uncached is None and cached is None:
+                continue
+            source = "antigravity_step"
+            if step_id is not None:
+                # Defer indexed peaks so a conflicting replay invalidates the entire step.
+                inputs = (uncached, cached)
+                if indexed_steps.setdefault(step_id, inputs) != inputs:
+                    indexed_steps[step_id] = None
+            else:
+                step_peak = max(step_peak or 0, (uncached or 0) + (cached or 0))
+                requests += 1
             continue
 
         message = raw.get("message")
@@ -2040,8 +2085,12 @@ def _extract_context_peak_usage(
             requests += 1
     if window_peak is not None:
         return window_peak, context_size, "acp_context_used", "reported_window", None
+    for step_inputs in indexed_steps.values():
+        if step_inputs is not None:
+            step_peak = max(step_peak or 0, sum(value or 0 for value in step_inputs))
+            requests += 1
     if step_peak is not None:
-        return step_peak, None, source, "per_step_total", requests
+        return step_peak, context_size, source, "per_step_total", requests
     return None, context_size, "none", "none", requests or None
 
 
@@ -2288,6 +2337,13 @@ def _sanitize_prev_claimed_for_epoch_card(claimed: Mapping[str, Any]) -> dict[st
     return {key: claimed[key] for key in ("parse_mode", "open_questions", "findings") if key in claimed}
 
 
+def load_context_budget_config(paths: OhBrosPaths | None = None) -> ContextBudgetConfig:
+    cfg, diagnostic = load_context_budget_config_with_diagnostics(paths)
+    if diagnostic:
+        logger.warning("Using default context budget: %s", diagnostic)
+    return cfg
+
+
 def _round_context(
     events: Sequence[NormalizedEvent], *, cfg: ContextBudgetConfig, brief: TaskBrief,
     adapter_kind: str, agent_transport: str, prompt_bytes: int, use_resume_delta: bool,
@@ -2295,16 +2351,24 @@ def _round_context(
     wrapup: bool = False, context_signal: str | None = None,
     budget_machine: ContextBudgetMachine | None = None, is_read_only: bool = True,
     epoch_id: int = 0, epoch_reason: str | None = None, prompt_mode_override: str | None = None,
-    summary_ref: str | None = None,
+    summary_ref: str | None = None, policy: EffectiveContextPolicy | None = None,
+    supports_history_proxy: bool = False,
 ) -> ContextObservation | None:
+    if policy is not None:
+        cfg = policy.to_budget_config(cfg)
+        if budget_machine is not None:
+            budget_machine.cfg = cfg
     if cfg.mode == "off":
         return None
     peak, size, source, confidence, requests = _extract_context_peak_usage(
         events, adapter_kind=adapter_kind, agent_transport=agent_transport,
     )
     round_peak, round_confidence = peak, confidence
+    size_source: Literal["reported", "configured", "unknown"] = "reported" if size is not None else "unknown"
     if previous is not None:
-        size = size or previous.context_size
+        if size is None and previous.epoch_id == epoch_id and previous.context_size is not None:
+            size = previous.context_size
+            size_source = previous.measurement.window_source if previous.measurement else "reported"
         if previous.peak_input_tokens is not None and (peak is None or previous.peak_input_tokens > peak):
             peak, source, confidence = previous.peak_input_tokens, previous.peak_source, previous.confidence
         if previous.model_requests_observed is not None:
@@ -2319,10 +2383,29 @@ def _round_context(
                 history += length
                 if event.kind == "tool_end":
                     output += length
-    if peak is None and adapter_kind in ("codex", "cursor-agent", "kimi", "kimi-code") and history:
-        source, confidence = "history_bytes", "proxy_bytes"
-    if context_signal == "cumulative_only" and confidence in ("reported_window", "per_step_total"):
+    legacy_proxy = adapter_kind in ("codex", "cursor-agent", "kimi", "kimi-code")
+    if context_signal == "cumulative_only" and confidence in HIGH_CONFIDENCE_SOURCES:
         peak, source, confidence = None, "none", "none"
+        # Legacy callers invalidating a previous window expect no replacement evidence.
+        if policy is None and previous is not None and previous.peak_input_tokens is not None:
+            legacy_proxy = False
+    if peak is None and history and (supports_history_proxy or legacy_proxy):
+        source, confidence = "history_bytes", "proxy_bytes"
+
+    measurement = None
+    if policy is not None:
+        if (policy.context_window_tokens is not None and confidence in ("per_step_total", "reported_window")
+                and (size is None or (round_confidence == "per_step_total" and size_source != "reported"))):
+            size = policy.context_window_tokens
+            size_source = policy.window_source
+        measurement = ContextMeasurement(
+            adapter_kind=adapter_kind, resolved_model=policy.resolved_model,
+            provider_channel=policy.provider_channel, effective_mode=policy.effective_mode,
+            policy_sha256=policy.policy_sha256, window_source=size_source,
+        )
+        measurement.measurement_status = (
+            "missing_peak" if peak is None else "missing_window" if size is None or size <= 0 else "valid"
+        )
     resume_full = brief.session_mode == "resume" and not use_resume_delta and prompt_mode_override != "fresh_epoch"
     requires_decision = False
     if budget_machine is None:
@@ -2352,18 +2435,63 @@ def _round_context(
         prompt_mode = "resume_full_brief" if resume_full else "fresh_full"
     return ContextObservation.model_validate({
         "prompt_bytes": prompt_bytes, "prompt_mode": prompt_mode, "workspace_reused": workspace_reused,
-        "peak_input_tokens": peak, "context_size": size, "peak_ratio": round(peak / size, 4) if peak and size else None,
+        "peak_input_tokens": peak, "context_size": size,
+        "peak_ratio": round(peak / size, 4) if peak is not None and size is not None and size > 0 else None,
         "peak_source": source, "confidence": confidence, "model_requests_observed": requests,
         "visible_history_bytes": history, "tool_output_bytes": output, "pressure_state": state, "epoch_action": action,
         "epoch_id": epoch_id, "epoch_reason": epoch_reason, "requires_context_decision": requires_decision,
-        "summary_ref": summary_ref,
+        "summary_ref": summary_ref, "measurement": measurement,
     })
+
+
+def _antigravity_snapshot(events: Sequence[NormalizedEvent]) -> dict[str, int | None]:
+    """Only the last terminal frame can establish a session total, even on error."""
+    for event in reversed(events):
+        raw = event.raw or {}
+        if event.kind not in ("final", "error") and "result" not in (raw.get("event"), raw.get("type")):
+            continue
+        payload = raw.get("result", raw.get("error"))
+        if not isinstance(payload, dict):
+            payload = raw
+        usage = payload.get("usage", raw.get("usage"))
+        usage = usage if isinstance(usage, dict) else {}
+        snapshot = {}
+        for token_field, key in zip(_ROUND_USAGE_FIELDS[:4], _ANTIGRAVITY_FIELDS, strict=True):
+            value = getattr(event, token_field)
+            snapshot[token_field] = _antigravity_token(value if value is not None else usage.get(key))
+        return snapshot
+    return {}
+
+
+def _antigravity_step_totals(events: Sequence[NormalizedEvent]) -> dict[str, int]:
+    steps: dict[str | int, tuple[int | None, ...] | None] = {}
+    for position, event in enumerate(events):
+        step = _antigravity_step(event.raw or {})
+        if step is None:
+            continue
+        step_id, usage = step
+        values = tuple(_antigravity_token(usage.get(key)) for key in _ANTIGRAVITY_FIELDS)
+        if all(value is None for value in values):
+            continue
+        # String indices identify replays. Unindexed frames are independent requests.
+        identity = step_id if step_id is not None else position
+        if steps.setdefault(identity, values) != values:
+            steps[identity] = None
+    totals: dict[str, int] = {}
+    for unique_values in steps.values():
+        if unique_values is not None:
+            for token_field, value in zip(_ROUND_USAGE_FIELDS[:4], unique_values, strict=True):
+                if value is not None:
+                    totals[token_field] = totals.get(token_field, 0) + value
+    return totals
 
 
 def _extract_round_usage(
     events: list[NormalizedEvent],
     *,
     adapter_kind: str,
+    is_resume: bool = False,
+    prior_session_usage: Mapping[str, int | None] | None = None,
 ) -> tuple[int | None, int | None, int | None, int | None, float | None]:
     """Return `(input, cached_input, output, reasoning_output, cost)` for one round.
 
@@ -2545,6 +2673,23 @@ def _extract_round_usage(
         else:
             cost_usd = max(cost_step_sum, final_cost) if final_cost is not None else cost_step_sum
         return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
+
+    if adapter_kind == "antigravity":
+        # DONE frames are local to the invocation. A result spans the entire session.
+        tokens: Mapping[str, int | None] = _antigravity_step_totals(events) if is_resume else {}
+        if not tokens:
+            snapshot = _antigravity_snapshot(events)
+            if is_resume:
+                for token_field, total in snapshot.items():
+                    prior = _antigravity_token(prior_session_usage.get(token_field)) if prior_session_usage else None
+                    if total is None and prior is None:
+                        continue
+                    if total is None or prior is None or prior > total:
+                        return None, None, None, None, None
+                    snapshot[token_field] = total - prior
+            tokens = snapshot
+        return (tokens.get("input_tokens"), tokens.get("cached_input_tokens"), tokens.get("output_tokens"),
+                tokens.get("reasoning_output_tokens"), None)
 
     for ev in events:
         if (
@@ -3859,7 +4004,7 @@ def _run_claimed_attempt(
     agent_exec_s = 0.0
     checks_s = 0.0
     is_read_only = brief.access == AccessMode.READ_ONLY
-    ctx_cfg = load_context_budget_config(paths)
+    base_ctx_cfg = load_context_budget_config(paths)
     prev_observed, prev_claimed, prev_pressure_state, prev_confidence, prev_epoch_id = _previous_attempt_context(task_row)
     (
         current_intent_rev, last_intent_rev, intent_changed, intent_substantial,
@@ -3890,6 +4035,23 @@ def _run_claimed_attempt(
         if isinstance(adapter, GenericCLIAdapter)
         else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
     )
+    requested_model = task_row.get("model") or brief.model
+    resolved_model = requested_model or agent.default_model
+    try:
+        if adapter_kind == "antigravity":
+            resolved_model = resolve_gemini_model(requested_model, agent.default_model)
+        elif adapter_kind == "cursor-agent":
+            resolved_model = resolve_grok_model(requested_model, agent.default_model)
+        elif requested_model == "default":
+            resolved_model = agent.default_model
+    except (AntigravityModelPolicyError, CursorModelPolicyError):
+        # Leave model rejection to build_invocation and its normal failure reporting.
+        resolved_model = None
+    effective_policy = resolve_effective_context_policy(
+        base_ctx_cfg, agent_id=agent.agent_id, adapter_kind=adapter_kind,
+        resolved_model=resolved_model, provider_channel=bucket_key, access=brief.access.value,
+    )
+    ctx_cfg = effective_policy.to_budget_config(base_ctx_cfg)
     resume_sid = (
         brief.resume_session_id or task_row.get("session_id")
         if brief.session_mode == "resume"
@@ -5118,14 +5280,9 @@ def _run_claimed_attempt(
     codex_force_unelevated = False
     codex_unelevated_fallback_used = False
     codex_unelevated_active = False
-    adapter_kind = (
-        "generic_cli"
-        if isinstance(adapter, GenericCLIAdapter)
-        else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
-    )
     ctx_machine = ContextBudgetMachine(ctx_cfg, epoch_id=active_epoch_id)
     observe_context = partial(
-        _round_context, cfg=ctx_cfg, brief=brief, tracker=budget_tracker,
+        _round_context, cfg=ctx_cfg, policy=effective_policy, brief=brief, tracker=budget_tracker,
         adapter_kind=adapter_kind, prompt_bytes=len(initial_prompt_text.encode("utf-8")),
         use_resume_delta=use_resume_delta, workspace_reused=workspace_reused,
         budget_machine=ctx_machine, is_read_only=is_read_only, epoch_id=active_epoch_id,
@@ -5318,6 +5475,15 @@ def _run_claimed_attempt(
                 breaker_snapshot[key] = rec.model_dump_json()
                 expected_opened[key] = rec.opened_at or "1970-01-01T00:00:00+00:00"
         return None
+
+    prior_session_usage: Mapping[str, int | None] | None = None
+    if adapter_kind == "antigravity" and resume_sid and prev_observed.get("session_id") == resume_sid:
+        # A previous resumed attempt persisted a delta, not a session total.
+        previous_context = prev_observed.get("context")
+        previous_mode = previous_context.get("prompt_mode") if isinstance(previous_context, dict) else None
+        if previous_mode in ("fresh_full", "fresh_epoch") or (previous_mode is None and attempt == 2):
+            missing = prev_observed.get("missing_fields") or []
+            prior_session_usage = {key: prev_observed.get(key) for key in _ROUND_USAGE_FIELDS[:4] if key not in missing}
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         breaker_snapshot.clear()
@@ -6164,7 +6330,13 @@ def _run_claimed_attempt(
                 acp_result.cost_usd,
             )
         else:
-            round_usage = _extract_round_usage(events, adapter_kind=adapter_kind)
+            round_usage = _extract_round_usage(
+                events, adapter_kind=adapter_kind, is_resume=bool(resume_sid),
+                prior_session_usage=prior_session_usage if resume_sid else None,
+            )
+            if adapter_kind == "antigravity":
+                # Wrap-up and inner retries resume this round's session, even after a fresh start.
+                prior_session_usage = _antigravity_snapshot(events)
         _accumulate_round_usage(common_obs, round_usage)
         # A crash after this point must still persist the tokens already observed for this attempt.
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
@@ -6174,7 +6346,7 @@ def _run_claimed_attempt(
         context_signal = caps.context_signal if caps else None
         context_observation = observe_context(
             events, agent_transport=agent_transport, previous=common_obs.get("context"),
-            context_signal=context_signal,
+            context_signal=context_signal, supports_history_proxy=bool(caps and caps.supports_history_proxy),
         )
         if context_observation is not None:
             common_obs["context"] = context_observation
@@ -6636,7 +6808,8 @@ def _run_claimed_attempt(
                         last_message_file=wrap_last_message_file,
                     )
                     wrapup_usage = _extract_round_usage(
-                        wrapup_events, adapter_kind=adapter_kind
+                        wrapup_events, adapter_kind=adapter_kind, is_resume=bool(session_id),
+                        prior_session_usage=prior_session_usage if session_id else None,
                     )
                     if wrapup_fence.abort_event.is_set():
                         wrapup_fence_aborted = True
@@ -6718,7 +6891,7 @@ def _run_claimed_attempt(
                 if context_observation is not None:
                     context_observation = observe_context(
                         wrapup_events, agent_transport=agent_transport, previous=context_observation, wrapup=True,
-                        context_signal=context_signal,
+                        context_signal=context_signal, supports_history_proxy=bool(caps and caps.supports_history_proxy),
                     )
                     common_obs["context"] = context_observation
             if (
