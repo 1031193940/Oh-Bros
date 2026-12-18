@@ -374,6 +374,89 @@ def test_projection_partial_family_blocks_on_legacy_failures_and_gate_verdicts()
         ) == _convergence()
 
 
+def test_projection_full_family_blocks_on_newer_legacy_failure_and_allows_newer_strict_pass() -> None:
+    older_pass_f1 = _review_row("rv1-old", "reviewer", created_at="2026-01-01T00:00:00+00:00", attempt=1)
+    strict_pass_f2 = _review_row("rv2-ok", "reviewer2", created_at="2026-01-01T00:00:00+00:00", attempt=1)
+
+    newer_legacy_failures = [
+        _review_row(
+            "rv1-new-empty-ofam",
+            "reviewer",
+            observed_family="",
+            created_at="2026-01-03T00:00:00+00:00",
+            attempt=2,
+            observed_changes={"review_verdict": "fail"},
+        ),
+        _review_row(
+            "rv1-new-empty-c-nocov",
+            "reviewer",
+            created_at="2026-01-03T00:00:00+00:00",
+            attempt=2,
+            observed_changes={"review_verdict": "fail", "contract_sha256": "", "review_coverage_ok": None},
+        ),
+        _review_row(
+            "rv1-new-no-brief",
+            "reviewer",
+            created_at="2026-01-03T00:00:00+00:00",
+            attempt=2,
+            brief_missing=True,
+            observed_changes={"review_verdict": "fail"},
+        ),
+    ]
+    for newer_fail in newer_legacy_failures:
+        # Single-family full pass path (required=1)
+        g1 = _gate(required_review_families=1, review_ok=True)
+        assert _strict_independent_review_ok(g1, [older_pass_f1, newer_fail]) is False
+        assert project_review_convergence(
+            _convergence(), g1, [older_pass_f1, newer_fail], raw_rounds=_raw_rounds()
+        ) == _convergence()
+        # Multi-family full pass path (required=2)
+        g2 = _gate(required_review_families=2, review_ok=True)
+        assert _strict_independent_review_ok(g2, [older_pass_f1, strict_pass_f2, newer_fail]) is False
+        assert project_review_convergence(
+            _convergence(), g2, [older_pass_f1, strict_pass_f2, newer_fail], raw_rounds=_raw_rounds()
+        ) == _convergence()
+
+    # Converse: older legacy fail superseded by a newer strict pass passes cleanly.
+    older_legacy_fail = _review_row(
+        "rv1-old-fail",
+        "reviewer",
+        observed_family="",
+        created_at="2026-01-01T00:00:00+00:00",
+        attempt=1,
+        observed_changes={"review_verdict": "fail", "contract_sha256": ""},
+    )
+    newer_strict_pass = _review_row("rv1-new-pass", "reviewer", created_at="2026-01-04T00:00:00+00:00", attempt=2)
+    assert _strict_independent_review_ok(_gate(required_review_families=1), [older_legacy_fail, newer_strict_pass]) is True
+    assert project_review_convergence(
+        _convergence(), _gate(required_review_families=1), [older_legacy_fail, newer_strict_pass], raw_rounds=_raw_rounds()
+    ) is None
+
+
+def test_projection_and_strict_review_reject_asymmetric_or_mismatched_gate_lists() -> None:
+    strict_pass = _review_row("rv1", "reviewer")
+    bad_list_kwargs: list[dict[str, Any]] = [
+        {"review_verdicts": [], "delivered_review_families": ["reviewer"]},
+        {"review_verdicts": ["pass"], "delivered_review_families": []},
+        {"review_verdicts": ["pass"]},
+        {"delivered_review_families": ["reviewer"]},
+        {"review_verdicts": ["pass"], "delivered_review_families": ["reviewer", "reviewer"]},
+        {"review_verdicts": ["pass", "pass"], "delivered_review_families": ["reviewer", "reviewer"]},
+    ]
+    for extra in bad_list_kwargs:
+        # Full-family path (required=1)
+        g_full = _gate(required_review_families=1, review_ok=True, **extra)
+        assert _strict_independent_review_ok(g_full, [strict_pass]) is False, extra
+        assert project_review_convergence(
+            _convergence(), g_full, [strict_pass], raw_rounds=_raw_rounds()
+        ) == _convergence(), extra
+        # Partial-family path (required=2)
+        g_partial = _gate(required_review_families=2, review_ok=False, **extra)
+        assert project_review_convergence(
+            _convergence(), g_partial, [strict_pass], raw_rounds=_raw_rounds()
+        ) == _convergence(), extra
+
+
 def test_projection_keeps_round_cap_when_not_currently_verified() -> None:
     gate = _gate(proof_passed=False)
     tasks = [_review_row("rv1", "reviewer")]

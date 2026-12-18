@@ -705,6 +705,47 @@ def same_open_round(
     return False
 
 
+def _gate_review_lists_consistent(
+    gate: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """Reject explicitly supplied but malformed, asymmetric, or mismatched gate review lists."""
+    if "review_verdicts" not in gate and "delivered_review_families" not in gate:
+        return True
+    raw_verdicts = gate.get("review_verdicts")
+    raw_delivered = gate.get("delivered_review_families")
+    if (
+        isinstance(raw_verdicts, (str, bytes, bytearray))
+        or not isinstance(raw_verdicts, Sequence)
+        or isinstance(raw_delivered, (str, bytes, bytearray))
+        or not isinstance(raw_delivered, Sequence)
+    ):
+        return False
+    if len(raw_verdicts) != len(latest) or len(raw_delivered) != len(latest):
+        return False
+    if any(not isinstance(v, str) or v.strip().casefold() != "pass" for v in raw_verdicts):
+        return False
+    delivered: set[str] = set()
+    for fam in raw_delivered:
+        if not isinstance(fam, str):
+            return False
+        norm = fam.strip().casefold()
+        if not norm or norm not in latest or norm in delivered:
+            return False
+        delivered.add(norm)
+    return delivered == set(latest)
+
+
+def _compat_reviews_consistent(
+    gate: Mapping[str, Any],
+    tasks: Sequence[Mapping[str, Any]],
+    latest: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    if not _gate_review_lists_consistent(gate, latest):
+        return False
+    compat_latest = _latest_reviews_by_family(gate, tasks, strict_contract=False)
+    return compat_latest == latest and all(item["passed"] for item in compat_latest.values())
+
+
 def _strict_independent_review_ok(
     gate: Mapping[str, Any] | None,
     tasks: Sequence[Mapping[str, Any]],
@@ -724,7 +765,11 @@ def _strict_independent_review_ok(
     if required is None:
         return False
     latest = _latest_reviews_by_family(gate, tasks)
-    return len(latest) >= required and all(item["passed"] for item in latest.values())
+    return (
+        len(latest) >= required
+        and all(item["passed"] for item in latest.values())
+        and _compat_reviews_consistent(gate, tasks, latest)
+    )
 
 
 def _latest_round_passed(
@@ -805,29 +850,11 @@ def project_review_convergence(
         return None
     required = _required_review_families(gate)
     latest = _latest_reviews_by_family(gate, tasks)
-    gate_blocks_partial = False
-    raw_verdicts = gate.get("review_verdicts")
-    if raw_verdicts is not None:
-        if isinstance(raw_verdicts, (str, bytes, bytearray)) or not isinstance(raw_verdicts, Sequence):
-            gate_blocks_partial = True
-        elif len(raw_verdicts) > len(latest) or any(
-            not isinstance(v, str) or v.strip().casefold() != "pass" for v in raw_verdicts
-        ):
-            gate_blocks_partial = True
-    raw_delivered = gate.get("delivered_review_families")
-    if raw_delivered is not None:
-        if isinstance(raw_delivered, (str, bytes, bytearray)) or not isinstance(raw_delivered, Sequence):
-            gate_blocks_partial = True
-        elif any(not isinstance(f, str) or f.strip().casefold() not in latest for f in raw_delivered):
-            gate_blocks_partial = True
-    compat_latest = _latest_reviews_by_family(gate, tasks, strict_contract=False)
     if (
         required is not None
         and 0 < len(latest) < required
-        and not gate_blocks_partial
         and all(item["passed"] for item in latest.values())
-        and set(compat_latest) == set(latest)
-        and all(item["passed"] for item in compat_latest.values())
+        and _compat_reviews_consistent(gate, tasks, latest)
     ):
         return None
     return halt_payload()

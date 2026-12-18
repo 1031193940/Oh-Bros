@@ -201,6 +201,23 @@ def test_explicit_integration_verified_and_delivery_ready():
     assert "暂不可应用" in partial_brief and "已就绪" not in partial_brief
     assert "暂不可应用" in partial_human and "已就绪" not in partial_human
 
+    # Explicit delivery_ready=True with integration_verified=None must NOT fall back to checkpoint batch_verified.
+    for status_name in ("completed_needs_review", "completed_ready_for_apply"):
+        for run_row in ({}, {"integration_branch": "oh-bros/int"}):
+            partial_deliv = dict(
+                run=run_row, tasks=[], pending_decisions=[],
+                runtime_checkpoint={"state": {"status": status_name, "batch_verified": True}},
+            )
+            sum_deliv = hv.summarize_run_state(**partial_deliv, integration_verified=None, delivery_ready=True)
+            assert sum_deliv["verification"] == "尚未确认检查通过"
+            assert "批量检查已通过" not in sum_deliv["verification"]
+            assert "暂不可应用" in sum_deliv["delivery"]
+            assert "已就绪" not in sum_deliv["delivery"]
+            brief_deliv = hv.build_reader_brief(**partial_deliv, integration_verified=None, delivery_ready=True)
+            human_deliv = hv.format_human_summary(**partial_deliv, integration_verified=None, delivery_ready=True)
+            assert "已就绪" not in brief_deliv and "批量检查已通过" not in brief_deliv
+            assert "已就绪" not in human_deliv and "批量检查已通过" not in human_deliv
+
     # Pure legacy call (both None) preserves legacy ready inference.
     legacy_summary = hv.summarize_run_state(**ready)
     assert "已就绪，等待应用" in legacy_summary["delivery"]

@@ -233,10 +233,10 @@ def summarize_run_state(
     interrupted = bool(effective_interrupt) or (
         status == "interrupted_one_way_door" and not stale_apply_interrupt
     )
-    if integration_verified is not None:
-        verified = integration_verified is True
-    else:
+    if integration_verified is None and delivery_ready is None:
         verified = state.get("batch_verified", run.get("batch_verified")) is True and not interrupted
+    else:
+        verified = integration_verified is True
     verification = "批量检查已通过" if verified else "尚未确认检查通过"
     count = len(pending_decisions) or waiting
     pending = f"待人工决策 {count} 项" if count else "暂无待决策事项"
