@@ -118,6 +118,10 @@ def apply_safe_env_overrides(
     return env
 
 
+def is_offline_network_policy(brief: TaskBrief) -> bool:
+    return brief.network_policy in ("offline", "scoped")
+
+
 @dataclass(frozen=True, kw_only=True)
 class AdapterCapabilities:
     """Execution policy owned by the resolved adapter, independent of discovery and aliases."""
@@ -128,6 +132,7 @@ class AdapterCapabilities:
     context_signal: Literal["reported_window", "per_step_total", "cumulative_only", "none"] = "none"
     fresh_session_supported: bool = True
     supports_history_proxy: bool = False
+    read_only_offline_enforced: bool = False
 
 
 @dataclass

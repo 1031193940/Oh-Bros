@@ -383,7 +383,7 @@ def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_pat
             risk="medium",
             access="read_only",
             review_target="integration",
-            agent="native:self",
+            agent="native:research",
         )
     )
     assert rev_nat["ok"] is True

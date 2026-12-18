@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import (
+    AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides, is_offline_network_policy,
+)
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
 
@@ -286,7 +288,10 @@ def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) ->
 
 class CodexAdapter:
     agent_id = "codex"
-    capabilities = AdapterCapabilities(direct_read_only=True, resume=True, context_signal="cumulative_only")
+    capabilities = AdapterCapabilities(
+        direct_read_only=True, resume=True, context_signal="cumulative_only",
+        read_only_offline_enforced=True,
+    )
 
     def build_invocation(
         self,
@@ -353,6 +358,7 @@ class CodexAdapter:
                             f"({drift_reason}); task sandbox remains {sandbox}."
                         )
 
+        network_override = ["-c", 'web_search="disabled"'] if is_offline_network_policy(brief) else []
         if resume_session_id:
             argv: list[str] = [agent.selected_binary, "exec", "resume"]
             if model and model != "default":
@@ -369,6 +375,7 @@ class CodexAdapter:
                     "-c",
                     "notify=[]",
                     *windows_override,
+                    *network_override,
                     "--skip-git-repo-check",
                     "--json",
                     "-o",
@@ -390,6 +397,7 @@ class CodexAdapter:
                     "-c",
                     "notify=[]",
                     *windows_override,
+                    *network_override,
                     "-s",
                     sandbox,
                     "-C",

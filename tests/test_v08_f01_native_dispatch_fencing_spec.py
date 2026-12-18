@@ -124,7 +124,7 @@ def test_prepare_decide_ack_and_replay_end_to_end():
     def submit(text, **kwargs):
         return json.loads(mcp.oh_bros_report_submit("run", tid, text, **credentials(ack), **kwargs))
 
-    first = submit("original", files_touched=["a.py"])
+    first = submit("original", duration_s=1.0)
     assert first["ok"], first
     ledger = Ledger(paths.db_path)
     newer = ledger.record_decision(run_id="run", task_id=tid, expected_revision=first["revision"],
@@ -135,9 +135,9 @@ def test_prepare_decide_ack_and_replay_end_to_end():
     report.write_text("sentinel")
     mission = paths.runs_dir / "run" / "MISSION.md"
     mission.write_text("sentinel")
-    assert submit("original", files_touched=["a.py"]) == {**first, "idempotent_replay": True}
-    for text, kwargs in [("different", {"files_touched": ["a.py"]}), ("original", {}),
-                         ("original", {"files_touched": ["a.py"], "succeeded": False})]:
+    assert submit("original", duration_s=1.0) == {**first, "idempotent_replay": True}
+    for text, kwargs in [("different", {"duration_s": 1.0}), ("original", {"duration_s": 2.0}),
+                         ("original", {"duration_s": 1.0, "succeeded": False})]:
         rejected = submit(text, **kwargs)
         assert not rejected["ok"] and "native_grant_payload_mismatch" in rejected["error"]
     assert snapshot(ledger) == before

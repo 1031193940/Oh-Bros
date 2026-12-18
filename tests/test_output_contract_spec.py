@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "plugins/oh-bros"
 INSTALLED = ROOT / "src/oh_bros/assets/plugin"
 SPEC = ROOT / "docs/dev/output-ux/spec.md"
-SKILLS = ("orchestrate", "review", "bugfix", "interrogate", "how", "why", "arena")
+SKILLS = ("orchestrate", "review", "bugfix", "interrogate", "how", "why", "arena", "forge")
 RULES = "rules/AGENTS.md"
 BACKSTAGE = (
     "task_id", "lane", "risk_static", "ratchet_events", "lease_token", "worktree_path",
@@ -43,6 +43,10 @@ def test_installed_host_contract(rel: str) -> None:
     reply = " ".join(reply.split())
     assert re.search(r"No inline [^.]*\bcall chains\b", reply)
     assert "verified OB-" in reply
+    if rel == "skills/bros-forge/SKILL.md":
+        assert len(raw) <= 12000
+        for cue in ("open questions", "path:line", "diff", "MISSION.md"):
+            assert cue in reply
     if rel in {"skills/bros-orchestrate/SKILL.md", "skills/bros-review/SKILL.md"}:
         assert re.search(r'Bad: "[^"]+" Good: "[^"]+"', reply)
 

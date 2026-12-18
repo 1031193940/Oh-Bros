@@ -371,7 +371,10 @@ def _error_info(event: dict[str, Any]) -> tuple[str, bool]:
 
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
-    capabilities = AdapterCapabilities(direct_read_only=True, resume=True, context_signal="per_step_total")
+    capabilities = AdapterCapabilities(
+        direct_read_only=True, resume=True, context_signal="per_step_total",
+        read_only_offline_enforced=False,  # No verified Cordis web-tool plugin ID yet.
+    )
 
     def build_invocation(
         self,

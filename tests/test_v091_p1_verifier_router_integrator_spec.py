@@ -148,7 +148,7 @@ def test_discovered_flagship_host_meets_critical_effort(discovery, effort):
     ))
     host = next(a for a in discovery.discover(mode="quick") if a.agent_id == "native:self")
     decision = Router(discovery.ledger, discovery.paths).route(
-        TaskBrief(goal="critical", agent=host.agent_id, risk="critical"), [host],
+        TaskBrief(goal="critical", agent=host.agent_id, role="implement", access="write", risk="critical"), [host],
     )
     assert decision.selected_agent == host, decision.filtered_out
     assert decision.selected_effort == effort and not decision.degraded_reason
@@ -160,17 +160,17 @@ def test_native_critical_opt_in_only_waives_self_effort(oh_env):
     option = _tri_agent().model_options[0]
     option.efforts = ["default"]
     host = _agent("native:self", "google", [option], executor=ExecutorKind.NATIVE)
-    denied = route(oh_env, [host], agent=host.agent_id, risk="critical")
+    denied = route(oh_env, [host], agent=host.agent_id, role="implement", access="write", risk="critical")
     reason = denied.filtered_out[host.agent_id]
     assert reason.startswith("cannot meet min_effort 'xhigh'")
     assert "host_model.json" in reason and "routing.native_critical_eligible: true" in reason
     configure(oh_env, native_critical_eligible=True)
     assert load_routing_policy(oh_env)[0].compact_dict() == {"native_critical_eligible": True}
-    assert route(oh_env, [host], agent=host.agent_id, risk="critical").selected_agent == host
+    assert route(oh_env, [host], agent=host.agent_id, role="implement", access="write", risk="critical").selected_agent == host
     other = _agent("native:research", "google", [option], executor=ExecutorKind.NATIVE)
     assert route(oh_env, [other], agent=other.agent_id, risk="critical").selected_agent is None
     host.model_options = [_tri_agent().model_options[1]]
-    assert route(oh_env, [host], agent=host.agent_id, risk="critical").selected_agent is None
+    assert route(oh_env, [host], agent=host.agent_id, role="implement", access="write", risk="critical").selected_agent is None
 
 
 @pytest.mark.parametrize("agent_id", ["cursor-agent", "custom-cursor"])

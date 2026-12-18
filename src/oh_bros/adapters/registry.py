@@ -57,6 +57,19 @@ def adapter_declares_direct_read_only(adapter: Any) -> bool:
     return caps is not None and caps.direct_read_only is True
 
 
+def adapter_declares_read_only_offline(adapter_key: str) -> bool:
+    """Only a registered built-in can explicitly guarantee offline read-only execution."""
+    factory = _BUILTIN_ADAPTERS.get(adapter_key)
+    caps = adapter_capabilities(factory()) if factory is not None else None
+    return caps is not None and caps.read_only_offline_enforced is True
+
+
+def agent_adapter_supports_read_only_offline(agent_id: str, adapter: str | None = None) -> bool:
+    if not agent_id or agent_id != agent_id.strip() or agent_id.startswith("native:") or agent_id == "generic_cli":
+        return False
+    return adapter_declares_read_only_offline(agent_id if adapter is None else adapter)
+
+
 def adapter_declares_resume(adapter: Any) -> bool | None:
     caps = adapter_capabilities(adapter)
     return caps.resume if caps is not None and isinstance(caps.resume, bool) else None

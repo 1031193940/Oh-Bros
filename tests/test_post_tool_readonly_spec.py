@@ -54,7 +54,7 @@ def test_read_has_no_edit_context(tmp_path, name, key):
     assert hooks._edit_context(payload) == (hooks._normalize_root(str(tmp_path)), None)
 
 
-@pytest.mark.parametrize("command", ["/bros-arena", "/bros-how", "/bros-why", "/bros-interrogate"])
+@pytest.mark.parametrize("command", ["/bros-arena", "/bros-how", "/bros-why", "/bros-interrogate", "/bros-forge"])
 def test_explicit_reads_never_trigger_delegation_or_review(repo, command):
     payload = _turn(repo, command)
     assert hooks.handle_pre_invocation(payload) == {}

@@ -221,7 +221,7 @@ def test_default_capability_order_with_empty_preferences(
 @pytest.mark.parametrize(("role", "without", "expected"), [
     (TaskRole.DESIGN, {"claude-code"}, ("codex", "openai")),
     (TaskRole.DESIGN, {"claude-code", "codex"}, ("cursor-agent", "cursor")),
-    (TaskRole.DESIGN, {"claude-code", "codex", "cursor-agent"}, ("native:self", "google")),
+    (TaskRole.DESIGN, {"claude-code", "codex", "cursor-agent"}, ("omp", "deepseek")),
     (TaskRole.VERIFY_REVIEW, {"claude-code", "codex", "cursor-agent", "native:self"}, ("omp", "deepseek")),
     (TaskRole.IMPLEMENT, {"claude-code", "codex", "cursor-agent"}, ("deepseek-harness", "deepseek-official")),
     (TaskRole.EXPLORE, {"claude-code", "codex", "cursor-agent"}, ("native:research", "google")),

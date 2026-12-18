@@ -24,7 +24,19 @@ from test_v091_p0_p1_adapters_budget_spec import discovery as discovery
 
 def _read(request="inspect", **kwargs):
     return json.loads(mcp.oh_bros_prepare(
-        "run", request, str(Path.cwd()), "inspect", role="explore", agent="native:self", **kwargs,
+        "run", request, str(Path.cwd()), "inspect", role="explore", agent="native:research", **kwargs,
+    ))
+
+
+def _critical_write(tmp_path, **kwargs):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src/a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return json.loads(mcp.oh_bros_prepare(
+        "run", "implement", str(repo), "update a", role="implement", access="write",
+        write_scope=["src/a.py"], agent="native:self", risk="critical",
+        acceptance_criteria=[{"id": "compile", "text": "compile", "check": native._check("-m py_compile src/a.py")}],
+        **kwargs,
     ))
 
 
@@ -87,13 +99,13 @@ def test_direct_and_dependencies(discovery):
 
 
 @pytest.mark.parametrize("effort,override", [("xhigh", False), ("max", False), ("default", True)])
-def test_native_critical(discovery, effort, override):
+def test_native_critical(tmp_path, discovery, effort, override):
     paths = discovery.paths
     (paths.data_dir / "host_model.json").write_text(json.dumps(
         {"modelName": "gpt-5", "effort": effort, "verified": True}
     ))
     configure(paths, native_critical_eligible=override)
-    prep = _read(risk="critical", tool_budget_mode="strict", max_tool_calls=17)
+    prep = _critical_write(tmp_path, tool_budget_mode="strict", max_tool_calls=17)
     assert prep["ok"], prep
     tid = prep["task_id"]
 
@@ -110,15 +122,15 @@ def test_native_critical(discovery, effort, override):
     assert stored().tool_budget_mode == "disabled" and stored().max_tool_calls == 17
 
 
-def test_critical_denied(discovery):
+def test_critical_denied(tmp_path, discovery):
     paths = discovery.paths
     (paths.data_dir / "host_model.json").write_text(json.dumps(
         {"modelName": "gpt-5", "effort": "high", "verified": True}
     ))
-    rejected = _read(risk="critical")
+    rejected = _critical_write(tmp_path)
     assert not rejected["ok"] and rejected["error"].startswith("cannot meet min_effort 'xhigh'")
     configure(paths, native_critical_eligible=True)
-    prep = _read(risk="critical")
+    prep = _critical_write(tmp_path)
     assert prep["ok"], prep
     configure(paths, native_critical_eligible=False)
     for action in ("continue", "reroute"):
@@ -215,7 +227,7 @@ def test_git_base_warning(tmp_path, discovery):
     assert all(s in warning for s in (branch, base[:12], f"depends_on=['{tid}']"))
     assert native._git(Path(independent["worktree_path"]), "rev-parse", "HEAD") == base
     for role in ("explore", "design"):
-        read = _ok(mcp.oh_bros_prepare(native.RUN, role, str(repo), "inspect", role=role, agent="native:self"))
+        read = _ok(mcp.oh_bros_prepare(native.RUN, role, str(repo), "inspect", role=role, agent="native:research"))
         assert read["stale_base_warning"] == warning
     child = native._prepare_native_self(repo, "child", depends_on=[tid], acceptance_criteria=checks)
     assert child["ok"] and "stale_base_warning" not in child, child

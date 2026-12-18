@@ -192,6 +192,7 @@ def test_extract_user_input_priority_and_normalization() -> None:
         "/bros-bugfix 切换 LOD 闪烁，如何修？",
         "请用/bros-bugfix直接修复",
         "bros-bugfix",
+        "/bros-forge",
         "> /bros-bugfix cited example\n\n/BROS-BUGFIX reproduce it",
         "bros-arena",
         "请用 /bros-arena 对比",
@@ -228,6 +229,8 @@ def test_explicit_command_matrix_matches(text: str) -> None:
         "示例\n```text\n/bros-bugfix 直接修复\n```",
         "参见 [/bros-bugfix](docs/dev/bros-bugfix/spec.md)",
         "> /bros-bugfix 直接修复",
+        "skills/bros-forge/SKILL.md",
+        "> /bros-forge",
         "- > 引用 /BROS-BUGFIX 请直接修复",
     ],
 )
@@ -686,7 +689,7 @@ def test_managed_invoke_activates_only_valid_managed_dispatch(paths, tmp_path) -
         request_id="invoke-ok",
         project_root=str(workspace),
         brief=TaskBrief(goal="inspect"),
-        agent_id="native:self",
+        agent_id="native:research",
         family="google",
         model=None,
         effort=None,
@@ -695,7 +698,10 @@ def test_managed_invoke_activates_only_valid_managed_dispatch(paths, tmp_path) -
     payload = {
         "conversationId": "tab-invoke",
         "workspaceRoot": str(workspace),
-        "toolCall": {"name": "invoke_subagent", "args": {"Prompt": f"[oh-bros task={task_id}] inspect files"}},
+        "toolCall": {
+            "name": "invoke_subagent",
+            "args": {"TypeName": "research", "Prompt": f"[oh-bros task={task_id}] inspect files"},
+        },
     }
     assert hooks_cmd.handle_pre_tool(payload) == {"decision": "allow"}
     assert _state(paths, "tab-invoke")["explicit_oh_bros"] is True

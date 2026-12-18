@@ -285,6 +285,7 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "kimi-code"
     buffers_tool_start = True
     capabilities = AdapterCapabilities(
+        read_only_offline_enforced=True,
         direct_read_only=True, resume=True, text_stdout=True, retained_access_label="A Kimi",
         context_signal="none",
     )

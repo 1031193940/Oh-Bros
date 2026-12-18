@@ -3203,7 +3203,7 @@ class Ledger:
                 conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
                 conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             elif decision == DecisionKind.ACKNOWLEDGE_FINDINGS:
-                # A completed review/explore outcome: immutable, releases every lease, keeps integration proof.
+                # Completed read-only task (review/explore/design): immutable, releases leases, keeps integration proof.
                 next_state = TaskState.FINDINGS_LOGGED.value
                 conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
                 conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))

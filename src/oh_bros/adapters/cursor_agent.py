@@ -19,6 +19,7 @@ from oh_bros.adapters.base import (
     NormalizedEvent,
     apply_safe_env_overrides,
     env_override_has_value,
+    is_offline_network_policy,
 )
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
@@ -298,6 +299,7 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
     capabilities = AdapterCapabilities(
+        read_only_offline_enforced=True,
         direct_read_only=True, resume=True, retained_access_label="A cursor-agent",
         context_signal="cumulative_only",
     )
@@ -309,6 +311,7 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
         sandbox_mode: str = SANDBOX_NATIVE, disable_shell_tools: bool = False, resume_access: AccessMode | None = None,
     ) -> InvocationSpec:
         read_only = brief.access == AccessMode.READ_ONLY
+        offline = is_offline_network_policy(brief)
         if resume_session_id and resume_access == AccessMode.WRITE and read_only:
             raise ValueError("A cursor-agent write session cannot resume with read-only access.")
         assert agent.selected_binary, "cursor-agent binary missing"
@@ -351,6 +354,11 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             k.upper() == "CURSOR_CONFIG_DIR" and env_override_has_value(k, v)
             for k, v in overrides.items()
         )
+        if read_only and offline and has_custom_config_dir:
+            raise CursorSandboxPolicyError(
+                "Read-only offline/scoped cursor-agent requires managed WebFetch and WebSearch deny rules.",
+                "Remove the custom CURSOR_CONFIG_DIR binding to use the attempt's cli-config.json.",
+            )
         if read_only and not has_os_sandbox and has_custom_config_dir:
             # Refuse a bound profile: overwriting user permissions or skipping the deny rules is unsafe.
             raise CursorSandboxPolicyError(
@@ -361,6 +369,8 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             deny = ["Mcp(*)"]
             if read_only or disable_shell_tools:
                 deny.append("Shell(*)")
+            if offline:
+                deny.extend(["WebFetch", "WebSearch"])
             # chats/ session state lives under CURSOR_CONFIG_DIR while auth.json remains independent.
             config_dir = _managed_cursor_config_dir(attempt_dir)
             config_file = config_dir / "cli-config.json"

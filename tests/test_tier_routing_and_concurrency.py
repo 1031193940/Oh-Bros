@@ -1280,7 +1280,7 @@ def test_decide_reroute_cas_loss_cleans_handoff_and_accept_integration_error_is_
 
     monkeypatch.setattr(Ledger, "record_decision", _lose_cas)
     data = json.loads(
-        mcp_server.oh_bros_decide(run_id="r-cas", task_id=tid, revision=1, decision="reroute", reroute_agent="native:self")
+        mcp_server.oh_bros_decide(run_id="r-cas", task_id=tid, revision=1, decision="reroute", reroute_agent="native:research")
     )
     assert data["ok"] is False and "Revision mismatch" in data["error"]
     handoffs = oh_env.runs_dir / "r-cas" / "handoffs"

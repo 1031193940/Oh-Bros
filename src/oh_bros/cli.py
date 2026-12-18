@@ -406,6 +406,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show runs or task ledger for a run.")
     p_st.add_argument("--run-id", default=None)
     p_st.add_argument("--json", action="store_true", dest="as_json")
+    p_st.add_argument("--save-state", metavar="FILE", help="Save a UTF-8 JSON host snapshot, or - for stdin.")
+    p_st.add_argument("--project-root", help="Project root required by --save-state.")
+    p_st.add_argument("--objective", help="Run objective for --save-state (defaults to snapshot direction).")
 
     # autonomous DAG runtime (never applies to the main workspace)
     p_run = sub.add_parser("run", help="Execute a validated partition plan without applying it.")
@@ -496,6 +499,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
+
+
+def _save_status_state(args: argparse.Namespace) -> int:
+    blocked = _guard_or_none()
+    if blocked is not None:
+        return blocked
+    if not args.run_id or not (args.project_root or "").strip():
+        _cli_error("invalid_arguments", ValueError("--save-state requires --run-id and --project-root"))
+        return 1
+
+    import sqlite3
+
+    from pydantic import ValidationError
+
+    from oh_bros.contracts import HostStateSnapshot
+    from oh_bros.storage.checkpoint import _reject_json_constant
+    from oh_bros.storage.host_state import MAX_HOST_STATE_BYTES, host_state_rel_ref, save_host_state
+    from oh_bros.storage.sqlite_ledger import Ledger
+    from oh_bros.task_ops import _run_prepare_lock
+
+    try:
+        run_id = _validate_cli_run_id(args.run_id)
+    except ValueError as exc:
+        _cli_error("invalid_run_id", exc)
+        return 1
+    try:
+        if args.save_state == "-":
+            raw = getattr(sys.stdin, "buffer", sys.stdin).read(MAX_HOST_STATE_BYTES + 1)
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+        else:
+            with Path(args.save_state).open("rb") as stream:
+                raw = stream.read(MAX_HOST_STATE_BYTES + 1)
+        if len(raw) > MAX_HOST_STATE_BYTES:
+            raise ValueError(f"host state exceeds {MAX_HOST_STATE_BYTES} bytes")
+        snapshot = HostStateSnapshot.model_validate(json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant))
+        if snapshot.run_id != run_id:
+            raise ValueError("host state run_id mismatch")
+        project_root = str(Path(args.project_root).expanduser().resolve())
+        paths = resolve_paths()
+        ensure_dirs(paths)
+        with _run_prepare_lock(run_id, paths):
+            ledger = Ledger(paths.db_path)
+            ledger.ensure_run(run_id, project_root, objective=args.objective or snapshot.direction)
+            _, digest = save_host_state(paths.runs_dir / run_id, snapshot)
+    except ValidationError as exc:
+        _cli_error("invalid_host_state", ValueError(exc.errors(include_input=False)[0]["msg"]))
+        return 1
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        _cli_error("invalid_host_state", exc)
+        return 1
+    print(json.dumps({
+        "ok": True, "run_id": run_id, "host_state_ref": host_state_rel_ref(run_id), "sha256": digest,
+        "version": snapshot.version, "round": snapshot.round, "max_rounds": snapshot.max_rounds,
+        "status": snapshot.status,
+    }))
+    return 0
 
 
 def _human_run_summary(
@@ -721,24 +781,34 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "status":
+        if args.save_state is not None:
+            return _save_status_state(args)
+        from oh_bros.storage.host_state import _host_state_exists, host_state_rel_ref
         from oh_bros.storage.sqlite_ledger import Ledger
 
         paths = resolve_paths()
         ledger = Ledger(paths.db_path)
+        if args.run_id:
+            try:
+                run_id = _validate_cli_run_id(args.run_id)
+            except ValueError as exc:
+                _cli_error("invalid_run_id", exc)
+                return 1
         if args.format == "human" and not args.as_json:
             if args.run_id:
-                try:
-                    run_id = _validate_cli_run_id(args.run_id)
-                except ValueError as exc:
-                    _cli_error("invalid_run_id", exc)
-                    return 1
                 print(_human_run_summary(run_id, ledger, paths.runs_dir))
             else:
                 runs = ledger.list_runs(limit=20)
                 print("\n".join(f"{row['run_id']}: {row['status']}" for row in runs) or "暂无运行记录。")
             return 0
         if args.run_id:
+            try:
+                ref = host_state_rel_ref(run_id) if _host_state_exists(paths.runs_dir / run_id) else None
+            except OSError as exc:
+                _cli_error("invalid_host_state", exc)
+                return 1
             data = {
+                "host_state_ref": ref,
                 "run": ledger.get_run(args.run_id),
                 "tasks": ledger.list_tasks(args.run_id),
                 "integrations": ledger.list_integrations(args.run_id),

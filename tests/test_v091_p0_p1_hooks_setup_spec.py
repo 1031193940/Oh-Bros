@@ -54,7 +54,7 @@ def test_generated_matcher_and_release_guard(tmp_path):
         validate(tmp_path, venv)
 
 
-@pytest.mark.parametrize("name", ["how", "why", "arena", "interrogate"])
+@pytest.mark.parametrize("name", ["how", "why", "arena", "forge", "interrogate"])
 def test_native_skills_use_ack_replacements(name):
     rel = Path("skills", f"bros-{name}", "SKILL.md")
     source = (ROOT / "plugins/oh-bros" / rel).read_bytes()

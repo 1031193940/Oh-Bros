@@ -89,6 +89,7 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "omp"
     buffers_tool_start = False
     capabilities = AdapterCapabilities(
+        read_only_offline_enforced=True,
         direct_read_only=True, resume=False, retained_access_label="An omp",
         context_signal="per_step_total",
     )
