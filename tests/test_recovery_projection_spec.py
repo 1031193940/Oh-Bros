@@ -293,9 +293,85 @@ def _raw_rounds(state_id: str = "state-1") -> list[list[tuple[Any, ...]]]:
 
 
 def test_projection_partial_pending_family_exception_hides_round_cap() -> None:
-    gate = _gate(required_review_families=2, review_pending={"family": "reviewer2"})
+    gate = _gate(
+        required_review_families=2,
+        review_pending={"family": "reviewer2"},
+        review_verdicts=["pass"],
+        delivered_review_families=["reviewer"],
+    )
     tasks = [_review_row("rv1", "reviewer")]
     assert project_review_convergence(_convergence(), gate, tasks, raw_rounds=_raw_rounds()) is None
+
+
+def test_projection_partial_family_blocks_on_legacy_failures_and_gate_verdicts() -> None:
+    strict_pass = _review_row("rv1", "reviewer", created_at="2026-01-01T00:00:00+00:00")
+    base_gate = _gate(required_review_families=2, review_ok=False)
+
+    # (a) Family 2 legacy fail with empty or missing contract_sha256 keeps halt (with and without gate verdict lists).
+    fam2_empty_contract = _review_row(
+        "rv2-empty-c", "reviewer2", observed_changes={"review_verdict": "fail", "contract_sha256": ""}
+    )
+    fam2_missing_contract = _review_row("rv2-miss-c", "reviewer2", observed_changes={"review_verdict": "fail"})
+    parsed_mc = json.loads(fam2_missing_contract["result_json"])
+    parsed_mc["observed"].pop("contract_sha256")
+    fam2_missing_contract["result_json"] = json.dumps(parsed_mc)
+    for legacy_row in (fam2_empty_contract, fam2_missing_contract):
+        assert project_review_convergence(
+            _convergence(), base_gate, [strict_pass, legacy_row], raw_rounds=_raw_rounds()
+        ) == _convergence()
+        assert project_review_convergence(
+            _convergence(),
+            _gate(
+                required_review_families=2,
+                review_ok=False,
+                review_verdicts=["pass", "fail"],
+                delivered_review_families=["reviewer", "reviewer2"],
+            ),
+            [strict_pass, legacy_row],
+            raw_rounds=_raw_rounds(),
+        ) == _convergence()
+
+    # (b) Newer legacy fail on family 1 superseding family 1 older strict pass keeps halt.
+    fam1_newer_legacy_fail = _review_row(
+        "rv1-new-fail",
+        "reviewer",
+        created_at="2026-01-03T00:00:00+00:00",
+        attempt=2,
+        observed_changes={"review_verdict": "fail", "contract_sha256": ""},
+    )
+    assert project_review_convergence(
+        _convergence(), base_gate, [strict_pass, fam1_newer_legacy_fail], raw_rounds=_raw_rounds()
+    ) == _convergence()
+
+    # (c) Gate reporting non-pass verdict, extra delivered family, or malformed verdict sequence keeps halt.
+    for blocking_gate in (
+        _gate(required_review_families=2, review_ok=False, review_verdicts=["pass", "fail"]),
+        _gate(required_review_families=2, review_ok=False, delivered_review_families=["reviewer", "reviewer2"]),
+        _gate(required_review_families=2, review_ok=False, review_verdicts="pass"),
+        _gate(required_review_families=2, review_ok=False, delivered_review_families="reviewer"),
+    ):
+        assert project_review_convergence(
+            _convergence(), blocking_gate, [strict_pass], raw_rounds=_raw_rounds()
+        ) == _convergence()
+
+    # (d) Family 2 legacy fail with missing brief_json, brief omitting review_target, missing observed.family, or missing result.attempt keeps halt.
+    fam2_no_brief = _review_row(
+        "rv2-no-brief", "reviewer2", brief_missing=True, observed_changes={"review_verdict": "fail"}
+    )
+    fam2_brief_no_target = _review_row(
+        "rv2-brief-notarget", "reviewer2", brief_override="{}", observed_changes={"review_verdict": "fail"}
+    )
+    fam2_no_obs_fam = _review_row("rv2-no-ofam", "reviewer2", observed_changes={"review_verdict": "fail"})
+    parsed_of = json.loads(fam2_no_obs_fam["result_json"])
+    parsed_of["observed"].pop("family")
+    fam2_no_obs_fam["result_json"] = json.dumps(parsed_of)
+    fam2_no_attempt = _review_row(
+        "rv2-no-att", "reviewer2", include_attempt=False, observed_changes={"review_verdict": "fail"}
+    )
+    for legacy_row in (fam2_no_brief, fam2_brief_no_target, fam2_no_obs_fam, fam2_no_attempt):
+        assert project_review_convergence(
+            _convergence(), base_gate, [strict_pass, legacy_row], raw_rounds=_raw_rounds()
+        ) == _convergence()
 
 
 def test_projection_keeps_round_cap_when_not_currently_verified() -> None:

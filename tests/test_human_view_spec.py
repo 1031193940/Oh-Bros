@@ -191,6 +191,20 @@ def test_explicit_integration_verified_and_delivery_ready():
     human = hv.format_human_summary(**ready, integration_verified=True, delivery_ready=False)
     assert "已就绪" not in brief and "已就绪" not in human
 
+    # Explicit integration_verified=True with delivery_ready=None must fail closed to 暂不可应用.
+    partial_summary = hv.summarize_run_state(**ready, integration_verified=True, delivery_ready=None)
+    assert partial_summary["verification"] == "批量检查已通过"
+    assert "暂不可应用" in partial_summary["delivery"]
+    assert "已就绪" not in partial_summary["delivery"]
+    partial_brief = hv.build_reader_brief(**ready, integration_verified=True, delivery_ready=None)
+    partial_human = hv.format_human_summary(**ready, integration_verified=True, delivery_ready=None)
+    assert "暂不可应用" in partial_brief and "已就绪" not in partial_brief
+    assert "暂不可应用" in partial_human and "已就绪" not in partial_human
+
+    # Pure legacy call (both None) preserves legacy ready inference.
+    legacy_summary = hv.summarize_run_state(**ready)
+    assert "已就绪，等待应用" in legacy_summary["delivery"]
+
 
 @pytest.mark.parametrize("applied_state,label", [("applied", "已应用"), ("applying", "正在应用")])
 def test_applied_suppresses_stale_apply_interrupt_and_halt(applied_state, label):

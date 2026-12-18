@@ -569,7 +569,10 @@ def _review_order_key(row: Mapping[str, Any]) -> tuple[str, int, str]:
 
 
 def _latest_reviews_by_family(
-    gate: Mapping[str, Any] | None, tasks: Sequence[Mapping[str, Any]]
+    gate: Mapping[str, Any] | None,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    strict_contract: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Return the latest valid independent integration review per reviewer family, fail closed."""
     if not isinstance(gate, Mapping):
@@ -609,18 +612,28 @@ def _latest_reviews_by_family(
         if str(task.get("role")) != "verify_review" or not task.get("result_json"):
             continue
         raw_brief = task.get("brief_json")
-        if not isinstance(raw_brief, (str, bytes, bytearray)) or not raw_brief:
-            continue
-        try:
-            brief_data = json.loads(raw_brief)
-        except (TypeError, ValueError, RecursionError):
-            continue
-        if not isinstance(brief_data, dict):
-            continue
-        if brief_data.get("review_target") != "integration" or brief_data.get("review_paths"):
-            continue
+        if strict_contract:
+            if not isinstance(raw_brief, (str, bytes, bytearray)) or not raw_brief:
+                continue
+            try:
+                brief_data = json.loads(raw_brief)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(brief_data, dict):
+                continue
+            if brief_data.get("review_target") != "integration" or brief_data.get("review_paths"):
+                continue
+        elif raw_brief:
+            if not isinstance(raw_brief, (str, bytes, bytearray)):
+                continue
+            try:
+                brief_data = json.loads(raw_brief)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(brief_data, dict) or brief_data.get("review_paths"):
+                continue
         observed, _claimed, missing_attempt = parse_current_result(task)
-        if not observed or missing_attempt is True:
+        if not observed or (strict_contract and missing_attempt is True):
             continue
         if observed.get("review_target") != "integration":
             continue
@@ -631,20 +644,29 @@ def _latest_reviews_by_family(
         if str(observed.get("review_policy_digest") or "") != policy_digest:
             continue
         obs_contract_sha = observed.get("contract_sha256")
-        if obs_contract_sha != contract_sha:
-            continue
+        if strict_contract:
+            if obs_contract_sha != contract_sha:
+                continue
+        else:
+            obs_contract_str = str(obs_contract_sha or "")
+            if obs_contract_str and obs_contract_str != contract_sha:
+                continue
         task_fam = str(task.get("family") or "").strip().casefold()
         obs_fam = str(observed.get("family") or "").strip().casefold()
-        if (
-            not task_fam
-            or task_fam == "unknown"
-            or not obs_fam
-            or obs_fam == "unknown"
-            or task_fam in author_families
-            or obs_fam in author_families
-            or obs_fam != task_fam
-        ):
-            continue
+        if strict_contract:
+            if (
+                not task_fam
+                or task_fam == "unknown"
+                or not obs_fam
+                or obs_fam == "unknown"
+                or task_fam in author_families
+                or obs_fam in author_families
+                or obs_fam != task_fam
+            ):
+                continue
+        else:
+            if task_fam in author_families or obs_fam in author_families:
+                continue
         if task_fam in latest:
             continue
         verdict = str(observed.get("review_verdict") or "").strip().casefold() or "unknown"
@@ -783,8 +805,29 @@ def project_review_convergence(
         return None
     required = _required_review_families(gate)
     latest = _latest_reviews_by_family(gate, tasks)
-    if required is not None and 0 < len(latest) < required and all(
-        item["passed"] for item in latest.values()
+    gate_blocks_partial = False
+    raw_verdicts = gate.get("review_verdicts")
+    if raw_verdicts is not None:
+        if isinstance(raw_verdicts, (str, bytes, bytearray)) or not isinstance(raw_verdicts, Sequence):
+            gate_blocks_partial = True
+        elif len(raw_verdicts) > len(latest) or any(
+            not isinstance(v, str) or v.strip().casefold() != "pass" for v in raw_verdicts
+        ):
+            gate_blocks_partial = True
+    raw_delivered = gate.get("delivered_review_families")
+    if raw_delivered is not None:
+        if isinstance(raw_delivered, (str, bytes, bytearray)) or not isinstance(raw_delivered, Sequence):
+            gate_blocks_partial = True
+        elif any(not isinstance(f, str) or f.strip().casefold() not in latest for f in raw_delivered):
+            gate_blocks_partial = True
+    compat_latest = _latest_reviews_by_family(gate, tasks, strict_contract=False)
+    if (
+        required is not None
+        and 0 < len(latest) < required
+        and not gate_blocks_partial
+        and all(item["passed"] for item in latest.values())
+        and set(compat_latest) == set(latest)
+        and all(item["passed"] for item in compat_latest.values())
     ):
         return None
     return halt_payload()

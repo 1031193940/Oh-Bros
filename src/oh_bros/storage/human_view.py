@@ -250,6 +250,9 @@ def summarize_run_state(
         pending = "等待人工确认应用"
     elif interrupted:
         pending = "运行中断，需人工处理"
+    effective_delivery_ready = (
+        False if (integration_verified is not None and delivery_ready is None) else delivery_ready
+    )
     if applied == "applied":
         delivery = "已应用到主分支"
     elif applied == "applying":
@@ -258,8 +261,8 @@ def summarize_run_state(
         delivery = "正在回滚"
     elif applied == "rolled_back":
         delivery = "已回滚"
-    elif delivery_ready is not None and status in ("completed_needs_review", "completed_ready_for_apply"):
-        if verified and delivery_ready is True and not (halted or repeated or interrupted or count or failed):
+    elif effective_delivery_ready is not None and status in ("completed_needs_review", "completed_ready_for_apply"):
+        if verified and effective_delivery_ready is True and not (halted or repeated or interrupted or count or failed):
             delivery = "已就绪，等待应用"
         else:
             delivery = "暂不可应用"
