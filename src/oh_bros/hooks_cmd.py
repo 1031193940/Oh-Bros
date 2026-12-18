@@ -18,21 +18,30 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from oh_bros.ports import parse_utc_iso as _parse_utc_dt
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
 from oh_bros.recursion_guard import is_worker_depth, path_inside_worker_worktree
 
+if TYPE_CHECKING:
+    from oh_bros.storage.sqlite_ledger import Ledger
+
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path).
 # The task id is CAPTURED from the `exec` argument: scanning the whole command could falsely match a
 # task id embedded in an installation directory path.
+_OH_BROS_PREFIX = r'^[ \t]*(?:&[ \t]*)?(?:"(?:[^"\r\n]*[/\\])?oh-bros(?:\.exe)?"|oh-bros(?:\.exe)?)[ \t]+'
 _ALLOWED_EXEC_RE = re.compile(
-    r'^[ \t]*(?:&[ \t]*)?(?:"(?:[^"\r\n]*[/\\])?oh-bros(?:\.exe)?"|oh-bros(?:\.exe)?)[ \t]+exec[ \t]+(t-[a-f0-9]{10})[ \t]*$',
+    _OH_BROS_PREFIX + r"exec[ \t]+(t-[a-f0-9]{10})[ \t]*$",
+    re.IGNORECASE | re.ASCII,
+)
+_RUN_COMMAND_RE = re.compile(
+    _OH_BROS_PREFIX + r"(?:run|resume)[ \t]+([A-Za-z0-9_][A-Za-z0-9._-]{0,127})[ \t]*",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -3122,6 +3131,9 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
         if missing_wts:
             rewrites.append((target_idx, prompt, missing_wts))
 
+    for run_id in dict.fromkeys(row["run_id"] for row in task_rows.values()):
+        _auto_lease_run(payload, run_id=run_id)
+
     if rewrites:
         overwritten = deepcopy(args)
         for target_idx, prompt, missing_wts in rewrites:
@@ -3197,6 +3209,62 @@ def _is_live_ledger_task(db_path: Path, task_id: str, workspace_root: str | None
     return _live_ledger_task_workspace(db_path, task_id, workspace_root)[0]
 
 
+@lru_cache(maxsize=2)  # Reuse the lightweight adapters across transcript rows, never their connections.
+def _existing_hook_ledger(db_path: Path, *, read_only: bool) -> Ledger:
+    """Use ledger transactions without migrations or lock waits on the hook path."""
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    class HookLedger(Ledger):
+        def __init__(self, path: Path) -> None:
+            self.db_path = path
+
+        def _connect(self) -> sqlite3.Connection:
+            mode = "ro" if read_only else "rw"
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode={mode}", uri=True, isolation_level=None, timeout=0,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            return conn
+
+    return HookLedger(db_path)
+
+
+def _auto_lease_run(payload: dict[str, Any], *, run_id: str | None = None, task_id: str | None = None) -> None:
+    owner = payload.get("conversationId") or payload.get("conversation_id")
+    if not isinstance(owner, str) or not owner.strip():
+        return
+    from oh_bros.storage.sqlite_ledger import ConflictError
+
+    owner = owner.strip()
+    with suppress(sqlite3.Error, ConflictError, OSError, ValueError, KeyError):
+        paths = resolve_paths()
+        ledger = _existing_hook_ledger(paths.db_path, read_only=False)
+        if task_id:
+            task = ledger.get_task(task_id)
+            if not task:
+                return
+            run_id = task["run_id"]
+        if not run_id:
+            return
+        workspace = _workspace_root(payload)
+        if not workspace:
+            session = _session_path({"conversationId": owner}, paths.data_dir)
+            if session and session.exists():
+                state = json.loads(session.read_text(encoding="utf-8-sig"))
+                if not isinstance(state, dict):
+                    return
+                workspace = state.get("workspace_root")
+        run = ledger.get_run(run_id)
+        if not run or (workspace and (run.get("norm_project_root") or _normalize_root(run["project_root"])) != workspace):
+            return
+        lease = ledger.get_run_lease(run_id)
+        if not lease:
+            ledger.acquire_run_lease(run_id, owner_id=owner, holder_kind="host", force=False)
+        elif lease["owner_id"] == owner:
+            ledger.renew_run_lease(run_id, owner_id=owner)
+
+
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate `run_command` (allow `oh-bros exec`, block direct CLIs) and `invoke_subagent`."""
     if _is_worker_hook(payload):
@@ -3220,7 +3288,8 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
     # Never allow shell chaining characters to smuggle commands alongside `oh-bros exec`
     exec_match = _ALLOWED_EXEC_RE.match(cmd)
-    if exec_match is not None and not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r")):
+    standalone = not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r"))
+    if exec_match is not None and standalone:
         # Extract the task id from the `exec` argument only: a task id embedded in the install
         # path must NEVER opt the conversation in.
         task_id = exec_match.group(1).lower()
@@ -3256,6 +3325,7 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
             )
             if live:
                 _activate_explicit_session(payload, expected_task_workspace=task_ws)
+                _auto_lease_run(payload, task_id=task_id)
             else:
                 _sync_existing_session_passthrough(payload)
         else:
@@ -3264,6 +3334,9 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
             "decision": "allow",
             "reason": "Oh-Bros approved worker execution command.",
         }
+
+    if standalone and (run_match := _RUN_COMMAND_RE.fullmatch(cmd)):
+        _auto_lease_run(payload, run_id=run_match.group(1))
 
     if _command_invokes_direct_cli(cmd):
         # Subagent identity alone says nothing about opt-in. Read the parent's open
@@ -3650,6 +3723,70 @@ def _transcript_tokens(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _resolve_host_billing_target(
+    paths: OhBrosPaths, *, conversation_id: str, bound_run_ids: Sequence[str],
+    event_created_at: str | None = None, host_call_id: str | None = None,
+) -> tuple[str | None, str]:
+    """Choose a single charge without narrowing the checkpoint broadcast."""
+    if not bound_run_ids:
+        return None, ""
+    candidates = set(bound_run_ids)
+    leased: set[str] = set()
+    matches: set[str] = set()
+    if paths.db_path.is_file():
+        ledger = _existing_hook_ledger(paths.db_path, read_only=True)
+        if host_call_id:
+            previous = ledger.find_host_call_run_id(host_call_id)
+            if previous is not None:
+                with closing(_connect_readonly(paths.db_path)) as conn:
+                    frozen = conn.execute(
+                        "SELECT 1 FROM host_usage WHERE run_id=? AND host_call_id=? AND attribution='unattributed'",
+                        (previous, host_call_id),
+                    ).fetchone()
+                if frozen:
+                    return previous, "existing_unattributed"
+                # Empty attribution preserves the original value in the checked upsert.
+                return previous, ""
+
+        owner = conversation_id.strip()
+        event_time = None
+        with suppress(OverflowError):
+            event_time = _parse_utc_dt(event_created_at)
+        for lease in ledger.list_active_run_leases():
+            run_id = lease["run_id"]
+            if run_id not in candidates:
+                continue
+            leased.add(run_id)
+            if not owner or lease["owner_id"] != owner:
+                continue
+            if event_time is not None:
+                acquired = _parse_utc_dt(lease["acquired_at"])
+                expires = _parse_utc_dt(lease["expires_at"])
+                if acquired is None or expires is None or not acquired <= event_time <= expires:
+                    continue
+            matches.add(run_id)
+        if len(matches) == 1:
+            return next(iter(matches)), "lease"
+
+        if len(candidates) > 1:
+            placeholders = ",".join("?" for _ in bound_run_ids)
+            with closing(_connect_readonly(paths.db_path)) as conn:
+                active = dict(conn.execute(
+                    "SELECT run_id, MAX(state NOT IN ('accepted','cancelled','failed','findings_logged','superseded')) "
+                    f"FROM tasks WHERE run_id IN ({placeholders}) GROUP BY run_id", bound_run_ids,
+                ))
+            # An empty run has unknown activity. Never narrow on incomplete task coverage.
+            if len(active) == len(candidates) and any(active.values()):
+                candidates = {run_id for run_id, live in active.items() if live}
+
+    if len(candidates) == 1:
+        target = next(iter(candidates))
+        # A foreign or out-of-window lease must not become a match via task filtering.
+        if target not in leased or target in matches:
+            return target, "" if len(bound_run_ids) == 1 else "single_active_run"
+    return bound_run_ids[0], "unattributed"
+
+
 def _poll_host_transcript(
     paths: OhBrosPaths, *, conversation_id: str, transcript_path: str | Path,
     bound_run_ids: Sequence[str], ledger: Any = None, allow_inject: bool = False,
@@ -3724,6 +3861,7 @@ def _poll_host_transcript(
         return None
 
     retry_from: tuple[int, int] | None = None
+    write_usage = None
     complete_bytes = 0
     records = BytesIO(chunk)
     for line in records:
@@ -3755,13 +3893,22 @@ def _poll_host_transcript(
                     from oh_bros.storage.sqlite_ledger import Ledger
 
                     ledger = Ledger(paths.db_path)
+                    write_usage = ledger.record_host_usage_checked
+                elif write_usage is None:
+                    # Injected writers retain the original API, which delegates to the checked write.
+                    write_usage = ledger.record_host_usage
                 identity = f"{conversation_id}:{step}:{created_at}:{event_type}"
-                ledger.record_host_usage(
-                    bound_run_ids[0], sha256(identity.encode("utf-8")).hexdigest()[:32],
-                    attribution="unattributed" if len(bound_run_ids) > 1 else "",
-                    input_tokens=inputs, cached_input_tokens=cached, output_tokens=outputs,
-                    source="antigravity_checkpoint" if event_type == "CHECKPOINT" else "antigravity_transcript",
+                host_call_id = sha256(identity.encode("utf-8")).hexdigest()[:32]
+                target, attribution = _resolve_host_billing_target(
+                    paths, conversation_id=conversation_id, bound_run_ids=bound_run_ids,
+                    event_created_at=created_at, host_call_id=host_call_id,
                 )
+                if target is not None and attribution != "existing_unattributed":
+                    write_usage(
+                        target, host_call_id, attribution=attribution,
+                        input_tokens=inputs, cached_input_tokens=cached, output_tokens=outputs,
+                        source="antigravity_checkpoint" if event_type == "CHECKPOINT" else "antigravity_transcript",
+                    )
             except sqlite3.OperationalError:
                 # Don't wait for a busy ledger on every row. Retry from this line with its original input baseline.
                 retry_from = (complete_bytes - len(line), last_input)
