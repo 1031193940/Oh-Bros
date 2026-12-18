@@ -70,6 +70,27 @@ def test_explicit_run_only_leases_standalone_commands(paths, ledger, verb):
     assert ledger.get_run_lease("live")["owner_id"] == "conversation"
 
 
+@pytest.mark.parametrize("command", [
+    "oh-bros resume live --json --max-workers 4",
+    'env MODE="a b" "C:\\Program Files\\oh-bros.exe" --format human resume --no-wait "live"',
+    "MODE=test oh-bros --json run --max-workers=4 'live'",
+    'oh-bros exec --feedback "review changes" {task_id} --format=human',
+])
+def test_auto_lease_with_options(paths, ledger, command):
+    task_id = _prepare(ledger, "live")
+    assert _command(paths, command.format(task_id=task_id)) == "ask"
+    assert ledger.get_run_lease("live")["owner_id"] == "conversation"
+
+
+def test_auto_lease_skips_plans_and_chained_commands(paths, ledger):
+    _prepare(ledger, "live")
+    for command in ("oh-bros run plans/dag.json --json", "oh-bros run dag.json",
+                    "oh-bros resume --json live & echo more", "oh-bros resume --format live"):
+        _command(paths, command)
+    with ledger._tx() as connection:
+        assert connection.execute("SELECT run_id FROM run_leases").fetchall() == []
+
+
 def test_managed_subagent_only_binds_after_validation(paths, ledger):
     task_id = _prepare(ledger, "live")
     prompts = [{"Prompt": f"[oh-bros task={task_id}]"}]
@@ -146,6 +167,28 @@ def test_lease_does_not_backdate_events(paths, ledger):
     _poll(paths, ["a", "b"], created_at="2000-01-01T00:00:00Z")
     row, = ledger.list_host_usage("a")
     assert row["attribution"] == "unattributed" and not ledger.list_host_usage("b")
+
+
+def test_delayed_poll_matches_expired_lease_at_event_time(paths, ledger, monkeypatch):
+    _prepare(ledger, "a", "accepted")
+    _prepare(ledger, "b")
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(sqlite_ledger, "_now", lambda: start)
+    lease = ledger.acquire_run_lease("a", owner_id="conversation")
+    monkeypatch.setattr(sqlite_ledger, "_now", lambda: start + timedelta(days=1))
+    assert not ledger.list_active_run_leases()
+
+    def resolve(timestamp):
+        return hooks._resolve_host_billing_target(
+            paths, conversation_id="conversation", bound_run_ids=["b", "a"], event_created_at=timestamp,
+        )
+
+    assert resolve((start + timedelta(seconds=1)).isoformat()) == ("a", "lease")
+    assert resolve(lease["expires_at"]) == ("a", "lease")
+    assert resolve("invalid") == ("b", "single_active_run")
+    monkeypatch.setattr(sqlite_ledger, "_now", lambda: start)
+    ledger.acquire_run_lease("b", owner_id="conversation")
+    assert resolve(lease["acquired_at"]) == ("b", "unattributed")
 
 
 def test_parallel_runs_and_replay_preserve_original_charge(paths, ledger):

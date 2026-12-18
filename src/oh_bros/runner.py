@@ -43,7 +43,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.runtime_primitives import (
@@ -1796,7 +1796,6 @@ def _record_tool_spans(
 def _accumulate_round_usage(
     common_obs: dict[str, Any],
     usage: tuple[int | None, int | None, int | None, int | None, float | None],
-    *, cumulative: bool = False,
 ) -> None:
     common_obs["rounds_total"] = int(common_obs.get("rounds_total") or 0) + 1
     reported = any(value is not None for value in usage)
@@ -1809,7 +1808,7 @@ def _accumulate_round_usage(
         if value is None:
             missing.add(key)
         else:
-            common_obs[key] = value if cumulative else common_obs.get(key, 0) + value
+            common_obs[key] = common_obs.get(key, 0) + value
     common_obs["missing_fields"] = sorted(missing)
 
 
@@ -1978,6 +1977,28 @@ def _context_events(source: Path | Sequence[NormalizedEvent]) -> Iterator[Normal
                 yield NormalizedEvent(kind="other", raw=raw)
 
 
+_ANTIGRAVITY_FIELDS = ("input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens")
+
+
+def _antigravity_token(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def _antigravity_step(raw: dict[str, Any]) -> tuple[str | None, dict[str, Any]] | None:
+    if "step_update" not in (raw.get("event"), raw.get("type")):
+        return None
+    payload = raw.get("step_update") or raw
+    if (not isinstance(payload, dict) or payload.get("state") != "DONE"
+            or payload.get("step_type") not in ("agent_response", "checkpoint")):
+        return None
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    index = payload.get("step_index")
+    step_id = str(index).strip() if type(index) is int or isinstance(index, str) else None
+    return step_id or None, usage
+
+
 def _extract_context_peak_usage(
     events_path_or_events: Path | Sequence[NormalizedEvent], *, adapter_kind: str, agent_transport: str,
 ) -> tuple[int | None, int | None, str, str, int | None]:
@@ -2002,25 +2023,15 @@ def _extract_context_peak_usage(
                 context_size = size
             continue
 
-        if adapter_kind == "antigravity" and "step_update" in (raw.get("event"), raw.get("type")):
-            payload = raw.get("step_update") or raw
-            if (not isinstance(payload, dict) or payload.get("state") != "DONE"
-                    or payload.get("step_type") not in ("agent_response", "checkpoint")):
-                continue
-            usage = payload.get("usage")
-            if not isinstance(usage, dict):
-                continue
-            uncached, cached = (
-                value if type(value := usage.get(key)) is int and value >= 0 else None
-                for key in ("input_tokens", "cache_read_tokens")
-            )
+        if adapter_kind == "antigravity" and (step := _antigravity_step(raw)):
+            step_id, step_usage = step
+            uncached = _antigravity_token(step_usage.get("input_tokens"))
+            cached = _antigravity_token(step_usage.get("cache_read_tokens"))
             if uncached is None and cached is None:
                 continue
             source = "antigravity_step"
-            index = payload.get("step_index")
-            if type(index) is int or (isinstance(index, str) and index.strip()):
+            if step_id is not None:
                 # Defer indexed peaks so a conflicting replay invalidates the entire step.
-                step_id = str(index).strip()
                 inputs = (uncached, cached)
                 if indexed_steps.setdefault(step_id, inputs) != inputs:
                     indexed_steps[step_id] = None
@@ -2079,7 +2090,7 @@ def _extract_context_peak_usage(
             step_peak = max(step_peak or 0, sum(value or 0 for value in step_inputs))
             requests += 1
     if step_peak is not None:
-        return step_peak, None, source, "per_step_total", requests
+        return step_peak, context_size, source, "per_step_total", requests
     return None, context_size, "none", "none", requests or None
 
 
@@ -2353,8 +2364,11 @@ def _round_context(
         events, adapter_kind=adapter_kind, agent_transport=agent_transport,
     )
     round_peak, round_confidence = peak, confidence
+    size_source: Literal["reported", "configured", "unknown"] = "reported" if size is not None else "unknown"
     if previous is not None:
-        size = size or previous.context_size
+        if size is None and previous.epoch_id == epoch_id and previous.context_size is not None:
+            size = previous.context_size
+            size_source = previous.measurement.window_source if previous.measurement else "reported"
         if previous.peak_input_tokens is not None and (peak is None or previous.peak_input_tokens > peak):
             peak, source, confidence = previous.peak_input_tokens, previous.peak_source, previous.confidence
         if previous.model_requests_observed is not None:
@@ -2380,17 +2394,15 @@ def _round_context(
 
     measurement = None
     if policy is not None:
+        if (policy.context_window_tokens is not None and confidence in ("per_step_total", "reported_window")
+                and (size is None or (round_confidence == "per_step_total" and size_source != "reported"))):
+            size = policy.context_window_tokens
+            size_source = policy.window_source
         measurement = ContextMeasurement(
             adapter_kind=adapter_kind, resolved_model=policy.resolved_model,
             provider_channel=policy.provider_channel, effective_mode=policy.effective_mode,
-            policy_sha256=policy.policy_sha256,
+            policy_sha256=policy.policy_sha256, window_source=size_source,
         )
-        if confidence == "reported_window" and size is not None:
-            measurement.window_source = "reported"
-        elif confidence == "per_step_total" and policy.context_window_tokens is not None:
-            if size is None:
-                size = policy.context_window_tokens
-            measurement.window_source = policy.window_source
         measurement.measurement_status = (
             "missing_peak" if peak is None else "missing_window" if size is None or size <= 0 else "valid"
         )
@@ -2432,10 +2444,54 @@ def _round_context(
     })
 
 
+def _antigravity_snapshot(events: Sequence[NormalizedEvent]) -> dict[str, int | None]:
+    """Only the last terminal frame can establish a session total, even on error."""
+    for event in reversed(events):
+        raw = event.raw or {}
+        if event.kind not in ("final", "error") and "result" not in (raw.get("event"), raw.get("type")):
+            continue
+        payload = raw.get("result", raw.get("error"))
+        if not isinstance(payload, dict):
+            payload = raw
+        usage = payload.get("usage", raw.get("usage"))
+        usage = usage if isinstance(usage, dict) else {}
+        snapshot = {}
+        for token_field, key in zip(_ROUND_USAGE_FIELDS[:4], _ANTIGRAVITY_FIELDS, strict=True):
+            value = getattr(event, token_field)
+            snapshot[token_field] = _antigravity_token(value if value is not None else usage.get(key))
+        return snapshot
+    return {}
+
+
+def _antigravity_step_totals(events: Sequence[NormalizedEvent]) -> dict[str, int]:
+    steps: dict[str | int, tuple[int | None, ...] | None] = {}
+    for position, event in enumerate(events):
+        step = _antigravity_step(event.raw or {})
+        if step is None:
+            continue
+        step_id, usage = step
+        values = tuple(_antigravity_token(usage.get(key)) for key in _ANTIGRAVITY_FIELDS)
+        if all(value is None for value in values):
+            continue
+        # String indices identify replays. Unindexed frames are independent requests.
+        identity = step_id if step_id is not None else position
+        if steps.setdefault(identity, values) != values:
+            steps[identity] = None
+    totals: dict[str, int] = {}
+    for unique_values in steps.values():
+        if unique_values is not None:
+            for token_field, value in zip(_ROUND_USAGE_FIELDS[:4], unique_values, strict=True):
+                if value is not None:
+                    totals[token_field] = totals.get(token_field, 0) + value
+    return totals
+
+
 def _extract_round_usage(
     events: list[NormalizedEvent],
     *,
     adapter_kind: str,
+    is_resume: bool = False,
+    prior_session_usage: Mapping[str, int | None] | None = None,
 ) -> tuple[int | None, int | None, int | None, int | None, float | None]:
     """Return `(input, cached_input, output, reasoning_output, cost)` for one round.
 
@@ -2619,29 +2675,21 @@ def _extract_round_usage(
         return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
 
     if adapter_kind == "antigravity":
-        # A result is a session snapshot even on --resume. Steps only measure occupancy.
-        def result_tokens(normalized: int | None, raw_usage: Any, key: str) -> int | None:
-            if normalized is not None:
-                return normalized
-            value = _usage_int(raw_usage, key)
-            return value if value is not None and -(2**63) <= value < 2**63 else None
-
-        for ev in reversed(events):
-            raw = ev.raw or {}
-            if "step_update" in (raw.get("event"), raw.get("type")):
-                continue
-            if ev.kind not in ("final", "error") and "result" not in (raw.get("event"), raw.get("type")):
-                continue
-            payload = raw["result"] if isinstance(raw.get("result"), dict) else raw
-            usage = payload.get("usage", raw.get("usage"))
-            in_tok = result_tokens(ev.input_tokens, usage, "input_tokens")
-            cached_tok = result_tokens(ev.cached_input_tokens, usage, "cache_read_tokens")
-            out_tok = result_tokens(ev.output_tokens, usage, "output_tokens")
-            reasoning_tok = result_tokens(ev.reasoning_output_tokens, usage, "thinking_tokens")
-            cost_usd = ev.cost_usd
-            if any(value is not None for value in (in_tok, cached_tok, out_tok, reasoning_tok, cost_usd)):
-                break
-        return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
+        # DONE frames are local to the invocation. A result spans the entire session.
+        tokens: Mapping[str, int | None] = _antigravity_step_totals(events) if is_resume else {}
+        if not tokens:
+            snapshot = _antigravity_snapshot(events)
+            if is_resume:
+                for token_field, total in snapshot.items():
+                    prior = _antigravity_token(prior_session_usage.get(token_field)) if prior_session_usage else None
+                    if total is None and prior is None:
+                        continue
+                    if total is None or prior is None or prior > total:
+                        return None, None, None, None, None
+                    snapshot[token_field] = total - prior
+            tokens = snapshot
+        return (tokens.get("input_tokens"), tokens.get("cached_input_tokens"), tokens.get("output_tokens"),
+                tokens.get("reasoning_output_tokens"), None)
 
     for ev in events:
         if (
@@ -5428,6 +5476,15 @@ def _run_claimed_attempt(
                 expected_opened[key] = rec.opened_at or "1970-01-01T00:00:00+00:00"
         return None
 
+    prior_session_usage: Mapping[str, int | None] | None = None
+    if adapter_kind == "antigravity" and resume_sid and prev_observed.get("session_id") == resume_sid:
+        # A previous resumed attempt persisted a delta, not a session total.
+        previous_context = prev_observed.get("context")
+        previous_mode = previous_context.get("prompt_mode") if isinstance(previous_context, dict) else None
+        if previous_mode in ("fresh_full", "fresh_epoch") or (previous_mode is None and attempt == 2):
+            missing = prev_observed.get("missing_fields") or []
+            prior_session_usage = {key: prev_observed.get(key) for key in _ROUND_USAGE_FIELDS[:4] if key not in missing}
+
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         breaker_snapshot.clear()
         budget_tracker.begin_round()
@@ -6273,8 +6330,14 @@ def _run_claimed_attempt(
                 acp_result.cost_usd,
             )
         else:
-            round_usage = _extract_round_usage(events, adapter_kind=adapter_kind)
-        _accumulate_round_usage(common_obs, round_usage, cumulative=adapter_kind == "antigravity")
+            round_usage = _extract_round_usage(
+                events, adapter_kind=adapter_kind, is_resume=bool(resume_sid),
+                prior_session_usage=prior_session_usage if resume_sid else None,
+            )
+            if adapter_kind == "antigravity":
+                # Wrap-up and inner retries resume this round's session, even after a fresh start.
+                prior_session_usage = _antigravity_snapshot(events)
+        _accumulate_round_usage(common_obs, round_usage)
         # A crash after this point must still persist the tokens already observed for this attempt.
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:
@@ -6745,7 +6808,8 @@ def _run_claimed_attempt(
                         last_message_file=wrap_last_message_file,
                     )
                     wrapup_usage = _extract_round_usage(
-                        wrapup_events, adapter_kind=adapter_kind
+                        wrapup_events, adapter_kind=adapter_kind, is_resume=bool(session_id),
+                        prior_session_usage=prior_session_usage if session_id else None,
                     )
                     if wrapup_fence.abort_event.is_set():
                         wrapup_fence_aborted = True
@@ -6820,7 +6884,7 @@ def _run_claimed_attempt(
                     events=() if wrap_io else wrapup_events, event_times=tracker.acp_tool_times,
                     agent_start=wrapup_start_ts, agent_end=wrap_agent_end, exit_ts=wrap_exit_ts,
                 )
-                _accumulate_round_usage(common_obs, wrapup_usage, cumulative=adapter_kind == "antigravity")
+                _accumulate_round_usage(common_obs, wrapup_usage)
                 for token_key in _ROUND_USAGE_FIELDS:
                     if common_obs.get(token_key) is not None:
                         crash_context[token_key] = common_obs[token_key]

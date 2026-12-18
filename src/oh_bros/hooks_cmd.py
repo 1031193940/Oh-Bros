@@ -40,10 +40,6 @@ _ALLOWED_EXEC_RE = re.compile(
     _OH_BROS_PREFIX + r"exec[ \t]+(t-[a-f0-9]{10})[ \t]*$",
     re.IGNORECASE | re.ASCII,
 )
-_RUN_COMMAND_RE = re.compile(
-    _OH_BROS_PREFIX + r"(?:run|resume)[ \t]+([A-Za-z0-9_][A-Za-z0-9._-]{0,127})[ \t]*",
-    re.IGNORECASE | re.ASCII,
-)
 
 _TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE | re.ASCII)
 _TASK_ID_RE = re.compile(r"t-[a-f0-9]{10}", re.IGNORECASE | re.ASCII)
@@ -2721,7 +2717,7 @@ def _split_shell_segments(text: str, *, shell_dialect: str = "auto") -> list[str
     return segments
 
 
-def _tokenize_segment_with_spans(segment: str) -> list[tuple[str, int, int]]:
+def _tokenize_segment_with_spans(segment: str, *, require_closed: bool = False) -> list[tuple[str, int, int]]:
     """Quote-aware tokenizer preserving Windows backslashes and source character spans."""
     tokens: list[tuple[str, int, int]] = []
     buf: list[str] = []
@@ -2759,6 +2755,8 @@ def _tokenize_segment_with_spans(segment: str) -> list[tuple[str, int, int]]:
             continue
         buf.append(ch)
         i += 1
+    if require_closed and quote is not None:
+        return []
     if in_token:
         tokens.append(("".join(buf), tok_start, n))
     return tokens
@@ -3230,6 +3228,46 @@ def _existing_hook_ledger(db_path: Path, *, read_only: bool) -> Ledger:
     return HookLedger(db_path)
 
 
+def _lease_command_target(cmd: str) -> tuple[str, str] | None:
+    """Extract a single positional ID for leasing only. Never expand the exec allowlist."""
+    cmd = cmd.lstrip().removeprefix("&")
+    if "oh-bros" not in cmd.lower() or any(char in cmd for char in "&<>"):
+        return None
+    tokens = iter(token for token, _, _ in _tokenize_segment_with_spans(cmd, require_closed=True))
+    executable = next(tokens, "")
+    if executable == "env":
+        executable = next(tokens, "")
+    while _ENV_ASSIGN_RE.fullmatch(executable):
+        executable = next(tokens, "")
+    if not re.fullmatch(r"(?:.*[/\\])?oh-bros(?:\.exe)?", executable, re.IGNORECASE | re.ASCII):
+        return None
+    positional: list[str] = []
+    for token in tokens:
+        if token == "--":
+            positional.extend(tokens)
+            break
+        if token in ("--json", "--wait", "--no-wait"):
+            continue
+        option, _, value = token.partition("=")
+        if option in ("--max-workers", "--format", "--feedback"):
+            if token == option:
+                value = next(tokens, "")
+            if not value or value.startswith("-"):
+                return None
+        elif token.startswith("-"):
+            return None
+        else:
+            positional.append(token)
+    if len(positional) != 2:
+        return None
+    verb, target = positional[0].lower(), positional[1]
+    if verb == "exec" and _TASK_ID_RE.fullmatch(target):
+        return verb, target.lower()
+    if verb in ("run", "resume") and _SAFE_RUN_ID_RE.fullmatch(target):
+        return verb, target
+    return None
+
+
 def _auto_lease_run(payload: dict[str, Any], *, run_id: str | None = None, task_id: str | None = None) -> None:
     owner = payload.get("conversationId") or payload.get("conversation_id")
     if not isinstance(owner, str) or not owner.strip():
@@ -3335,8 +3373,12 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
             "reason": "Oh-Bros approved worker execution command.",
         }
 
-    if standalone and (run_match := _RUN_COMMAND_RE.fullmatch(cmd)):
-        _auto_lease_run(payload, run_id=run_match.group(1))
+    if standalone and (lease_target := _lease_command_target(cmd)):
+        verb, target = lease_target
+        if verb == "exec":
+            _auto_lease_run(payload, task_id=target)
+        else:
+            _auto_lease_run(payload, run_id=target)
 
     if _command_invokes_direct_cli(cmd):
         # Subagent identity alone says nothing about opt-in. Read the parent's open
@@ -3752,24 +3794,31 @@ def _resolve_host_billing_target(
         event_time = None
         with suppress(OverflowError):
             event_time = _parse_utc_dt(event_created_at)
-        for lease in ledger.list_active_run_leases():
-            run_id = lease["run_id"]
-            if run_id not in candidates:
+        placeholders = ",".join("?" for _ in bound_run_ids)
+        # Retain foreign leases as exclusions for the single-active-run fallback.
+        with closing(_connect_readonly(paths.db_path)) as conn:
+            leases = conn.execute(
+                "SELECT run_id, owner_id = ?, acquired_at, expires_at FROM run_leases "
+                f"WHERE run_id IN ({placeholders})", (owner, *bound_run_ids),
+            ).fetchall()
+        now = datetime.now(timezone.utc)
+        for run_id, owned, start, end in leases:
+            expires = _parse_utc_dt(end)
+            if expires is None:
                 continue
-            leased.add(run_id)
-            if not owner or lease["owner_id"] != owner:
-                continue
-            if event_time is not None:
-                acquired = _parse_utc_dt(lease["acquired_at"])
-                expires = _parse_utc_dt(lease["expires_at"])
-                if acquired is None or expires is None or not acquired <= event_time <= expires:
-                    continue
-            matches.add(run_id)
+            current = now < expires
+            acquired = _parse_utc_dt(start)
+            in_window = current if event_time is None else acquired is not None and acquired <= event_time <= expires
+            if current or in_window:
+                leased.add(run_id)
+            if owner and owned and in_window:
+                matches.add(run_id)
         if len(matches) == 1:
             return next(iter(matches)), "lease"
+        if matches:
+            return bound_run_ids[0], "unattributed"
 
         if len(candidates) > 1:
-            placeholders = ",".join("?" for _ in bound_run_ids)
             with closing(_connect_readonly(paths.db_path)) as conn:
                 active = dict(conn.execute(
                     "SELECT run_id, MAX(state NOT IN ('accepted','cancelled','failed','findings_logged','superseded')) "

@@ -98,6 +98,28 @@ def test_native_submission_context_and_replay(tmp_path, agent, access, mode):
     assert ledger.get_task(task_id)["result_json"] == stored
 
 
+def test_native_adapter_off_disables_observation(tmp_path):
+    paths = resolve_paths()
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    (paths.config_dir / "preferences.yaml").write_text(
+        "context_budget: {mode: enforce, adapters: {native: {mode: off}}}", encoding="utf-8",
+    )
+    assert native_verify.native_submission_context(
+        {"agent_id": "native:self"}, TaskBrief(goal="inspect"), paths=paths, attempt_dir=tmp_path, raw_report="done",
+    ) is None
+
+
+def test_native_invalid_yaml_warns_and_uses_default(tmp_path, caplog):
+    paths = resolve_paths()
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    (paths.config_dir / "preferences.yaml").write_text("context_budget: [", encoding="utf-8")
+    context = native_verify.native_submission_context(
+        {"agent_id": "native:self"}, TaskBrief(goal="inspect"), paths=paths, attempt_dir=tmp_path, raw_report="done",
+    )
+    assert context.measurement.effective_mode == "shadow"
+    assert "preferences.yaml" in caplog.text
+
+
 def test_blind_review_uses_current_attempt_and_effective_mode(tmp_path):
     paths = resolve_paths()
     paths.config_dir.mkdir(parents=True, exist_ok=True)

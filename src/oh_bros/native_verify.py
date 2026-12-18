@@ -6,6 +6,7 @@ import errno
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,7 +31,7 @@ from oh_bros.workspace.snapshot_evidence import (
 from oh_bros.contracts import (
     AcceptanceCriterion, AccessMode, ContextMeasurement, ContextObservation, EffectiveContextPolicy,
     FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskRole, TaskState,
-    load_context_budget_config, resolve_effective_context_policy,
+    load_context_budget_config_with_diagnostics, resolve_effective_context_policy,
 )
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
@@ -3306,13 +3307,15 @@ def build_native_context_observation(
 def native_submission_context(
     task_row: Mapping[str, Any], brief: TaskBrief, *, paths: OhBrosPaths, attempt_dir: Path, raw_report: str,
 ) -> ContextObservation | None:
-    config = load_context_budget_config(paths)
-    if config.mode == "off":
-        return None
+    config, diagnostic = load_context_budget_config_with_diagnostics(paths)
+    if diagnostic:
+        logging.getLogger(__name__).warning("Using default context budget: %s", diagnostic)
     policy = resolve_effective_context_policy(
         config, agent_id=task_row["agent_id"], adapter_kind="native", resolved_model=task_row.get("model"),
         provider_channel=task_row.get("provider_channel"), access=brief.access.value,
     )
+    if policy.effective_mode == "off":
+        return None
     workspace_reused = False
     # Continue preserves the prior result. A worktree path alone also occurs on the first attempt.
     if task_row.get("worktree_path") and task_row.get("result_json"):

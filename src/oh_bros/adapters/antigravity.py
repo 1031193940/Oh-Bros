@@ -252,9 +252,7 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
                 return NormalizedEvent(kind="thinking_delta", text=text, session_id=sid, raw=obj)
             if step == "agent_response" and text:
                 return NormalizedEvent(kind="message", text=text, session_id=sid, raw=obj)
-            usage = payload.get("usage")
-            if (step in ("agent_response", "checkpoint") and payload.get("state") == "DONE"
-                    and isinstance(usage, dict) and usage):
+            if step in ("agent_response", "checkpoint") and payload.get("state") == "DONE":
                 return NormalizedEvent(kind="other", session_id=sid, raw=obj)
         if kind == "result":
             status = str(payload.get("status") or "").upper()
