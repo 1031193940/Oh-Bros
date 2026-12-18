@@ -93,12 +93,12 @@ def test_auto_lease_skips_plans_and_chained_commands(paths, ledger):
 
 def test_managed_subagent_only_binds_after_validation(paths, ledger):
     task_id = _prepare(ledger, "live")
-    prompts = [{"Prompt": f"[oh-bros task={task_id}]"}]
+    prompts = [{"TypeName": "research", "Prompt": f"[oh-bros task={task_id}]"}]
     payload = {
         "conversationId": "conversation", "workspaceRoot": str(paths.data_dir),
         "toolCall": {"name": "invoke_subagent", "args": {"Subagents": prompts}},
     }
-    prompts.append({"Prompt": "[oh-bros task=t-0000000000]"})
+    prompts.append({"TypeName": "research", "Prompt": "[oh-bros task=t-0000000000]"})
     assert hooks.handle_pre_tool(payload)["decision"] == "deny"
     assert ledger.get_run_lease("live") is None
     prompts.pop()
