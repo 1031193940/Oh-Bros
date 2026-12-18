@@ -491,7 +491,7 @@ def test_skill_descriptions_gate_activation_on_explicit_invocation(skill: str) -
 
 def test_plugin_manifest_is_explicitly_invoked_and_versioned() -> None:
     manifest = json.loads((PACKAGED_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.14.0"
+    assert manifest["version"] == "0.15.0"
     description = manifest["description"].lower()
     assert "explicitly invoked" in description
     assert "never auto-triggered" in description
