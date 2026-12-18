@@ -25,6 +25,7 @@ PLUGIN_SKILL_NAMES = (
     "bros-why",
     "bros-how",
     "bros-arena",
+    "bros-forge",
     "bros-interrogate",
     "bros-bugfix",
 )

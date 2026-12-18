@@ -38,6 +38,7 @@ PLUGIN_SKILL_NAMES: tuple[str, ...] = (
     "bros-why",
     "bros-how",
     "bros-arena",
+    "bros-forge",
     "bros-interrogate",
     "bros-bugfix",
 )
