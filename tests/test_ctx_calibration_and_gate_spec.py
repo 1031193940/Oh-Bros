@@ -9,6 +9,7 @@ import pytest
 
 from oh_bros import cli
 from oh_bros.bench import (
+    _usage_incomplete,
     calibrate_context_budget_thresholds,
     summarize_paired_experiment,
     summarize_strict_context_governance_ablation,
@@ -98,6 +99,9 @@ def test_history_and_replay_are_read_only(ledger):
 
 
 REGISTRATION = {"source_commit": "a" * 40, "config_sha256": "b" * 64}
+USAGE = dict(host_attribution_complete=True, host_usage_status="available", host_usage_count=1,
+             host_usage_unattributed_count=0, host_usage_conflict_count=0, host_calls_missing=0,
+             rounds_missing_usage=0)
 
 
 def test_sparse_telemetry_uses_task_identity(tmp_path):
@@ -115,8 +119,8 @@ def test_sparse_telemetry_uses_task_identity(tmp_path):
 
 @pytest.fixture
 def evidence():
-    flags = {"strict_end_to_end_complete": True, "promotion_evidence_complete": True}
-    baseline = dict(host_status_bytes=100, peak_input_tokens=100, wall_clock_s=10,
+    flags = dict(USAGE, host_usage_count=20, strict_end_to_end_complete=True, promotion_evidence_complete=True)
+    baseline = dict(USAGE, host_status_bytes=100, peak_input_tokens=100, wall_clock_s=10,
                     security_gate_regressions=0, blocker_critical_leaks=0, succeeded=True)
     return {
         "baseline": flags.copy(), "candidate": flags.copy(),
@@ -163,16 +167,30 @@ def test_duplicate_trial_and_forged_success_rate(evidence):
 
 
 @pytest.mark.parametrize("name", ["baseline", "candidate"])
-@pytest.mark.parametrize("field", [
-    "promotion_evidence_complete", "strict_end_to_end_complete", "host_usage_conflict_count",
-    "host_usage_unattributed_count", "host_calls_missing",
-])
+@pytest.mark.parametrize("field", ["promotion_evidence_complete", "strict_end_to_end_complete", *USAGE])
 def test_incomplete_audit_blocks_both_arms(evidence, name, field):
-    if field in evidence[name]:
-        del evidence[name][field]
-    else:
-        evidence[name][field] = 1
-    assert not validate_governance_evidence(evidence, registration=REGISTRATION)["promote_to_enforce"]
+    del evidence[name][field]
+    result = validate_governance_evidence(evidence, registration=REGISTRATION)
+    assert not result["promote_to_enforce"] and result["recommended_mode"] == "shadow"
+
+
+@pytest.mark.parametrize("field", USAGE.keys())
+def test_missing_trial_usage_blocks_promotion(evidence, field):
+    del evidence["trials"][0]["baseline"][field]
+    result = validate_governance_evidence(evidence, registration=REGISTRATION)
+    assert "promotion_evidence_complete" in result["blocking_reasons"]
+    assert result["recommended_mode"] == "shadow"
+
+
+def test_usage_proof_requires_typed_counts_and_explicit_status():
+    assert _usage_incomplete({})
+    rows = dict(USAGE, host_usage_rows=1)
+    del rows["host_usage_count"]
+    assert not _usage_incomplete(rows)
+    for field, value in USAGE.items():
+        for bad in ([1, False] if value is True else ["partial"] if isinstance(value, str)
+                    else [None, False, True, -1, float(value), 1 - value]):
+            assert _usage_incomplete({**USAGE, field: bad})
 
 
 def test_absolute_security_and_invalid_samples(evidence):
@@ -190,13 +208,25 @@ def test_paired_driver_attempts_are_verified(evidence):
     for index, pair in enumerate(trials):
         pair.update(kind="report", pair_id=str(index), delivery_unit_id=str(index), stratum="cold")
         for arm in ("baseline", "candidate"):
-            pair[arm]["attempts"] = [dict(delivery_unit_id=str(index), agent_tokens=1, host_tokens=2,
+            pair[arm]["attempts"] = [dict(USAGE, delivery_unit_id=str(index), agent_tokens=1, host_tokens=2,
                                           access="read_only", report_state="accepted")]
     report = summarize_paired_experiment(trials, bootstrap_samples=2)
     report["trials"] = trials
     for arm in ("baseline", "candidate"):
         report[arm]["promotion_evidence_complete"] = True
     assert validate_governance_evidence(report, registration=REGISTRATION)["promote_to_enforce"]
+    attempt = trials[0]["candidate"]["attempts"][0]
+    for key in USAGE:
+        value = attempt.pop(key)
+        assert validate_governance_evidence(report, registration=REGISTRATION)["recommended_mode"] == "shadow"
+        attempt[key] = value
+    attempts = trials[0]["candidate"]["attempts"]
+    attempts.append(dict(attempt, host_usage_count=0, host_tokens=0))
+    assert validate_governance_evidence(report, registration=REGISTRATION)["promote_to_enforce"]
+    attempt["host_usage_count"] = 0
+    assert validate_governance_evidence(report, registration=REGISTRATION)["recommended_mode"] == "shadow"
+    attempt["host_usage_count"] = 1
+    attempts.pop()
     for trial in trials:
         trial["candidate"]["attempts"][0]["report_state"] = "rejected"
     assert not validate_governance_evidence(report, registration=REGISTRATION)["promote_to_enforce"]

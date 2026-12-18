@@ -1,13 +1,19 @@
 """Offline controls for registered governance experiments and instant rollback."""
 
+import hashlib
+import io
 import json
 import shutil
+import sqlite3
 import sys
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
+import oh_bros
 from oh_bros import bench, cli, mcp_server
 from oh_bros.contracts import ContextBudgetConfig, load_context_budget_config, resolve_effective_context_policy
 from oh_bros.execution.context_budget import ContextBudgetMachine, decide_continuation
@@ -65,6 +71,40 @@ def test_manifest_closed_schema_and_bounded_input(tmp_path, manifest):
         bench.load_governance_manifest(path)
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("source_commit", "a" * 6), ("source_commit", "a" * 41), ("source_commit", "g" * 40),
+    ("config_sha256", "b" * 63), ("config_sha256", "A" * 64), ("config_sha256", "z" * 64),
+])
+def test_invalid_baseline_rejected_on_load_and_replay(tmp_path, manifest, field, value):
+    assert bench._registered_baseline(dict(manifest, source_commit="ABC1234"))
+    manifest[field] = value
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="baseline"):
+        bench.load_governance_manifest(path)
+    assert not bench._registered_baseline(manifest)
+
+
+def test_config_digest_binds_paths_and_bytes_and_refuses_links(tmp_path, monkeypatch):
+    digest = bench.compute_config_baseline_sha256
+    assert digest(tmp_path) == hashlib.sha256(b"").hexdigest()
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    config = nested / "config"
+    config.write_bytes(b"abc")
+    first = digest(tmp_path)
+    config.write_bytes(b"abd")
+    assert digest(tmp_path) != first
+    config.write_bytes(b"abc")
+    assert digest(tmp_path) == first
+    config.rename(tmp_path / "config")
+    assert digest(tmp_path) != first
+    for link in (tmp_path, nested, tmp_path / "config"):
+        monkeypatch.setattr(bench, "is_reparse_or_symlink", lambda item: item == link)
+        with pytest.raises(ValueError, match="symlink"):
+            digest(tmp_path)
+
+
 def test_manifest_rejects_link(tmp_path, manifest, monkeypatch):
     path = tmp_path / "real.json"
     path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -83,6 +123,10 @@ import json, os, sys
 from pathlib import Path
 arm = sys.argv[1]
 task = json.load(sys.stdin)
+assert task["source_commit"] == "a" * 40
+usage = dict(host_attribution_complete=True, host_usage_status="available", host_usage_count=1,
+             host_usage_unattributed_count=0, host_usage_conflict_count=0, host_calls_missing=0,
+             rounds_missing_usage=0)
 assert (os.environ["OH_BROS_CTX_ARM_DISABLE_COMPOSER"] == "1") == (arm in "AB")
 assert (os.environ["OH_BROS_OBSERVE_HOST_PROJECTION"] == "1") == (arm == "A")
 mode = "off" if arm == "A" else "shadow" if arm in "BC" else "enforce"
@@ -90,10 +134,10 @@ config = (Path(os.environ["OH_BROS_CONFIG_DIR"]) / "preferences.yaml").read_text
 assert "mode: " + mode in config
 assert "allow_write_fresh_reuse: " + str(arm == "E").lower() in config
 print(json.dumps(dict(
-    arm=arm, root=str(Path.cwd()), host_status_bytes=100 if arm == "A" else 25,
+    **usage, arm=arm, root=str(Path.cwd()), host_status_bytes=100 if arm == "A" else 25,
     peak_input_tokens=100 if arm == "A" else 70, wall_clock_s=10,
     security_gate_regressions=0, blocker_critical_leaks=0, promotion_evidence_complete=True,
-    attempts=[dict(delivery_unit_id=task["delivery_unit_id"], agent_tokens=9, host_tokens=1,
+    attempts=[dict(**usage, delivery_unit_id=task["delivery_unit_id"], agent_tokens=9, host_tokens=1,
                    access="read_only", report_state="accepted")])))
 """
 
@@ -132,6 +176,9 @@ def test_registered_trials_and_offline_replay(tmp_path, manifest, monkeypatch, c
     assert json.loads(capsys.readouterr().out)["overall_recommended_mode"] == "enforce"
     candidate = result["arms"]["E"]
     for target, key, invalid in (
+        (candidate["trials"][0]["baseline"], "host_usage_status", None),
+        (candidate["trials"][0]["candidate"]["attempts"][0], "host_usage_count", None),
+        (candidate["baseline"], "host_attribution_complete", None),
         (candidate["candidate"], "totals", {"host_status_bytes": 1}),
         (candidate["trials"][0]["baseline"], "promotion_evidence_complete", None),
         (candidate["candidate"], "promotion_evidence_complete", None),
@@ -174,6 +221,11 @@ def test_cli_refuses_accidental_live_or_invalid_evidence(tmp_path, capsys):
 
 
 def test_cli_live_route_uses_fixed_driver_and_protects_readonly_output(tmp_path, manifest, monkeypatch, capsys):
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(config))
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    manifest["config_sha256"] = hashlib.sha256(b"").hexdigest()
     source = tmp_path / "manifest.json"
     output = tmp_path / "evidence.json"
     source.write_text(json.dumps(manifest), encoding="utf-8")
@@ -182,6 +234,7 @@ def test_cli_live_route_uses_fixed_driver_and_protects_readonly_output(tmp_path,
     def record(registered, *, driver_factory, target_arm, **kwargs):
         assert registered == manifest and target_arm == "D"
         assert driver_factory("A") == cli._governance_driver("A")
+        assert kwargs["warmup_command"] == cli._governance_driver(None)
         calls.append(target_arm)
         return {"ok": True, "overall_recommended_mode": "shadow"}
 
@@ -189,6 +242,11 @@ def test_cli_live_route_uses_fixed_driver_and_protects_readonly_output(tmp_path,
     monkeypatch.setattr(bench, "run_context_governance_ablation", record)
     args = ["bench", "--suite", "paired", "--live", "--governance-manifest", str(source),
             "--target-arm", "D", "--output", str(output)]
+    altered = config / "added.yaml"
+    altered.write_bytes(b"changed")
+    assert cli.main(args) == 2
+    assert "config_sha256" in capsys.readouterr().err and not calls and not output.exists()
+    altered.unlink()
     assert cli.main(args) == 0
     saved = output.read_text(encoding="utf-8")
     assert json.loads(saved) == json.loads(capsys.readouterr().out)
@@ -198,6 +256,73 @@ def test_cli_live_route_uses_fixed_driver_and_protects_readonly_output(tmp_path,
         assert output.read_text(encoding="utf-8") == saved and calls == ["D"]
     finally:
         output.chmod(0o644)
+
+
+@pytest.mark.parametrize("arm", ["A", None])
+def test_driver_imports_clone_first(tmp_path, arm):
+    workspace = bench.PairedArmEnv(tmp_path)
+    package = workspace.repo / "src" / "oh_bros"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "cli.py").write_text(
+        "import sys\ndef _governance_trial(): print('trial', sys.path[0])\n"
+        "def _governance_warmup(): print('warmup', sys.path[0])\n", encoding="utf-8",
+    )
+    result = workspace.run(cli._governance_driver(arm))
+    assert result.returncode == 0, result.stderr
+    entry, directory = result.stdout.strip().split(" ", 1)
+    assert entry == ("trial" if arm else "warmup") and Path(directory) == package.parent
+
+
+@pytest.fixture
+def isolated_arm(tmp_path, monkeypatch, manifest):
+    arm = bench.PairedArmEnv(tmp_path)
+    package = arm.repo / "src" / "oh_bros"
+    package.mkdir(parents=True)
+    init = package / "__init__.py"
+    init.write_text("value = 1", encoding="utf-8")
+    monkeypatch.setattr(oh_bros, "__file__", str(init))
+    monkeypatch.chdir(arm.repo)
+    for key, value in arm.environment().items():
+        if key.startswith("OH_BROS_"):
+            monkeypatch.setenv(key, value)
+    task = dict(manifest["tasks"][0], stratum="warm", source_commit=manifest["source_commit"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(task)))
+    monkeypatch.setattr(sys, "argv", ["-c", "A"])
+    git = {"rev-parse": task["source_commit"], "status": "", "show": json.dumps(dict(
+        slice_id="s1", goal="inspect", access="read_only", write_scope=["src/oh_bros/__init__.py"]))}
+    monkeypatch.setattr(bench, "_run_git", lambda repo, command, *args: SimpleNamespace(stdout=git[command]))
+    return git, task
+
+
+def test_warmup_initializes_ledger_and_fixture_cache(isolated_arm):
+    _, task = isolated_arm
+    paths = cli.resolve_paths()
+    assert not paths.db_path.exists()
+    cli._governance_warmup()
+    assert paths.db_path.is_file()
+    with closing(sqlite3.connect(paths.db_path)) as database:
+        assert database.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+    receipt = json.loads((paths.cache_dir / "warm_stratum_receipt.json").read_text(encoding="utf-8"))
+    assert receipt["warmed"] is True and receipt["pair_id"] == task["pair_id"]
+    assert receipt["source_commit"] == task["source_commit"] and Path(receipt["cache_dir"]) == paths.cache_dir
+    pack = paths.cache_dir / "context_packs" / (receipt["pack_id"] + ".json")
+    assert "value = 1" in json.loads(pack.read_text(encoding="utf-8"))["rendered_markdown"]
+
+
+@pytest.mark.parametrize("entry", ["_governance_trial", "_governance_warmup"])
+@pytest.mark.parametrize("problem", ["source_commit", "dirty", "oh_bros"])
+def test_driver_rejects_wrong_source_before_ledger(isolated_arm, problem, entry, monkeypatch):
+    git, _ = isolated_arm
+    if problem == "oh_bros":
+        monkeypatch.setattr(oh_bros, "__file__", str(Path.cwd() / "src" / "oh_bros_old" / "__init__.py"))
+    elif problem == "dirty":
+        git["status"] = "?? extra.txt"
+    else:
+        git["rev-parse"] = "b" * 40
+    with pytest.raises(ValueError, match=problem):
+        getattr(cli, entry)()
+    assert not cli.resolve_paths().db_path.exists()
 
 
 @pytest.mark.parametrize("mode", ["shadow", "off"])

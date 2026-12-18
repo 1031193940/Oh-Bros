@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import inspect
 import json
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import stat
@@ -3598,6 +3600,32 @@ _MANIFEST_FIELDS = {"version", "source_commit", "config_sha256", "baseline_arm",
 _TASK_FIELDS = {"pair_id", "delivery_unit_id", "kind", "stratum", "fixture_id", "agent_id", "model"}
 
 
+def compute_config_baseline_sha256(config_dir: Path) -> str:
+    """Hash sorted relative paths and length-framed file bytes, without following links."""
+    if any(is_reparse_or_symlink(part) for part in (config_dir, *config_dir.parents)) or not config_dir.is_dir():
+        raise ValueError("expected config directory without symlink or reparse point")
+    pending = [config_dir]
+    files: list[str] = []
+    while pending:
+        for entry in pending.pop().iterdir():
+            if is_reparse_or_symlink(entry):
+                raise ValueError("config contains a symlink or reparse point")
+            if entry.is_dir():
+                pending.append(entry)
+            elif entry.is_file():
+                files.append(entry.relative_to(config_dir).as_posix())
+            else:
+                raise ValueError("config contains a non-regular file")
+    digest = hashlib.sha256()
+    for relative in sorted(files):
+        digest.update(relative.encode("utf-8") + b"\0")
+        with (config_dir / relative).open("rb") as stream:
+            digest.update(os.fstat(stream.fileno()).st_size.to_bytes(8, "big"))
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _validate_governance_manifest(manifest: Mapping[str, Any]) -> None:
     if not isinstance(manifest, dict) or manifest.keys() != _MANIFEST_FIELDS:
         raise ValueError("missing or unknown governance manifest fields")
@@ -4055,25 +4083,33 @@ def summarize_context_governance_ablation(
 
 
 def _registered_baseline(registration: Mapping[str, Any] | None) -> bool:
-    return isinstance(registration, Mapping) and all(
-        isinstance(registration.get(field), str) and registration[field].strip()
-        for field in ("source_commit", "config_sha256")
-    )
+    if not isinstance(registration, Mapping):
+        return False
+    commit, digest = registration.get("source_commit"), registration.get("config_sha256")
+    return (isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", commit) is not None
+            and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None)
 
 
-def _usage_incomplete(row: Mapping[str, Any]) -> bool:
+def _usage_incomplete(row: Mapping[str, Any], *, attempt: bool = False) -> bool:
+    # Individual attempts can have no Host calls. Their sum must match a positive trial count.
+    counts = [row[key] for key in ("host_usage_count", "host_usage_rows") if key in row]
+    minimum = 0 if attempt else 1
+    if not counts or any(type(value) is not int or value < minimum or value != counts[0] for value in counts):
+        return True
+    if "host_usage_attributed_count" in row:
+        attributed = row["host_usage_attributed_count"]
+        if type(attributed) is not int or attributed != counts[0]:
+            return True
     return (
-        any(row.get(key, 0) != 0 for key in (
-            "host_usage_unattributed_count", "host_usage_conflict_count", "usage_conflict_count",
-            "host_calls_missing", "rounds_missing_usage", "worker_missing_field_rows",
+        row.get("host_attribution_complete") is not True
+        or row.get("host_usage_status") != "available"
+        or any(type(row.get(key)) is not int or row[key] != 0 for key in (
+            "host_usage_unattributed_count", "host_usage_conflict_count", "host_calls_missing", "rounds_missing_usage",
         ))
-        or any(row.get(key, True) is not True for key in (
-            "host_attribution_complete", "strict_end_to_end_complete", "promotion_evidence_complete",
-        ))
-        or any(type(row.get(key, 1)) is not int or row.get(key, 1) < 1
-               for key in ("host_usage_count", "host_usage_rows"))
-        or ("host_usage_attributed_count" in row and row.get("host_usage_count") != row["host_usage_attributed_count"])
-        or row.get("host_usage_status", "available") != "available"
+        or any(key in row and (type(row[key]) is not int or row[key] != 0)
+               for key in ("usage_conflict_count", "worker_missing_field_rows"))
+        or any(key in row and row[key] is not True
+               for key in ("strict_end_to_end_complete", "promotion_evidence_complete"))
         or bool(row.get("promotion_blocking_reasons"))
     )
 
@@ -4111,14 +4147,20 @@ def validate_governance_evidence(
                 row = {}
             if _usage_incomplete(row):
                 checks["promotion_evidence_complete"] = False
-            if isinstance(row.get("attempts"), list):
+            if "attempts" in row:
                 try:
-                    if any(_usage_incomplete(attempt) for attempt in row["attempts"]):
+                    attempts = row["attempts"]
+                    if not isinstance(attempts, list) or not attempts or any(
+                        not isinstance(item, Mapping) or _usage_incomplete(item, attempt=True) for item in attempts
+                    ):
+                        raise ValueError("incomplete attempt usage")
+                    metrics = _trial_metrics(pair, name)
+                    if (metrics["host_calls_missing"] or metrics["rounds_missing_usage"]
+                            or metrics["host_usage_rows"] != row.get("host_usage_count", row.get("host_usage_rows"))):
                         checks["promotion_evidence_complete"] = False
-                    row = _trial_metrics(pair, name)
-                    if _usage_incomplete(row):
-                        checks["promotion_evidence_complete"] = False
+                    row = metrics
                 except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    checks["promotion_evidence_complete"] = False
                     row = {}
             pair[name] = row
         pairs.append(pair)
@@ -4211,7 +4253,8 @@ def _trial_metrics(pair: Mapping[str, Any], arm_name: str) -> dict[str, Any]:
         agent_tokens, host_tokens = attempt.get("agent_tokens"), attempt.get("host_tokens")
         worker += _count(agent_tokens, "agent_tokens") if agent_tokens is not None else 0
         host += _count(host_tokens, "host_tokens") if host_tokens is not None else 0
-        host_usage_rows += _count(attempt.get("host_usage_count", int(host_tokens is not None)), "host usage count")
+        count = attempt.get("host_usage_count", attempt.get("host_usage_rows", int(host_tokens is not None)))
+        host_usage_rows += _count(count, "host usage count")
         missing_worker += max(agent_tokens is None, _count(attempt.get("rounds_missing_usage", 0), "missing rounds"))
         missing_host += max(host_tokens is None, _count(attempt.get("host_calls_missing", 0), "missing host calls"))
         if attempt.get("error"):
@@ -4338,6 +4381,9 @@ def summarize_paired_experiment(
                            "baseline": left, "candidate": right, "diff": _paired_contrasts(left, right)})
     totals = {arm: _arm_totals(observations[arm]) for arm in _PAIR_ARMS}
     for arm in _PAIR_ARMS:
+        if pairs and all(not _usage_incomplete(pair[arm]) for pair in pairs):
+            totals[arm].update(host_attribution_complete=True, host_usage_status="available",
+                               host_usage_conflict_count=0, host_usage_unattributed_count=0)
         totals[arm]["accepted_report"] = [p["delivery_unit_id"] for p in pair_diffs if p[arm]["accepted_reports"]]
     contrasts = _paired_contrasts(totals["baseline"], totals["candidate"])
     pair_metrics = [pair["diff"] for pair in pair_diffs]
@@ -4473,10 +4519,11 @@ def run_context_governance_ablation(
 ) -> dict[str, Any]:
     """Each contrast has its own randomized trials, including new A observations."""
     _validate_governance_manifest(manifest)
+    tasks = [dict(task, source_commit=manifest["source_commit"]) for task in manifest["tasks"]]
     arms = {}
     for candidate in manifest["candidate_arms"]:
         report = run_paired_experiment(
-            base_dir / candidate, source_repo, config_baseline_dir, manifest["tasks"],
+            base_dir / candidate, source_repo, config_baseline_dir, tasks,
             baseline_command=driver_factory("A"), candidate_command=driver_factory(candidate),
             warmup_command=warmup_command, seed=seed, bootstrap_samples=bootstrap_samples,
             _governance_arm=candidate,

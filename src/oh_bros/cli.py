@@ -8,11 +8,14 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from oh_bros import __version__, ports
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.recursion_guard import check_recursion_guard
+
+if TYPE_CHECKING:
+    from oh_bros.workspace.feature_partitioner import ModuleSlice
 
 
 _TIER_ORDER = ("flagship", "workhorse", "fast")
@@ -870,30 +873,83 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
-def _governance_driver(arm: str) -> list[str]:
-    return [sys.executable, "-I", "-c", "from oh_bros.cli import _governance_trial; _governance_trial()", arm]
+def _governance_driver(arm: str | None) -> list[str]:
+    entry = "_governance_warmup" if arm is None else "_governance_trial"
+    script = (
+        "import os, sys; sys.dont_write_bytecode = True; "
+        "sys.path.insert(0, os.path.join(os.getcwd(), 'src'))\n"
+        "if not os.path.isfile(os.path.join(sys.path[0], 'oh_bros', '__init__.py')): "
+        "raise ImportError('missing isolated oh_bros package')\n"
+        f"from oh_bros.cli import {entry}; {entry}()"
+    )
+    return [sys.executable, "-I", "-c", script] + ([] if arm is None else [arm])
+
+
+def _governance_fixture(task: dict[str, Any]) -> ModuleSlice:
+    import oh_bros
+    from oh_bros import bench
+    from oh_bros.workspace.feature_partitioner import ModuleSlice
+
+    repo = Path.cwd()
+    if not oh_bros.__file__ or not Path(oh_bros.__file__).resolve().is_relative_to(repo / "src" / "oh_bros"):
+        raise ValueError("oh_bros must be imported from the isolated clone")
+    if bench._run_git(repo, "rev-parse", "HEAD").stdout.strip() != task["source_commit"]:
+        raise ValueError("source_commit does not match isolated HEAD")
+    if bench._run_git(repo, "status", "--porcelain").stdout:
+        raise ValueError("dirty governance workspace")
+    fixture_id = _validate_cli_run_id(task["fixture_id"])
+    fixture = ModuleSlice.model_validate_json(
+        bench._run_git(repo, "show", f"HEAD:fixtures/governance/{fixture_id}.json").stdout
+    )
+    if (fixture.access.value == "write") != (task["kind"] == "code"):
+        raise ValueError("fixture access differs from registration")
+    return fixture
+
+
+def _governance_warmup() -> None:
+    from oh_bros.contracts import TaskBrief
+    from oh_bros.quality.verifier import merge_effective_checks
+    from oh_bros.storage.artifacts import write_text_atomic
+    from oh_bros.storage.sqlite_ledger import Ledger
+    from oh_bros.workspace.context_pack import build_context_pack
+    from oh_bros.workspace.project_contract import load_project_contract
+
+    task = json.load(sys.stdin)
+    fixture = _governance_fixture(task)
+    repo = Path.cwd()
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    Ledger(paths.db_path)
+    brief = TaskBrief.model_validate(fixture.model_dump(exclude_none=True))
+    contract = load_project_contract(repo)
+    checks, _ = merge_effective_checks(
+        brief.acceptance_criteria, contract, scope_paths=brief.write_scope, include_project_checks=task["kind"] == "code",
+    )
+    pack = build_context_pack(
+        work_dir=repo, project_root=repo, base_commit=task["source_commit"], brief=brief,
+        contract=contract, all_checks=checks, cache_dir=paths.cache_dir / "context_packs", assume_clean=True,
+    )
+    write_text_atomic(paths.cache_dir / "warm_stratum_receipt.json", json.dumps({
+        "pair_id": task["pair_id"], "source_commit": task["source_commit"], "cache_dir": str(paths.cache_dir),
+        "pack_id": pack.pack_id, "warmed": True,
+    }))
 
 
 def _governance_trial() -> None:
     """Internal subprocess entry. Only the committed fixture defines the scope and acceptance checks."""
     import time
 
+    task = json.load(sys.stdin)
+    fixture = _governance_fixture(task)
     from oh_bros import bench, mcp_server
     from oh_bros.audit import compute_run_token_kpis
     from oh_bros.runtime import AutonomousDagRuntime
     from oh_bros.storage.host_context import get_host_projection_bytes
-    from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
-    from oh_bros.workspace.feature_partitioner import ModuleSlice, validate_and_partition_feature
+    from oh_bros.storage.sqlite_ledger import Ledger
+    from oh_bros.workspace.feature_partitioner import validate_and_partition_feature
 
-    task = json.load(sys.stdin)
     spec = bench.arm_runtime_spec(sys.argv[1])
-    fixture_id = validate_run_id(task["fixture_id"])
     repo = Path.cwd()
-    fixture = ModuleSlice.model_validate_json(
-        bench._run_git(repo, "show", f"HEAD:fixtures/governance/{fixture_id}.json").stdout
-    )
-    if (fixture.access.value == "write") != (task["kind"] == "code"):
-        raise ValueError("fixture access differs from registration")
     run_id, unit = task["pair_id"], task["delivery_unit_id"]
     plan = validate_and_partition_feature(
         run_id=run_id, project_root=str(repo), objective=fixture.goal, slices=[fixture],
@@ -921,8 +977,11 @@ def _governance_trial() -> None:
     else:
         attempt = {"delivery_unit_id": unit, "access": "read_only", "report_state": row["state"]}
     usage = compute_run_token_kpis(ledger, run_id)
-    attempt.update(agent_tokens=usage["agent_only_total_tokens"], host_tokens=usage["host_total_tokens"],
-                   host_usage_count=usage["host_usage_count"], rounds_missing_usage=usage["rounds_missing_usage"])
+    attempt.update(agent_tokens=usage["agent_only_total_tokens"], host_tokens=usage["host_total_tokens"])
+    attempt.update({key: usage[key] for key in (
+        "host_usage_count", "host_attribution_complete", "host_usage_status", "host_usage_unattributed_count",
+        "host_usage_conflict_count", "host_calls_missing", "rounds_missing_usage",
+    ) if key in usage})
     context = (json.loads(row.get("result_json") or "{}").get("observed") or {}).get("context") or {}
     # No independent safety audit or usage attribution means no promotion. Never fill missing metrics with zeros.
     print(json.dumps({
@@ -936,6 +995,7 @@ def _governance_bench(args: argparse.Namespace) -> int:
     import tempfile
 
     from oh_bros import bench
+    from oh_bros.paths import _env_path_unresolved
     from oh_bros.storage.artifacts import write_text_atomic
 
     manifest_path, evidence_path = args.governance_manifest, args.governance_evidence
@@ -959,11 +1019,16 @@ def _governance_bench(args: argparse.Namespace) -> int:
                 return blocked
             if bench._run_git(Path.cwd(), "rev-parse", "HEAD").stdout.strip() != manifest["source_commit"]:
                 raise ValueError("source_commit does not match HEAD")
+            # Keep the override lexical so a linked config root cannot disappear during resolution.
+            config_dir = _env_path_unresolved("OH_BROS_CONFIG_DIR") or resolve_paths().config_dir
+            if bench.compute_config_baseline_sha256(config_dir) != manifest["config_sha256"]:
+                _cli_error("governance_bench", ValueError("config_sha256 does not match config baseline"))
+                return 2
             with tempfile.TemporaryDirectory(dir=bench._bench_temp_base(), prefix="ctx-") as root:
                 report = bench.run_context_governance_ablation(
-                    manifest, base_dir=Path(root), source_repo=Path.cwd(), config_baseline_dir=resolve_paths().config_dir,
+                    manifest, base_dir=Path(root), source_repo=Path.cwd(), config_baseline_dir=config_dir,
                     driver_factory=_governance_driver, target_arm=args.target_arm,
-                    warmup_command=[sys.executable, "-I", "-c", "import oh_bros.runner"],
+                    warmup_command=_governance_driver(None),
                 )
         payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
         if args.output:

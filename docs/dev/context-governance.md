@@ -107,9 +107,17 @@ tasks:
   - {pair_id: p01, delivery_unit_id: u01, kind: report, stratum: cold, fixture_id: review01, agent_id: worker, model: example}
 ```
 
-CLI 使用当前仓库已提交的 `fixtures/governance/<fixture_id>.json`（单个受信任的 `ModuleSlice`），按 `code` / `report` 匹配写入 / 只读，`warm` 组在计时前统一预热。每个候选单独配对 A，私有配置只覆盖实验因素。A 用 `mode: "off"`、legacy/raw 和 `OH_BROS_OBSERVE_HOST_PROJECTION=1` 独立计量 UTF-8 字节，`host_status_bytes` 只取 status。A/B 用 `OH_BROS_CTX_ARM_DISABLE_COMPOSER=1`，C 起启用 Composer。生产环境关闭治理时默认不启用观测开关。
+`source_commit` 登记格式为 7–40 位十六进制，live 要求与完整 HEAD 严格相等。预热和实测都从隔离克隆的 `src/oh_bros` 导入代码，检查包路径、HEAD 和干净工作区。CLI 从该提交读取 `fixtures/governance/<fixture_id>.json`（单个受信任的 `ModuleSlice`），按 `code` / `report` 匹配写入 / 只读。
+
+用 `oh_bros.bench.compute_config_baseline_sha256(config_dir)` 生成 64 位小写十六进制 `config_sha256`。按相对 POSIX 路径排序，依次哈希 UTF-8 路径、NUL、8 字节大端文件长度和原始内容。空目录取空字节串的 SHA-256，拒绝链接和 reparse point。live 在启动前核对基线配置目录，摘要不符返回退出码 2。
+
+每个候选单独配对 A，私有配置只覆盖实验因素。`warm` 在计时前为双方分别初始化隔离 SQLite 账本，在 `OH_BROS_CACHE_DIR/context_packs` 构建任务的 ContextPack，并在缓存根目录写入 `warm_stratum_receipt.json`（含 pair_id、source_commit、cache_dir、pack_id 和 warmed）。`cold` 跳过预热。实际执行的基线检查结果等输入若改变缓存键，仍会重建包。
+
+A 用 `mode: "off"`、legacy/raw 和 `OH_BROS_OBSERVE_HOST_PROJECTION=1` 独立计量 UTF-8 字节，`host_status_bytes` 只取 status。A/B 用 `OH_BROS_CTX_ARM_DISABLE_COMPOSER=1`，C 起启用 Composer。生产环境关闭治理时默认不启用观测开关。
 
 `run_context_governance_ablation` 保存登记、逐对原始观测和严格结论。离线复核通过 `summarize_strict_context_governance_ablation` 逐组调用 `validate_governance_evidence`，忽略缓存结论。空 A 登记、缺少任一侧的 `promotion_evidence_complete` 或 `strict_end_to_end_complete`、外部 `totals` 与实测不符均阻断晋级。按原始 attempts 重算代码交付和只读报告接受情况，默认至少 20 对，双方绝对成功率均须 ≥ 80%，全双败不可晋级。
+
+双方汇总和逐对观测均须显式证明 `host_attribution_complete=true`、`host_usage_status=available`、用量行数为正，且未归因、归因冲突、缺失 Host 调用和缺失用量轮数均为整数零。有 attempts 时逐条核对，禁止从 token 数推断归因完整。
 
 在每对的 `baseline` 和 `candidate` 中分别记录 `host_status_bytes`、`peak_input_tokens`、`wall_clock_s`、`security_gate_regressions` 和 `blocker_critical_leaks`。输入峰值按组取 p90，其余指标按组求和。字节、峰值与耗时以基线为分母，后两项计数取候选减基线。缺测不能用零补齐，缺少治理指标的离线对照保持 `shadow`。以下条件必须全部满足。
 
