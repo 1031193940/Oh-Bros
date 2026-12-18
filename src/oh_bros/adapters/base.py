@@ -127,6 +127,7 @@ class AdapterCapabilities:
     retained_access_label: str | None = None
     context_signal: Literal["reported_window", "per_step_total", "cumulative_only", "none"] = "none"
     fresh_session_supported: bool = True
+    supports_history_proxy: bool = False
 
 
 @dataclass

@@ -128,7 +128,7 @@ def _integer(value: object) -> int | None:
     return value if type(value) is int and -(2**63) <= value < 2**63 else None
 
 
-def _tool_event(payload: dict[str, Any], sid: str | None) -> NormalizedEvent | None:
+def _tool_event(payload: dict[str, Any], sid: str | None, raw: dict[str, Any]) -> NormalizedEvent | None:
     state = payload.get("state")
     if state not in ("ACTIVE", "DONE", "FAILED", "ERROR"):
         return None
@@ -136,7 +136,7 @@ def _tool_event(payload: dict[str, Any], sid: str | None) -> NormalizedEvent | N
     name = str(info.get("name") or info.get("tool_name") or payload.get("tool_name") or "").strip().casefold()
     index = payload.get("step_index")
     event = NormalizedEvent(
-        kind="tool_start" if state == "ACTIVE" else "tool_end", session_id=sid,
+        kind="tool_start" if state == "ACTIVE" else "tool_end", session_id=sid, raw=raw,
         tool_name=_TOOL_NAMES.get(name, name) or None,
         call_id=f"{sid or 'turn'}:{index}" if type(index) is int else None,
     )
@@ -166,7 +166,7 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
     buffers_tool_start = False
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=True, retained_access_label="An Antigravity",
-        context_signal="cumulative_only",
+        context_signal="per_step_total", supports_history_proxy=True,
     )
 
     def build_invocation(
@@ -241,17 +241,21 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
         sid = obj.get("conversation_id") or payload.get("conversation_id")
         sid = sid if isinstance(sid, str) and sid else None
         if kind == "init":
-            return NormalizedEvent(kind="session_started", session_id=sid)
+            return NormalizedEvent(kind="session_started", session_id=sid, raw=obj)
         if kind == "step_update":
             step = payload.get("step_type")
             if step == "tool":
-                return _tool_event(payload, sid)
+                return _tool_event(payload, sid, obj)
             delta = payload.get("text_delta")
             text = delta if isinstance(delta, str) else None
             if step in ("thinking", "reasoning"):
-                return NormalizedEvent(kind="thinking_delta", text=text, session_id=sid)
+                return NormalizedEvent(kind="thinking_delta", text=text, session_id=sid, raw=obj)
             if step == "agent_response" and text:
-                return NormalizedEvent(kind="message", text=text, session_id=sid)
+                return NormalizedEvent(kind="message", text=text, session_id=sid, raw=obj)
+            usage = payload.get("usage")
+            if (step in ("agent_response", "checkpoint") and payload.get("state") == "DONE"
+                    and isinstance(usage, dict) and usage):
+                return NormalizedEvent(kind="other", session_id=sid, raw=obj)
         if kind == "result":
             status = str(payload.get("status") or "").upper()
             err = payload.get("error")
@@ -263,14 +267,14 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
             usage = payload.get("usage", obj.get("usage"))
             usage = usage if isinstance(usage, dict) else {}
             return NormalizedEvent(
-                kind="final" if success else "error", session_id=sid, text=text,
+                kind="final" if success else "error", session_id=sid, text=text, raw=obj,
                 input_tokens=_integer(usage.get("input_tokens")), output_tokens=_integer(usage.get("output_tokens")),
                 cached_input_tokens=_integer(usage.get("cache_read_tokens")),
                 reasoning_output_tokens=_integer(usage.get("thinking_tokens")),
             )
         if kind == "error":
             text = str(payload.get("message") or payload.get("error") or "error")
-            return NormalizedEvent(kind="error", session_id=sid, text=text)
+            return NormalizedEvent(kind="error", session_id=sid, text=text, raw=obj)
         return None
 
     def extract_final_text(
