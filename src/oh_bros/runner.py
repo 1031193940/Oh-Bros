@@ -229,6 +229,7 @@ from oh_bros.workspace.project_contract import (
     compute_review_policy_digest,
     load_project_contract,
 )
+from oh_bros.workspace.ps_transcript import cleanup_windows_powershell_transcripts
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 from oh_bros.workspace.worktree_pool import (
     WorktreePool,
@@ -4334,6 +4335,7 @@ def _run_claimed_attempt(
     poisoned_workspace = True
     released = False
     hydrated_baseline_dir: Path | None = None
+    staged_ac: Path | None = None
 
     def _observe_workspace() -> WorkspaceObservation:
         if ws.readonly_manifest is not None:
@@ -4550,7 +4552,19 @@ def _run_claimed_attempt(
                 if staging is not None and staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
 
+        def _cleanup_windows_ps_transcripts() -> None:
+            copied_excludes = set(hydration.copied_env_files)
+            if staged_ac is not None:
+                copied_excludes.add(staged_ac.name)
+            cleanup_windows_powershell_transcripts(
+                ws,
+                frozen_paths=frozen_paths,
+                protected_paths=contract.protected_paths,
+                exclude_paths=tuple(copied_excludes),
+            )
+
         if requires_write_takeover:
+            _cleanup_windows_ps_transcripts()
             try:
                 takeover_obs = _observe_workspace()
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
@@ -4695,7 +4709,7 @@ def _run_claimed_attempt(
         refs = [Path(ref) for ref in brief.upstream_refs]
         review_meta: dict[str, str] = {}
         pack_ref = None
-        staged_ac: Path | None = None
+        staged_ac = None
         ac_body: str | None = None
         if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
             pack_ref, review_meta = _select_blind_review_pack(
@@ -6886,6 +6900,7 @@ def _run_claimed_attempt(
                 or (rem_after_join is not None and rem_after_join <= 0.0)
             )
             if not fallback_blocked:
+                _cleanup_windows_ps_transcripts()
                 # Read-only clean-workspace gate: the fallback must never start on a dirty worktree.
                 # Never revert here; the untouched Step 8/9 path remains the single fail-closed source
                 # of truth for frozen tampering, reparse/head moves and revert evidence.
@@ -7127,6 +7142,7 @@ def _run_claimed_attempt(
             return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
+        _cleanup_windows_ps_transcripts()
         try:
             pre_obs = _observe_workspace()
         except WorkspaceSnapshotError as exc:
@@ -7193,6 +7209,8 @@ def _run_claimed_attempt(
             return finish_attempt(state=TaskState.FAILED, obs=obs)
 
         try:
+            if revert_res.reverted_files:
+                _cleanup_windows_ps_transcripts()
             ws_obs = _observe_workspace() if revert_res.reverted_files or revert_failures else pre_obs
         except WorkspaceSnapshotError as exc:
             poisoned_workspace = True
