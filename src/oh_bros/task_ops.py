@@ -51,6 +51,7 @@ from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.host_context import _is_link
+from oh_bros.storage.host_state import load_host_state_readonly
 from oh_bros.storage.mission_view import (
     build_run_task_risk_meta, compact_ratchet_events, compute_task_risk_meta,
     read_task_triage_snapshot, recovery_view_path, update_mission_file, write_recovery_view_file,
@@ -527,9 +528,12 @@ def _spec_view(brief: TaskBrief) -> dict[str, Any]:
             "files", "max_changed_lines", "max_changed_files", "max_inner_heal",
             "allow_dependency_changes", "depends_on", "role", "review_target",
             "task_profile", "requires_shell", "competing_group", "review_paths",
-            "safety_override_reason", "allow_frozen_path_updates",
+            "safety_override_reason", "allow_frozen_path_updates", "network_policy", "stage_round",
         },
     )
+    for key in ("network_policy", "stage_round"):
+        if view[key] is None:
+            del view[key]
     # `kind` is optional P0 metadata: a caller that omits it must keep the pre-P0 idempotency view, so
     # an absent (`None`) kind is stripped instead of serialized. Explicit non-None kinds stay visible
     # and therefore still participate in reroute spec-change detection.
@@ -1645,6 +1649,19 @@ def prepare_task_operation(
         )
         return cap_mcp_json(existing_receipt)
 
+    if brief.stage_round is not None:
+        try:
+            host_state = load_host_state_readonly(paths.runs_dir / run_id)
+        except ValueError as exc:
+            return _err(f"invalid_host_state: {exc}")
+        if host_state is not None:
+            if host_state.run_id != run_id:
+                return _err("invalid_host_state: host state run_id mismatch")
+            if brief.stage_round > host_state.max_rounds:
+                return _err(f"round_cap_exceeded: stage_round {brief.stage_round} exceeds {host_state.max_rounds}")
+            if host_state.status == "finalized":
+                return _err("host_state_finalized: cannot prepare another round")
+
     safety_override = (brief.safety_override_reason or "").strip()
 
     # Gate 1 (after idempotency): same-run write_scope overlap check (preserves write_scope_conflict precedence)
@@ -1757,6 +1774,8 @@ def prepare_task_operation(
         )
 
     chosen = decision.selected_agent
+    if chosen.agent_id == "native:self" and brief.access == AccessMode.READ_ONLY:
+        return _err("Read-only tasks cannot be assigned to native:self (inherits write/shell tools).")
     meta = _route_meta(decision)
     if brief.risk == RiskLevel.CRITICAL or risk_effective == RiskLevel.CRITICAL:
         if error := _critical_route_error(chosen, decision.selected_model, decision.selected_effort, meta, policy):

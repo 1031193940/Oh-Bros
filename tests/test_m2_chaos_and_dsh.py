@@ -1172,7 +1172,7 @@ def test_report_submit_feeds_native_scorecard(oh_env: OhBrosPaths) -> None:
 
     out1 = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_id=run, task_id=t1, lease_token=t1_receipt["lease_token"], raw_report=NATIVE_REPORT, files_touched=["docs/a.md"], duration_s=10.0
+            run_id=run, task_id=t1, lease_token=t1_receipt["lease_token"], raw_report=NATIVE_REPORT, duration_s=10.0
         )
     )
     assert out1["ok"] is True and out1["state"] == "succeeded"
