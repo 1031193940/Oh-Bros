@@ -33,9 +33,10 @@ import stat
 import sys as sys
 import time as time
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path
 from subprocess import CalledProcessError, SubprocessError, TimeoutExpired
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, cast
 
 import yaml
 from pydantic import StrictInt, ValidationError
@@ -118,6 +119,7 @@ from oh_bros.contracts import (
     FailureKind,
     ModelOption,
     ModelTier,
+    NetworkPolicy,
     ObservedReport,
     RiskLevel,
     TaskBrief,
@@ -174,6 +176,7 @@ from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.host_context import get_run_checkpoint_epoch, record_host_projection_bytes
+from oh_bros.storage.host_state import _host_state_exists, host_state_rel_ref, inspect_host_state
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import (
     ARTIFACT_MAX_BYTES,
@@ -1288,6 +1291,8 @@ def oh_bros_prepare(
     salvage_on_timeout: bool = True,
     allow_frozen_path_updates: list[str] | None = None,
     tool_budget_mode: str | None = None,
+    network_policy: str | None = None,
+    stage_round: StrictInt | None = None,
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -1304,6 +1309,8 @@ def oh_bros_prepare(
     default) and `salvage_on_timeout` keeps partial work when the attempt times out.
     Set tool_budget_mode to adaptive, strict or disabled. Editing frozen tests requires
     allow_frozen_path_updates and a non-blank override_reason.
+    `network_policy` selects offline, scoped or web access. `stage_round` is a positive
+    round number subject to the saved host state's round cap and finalization.
     """
     role_enum, role_err = _parse_enum(TaskRole, role, "role")
     risk_enum, risk_err = _parse_enum(RiskLevel, risk, "risk")
@@ -1311,6 +1318,10 @@ def oh_bros_prepare(
     for enum_err in (role_err, risk_err, access_err):
         if enum_err:
             return _err(enum_err)
+    if network_policy is not None and network_policy not in ("offline", "scoped", "web"):
+        return _err("Invalid network_policy. Allowed: offline, scoped, web.")
+    if stage_round is not None and (type(stage_round) is not int or stage_round < 1):
+        return _err("Invalid stage_round: must be a positive integer.")
     pin = str(pin_mode or "strict").strip().lower()
     if pin not in ("strict", "prefer"):
         return _err(f"Invalid pin_mode '{pin_mode}'. Allowed: strict, prefer.")
@@ -1366,6 +1377,8 @@ def oh_bros_prepare(
             acceptance_criteria=ac_models,
             non_goals=non_goals or [],
             access=access_enum,
+            network_policy=cast(NetworkPolicy | None, network_policy),
+            stage_round=stage_round,
             write_scope=write_scope or [],
             max_changed_lines=max_changed_lines,
             max_changed_files=max_changed_files,
@@ -2445,9 +2458,16 @@ def oh_bros_status(
         recovery_path = recovery_view_path(run_dir)
         if recovery_path.is_file():
             recovery["recovery_ref"] = str(recovery_path)
+        host_state, host_state_err = inspect_host_state(run_dir)
+        if host_state is not None and host_state.run_id != run_id:
+            host_state, host_state_err = None, "host state run_id mismatch"
+        with suppress(OSError):
+            if host_state is not None or (host_state_err is not None and _host_state_exists(run_dir)):
+                recovery["host_state_ref"] = host_state_rel_ref(run_id)
         markdown = render_recovery_view(
             run_row, tasks, runtime_checkpoint=runtime_checkpoint, decisions=decisions,
             max_chars=cfg.worker.epoch_card_max_chars, run_dir=run_dir,
+            host_state=host_state, host_state_error=host_state_err,
         )
         min_markdown_bytes = _json_str_content_bytes(markdown.split("\n", 1)[0] + "\n...[truncated]")
         if _json_bytes(recovery) + min_markdown_bytes > MCP_MAX_BYTES:
@@ -2460,7 +2480,7 @@ def oh_bros_status(
             prefix, _ = _truncate_json_bytes(markdown, budget - _json_str_content_bytes(marker))
             markdown = prefix.rpartition("\n")[0] + marker
         recovery["recovery_markdown"] = markdown
-        return _projection_output(paths, run_id, "status", cap_mcp_json(recovery, max_bytes=4096), cfg)
+        return _projection_output(paths, run_id, "status", cap_mcp_json(recovery, max_bytes=MCP_MAX_BYTES), cfg)
 
     selected = tasks
     if view == "focus":
@@ -2671,7 +2691,7 @@ def oh_bros_decide(
     - `reroute`: picks the next eligible agent/channel and generates a compact handoff (`clean_base` default,
       or `carry_diff`). Channel outages (quota/auth/rate) swap to another healthy channel at the SAME tier;
       quality rework (`rework_reason` or `escalate_tier=true`) escalates `fast -> workhorse -> flagship`.
-    - `acknowledge_findings`: terminal `findings_logged` outcome for a completed review/explore task.
+    - `acknowledge_findings`: closes a completed read-only task (review/explore/design) as `findings_logged`.
     - `supersede`: terminal `superseded` outcome for a replaced task.
     - `cancel`: terminal cancellation; accepts `failure_attribution="hang"` to record a liveness strike.
     For continue/reroute, tool_budget_mode selects adaptive, strict or disabled.
@@ -3041,6 +3061,12 @@ def oh_bros_report_submit(
         )
     except ConflictError as exc:
         return _err(str(exc), task_id=task_id, state=task_row["state"], revision=task_row["revision"])
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except ValidationError as exc:
+        return _err(f"Invalid stored brief: {exc}")
+    if brief.access == AccessMode.READ_ONLY and touched:
+        return _err("Read-only native tasks cannot report file edits", task_id=task_id)
     if replay is not None:
         return _native_replay_receipt(replay)
     run_row = ledger.get_run(run_id)
@@ -3058,10 +3084,6 @@ def oh_bros_report_submit(
     report_file = run_dir / "tasks" / task_id / f"a{attempt_num}" / "report.md"
 
     self_edit: dict[str, Any] | None = None
-    try:
-        brief = TaskBrief.model_validate_json(task_row["brief_json"])
-    except ValidationError as exc:
-        return _err(f"Invalid stored brief: {exc}")
 
     unmet = ledger.get_unmet_dependencies(task_id)
     if unmet:
@@ -3079,8 +3101,6 @@ def oh_bros_report_submit(
         return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=task_id, reprepare_required=True)
     if read_binding:
         pre_submit_seq = read_binding["integration_seq"]
-        if touched:
-            return _err("Read-only snapshot tasks cannot report file edits", task_id=task_id)
     fresh_base = ""
     # A direct `prepared -> succeeded` submit on a write task whose upstream write dependency has
     # already been integrated must refresh first: otherwise the diff/checks are computed against a
@@ -3129,7 +3149,7 @@ def oh_bros_report_submit(
         exit_code=0 if succeeded else 1,
         duration_s=round(duration, 2),
         failure_kind=FailureKind.NONE if succeeded else FailureKind.CRASH,
-        diff_files=[] if brief.access == AccessMode.READ_ONLY else touched,
+        diff_files=touched,
         report_artifact_ref=str(report_file),
     )
     state = TaskState.SUCCEEDED if succeeded else TaskState.FAILED

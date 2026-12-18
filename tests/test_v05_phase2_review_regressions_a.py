@@ -1070,7 +1070,7 @@ def test_r4_native_flagship_with_explicit_medium_max_effort_is_rejected(paths):
         options=[_opt("native-flagship", ModelTier.FLAGSHIP, efforts=("medium",))],
         executor=ExecutorKind.NATIVE,
     )
-    decision = router.route(brief(role="design", risk="medium"), [native])
+    decision = router.route(brief(role="implement", access="write", risk="medium"), [native])
     assert decision.selected_agent is None
     assert any("min_effort" in reason for reason in decision.filtered_out.values())
 
@@ -1084,7 +1084,7 @@ def test_r4_native_default_efforts_still_pass_the_effort_floor(paths):
         options=[_opt("native-flagship", ModelTier.FLAGSHIP, efforts=("default",))],
         executor=ExecutorKind.NATIVE,
     )
-    decision = router.route(brief(role="design", risk="medium"), [native])
+    decision = router.route(brief(role="implement", access="write", risk="medium"), [native])
     assert decision.selected_agent is not None and decision.selected_effort == "default"
 
 
@@ -1187,7 +1187,7 @@ def test_r5_native_self_workhorse_keeps_exempt_all_exemption(paths):
 
     _configure(paths, native_policy="exempt_all")
     router = Router(ledger_for(paths), paths=paths)
-    decision = router.route(brief(role="implement", risk="medium"), [_native_workhorse("native:self")])
+    decision = router.route(brief(role="implement", access="write", risk="medium"), [_native_workhorse("native:self")])
     assert decision.selected_agent is not None
     assert decision.selected_tier == ModelTier.WORKHORSE.value
 

@@ -468,13 +468,16 @@ def test_native_roster_family_and_disabling(cli, monkeypatch):
     assert {k for k in cli.roster if k.startswith("native:")} == {"native:research", "native:browser", "native:self"}
     agents = [rec, cli.roster["native:self"]]
     prefs = cli.discovery.paths.config_dir / "preferences.yaml"
-    for agent in agents:
-        brief = TaskBrief(goal="design", role=TaskRole.DESIGN, agent=agent.agent_id)
+    briefs = [
+        TaskBrief(goal="design", role=TaskRole.DESIGN, agent=rec.agent_id),
+        TaskBrief(goal="implement", role=TaskRole.IMPLEMENT, access=AccessMode.WRITE, agent="native:self"),
+    ]
+    for agent, brief in zip(agents, briefs, strict=True):
         assert router.route(brief, agents).selected_agent == agent
         assert router.route(brief.model_copy(update={"exclude_families": ["google"]}), agents).selected_agent is None
     save_yaml_file(prefs, {"disabled_agents": [AGENT]})
-    for agent in agents:
-        decision = router.route(TaskBrief(goal="design", role=TaskRole.DESIGN, agent=agent.agent_id), agents)
+    for agent, brief in zip(agents, briefs, strict=True):
+        decision = router.route(brief, agents)
         assert decision.selected_agent == (None if agent == rec else agent)
 
 

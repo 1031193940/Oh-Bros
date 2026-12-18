@@ -252,7 +252,7 @@ def test_native_dispatch_documents_fencing_credentials(skill: str) -> None:
                 assert field in section, f"{skill} omits {field} from native dispatch"
 
 
-@pytest.mark.parametrize("skill", ["bros-why", "bros-how", "bros-interrogate"])
+@pytest.mark.parametrize("skill", ["bros-why", "bros-how", "bros-interrogate", "bros-forge"])
 def test_read_only_fanout_starts_all_executors_before_waiting(skill: str) -> None:
     text = (PLUGIN_DIR / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
     dispatch = " ".join(text.split())

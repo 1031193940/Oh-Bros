@@ -41,13 +41,14 @@ oh-bros doctor --probe
 
 ## Plugin Skills (`bros-*`)
 
-`oh-bros setup` bundles seven `bros-*` skills into the plugin. Each requires an explicit command or a direct request to use Oh-Bros. Without one, Antigravity handles the request with the model selected in the conversation, regardless of file count, diff size or risk level. No automatic delegation or external blind review occurs.
+`oh-bros setup` bundles eight `bros-*` skills into the plugin. Each requires an explicit command or a direct request to use Oh-Bros. Without one, Antigravity handles the request with the model selected in the conversation, regardless of file count, diff size or risk level. No automatic delegation or external blind review occurs.
 
 - **`bros-orchestrate`** — coordinates isolated workers, verification, blind review and delivery. Trivial low-risk single-file edits of ≤50 lines stay on the Fast Path except for explicitly requested fixes under `/bros-bugfix`.
 - **`bros-review`** — independent cross-family blind code review with three distinct targets: candidate diffs (`review_target="<task_id>"`), direct orchestrator workspace edits (`review_target="workspace_diff"`), and integrated branch diffs (`review_target="integration"`); only a full unsharded `review_target="integration"` review earns the `review_ok` release gate for `oh-bros apply`.
 - **`bros-why`** — historical record investigation (commits, PRs, docs/ADRs) answering *why* code or a decision looks the way it does; separates the direct record from explicitly labeled inferences.
 - **`bros-how`** — strictly read-only runtime architecture walkthroughs and placement/ownership questions, building a senior-engineer mental model (historical rationale redirects to `bros-why`).
 - **`bros-arena`** — best-of-N competing synthesis: N cross-family flagship candidates solve one locked brief (`competing_group`), an independent cross-judge scores them against a strictly hidden rubric, and the orchestrator picks a base, grafts the best losing ideas, and verifies.
+- **`bros-forge`** — deepens one chosen design from a rough idea, an arena winner or verified interrogation findings. It stays strictly read-only, uses only approved sources and stops after one round unless you request a second round on a specific gap.
 - **`bros-interrogate`** — adversarial multi-agent falsification of designs/RFCs/plans/code changes; every finding is independently verified against real code/execution, dropped claims are counted with reasons, and output is strictly report-only (never satisfies `review_ok`; contrasts with `bros-review`).
 - **`bros-bugfix`** — starts with read-only diagnosis. Agents independently test competing explanations, trace the regression, compare fixes and challenge the proposed changes. Request a fix explicitly to enable isolated edits, regression checks and independent review until verified in-scope medium, high and blocker findings are clear or a convergence limit stops the run. [Workflow and acceptance criteria](docs/dev/bros-bugfix/spec.md)
 

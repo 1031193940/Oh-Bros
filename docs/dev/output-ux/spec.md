@@ -46,7 +46,7 @@ Worker evidence (internal/L2) 保留解析协议。使用 ASCII 标题 `## Statu
 - `report_write_error`、`mission_write_error`、`mission_ref_omitted`、`_truncated` 分别提示报告写入、视图写入、引用缺失或摘要截断。说明受影响结论，查 `oh-bros status --run-id <run_id> --json` 并匹配当前尝试的 `result_json`。未补齐前不得推断通过或可应用。
 - 按 [CLI 参数](../../../src/oh_bros/cli.py) 用 `oh-bros apply <run_id> --mode preview` 核对 `allowed_modes` 和阻断原因。确认时说明影响、验证、模式与预览标识。`branch` 默认交付分支，`patch` 导出补丁，`apply` 写入主工作区。仅执行用户明确确认的同一模式，分别用 `--expected-state-id` 和 `--expected-spec-digest` 传回完整预览值。缺值、模式变化或 `preview_stale` 时停止，重新预览并确认。
 
-## 七个技能的首答模板
+## 八个技能的首答模板
 
 以下是六项检查中的特有内容，按语义合并，字段名随用户语言翻译。
 
@@ -59,6 +59,7 @@ Worker evidence (internal/L2) 保留解析协议。使用 ASCII 标题 `## Statu
 | bros-how | 一句结论，最多六条模块说明职责、交接、不变量与放置位置，给一至两个追问方向 | 版本、控制流、定位和边界情况 |
 | bros-why | 一至两句要点，分直接记录、推断、记录未回答三段，允许短 SHA、日期和 PR 时间线 | 引文、差异与完整时间线 |
 | bros-arena | 选谁及理由、吸收与舍弃的做法和原因、盲评是否一致、验证边界，可用小表 | 完整综合说明、评分和各候选细节 |
+| bros-forge | 深化后的方向与影响、关键修改及理由、来源限制与核实范围、缺口和风险、待决问题与假设、只读交付状态、一个下一步建议 | 完整设计快照、修改历史、分项证据、剔除的主张及原因、未采纳的方案与分歧 |
 
 ## 四组完整前后对照
 

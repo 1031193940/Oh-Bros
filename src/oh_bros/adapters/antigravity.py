@@ -12,6 +12,7 @@ from typing import Any, TypeGuard
 
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter, AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides,
+    is_offline_network_policy,
 )
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.host_family import infer_model_family
@@ -165,6 +166,7 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "antigravity"
     buffers_tool_start = False
     capabilities = AdapterCapabilities(
+        read_only_offline_enforced=True,
         direct_read_only=True, resume=True, retained_access_label="An Antigravity",
         context_signal="cumulative_only",
     )
@@ -203,6 +205,8 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
         deny = ["write_file(*)", "command(*)", "mcp(*)"] if read_only else ["mcp(*)"]
         if not read_only and disable_shell_tools:
             deny.append("command(*)")
+        if is_offline_network_policy(brief):
+            deny.extend(["search_web(*)", "read_url_content(*)"])
         settings_path = _write_managed_settings(attempt_dir, {
             "allowNonWorkspaceAccess": False, "disableSlashCommands": True, "notifications": False,
             "showTips": False, "showFeedbackSurvey": False, "permissions": {"allow": [], "deny": deny},

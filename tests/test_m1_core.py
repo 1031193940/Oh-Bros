@@ -263,20 +263,20 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
         default_model="gpt-6.2-astra",
         efforts=["low", "medium", "high", "xhigh"],
     )
-    native_self = AgentRecord(
-        agent_id="native:self",
-        display_name="Self",
+    native_research = AgentRecord(
+        agent_id="native:research",
+        display_name="Research",
         vendor="google",
         family="google",
         executor=ExecutorKind.NATIVE,
-        capabilities=["code_read", "code_write"],
+        capabilities=["code_read"],
         selected_binary="native",
         version="host-builtin",
         health=HealthLevel.L3,
         auth_state=AuthState.VERIFIED,
-        default_model="host-default",
+        default_model="gemini-4-neon",
     )
-    roster = [claude, codex, native_self]
+    roster = [claude, codex, native_research]
 
     # Review excluding anthropic MUST pick codex (openai family)
     review_brief = TaskBrief(
@@ -289,7 +289,7 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
     assert dec.selected_agent is not None
     assert dec.selected_agent.agent_id == "codex"
 
-    # Trip codex quota breaker -> automatically falls back to native:self!
+    # Trip codex quota breaker -> automatically falls back to native:research!
     cb.record_failure(
         key=account_breaker_key("openai", "default"),
         failure_kind=FailureKind.QUOTA_EXHAUSTED,
@@ -297,10 +297,10 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
     )
     dec2 = router.route(review_brief, roster)
     assert dec2.selected_agent is not None
-    assert dec2.selected_agent.agent_id == "native:self"
+    assert dec2.selected_agent.agent_id == "native:research"
 
     # Reset codex breaker, trip ONLY codex read_only sandbox -> MUST NOT escalate to write sandbox!
-    # Falls back to next healthy read-only candidate (native:self), while codex stays eligible for write tasks.
+    # Falls back to next healthy read-only candidate (native:research), while codex stays eligible for write tasks.
     cb.reset("openai")
     cb.record_failure(
         key=mode_breaker_key("codex", "0.173.0", "read_only"),
@@ -309,7 +309,7 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
     )
     dec3 = router.route(review_brief, roster)
     assert dec3.selected_agent is not None
-    assert dec3.selected_agent.agent_id == "native:self"
+    assert dec3.selected_agent.agent_id == "native:research"
 
     write_brief = TaskBrief(
         role=TaskRole.IMPLEMENT,

@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from oh_bros.adapters.antigravity import is_gemini_model
+from oh_bros.adapters.base import is_offline_network_policy
 from oh_bros.adapters.cursor_agent import is_grok_model
+from oh_bros.adapters.registry import agent_adapter_supports_read_only_offline
 from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
@@ -297,6 +299,12 @@ class Router:
         )]
 
     def _harness_rejection(self, agent: AgentRecord, brief: TaskBrief, disabled: set[str]) -> str | None:
+        if brief.access == AccessMode.READ_ONLY:
+            if agent.agent_id == "native:self":
+                return "read-only tasks cannot route to native:self (inherits write/shell tools without read-only isolation)"
+            if is_offline_network_policy(brief) and not agent_adapter_supports_read_only_offline(agent.agent_id, agent.adapter):
+                return f"network_policy '{brief.network_policy}' requires verified tool-level offline enforcement"
+
         if agent.agent_id in disabled:
             return "disabled in preferences.yaml"
         if agent.health == HealthLevel.ABSENT or not agent.selected_binary:

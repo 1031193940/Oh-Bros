@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros import ports
-from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief, TaskState
+from oh_bros.contracts import AccessMode, HostStateSnapshot, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import load_yaml_file, resolve_paths
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing.circuit_breaker import project_breakers_for_display
@@ -20,6 +20,7 @@ from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.host_context import _is_link, read_intent_log, resolve_active_intent_amendments
+from oh_bros.storage.host_state import format_host_state_anchor, inspect_host_state
 from oh_bros.storage.human_view import (
     assign_unique_refs, canonical_sha256, compute_view_id, derive_finding_key, parse_current_result,
     render_inline_code, render_literal_block, sanitize_inline_text, summarize_run_state,
@@ -1020,6 +1021,8 @@ def render_recovery_view(
     active_amendments: Sequence[Mapping[str, Any]] | None = None,
     spec_digest: str | None = None,
     run_dir: Path | None = None,
+    host_state: HostStateSnapshot | None = None,
+    host_state_error: str | None = None,
 ) -> str:
     """Render only recovery anchors, never serialize a task, report or checkpoint."""
     if decisions is None:
@@ -1029,8 +1032,15 @@ def render_recovery_view(
         )
 
     preview = _recovery_preview
+    run_id = str(run.get("run_id") or "")
+    if host_state is None and host_state_error is None and run_dir is not None:
+        host_state, host_state_error = inspect_host_state(run_dir)
+        if host_state is not None and run_id and host_state.run_id != run_id:
+            host_state, host_state_error = None, "host state run_id mismatch"
     objective = run.get("objective") or ""
     goal_hash = hashlib.sha256(objective.encode("utf-8", errors="replace")).hexdigest()[:16]
+    if host_state is not None and len(objective) > 200 and objective in (host_state.direction, host_state.summary):
+        objective = "See host_state.json"
     intent_rev = int(run.get("intent_revision") or 0)
     effective_hash = str(run.get("effective_objective_sha256") or "") or goal_hash
     active = _load_active_amendments(run_dir, run, active_amendments)
@@ -1047,8 +1057,13 @@ def render_recovery_view(
         "See MISSION.md and task evidence. Verify Ledger revision before deciding or applying.",
         "task_counts: " + " ".join(f"{state}={counts[state]}" for state in TaskState if counts[state]),
         *(_amendment_lines(active) if active else []),
-        "## pending_human_decisions",
     ]
+    if host_state_error is not None:
+        lines.extend(["## host_state", f"error: {preview(host_state_error, 200)}"])
+    elif host_state is not None:
+        anchor = format_host_state_anchor(host_state.model_copy(update={"skill": preview(host_state.skill)}))
+        lines.extend(["## host_state", anchor])
+    lines.append("## pending_human_decisions")
     for decision in decisions.get("pending_human_decisions", []):
         raw_rev = decision.get("revision", 0)
         rev = raw_rev if type(raw_rev) is int else 0
@@ -1064,6 +1079,14 @@ def render_recovery_view(
             f"- {task.get('task_id')} state={task.get('state')} rev={_task_revision(task)} "
             f"att={task.get('attempt')} {preview(task.get('digest'))}".rstrip()
         )
+    if counts["findings_logged"]:
+        lines.extend(["## Closed read-only tasks", f"count={counts['findings_logged']}"])
+        closed = (task for task in tasks if task.get("state") == "findings_logged")
+        for task in sorted(closed, key=lambda t: t.get("updated_at") or "", reverse=True)[:6]:
+            tid, attempt = task.get("task_id"), task.get("attempt")
+            lines.append(
+                f"- {tid} role={task.get('role')} att={attempt} ref={run_id}/tasks/{tid}/a{attempt}/report.md"
+            )
     markdown = "\n".join(lines)
     if len(markdown) <= max_chars:
         return markdown

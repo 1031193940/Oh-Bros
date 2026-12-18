@@ -49,7 +49,7 @@ _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])"
 # `bros-how.md`, `my-bros-arena`, and `"/bros-review"` never look like user intent.
 _EXPLICIT_COMMAND_RE = re.compile(
     r"(?<![A-Za-z0-9_/\\.:~#?&=`\"'“”‘’「」『』-])"
-    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate|(?P<bugfix>bugfix))|/oh-bros)"
+    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate|(?P<bugfix>bugfix)|(?P<forge>forge))|/oh-bros)"
     r"(?![A-Za-z0-9_/\\:~`\"'“”‘’「」『』-]|\.[A-Za-z0-9])",
     # re.ASCII: `re.IGNORECASE` alone would let U+017F (`ſ`) fold onto ASCII `s`, so
     # `/broſ-review` would falsely opt in. CJK prefixes/quotes are unaffected.
@@ -669,7 +669,9 @@ def _strip_fenced_code_blocks(text: str) -> str:
         content = line[pos:]
         if quote_indices:
             # A quoted bug report can include a sample command. Keep legacy commands' blockquote semantics.
-            content = _EXPLICIT_COMMAND_RE.sub(lambda match: " " if match["bugfix"] else match[0], content)
+            content = _EXPLICIT_COMMAND_RE.sub(
+                lambda match: " " if match["bugfix"] or match["forge"] else match[0], content,
+            )
         kept.append(content)
     return "\n".join(kept)
 
@@ -2947,8 +2949,6 @@ def _check_readonly_dispatch(
 ) -> str | None:
     from oh_bros.workspace.isolation import verify_readonly_integration_view
 
-    if target.get("TypeName") not in ("research", "browser"):
-        return "Managed read-only integration views require TypeName research or browser."
     work = str(row.get("worktree_path") or "")
     if not work:
         return "Missing read-only workspace; re-prepare the task."
@@ -3102,11 +3102,17 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
                         access = str(brief.get("access") or "").strip().lower()
                 except (TypeError, ValueError):
                     access = ""
-            if access == "read_only" and (row.get("worktree_path") or row.get("needs_read_view")):
+            if access == "read_only":
                 target = args if target_idx is None else args["Subagents"][target_idx]
-                error = _check_readonly_dispatch(row, args=args, target=target, prompt=prompt, runs_dir=paths.runs_dir)
-                if error:
-                    return {"decision": "deny", "reason": error}
+                if agent_id == "native:self" or target.get("TypeName") not in ("research", "browser"):
+                    return {
+                        "decision": "deny",
+                        "reason": "Managed read-only tasks forbid native:self and require TypeName research or browser.",
+                    }
+                if row.get("worktree_path") or row.get("needs_read_view"):
+                    error = _check_readonly_dispatch(row, args=args, target=target, prompt=prompt, runs_dir=paths.runs_dir)
+                    if error:
+                        return {"decision": "deny", "reason": error}
             if access == "write":
                 wt = str(row.get("worktree_path") or "").strip()
                 if not wt:
@@ -3623,11 +3629,21 @@ def _bound_run_ids(db_path: Path, workspace_root: str | None) -> list[str]:
         return [run_id for (run_id,) in rows if _SAFE_RUN_ID_RE.fullmatch(run_id)]
 
 
-def _checkpoint_anchor(db_path: Path, run_ids: Sequence[str], step: int) -> str:
+def _checkpoint_anchor(db_path: Path, run_ids: Sequence[str], step: int, runs_dir: Path | None = None) -> str:
+    if not run_ids:
+        return ""
     message = (
         f"Host context compacted (checkpoint step {step}). Call oh_bros_status(run_id='{run_ids[0]}', view='recovery') "
         "to reload the authoritative contract and active tasks before dispatching or deciding."
     )
+    if runs_dir is not None:
+        from oh_bros.storage.host_state import _host_state_exists, host_state_rel_ref, inspect_host_state
+
+        run_dir = runs_dir / run_ids[0]
+        state, error = inspect_host_state(run_dir)
+        with suppress(OSError):
+            if (state is not None and state.run_id == run_ids[0]) or (error is not None and _host_state_exists(run_dir)):
+                message += f" Host state: {host_state_rel_ref(run_ids[0])}."
     if db_path.is_file():
         with suppress(sqlite3.Error, OSError), closing(_connect_readonly(db_path)) as conn:
             placeholders = ",".join("?" for _ in run_ids)
@@ -3638,6 +3654,13 @@ def _checkpoint_anchor(db_path: Path, run_ids: Sequence[str], step: int) -> str:
             task_ids = [task_id for (task_id,) in rows if _TASK_ID_RE.fullmatch(task_id)]
             if task_ids:
                 message += " Active tasks include " + ", ".join(task_ids) + "."
+            else:
+                count = conn.execute(
+                    f"SELECT COUNT(*) FROM tasks WHERE run_id IN ({placeholders}) AND state = 'findings_logged'",
+                    run_ids,
+                ).fetchone()[0]
+                if count:
+                    message += f" Closed read-only tasks: {count}."
     for index, run_id in enumerate(run_ids[1:]):
         suffix = (" Other runs include " if index == 0 else ", ") + run_id
         if len(message) + len(suffix) > 600:
@@ -3787,7 +3810,7 @@ def _poll_host_transcript(
         injected = max(injected, checkpoint)
     elif allow_inject and checkpoint >= 0 and checkpoint > injected:
         injected = checkpoint
-        message = _checkpoint_anchor(paths.db_path, bound_run_ids, checkpoint)
+        message = _checkpoint_anchor(paths.db_path, bound_run_ids, checkpoint, paths.runs_dir)
         record_host_projection_bytes(
             paths, bound_run_ids[0], channel="hook_inject", byte_count=len(message.encode("utf-8")),
         )
