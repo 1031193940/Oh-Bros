@@ -11,6 +11,9 @@
 ```yaml
 context_budget:
   mode: shadow
+  adapters: {}
+  agents: {}
+  rollout: null
   shadow_cut_rate_warn: 0.30
   pressure_ratio:
     recovery: 0.50
@@ -40,7 +43,23 @@ context_budget:
     artifact_default_view: index
 ```
 
-**即时回滚**　将 `preferences.yaml` 中的模式改回 `mode: shadow`，或用 `mode: "off"` 关闭治理。YAML 1.1 会把未加引号的 `off` 解析成布尔值，加载器也兼容 `False` → `"off"`。无需迁移，`SCHEMA_VERSION` 保持 `6`。
+按全局、`adapters.<adapter_kind>`、适配器的 `models.<model>`、`agents.<agent_id>`、代理的 `models.<model>` 依次覆盖阈值。模型可设 `context_window_tokens` 和 `by_channel: {渠道名: 窗口大小}`。同一模型下渠道优先，运行时报告的正窗口值优先级最高。没有静态猜测表，未知窗口保留为未知。YAML 1.1 将未加引号的 `off` 解析为布尔值，加载器在顶层和嵌套 `mode` 都会归一化。配置无效时回退默认值，runner 和 native 记录警告，校准命令在 stderr 或 JSON 的 `config_warning` 中给出诊断。
+
+`rollout: null` 不额外筛选。启用白名单后，`enforce` 和 `write_fresh_reuse` 分别按 `agent_id`、`access`（默认 `read_only`）及可选的 `model`、`provider_channel` 确定性匹配。写接管还需要命中写访问的两份名单并打开 worker 开关。顶层 `shadow` 或 `"off"` 优先于嵌套启用。
+
+### 双开关即时回滚
+
+在现有 `preferences.yaml` 中合并以下设置，保留其他偏好。要完全关闭治理，将 `shadow` 换成 `"off"`。
+
+```yaml
+context_budget:
+  mode: shadow
+  worker:
+    allow_write_fresh_reuse: false
+  rollout: {enforce: [], write_fresh_reuse: []}
+```
+
+MCP 和 Hook 按次读取，下一次调用生效。新决策停止主动切换和写接管，保留 `resume_unavailable` 的工作区验证。在途写进程按原安全检查收尾，不强杀。无需迁移。
 
 ## 证据隔离与校准
 
@@ -51,7 +70,11 @@ context_budget:
 | `proxy_bytes` | `visible_history_bytes` | 仅 soft、high |
 | `none` | 无可靠测量 | 只计数 |
 
-前两类只接受 `claude_assistant`、`dsh_step`、`acp_context_used`、`omp_message`、`host_transcript` 的非负有限 `peak_ratio`，缺失或非有限时可由非负峰值除以正窗口大小计算。`codex` / `cursor-agent` 的累计计费值（`codex_turn` / `cursor_result`）以及 `history_bytes` 不能当作窗口峰值，不能据此 abort 或触发 `critical`。
+前两类只接受 `claude_assistant`、`dsh_step`、`acp_context_used`、`omp_message`、`host_transcript`、`antigravity_step` 的非负有限 `peak_ratio`，缺失或非有限时可由非负峰值除以正窗口大小计算。`codex` / `cursor-agent` 的累计计费值（`codex_turn` / `cursor_result`）以及 `history_bytes` 不能当作窗口峰值，不能据此 abort 或触发 `critical`。
+
+`oh-bros calibrate --context [--include-attempts] [--replay-windows] [--json]` 默认读取任务结果。单库的 `telemetry.context_json` 留存多个 attempt，`--include-attempts` 合并历史并按任务与 attempt 去重，`--replay-windows` 用当前配置补算缺窗样本，均不回写账本。
+
+Antigravity 从已完成的 `step_update` 提取单步峰值。`--resume` 计费优先使用本轮步骤，否则从会话累计值扣除上次快照，无法可靠求差时保留缺测，避免双计。`native:self` 缺少可信测量时记录 `none`。Host Hook 尝试自动领取或续租本会话的运行，按事件时间匹配唯一租约，必要时回退到唯一可归属运行。归属不明、冲突或用量缺失均阻止 `promotion_evidence_complete`。
 
 `calibrate_context_budget_thresholds(db_path)` 只读查询账本的 `observed.context`。按 `adapters[agent_id][confidence]` 查看样本数、模拟切换率和测量的 p50、p90、最大值。模拟切换率 **> 30%** 时告警。每桶至少 20 个有效样本才建议阈值。窗口用 p50/p60/p75/p85，限制在 [0.05, 0.98]，代理用 p60/p75，最低 1024 字节。校准只建议 `shadow`，不会改写偏好。
 
@@ -67,7 +90,26 @@ context_budget:
 | D | 只读任务的高置信度 `fresh_epoch` 和 inner-heal 门禁 |
 | E | 写任务新会话接管 `reuse_verified` 和 `carry_diff` 单次绑定 |
 
-`evaluate_context_governance_promotion(report, arm="E")` 可以直接接收 `summarize_paired_experiment` 或 `run_paired_experiment` 的报告。也可以用 `extract_context_governance_report(report, arm="E")` 查看转换后的逐对结果和门禁指标。代码任务按 `unique_successes`、报告任务按 `accepted_reports` 判断成功。两组的 `strict_end_to_end_complete` 均须严格为 `True`，至少有 20 对，每对都有布尔型基线和候选结果。
+```sh
+oh-bros bench --suite paired --governance-manifest experiment.yaml --live --output evidence.json
+oh-bros bench --suite paired --governance-evidence evidence.json --target-arm E --json
+```
+
+两个参数互斥。普通 `paired` 和默认 `all` 保持离线。只有显式提供清单和 `--live` 才运行治理实验。清单为 ≤8 MiB 的 UTF-8 JSON/YAML 普通文件，拒绝链接、reparse point、未知字段和命令。以下只示范一对，正式实验需登记不同的任务。
+
+```yaml
+version: 1
+source_commit: "<当前 HEAD 的完整提交号>"
+config_sha256: "<登记的基线配置摘要>"
+baseline_arm: A
+candidate_arms: [B, C, D, E]
+tasks:
+  - {pair_id: p01, delivery_unit_id: u01, kind: report, stratum: cold, fixture_id: review01, agent_id: worker, model: example}
+```
+
+CLI 使用当前仓库已提交的 `fixtures/governance/<fixture_id>.json`（单个受信任的 `ModuleSlice`），按 `code` / `report` 匹配写入 / 只读，`warm` 组在计时前统一预热。每个候选单独配对 A，私有配置只覆盖实验因素。A 用 `mode: "off"`、legacy/raw 和 `OH_BROS_OBSERVE_HOST_PROJECTION=1` 独立计量 UTF-8 字节，`host_status_bytes` 只取 status。A/B 用 `OH_BROS_CTX_ARM_DISABLE_COMPOSER=1`，C 起启用 Composer。生产环境关闭治理时默认不启用观测开关。
+
+`run_context_governance_ablation` 保存登记、逐对原始观测和严格结论。离线复核通过 `summarize_strict_context_governance_ablation` 逐组调用 `validate_governance_evidence`，忽略缓存结论。空 A 登记、缺少任一侧的 `promotion_evidence_complete` 或 `strict_end_to_end_complete`、外部 `totals` 与实测不符均阻断晋级。按原始 attempts 重算代码交付和只读报告接受情况，默认至少 20 对，双方绝对成功率均须 ≥ 80%，全双败不可晋级。
 
 在每对的 `baseline` 和 `candidate` 中分别记录 `host_status_bytes`、`peak_input_tokens`、`wall_clock_s`、`security_gate_regressions` 和 `blocker_critical_leaks`。输入峰值按组取 p90，其余指标按组求和。字节、峰值与耗时以基线为分母，后两项计数取候选减基线。缺测不能用零补齐，缺少治理指标的离线对照保持 `shadow`。以下条件必须全部满足。
 
@@ -75,7 +117,7 @@ context_budget:
 - 安全门禁回归数为 0，blocker/critical 漏检增量 ≤ 0。
 - 按整对有放回抽样（默认 seed 42、2000 次）。候选成功率减基线成功率的单侧 95% 置信下界（p5）≥ −0.02，即最多下降 2 个百分点。
 
-缺项、无效测量或任一门禁失败均回退到 `shadow`，原因见 `blocking_reasons`。`summarize_context_governance_ablation(arm_reports)` 只在 A 存在且目标组（默认 E）通过时建议 `enforce`。
+查看目标组（默认 E）的 `overall_recommended_mode` 和 `blocking_reasons`。复核正常完成时 `ok=true`，门禁未达标仍建议 `shadow`。损坏或不完整的证据返回 `ok=false`、`shadow` 和非零退出码。内置驱动不代替独立安全复核，缺少安全计数或 Host 用量归因时不能晋级。任何结论都不自动修改偏好。
 
 ## E 组启用前检查
 

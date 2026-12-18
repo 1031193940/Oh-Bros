@@ -477,7 +477,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="Benchmark suite to run (default: all).",
     )
-    p_bench.add_argument("--live", action="store_true", help="Run optional live paired flagship benchmark (benchmark1).")
+    p_bench.add_argument("--live", action="store_true", help="Enable live benchmark1 or an explicit governance manifest.")
+    p_bench.add_argument("--governance-manifest", type=Path, help="Run registered paired trials (requires --live).")
+    p_bench.add_argument("--governance-evidence", type=Path, help="Re-evaluate paired evidence offline.")
+    p_bench.add_argument("--target-arm", choices=["B", "C", "D", "E"], default="E")
     p_bench.add_argument("--agent", default=None, help="Target agent_id for live benchmark1 runs.")
     p_bench.add_argument("--json", action="store_true", dest="as_json")
     p_bench.add_argument("--output", type=Path, default=None, help="Write JSON report to PATH.")
@@ -830,6 +833,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "bench":
+        if args.governance_manifest or args.governance_evidence:
+            return _governance_bench(args)
+
         from oh_bros.bench import run_bench
 
         token = ports.bench_entries.set(_bench_entry_ports())
@@ -862,6 +868,111 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     return 1
+
+
+def _governance_driver(arm: str) -> list[str]:
+    return [sys.executable, "-I", "-c", "from oh_bros.cli import _governance_trial; _governance_trial()", arm]
+
+
+def _governance_trial() -> None:
+    """Internal subprocess entry. Only the committed fixture defines the scope and acceptance checks."""
+    import time
+
+    from oh_bros import bench, mcp_server
+    from oh_bros.audit import compute_run_token_kpis
+    from oh_bros.runtime import AutonomousDagRuntime
+    from oh_bros.storage.host_context import get_host_projection_bytes
+    from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
+    from oh_bros.workspace.feature_partitioner import ModuleSlice, validate_and_partition_feature
+
+    task = json.load(sys.stdin)
+    spec = bench.arm_runtime_spec(sys.argv[1])
+    fixture_id = validate_run_id(task["fixture_id"])
+    repo = Path.cwd()
+    fixture = ModuleSlice.model_validate_json(
+        bench._run_git(repo, "show", f"HEAD:fixtures/governance/{fixture_id}.json").stdout
+    )
+    if (fixture.access.value == "write") != (task["kind"] == "code"):
+        raise ValueError("fixture access differs from registration")
+    run_id, unit = task["pair_id"], task["delivery_unit_id"]
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective=fixture.goal, slices=[fixture],
+    )
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    started = time.perf_counter()
+    prepared = json.loads(mcp_server.oh_bros_prepare(
+        run_id=run_id, request_id=fixture.slice_id, project_root=str(repo),
+        agent=task["agent_id"], model=task["model"],
+        **fixture.model_dump(mode="json", exclude={"slice_id"}, exclude_none=True),
+    ))
+    if not prepared.get("ok"):
+        raise ValueError("governance fixture preparation failed")
+    first = json.loads(mcp_server.oh_bros_status(run_id, view=spec["host_view"]))
+    AutonomousDagRuntime().run_plan(plan, ledger=ledger, paths=paths, max_workers=1)
+    mcp_server.oh_bros_status(run_id, view=spec["host_view"], cursor=first.get("cursor"))
+    row = ledger.get_task(prepared["task_id"]) or {}
+    mcp_server.oh_bros_artifact(
+        f"{run_id}/tasks/{prepared['task_id']}/a{row['attempt']}/report.md", view=spec["artifact_view"],
+    )
+    if task["kind"] == "code":
+        attempt = bench.observe_paired_apply(run_id, unit, ledger=ledger, paths=paths)
+    else:
+        attempt = {"delivery_unit_id": unit, "access": "read_only", "report_state": row["state"]}
+    usage = compute_run_token_kpis(ledger, run_id)
+    attempt.update(agent_tokens=usage["agent_only_total_tokens"], host_tokens=usage["host_total_tokens"],
+                   host_usage_count=usage["host_usage_count"], rounds_missing_usage=usage["rounds_missing_usage"])
+    context = (json.loads(row.get("result_json") or "{}").get("observed") or {}).get("context") or {}
+    # No independent safety audit or usage attribution means no promotion. Never fill missing metrics with zeros.
+    print(json.dumps({
+        **usage, "attempts": [attempt], "wall_clock_s": time.perf_counter() - started,
+        "host_status_bytes": get_host_projection_bytes(paths, run_id).get("status"),
+        "peak_input_tokens": context.get("peak_input_tokens"),
+    }))
+
+
+def _governance_bench(args: argparse.Namespace) -> int:
+    import tempfile
+
+    from oh_bros import bench
+    from oh_bros.storage.artifacts import write_text_atomic
+
+    manifest_path, evidence_path = args.governance_manifest, args.governance_evidence
+    if args.suite != "paired" or (manifest_path and evidence_path):
+        print("Use --suite paired with exactly one of --governance-manifest or --governance-evidence", file=sys.stderr)
+        return 2
+    if manifest_path and not args.live:
+        print("--governance-manifest requires explicit --live", file=sys.stderr)
+        return 2
+    try:
+        if args.output and args.output.exists():
+            if (not args.output.is_file() or not args.output.stat().st_mode & 0o222
+                    or args.output.samefile(manifest_path or evidence_path)):
+                raise ValueError("output is read-only, invalid or would overwrite an input")
+        if evidence_path:
+            report = bench.evaluate_governance_evidence_file(evidence_path, target_arm=args.target_arm)
+        else:
+            manifest = bench.load_governance_manifest(manifest_path)
+            blocked = _guard_or_none()
+            if blocked is not None:
+                return blocked
+            if bench._run_git(Path.cwd(), "rev-parse", "HEAD").stdout.strip() != manifest["source_commit"]:
+                raise ValueError("source_commit does not match HEAD")
+            with tempfile.TemporaryDirectory(dir=bench._bench_temp_base(), prefix="ctx-") as root:
+                report = bench.run_context_governance_ablation(
+                    manifest, base_dir=Path(root), source_repo=Path.cwd(), config_baseline_dir=resolve_paths().config_dir,
+                    driver_factory=_governance_driver, target_arm=args.target_arm,
+                    warmup_command=[sys.executable, "-I", "-c", "import oh_bros.runner"],
+                )
+        payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
+        if args.output:
+            write_text_atomic(args.output, payload)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        _cli_error("governance_bench", exc)
+        return 1
+    print(payload)
+    return 0 if report["ok"] else 1
 
 
 def _bench_entry_ports() -> ports.BenchEntryPorts:

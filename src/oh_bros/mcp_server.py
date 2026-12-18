@@ -2175,7 +2175,7 @@ _MISSION_REFRESH_SIG: dict[Path, str] = {}
 def _projection_output(
     paths: OhBrosPaths, run_id: str, channel: str, out: str, cfg: ContextBudgetConfig
 ) -> str:
-    if cfg.mode != "off":
+    if cfg.mode != "off" or os.environ.get("OH_BROS_OBSERVE_HOST_PROJECTION") == "1":
         try:
             record_host_projection_bytes(paths, run_id, channel=channel, byte_count=len(out.encode("utf-8")))
         except Exception:

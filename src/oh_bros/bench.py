@@ -47,6 +47,7 @@ from oh_bros.contracts import (
     TaskExecutionResult,
     TaskState,
     VerificationCheckResult,
+    _normalize_context_modes,
     resolve_effective_context_policy,
 )
 from oh_bros.execution.acp_bridge import (
@@ -71,7 +72,7 @@ from oh_bros.workspace import feature_partitioner as feature_partitioner_mod
 from oh_bros.workspace import hydrate as hydrate_mod
 from oh_bros.workspace import integrator as integrator_mod
 from oh_bros.workspace import worktree_pool as worktree_pool_mod
-from oh_bros.workspace.isolation import PreparedWorkspace, observe_workspace_changes
+from oh_bros.workspace.isolation import PreparedWorkspace, is_reparse_or_symlink, observe_workspace_changes
 from oh_bros.workspace.project_contract import ProjectContract, VerificationConfig
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 
@@ -3387,6 +3388,7 @@ class PairedArmEnv:
     """Private locations for one trial. Child processes never mutate the parent environment."""
 
     root: Path
+    _governance_arm: str | None = None
 
     @property
     def repo(self) -> Path:
@@ -3407,6 +3409,8 @@ class PairedArmEnv:
             "GEMINI_CLI_HOME": "home", "TEMP": "tmp", "TMP": "tmp", "TMPDIR": "tmp",
         }
         env.update({key: str(self.root / rel) for key, rel in dirs.items()})
+        if self._governance_arm:
+            env.update(arm_runtime_spec(self._governance_arm)["env"])
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=str(self.root),
                    OH_BROS_ALLOW_WORKTREE_HOST="1")
         return env
@@ -3542,6 +3546,124 @@ CONTEXT_GOVERNANCE_ARM_DESCRIPTIONS: dict[str, str] = {
     "E": "+ write-task fresh + reuse_verified and carry_diff single-use binding",
 }
 _WINDOW_PEAK_SOURCES = ("claude_assistant", "dsh_step", "acp_context_used", "omp_message", "host_transcript", "antigravity_step")
+
+
+def arm_runtime_spec(arm: str) -> dict[str, Any]:
+    if arm not in CONTEXT_GOVERNANCE_ARMS:
+        raise ValueError(f"unknown governance arm: {arm}")
+    return {
+        "mode": "off" if arm == "A" else "shadow" if arm in ("B", "C") else "enforce",
+        "allow_write_fresh_reuse": arm == "E",
+        "host_view": "legacy" if arm == "A" else "focus",
+        "artifact_view": "raw" if arm == "A" else "index",
+        "env": {
+            "OH_BROS_CTX_ARM_DISABLE_COMPOSER": "1" if arm in ("A", "B") else "0",
+            "OH_BROS_OBSERVE_HOST_PROJECTION": "1" if arm == "A" else "0",
+        },
+    }
+
+
+def _configure_governance_arm(workspace: PairedArmEnv, arm: str) -> PairedArmEnv:
+    """Overlay only the experimental factors, in the private copy, before warmup."""
+    import yaml
+
+    spec = arm_runtime_spec(arm)
+    path = workspace.root / "config" / "preferences.yaml"
+    try:
+        preferences = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid baseline preferences.yaml") from exc
+    if preferences is None:
+        preferences = {}
+    if not isinstance(preferences, dict):
+        raise ValueError("preferences.yaml must contain a mapping")
+    budget = preferences.setdefault("context_budget", {})
+    _normalize_context_modes(budget)
+    ContextBudgetConfig.model_validate(budget)
+    budget["mode"] = spec["mode"]
+    budget.setdefault("worker", {})["allow_write_fresh_reuse"] = spec["allow_write_fresh_reuse"]
+    budget.setdefault("host", {})["artifact_default_view"] = spec["artifact_view"]
+    # A production rollout or nested mode must not silently turn one treatment into another.
+    budget.pop("rollout", None)
+    for group in ("adapters", "agents"):
+        for scope in budget.get(group, {}).values():
+            for options in (scope, *scope.get("models", {}).values()):
+                options.pop("mode", None)
+                options.pop("allow_write_fresh_reuse", None)
+    save_yaml_file(path, preferences)
+    return dataclasses.replace(workspace, _governance_arm=arm)
+
+
+_MANIFEST_FIELDS = {"version", "source_commit", "config_sha256", "baseline_arm", "candidate_arms", "tasks"}
+_TASK_FIELDS = {"pair_id", "delivery_unit_id", "kind", "stratum", "fixture_id", "agent_id", "model"}
+
+
+def _validate_governance_manifest(manifest: Mapping[str, Any]) -> None:
+    if not isinstance(manifest, dict) or manifest.keys() != _MANIFEST_FIELDS:
+        raise ValueError("missing or unknown governance manifest fields")
+    if (type(manifest["version"]) is not int or manifest["version"] != 1
+            or manifest["baseline_arm"] != "A" or not _registered_baseline(manifest)):
+        raise ValueError("invalid version or baseline registration")
+    candidates = manifest["candidate_arms"]
+    if (not isinstance(candidates, list) or not candidates
+            or any(arm not in CONTEXT_GOVERNANCE_ARMS[1:] for arm in candidates)
+            or len(set(candidates)) != len(candidates)):
+        raise ValueError("candidate_arms must be a nonempty unique subset of B/C/D/E")
+    tasks = manifest["tasks"]
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("expected nonempty tasks")
+    pairs: set[str] = set()
+    units: set[str] = set()
+    for task in tasks:
+        if (not isinstance(task, dict) or task.keys() != _TASK_FIELDS
+                or any(not isinstance(value, str) or not value.strip() for value in task.values())):
+            raise ValueError("missing, unknown or invalid task fields")
+        if task["kind"] not in ("code", "report") or task["stratum"] not in ("cold", "warm"):
+            raise ValueError("invalid task kind or stratum")
+        pair = validate_run_id(task["pair_id"]).casefold()
+        validate_run_id(task["fixture_id"])
+        unit = task["delivery_unit_id"].strip()
+        if pair in pairs or unit in units:
+            raise ValueError("duplicate pair or delivery unit")
+        pairs.add(pair)
+        units.add(unit)
+
+
+def _check_governance_file(path: Path) -> None:
+    if any(is_reparse_or_symlink(part) for part in (path, *path.parents)) or not path.is_file():
+        raise ValueError(f"expected regular file without symlink or reparse point: {path}")
+
+
+def _unique_fields(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("duplicate governance fields")
+    return fields
+
+
+def load_governance_manifest(manifest_path: Path) -> dict[str, Any]:
+    import yaml
+
+    _check_governance_file(manifest_path)
+    limit = 8 * 1024 * 1024
+    with manifest_path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("manifest exceeds 8 MiB")
+    try:
+        text = raw.decode("utf-8")
+        if manifest_path.suffix.lower() == ".json":
+            data = json.loads(text, object_pairs_hook=_unique_fields)
+        else:
+            class ManifestLoader(yaml.SafeLoader):
+                def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+                    return _unique_fields(self.construct_pairs(node, deep))
+
+            data = yaml.load(text, Loader=ManifestLoader)
+    except (yaml.YAMLError, TypeError, RecursionError, OverflowError) as exc:
+        raise ValueError("invalid governance manifest") from exc
+    _validate_governance_manifest(data)
+    return dict(data)
 
 
 def _finite_number(value: Any) -> float | None:
@@ -4290,6 +4412,7 @@ def run_paired_experiment(
     baseline_command: Sequence[str], candidate_command: Sequence[str], warmup_command: Sequence[str] | None = None,
     seed: int = 0, bootstrap_samples: int = 500, timeout: float = 900,
     target_kpi: str = "end_to_end_kpi", target_remaining_ratio: float = 1.0,
+    _governance_arm: str | None = None,
 ) -> dict[str, Any]:
     """Run trusted observation drivers in fresh processes. Each reads the same registered task JSON
     on stdin and prints one JSON arm observation (see summarize_paired_experiment). Provision pinned
@@ -4325,12 +4448,94 @@ def run_paired_experiment(
             pair = {**task, "order": order}
             for name in order:
                 arm = create_isolated_arm_workspace(base_dir, task["pair_id"], name, bundle, config)
+                if _governance_arm:
+                    arm = _configure_governance_arm(arm, "A" if name == "baseline" else _governance_arm)
                 pair[name] = _run_paired_trial(arm, task, commands[name],
                                                warmup_command if task["stratum"] == "warm" else None, timeout)
             trials.append(pair)
     return {**summarize_paired_experiment(trials, seed=seed, bootstrap_samples=bootstrap_samples,
                                           target_kpi=target_kpi, target_remaining_ratio=target_remaining_ratio),
             "trials": trials}
+
+
+def _promotion_complete(trials: list[dict[str, Any]], name: str) -> bool:
+    return bool(trials) and all(
+        pair[name].get("promotion_evidence_complete") is True and not pair[name].get("driver_error")
+        for pair in trials
+    )
+
+
+def run_context_governance_ablation(
+    manifest: Mapping[str, Any], *, base_dir: Path, source_repo: Path, config_baseline_dir: Path,
+    driver_factory: Callable[[str], Sequence[str]], warmup_command: Sequence[str] | None = None,
+    target_arm: str = "E", min_pairs: int = 20, min_absolute_success_rate: float = .80,
+    seed: int = 42, bootstrap_samples: int = 2000,
+) -> dict[str, Any]:
+    """Each contrast has its own randomized trials, including new A observations."""
+    _validate_governance_manifest(manifest)
+    arms = {}
+    for candidate in manifest["candidate_arms"]:
+        report = run_paired_experiment(
+            base_dir / candidate, source_repo, config_baseline_dir, manifest["tasks"],
+            baseline_command=driver_factory("A"), candidate_command=driver_factory(candidate),
+            warmup_command=warmup_command, seed=seed, bootstrap_samples=bootstrap_samples,
+            _governance_arm=candidate,
+        )
+        for name in _PAIR_ARMS:
+            report[name]["promotion_evidence_complete"] = _promotion_complete(report["trials"], name)
+        arms[candidate] = report
+    strict = summarize_strict_context_governance_ablation(
+        {"A": manifest, **arms}, target_arm=target_arm, min_pairs=min_pairs,
+        min_absolute_success_rate=min_absolute_success_rate, seed=seed, bootstrap_samples=bootstrap_samples,
+    )
+    driver_failed = any(pair[name].get("driver_error") for report in arms.values()
+                        for pair in report["trials"] for name in _PAIR_ARMS)
+    return {
+        "ok": not driver_failed, "registration": manifest, "arms": arms, "strict_ablation": strict,
+        "overall_recommended_mode": strict["overall_recommended_mode"], "blocking_reasons": strict["blocking_reasons"],
+    }
+
+
+def evaluate_governance_evidence_file(
+    evidence_path: Path, *, target_arm: str = "E", min_pairs: int = 20,
+    min_absolute_success_rate: float = .80, seed: int = 42, bootstrap_samples: int = 2000,
+) -> dict[str, Any]:
+    """Replay raw registered pairs only. Never trust a serialized verdict or fall back to summary rows."""
+    try:
+        _check_governance_file(evidence_path)
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+        registration, arms = evidence["registration"], evidence["arms"]
+        _validate_governance_manifest(registration)
+        if not isinstance(arms, dict) or set(arms) != set(registration["candidate_arms"]) or target_arm not in arms:
+            raise ValueError("missing or unregistered candidate arms")
+        tasks = {task["pair_id"]: task for task in registration["tasks"]}
+        for report in arms.values():
+            trials = report["trials"]
+            if not isinstance(trials, list) or len(trials) != len(tasks):
+                raise ValueError("incomplete registered trials")
+            for pair in trials:
+                task = tasks[pair["pair_id"]]
+                if any(pair[field] != value for field, value in task.items()):
+                    raise ValueError("trial differs from registration")
+                for name in _PAIR_ARMS:
+                    if not isinstance(pair[name]["attempts"], list) or not pair[name]["attempts"]:
+                        raise ValueError("missing attempts")
+            for name in _PAIR_ARMS:
+                if not _promotion_complete(trials, name):
+                    report[name]["promotion_evidence_complete"] = False
+        strict = summarize_strict_context_governance_ablation(
+            {"A": registration, **arms}, target_arm=target_arm, min_pairs=min_pairs,
+            min_absolute_success_rate=min_absolute_success_rate, seed=seed, bootstrap_samples=bootstrap_samples,
+        )
+        invalid = {"pair_count", "totals_mismatch", "promotion_evidence_complete", "governance_metrics",
+                   "strict_end_to_end_complete", "pair_outcomes"}
+        reasons = sorted({reason for gate in strict["arms"].values()
+                          for reason in gate["blocking_reasons"] if reason in invalid})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        reasons = [f"invalid_governance_evidence: {exc}"]
+    if reasons:
+        return {"ok": False, "overall_recommended_mode": "shadow", "blocking_reasons": reasons}
+    return strict
 
 
 def _paired_control_driver() -> None:
