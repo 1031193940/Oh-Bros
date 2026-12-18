@@ -167,3 +167,75 @@ def test_waiting_task_blocks_ready():
         tasks=[{"state": "needs_decision"}], pending_decisions=[],
     )
     assert "1 项" in summary["pending"] and "暂不可应用" in summary["delivery"]
+
+
+def test_explicit_integration_verified_and_delivery_ready():
+    base = dict(
+        run={}, tasks=[], pending_decisions=[],
+        runtime_checkpoint={"state": {"status": "completed_needs_review", "batch_verified": True}},
+    )
+    assert "检查已通过" not in hv.summarize_run_state(
+        **base, integration_verified=False, delivery_ready=True
+    )["verification"]
+    assert "已就绪" in hv.summarize_run_state(
+        **base, integration_verified=True, delivery_ready=True
+    )["delivery"]
+    ready = dict(
+        run={}, tasks=[], pending_decisions=[],
+        runtime_checkpoint={"state": {"status": "completed_ready_for_apply", "batch_verified": True}},
+    )
+    assert "暂不可应用" in hv.summarize_run_state(
+        **ready, integration_verified=True, delivery_ready=False
+    )["delivery"]
+    brief = hv.build_reader_brief(**ready, integration_verified=True, delivery_ready=False)
+    human = hv.format_human_summary(**ready, integration_verified=True, delivery_ready=False)
+    assert "已就绪" not in brief and "已就绪" not in human
+
+
+@pytest.mark.parametrize("applied_state,label", [("applied", "已应用"), ("applying", "正在应用")])
+def test_applied_suppresses_stale_apply_interrupt_and_halt(applied_state, label):
+    state = {
+        "status": "interrupted_one_way_door",
+        "interrupt": {"reason": "apply_confirmation_required"},
+        "batch_verified": True,
+    }
+    summary = hv.summarize_run_state(
+        run={"applied_state": applied_state},
+        tasks=[],
+        pending_decisions=[],
+        review_convergence={"should_halt": True},
+        runtime_checkpoint={"state": state},
+        integration_verified=False,
+    )
+    assert label in summary["delivery"]
+    assert "确认应用" not in summary["pending"]
+    assert "评审未收敛" not in summary["pending"]
+    assert "运行中断" not in summary["pending"]
+    assert "检查已通过" not in summary["verification"]
+
+
+def test_applied_keeps_merge_conflict_and_same_cause_halt():
+    summary = hv.summarize_run_state(
+        run={"applied_state": "applied"},
+        tasks=[],
+        pending_decisions=[{"reason": "merge_conflict"}],
+    )
+    assert "合并冲突" in summary["pending"] and "已应用" in summary["delivery"]
+    repeated = hv.summarize_run_state(
+        run={"applied_state": "applied"},
+        tasks=[],
+        pending_decisions=[{"reason": "same_cause_halt"}],
+    )
+    assert "暂停" in repeated["pending"] and "已应用" in repeated["delivery"]
+
+
+def test_run_status_applied_overrides_stale_applied_state():
+    summary = hv.summarize_run_state(
+        run={"status": "applied", "applied_state": "branch_ready"},
+        tasks=[],
+        pending_decisions=[],
+        review_convergence={"should_halt": True},
+        runtime_checkpoint={"state": {"interrupt": {"reason": "apply_confirmation_required"}}},
+    )
+    assert "已应用" in summary["delivery"]
+    assert "集成分支" not in summary["delivery"]

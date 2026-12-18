@@ -197,6 +197,7 @@ def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
 def summarize_run_state(
     *, run: _Row, tasks: Sequence[_Row], pending_decisions: Sequence[_Row],
     review_convergence: _Row | None = None, runtime_checkpoint: _Row | None = None,
+    integration_verified: bool | None = None, delivery_ready: bool | None = None,
 ) -> dict[str, str]:
     """Only counts and fixed labels may cross from untrusted rows into the overview."""
     checkpoint = runtime_checkpoint or {}
@@ -207,9 +208,18 @@ def summarize_run_state(
         state = {}
     status = state.get("status") or run.get("status")
     interrupt = state.get("interrupt") or run.get("interrupt")
+    raw_status = str(run.get("status") or "").strip().lower()
+    applied = "applied" if raw_status == "applied" else (run.get("applied_state") or run.get("status"))
+    is_applied_or_applying = str(applied or "").strip().lower() in ("applied", "applying")
+    stale_apply_interrupt = (
+        isinstance(interrupt, Mapping)
+        and interrupt.get("reason") == "apply_confirmation_required"
+        and is_applied_or_applying
+    )
+    effective_interrupt = None if stale_apply_interrupt else interrupt
     reasons = [item.get("reason") for item in pending_decisions]
-    if isinstance(interrupt, Mapping):
-        reasons.append(interrupt.get("reason"))
+    if isinstance(effective_interrupt, Mapping):
+        reasons.append(effective_interrupt.get("reason"))
     done = sum(t.get("state") in ("accepted", "succeeded", "findings_logged") for t in tasks)
     failed = sum(t.get("state") in ("failed", "interrupted") for t in tasks)
     waiting = sum(t.get("state") == "needs_decision" for t in tasks)
@@ -218,10 +228,15 @@ def summarize_run_state(
         progress += f"，失败或中断 {failed} 项"
     elif status == "failed":
         progress += "，运行失败"
-    halted = (review_convergence or {}).get("should_halt") is True
+    halted = False if is_applied_or_applying else ((review_convergence or {}).get("should_halt") is True)
     repeated = "same_cause_halt" in reasons or status == "same_cause_halt"
-    interrupted = bool(interrupt) or status == "interrupted_one_way_door"
-    verified = state.get("batch_verified", run.get("batch_verified")) is True and not interrupted
+    interrupted = bool(effective_interrupt) or (
+        status == "interrupted_one_way_door" and not stale_apply_interrupt
+    )
+    if integration_verified is not None:
+        verified = integration_verified is True
+    else:
+        verified = state.get("batch_verified", run.get("batch_verified")) is True and not interrupted
     verification = "批量检查已通过" if verified else "尚未确认检查通过"
     count = len(pending_decisions) or waiting
     pending = f"待人工决策 {count} 项" if count else "暂无待决策事项"
@@ -235,7 +250,6 @@ def summarize_run_state(
         pending = "等待人工确认应用"
     elif interrupted:
         pending = "运行中断，需人工处理"
-    applied = run.get("applied_state") or run.get("status")
     if applied == "applied":
         delivery = "已应用到主分支"
     elif applied == "applying":
@@ -244,6 +258,11 @@ def summarize_run_state(
         delivery = "正在回滚"
     elif applied == "rolled_back":
         delivery = "已回滚"
+    elif delivery_ready is not None and status in ("completed_needs_review", "completed_ready_for_apply"):
+        if verified and delivery_ready is True and not (halted or repeated or interrupted or count or failed):
+            delivery = "已就绪，等待应用"
+        else:
+            delivery = "暂不可应用"
     elif status == "completed_needs_review":
         delivery = "仍需独立评审，暂不可应用"
     elif halted or repeated or interrupted or count or failed:
@@ -268,10 +287,12 @@ def _summary_lines(summary: Mapping[str, str]) -> list[str]:
 def build_reader_brief(
     *, run: _Row, tasks: Sequence[_Row], pending_decisions: Sequence[_Row],
     review_convergence: _Row | None = None, runtime_checkpoint: _Row | None = None, max_bytes: int = 500,
+    integration_verified: bool | None = None, delivery_ready: bool | None = None,
 ) -> str:
     summary = summarize_run_state(
         run=run, tasks=tasks, pending_decisions=pending_decisions,
         review_convergence=review_convergence, runtime_checkpoint=runtime_checkpoint,
+        integration_verified=integration_verified, delivery_ready=delivery_ready,
     )
     return truncate_utf8_bytes("；".join(_summary_lines(summary)), max_bytes)
 
@@ -280,10 +301,12 @@ def format_human_summary(
     *, run: _Row, tasks: Sequence[_Row], pending_decisions: Sequence[_Row],
     review_convergence: _Row | None = None, runtime_checkpoint: _Row | None = None,
     next_step: str | None = None, mission_ref: str | None = None,
+    integration_verified: bool | None = None, delivery_ready: bool | None = None,
 ) -> str:
     summary = summarize_run_state(
         run=run, tasks=tasks, pending_decisions=pending_decisions,
         review_convergence=review_convergence, runtime_checkpoint=runtime_checkpoint,
+        integration_verified=integration_verified, delivery_ready=delivery_ready,
     )
     lines = _summary_lines(summary)
     if next_step:

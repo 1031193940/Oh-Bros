@@ -353,9 +353,10 @@ def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rub
 def _assert_delivery_gates(text: str) -> None:
     assert "0 open blocker/high" in text
     assert "`allowed=true`, no `override_reason`" in text
+    assert "Repair authorized in-scope failures within limits, then recheck." in text
     escalation = text.split("Stop and escalate ", 1)[1].split(".", 1)[0]
     for trigger in (
-        "failures", "conflicts", "scope/tampering", "halts", "risk ratchets",
+        "unresolved failures", "conflicts", "scope/tampering", "halts", "risk ratchets",
         "anomalies", "uncontracted impacts",
     ):
         assert trigger in escalation
@@ -416,7 +417,8 @@ def test_skills_follow_rule_3_without_expanding_repair_authority(base: Path) -> 
     assert "By default, get separate confirmation before writing the original workspace" in handoff
     assert "only if the user explicitly pre-authorized that write by name" in handoff
     assert "all checks, blind reviews and delivery gates pass cleanly under Rule 3" in handoff
-    assert "Stop and escalate failures, anomalies or uncontracted impacts" in handoff
+    assert "Repair authorized in-scope failures within limits, then recheck." in handoff
+    assert "Stop and escalate unresolved failures, anomalies or uncontracted impacts" in handoff
 
 
 @pytest.mark.parametrize("base", (PLUGIN_DIR, PACKAGED_PLUGIN_DIR))

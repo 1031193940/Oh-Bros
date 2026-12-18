@@ -87,9 +87,9 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
 - **Code arenas (`access="write"`)**: verify the synthesized result with deterministic
   frozen checks and independent cross-family `bros-review` blind review. Require
   passing checks, intact frozen paths, blind reviews (`pass`, full coverage, 0 open
-  blocker/high) and release gates (`allowed=true`, no `override_reason`). Stop and
-  escalate failures, conflicts, scope/tampering flags, halts, unexpected risk
-  ratchets, anomalies or uncontracted impacts. By default, show diff, checks and
+  blocker/high) and release gates (`allowed=true`, no `override_reason`).
+  Repair authorized in-scope failures within limits, then recheck. Stop and escalate unresolved failures,
+  conflicts, scope/tampering, halts, risk ratchets, anomalies or uncontracted impacts. By default, show diff, checks and
   open questions for explicit user confirmation before `oh-bros apply` or other
   one-way acts. Run only explicitly pre-authorized named acts without reconfirming.
   Then report full results per Rule 3.

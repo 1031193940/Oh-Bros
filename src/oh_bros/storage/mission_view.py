@@ -13,6 +13,7 @@ from typing import Any
 from oh_bros import ports
 from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import load_yaml_file, resolve_paths
+from oh_bros.quality.report_parser import _ASSUMPTION_RE, normalize_open_question
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing.circuit_breaker import project_breakers_for_display
 from oh_bros.routing.lanes import ProcessLane, select_lane
@@ -46,11 +47,6 @@ _WHITEBOX_KEYS: tuple[str, ...] = (
     "risk_effective",
     "ratchet_events",
     "friction_removed",
-)
-# Markdown emphasis/backticks may wrap the prefix (`` `assumption: ...` ``, ``**Assumption**: ...``).
-_ASSUMPTION_RE = re.compile(
-    r"^(?:[`*_]+)?\s*assumption\s*(?:[`*_]+)?\s*:\s*(?:[`*_]+)?",
-    re.IGNORECASE,
 )
 # Task states that mean a decision was already resolved interactively: a stale persisted
 # `runtime_interrupt` for such a task must never resurface as a blocking one-way door.
@@ -481,9 +477,7 @@ def split_open_questions(raw: Any) -> tuple[list[str], list[str]]:
     questions: list[str] = []
     assumptions: list[str] = []
     for item in items:
-        if item is None:
-            continue
-        text = str(item).strip()
+        text = normalize_open_question(item)
         if not text:
             continue
         if _ASSUMPTION_RE.match(text):
@@ -491,6 +485,309 @@ def split_open_questions(raw: Any) -> tuple[list[str], list[str]]:
         else:
             questions.append(text)
     return questions, assumptions
+
+
+_APPLIED_INTEGRATION_STATES: frozenset[str] = frozenset(
+    {"applying", "applied", "rolling_back", "rolled_back"}
+)
+_REVIEW_EVIDENCE_STATES: frozenset[str] = frozenset(
+    {"succeeded", "accepted", "findings_logged"}
+)
+
+
+def _task_is_writable_for_integration(task: Mapping[str, Any]) -> bool:
+    access = str(task.get("access") or "").strip().lower()
+    if access == "read_only":
+        return False
+    if access:
+        return True
+    brief_access = str(_load_task_json(task, "brief_json").get("access") or "").strip().lower()
+    if brief_access:
+        return brief_access != "read_only"
+    return True
+
+
+def _has_integration_context(run: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True when a run has performed or is performing integration work."""
+    if str(run.get("integration_worktree") or "").strip():
+        return True
+    if str(run.get("integration_branch") or "").strip():
+        return True
+    verify_gen = run.get("integration_verify_gen")
+    if isinstance(verify_gen, int) and not isinstance(verify_gen, bool) and verify_gen > 0:
+        return True
+    for task in tasks:
+        if (
+            isinstance(task, Mapping)
+            and bool(task.get("integrated"))
+            and _task_is_writable_for_integration(task)
+        ):
+            return True
+    if str(run.get("applied_state") or "").strip().lower() in _APPLIED_INTEGRATION_STATES:
+        return True
+    return str(run.get("status") or "").strip().lower() == "applied"
+
+
+def current_integration_verified(gate: Mapping[str, Any] | None) -> bool:
+    """Whether the integration gate holds current verification proof for its state."""
+    return (
+        isinstance(gate, Mapping)
+        and isinstance(gate.get("state_id"), str)
+        and bool(gate["state_id"].strip())
+        and gate.get("proof_ok") is True
+        and gate.get("proof_passed") is True
+        and gate.get("verification_deferred") is False
+        and gate.get("active_failures") == []
+    )
+
+
+def _required_review_families(gate: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(gate, Mapping):
+        return None
+    value = gate.get("required_review_families")
+    if value is None:
+        return 1
+    if isinstance(value, bool):
+        return None
+    try:
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(1, count)
+
+
+def _review_order_key(row: Mapping[str, Any]) -> tuple[str, int, str]:
+    raw_attempt = row.get("attempt")
+    if isinstance(raw_attempt, bool):
+        attempt_num = 0
+    else:
+        try:
+            attempt_num = int(raw_attempt or 0)
+        except (TypeError, ValueError, OverflowError):
+            attempt_num = 0
+    return (str(row.get("created_at") or ""), attempt_num, str(row.get("task_id") or ""))
+
+
+def _latest_reviews_by_family(
+    gate: Mapping[str, Any] | None, tasks: Sequence[Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Return the latest valid independent integration review per reviewer family, fail closed."""
+    if not isinstance(gate, Mapping):
+        return {}
+    state_id = gate.get("state_id")
+    if not isinstance(state_id, str) or not state_id.strip():
+        return {}
+    spec_digest = gate.get("spec_digest")
+    if not isinstance(spec_digest, str) or not spec_digest.strip():
+        return {}
+    policy_digest = gate.get("review_policy_digest")
+    contract_sha = gate.get("contract_sha256")
+    if (
+        not isinstance(policy_digest, str)
+        or not isinstance(contract_sha, str)
+        or not contract_sha.strip()
+    ):
+        return {}
+    raw_authors = gate.get("author_families")
+    if isinstance(raw_authors, (str, bytes, bytearray)) or not isinstance(raw_authors, Iterable):
+        return {}
+    author_families: set[str] = set()
+    for author in raw_authors:
+        if not isinstance(author, str):
+            return {}
+        author_families.add(author.strip().casefold())
+
+    ordered = sorted(
+        (task for task in tasks if isinstance(task, Mapping)),
+        key=_review_order_key,
+        reverse=True,
+    )
+    latest: dict[str, dict[str, Any]] = {}
+    for task in ordered:
+        if str(task.get("state")) not in _REVIEW_EVIDENCE_STATES:
+            continue
+        if str(task.get("role")) != "verify_review" or not task.get("result_json"):
+            continue
+        raw_brief = task.get("brief_json")
+        if not isinstance(raw_brief, (str, bytes, bytearray)) or not raw_brief:
+            continue
+        try:
+            brief_data = json.loads(raw_brief)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(brief_data, dict):
+            continue
+        if brief_data.get("review_target") != "integration" or brief_data.get("review_paths"):
+            continue
+        observed, _claimed, missing_attempt = parse_current_result(task)
+        if not observed or missing_attempt is True:
+            continue
+        if observed.get("review_target") != "integration":
+            continue
+        if observed.get("integration_state_id") != state_id:
+            continue
+        if observed.get("spec_digest") != spec_digest:
+            continue
+        if str(observed.get("review_policy_digest") or "") != policy_digest:
+            continue
+        obs_contract_sha = observed.get("contract_sha256")
+        if obs_contract_sha != contract_sha:
+            continue
+        task_fam = str(task.get("family") or "").strip().casefold()
+        obs_fam = str(observed.get("family") or "").strip().casefold()
+        if (
+            not task_fam
+            or task_fam == "unknown"
+            or not obs_fam
+            or obs_fam == "unknown"
+            or task_fam in author_families
+            or obs_fam in author_families
+            or obs_fam != task_fam
+        ):
+            continue
+        if task_fam in latest:
+            continue
+        verdict = str(observed.get("review_verdict") or "").strip().casefold() or "unknown"
+        coverage_ok = observed.get("review_coverage_ok") is True
+        latest[task_fam] = {
+            "task_id": str(task.get("task_id") or ""),
+            "verdict": verdict,
+            "coverage_ok": coverage_ok,
+            "passed": verdict == "pass" and coverage_ok,
+        }
+    return latest
+
+
+def same_open_round(
+    gate: Mapping[str, Any] | None, raw_rounds: Sequence[Sequence[Any]] | None
+) -> bool:
+    if not isinstance(gate, Mapping) or not raw_rounds:
+        return False
+    state_id = str(gate.get("state_id") or "").strip()
+    if not state_id:
+        return False
+    try:
+        rows = list(raw_rounds[-1])
+    except (TypeError, IndexError):
+        return False
+    for row in rows:
+        try:
+            if (
+                len(row) >= 4
+                and isinstance(row[3], Mapping)
+                and str(row[3].get("integration_state_id") or "").strip() == state_id
+            ):
+                return True
+        except TypeError:
+            continue
+    return False
+
+
+def _strict_independent_review_ok(
+    gate: Mapping[str, Any] | None,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    raw_rounds: Sequence[Sequence[Any]] | None = None,
+) -> bool:
+    del raw_rounds
+    if not isinstance(gate, Mapping):
+        return False
+    if gate.get("integration_verified") is not True:
+        return False
+    if not current_integration_verified(gate):
+        return False
+    if gate.get("review_ok") is not True or gate.get("review_pending") is not None:
+        return False
+    required = _required_review_families(gate)
+    if required is None:
+        return False
+    latest = _latest_reviews_by_family(gate, tasks)
+    return len(latest) >= required and all(item["passed"] for item in latest.values())
+
+
+def _latest_round_passed(
+    gate: Mapping[str, Any] | None,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    raw_rounds: Sequence[Sequence[Any]],
+) -> bool:
+    if not isinstance(gate, Mapping):
+        return False
+    return (
+        gate.get("integration_verified") is True
+        and current_integration_verified(gate)
+        and same_open_round(gate, raw_rounds)
+        and _strict_independent_review_ok(gate, tasks, raw_rounds=raw_rounds)
+    )
+
+
+def project_review_convergence(
+    decision: Any,
+    gate: Mapping[str, Any] | None,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    raw_rounds: Sequence[Sequence[Any]],
+) -> dict[str, Any] | None:
+    """Hide stale round-cap halts only when the current open round is fully verified."""
+    if isinstance(decision, Mapping):
+        data: Mapping[str, Any] = decision
+    elif hasattr(decision, "model_dump"):
+        dump = getattr(decision, "model_dump", None)
+        if not callable(dump):
+            return None
+        try:
+            dumped = dump()
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(dumped, Mapping):
+            return None
+        data = dumped
+    else:
+        return None
+    if data.get("should_halt") is not True:
+        return None
+    trigger = data.get("trigger")
+    round_count = data.get("round_count")
+    round_limit = data.get("round_limit")
+    raw_oscillating = data.get("oscillating_files")
+    if raw_oscillating is None:
+        oscillating_files: list[Any] = []
+    elif isinstance(raw_oscillating, (list, tuple, set, frozenset)):
+        oscillating_files = list(raw_oscillating)
+    else:
+        oscillating_files = [raw_oscillating]
+
+    def halt_payload() -> dict[str, Any]:
+        return {
+            "should_halt": True,
+            "trigger": trigger,
+            "round_count": round_count,
+            "round_limit": round_limit,
+            "oscillating_files": list(oscillating_files),
+        }
+
+    if oscillating_files or trigger == "file_growth_oscillation":
+        return halt_payload()
+    if not (isinstance(trigger, str) and trigger.startswith("round_cap")):
+        return halt_payload()
+    if not (
+        isinstance(gate, Mapping)
+        and gate.get("integration_verified") is True
+        and current_integration_verified(gate)
+        and raw_rounds
+    ):
+        return halt_payload()
+    if not same_open_round(gate, raw_rounds):
+        return halt_payload()
+    if _latest_round_passed(gate, tasks, raw_rounds=raw_rounds):
+        return None
+    required = _required_review_families(gate)
+    latest = _latest_reviews_by_family(gate, tasks)
+    if required is not None and 0 < len(latest) < required and all(
+        item["passed"] for item in latest.values()
+    ):
+        return None
+    return halt_payload()
 
 
 def _task_claimed(task: Mapping[str, Any]) -> dict[str, Any]:
@@ -1159,11 +1456,22 @@ def _evidence_index(
                     f"{check.get('id')} (exit {check.get('exit_code')})")
 
     if not rows:
-        return ["- *(none)*"]
-    lines = ["| Ref | Kind | Task | Attempt | Rev | Finding Key | Status | Detail |", "| --- " * 8 + "|"]
-    for ref, row in zip(assign_unique_refs(identities), rows):
-        cells = [sanitize_inline_text(_clean_cell(str(value))) for value in row]
-        lines.append(f"| {ref} | " + " | ".join(cells) + " |")
+        lines = ["- *(none)*"]
+    else:
+        lines = ["| Ref | Kind | Task | Attempt | Rev | Finding Key | Status | Detail |", "| --- " * 8 + "|"]
+        for ref, row in zip(assign_unique_refs(identities), rows):
+            cells = [sanitize_inline_text(_clean_cell(str(value))) for value in row]
+            lines.append(f"| {ref} | " + " | ".join(cells) + " |")
+    if isinstance(convergence, Mapping):
+        raw_oscillating = convergence.get("oscillating_files")
+        if isinstance(raw_oscillating, (list, tuple, set, frozenset)):
+            oscillating = [str(path) for path in raw_oscillating if str(path).strip()]
+            if oscillating:
+                rendered = ", ".join(
+                    render_inline_code(sanitize_inline_text(_clean_prose(path)))
+                    for path in oscillating
+                )
+                lines.append(f"- **Oscillating files**: {rendered}")
     return lines
 
 
@@ -1177,12 +1485,15 @@ def render_mission_markdown(
     review_convergence: Mapping[str, Any] | None = None,
     disabled_agents: Iterable[str] | None = None,
     active_amendments: Sequence[Mapping[str, Any]] | None = None,
+    integration_verified: bool | None = None,
+    delivery_ready: bool | None = None,
 ) -> str:
     projection = build_human_decisions_projection(run=run, tasks=tasks, runtime_checkpoint=runtime_checkpoint)
     pending_decisions = projection["pending_human_decisions"]
     summary = summarize_run_state(
         run=run, tasks=tasks, pending_decisions=pending_decisions,
         review_convergence=review_convergence, runtime_checkpoint=runtime_checkpoint,
+        integration_verified=integration_verified, delivery_ready=delivery_ready,
     )
     evidence = _evidence_index(run["run_id"], tasks, pending_decisions, review_convergence)
     view_id = compute_view_id({
@@ -1376,6 +1687,9 @@ def update_mission_file(
     active_amendments: Sequence[Mapping[str, Any]] | None = None,
     spec_digest: str | None = None,
     recovery_max_chars: int = 4000,
+    integration_verified: bool | None = None,
+    delivery_ready: bool | None = None,
+    written_sha256_out: list[str] | None = None,
 ) -> Path:
     """Write MISSION.md, reading `runtime_state.json` only when the caller did not supply it.
 
@@ -1386,6 +1700,11 @@ def update_mission_file(
         load_runtime_checkpoint_readonly(run_dir) if runtime_checkpoint is _UNSET else runtime_checkpoint
     )
     amendments = _load_active_amendments(run_dir, run, active_amendments)
+    if integration_verified is None and _has_integration_context(run, tasks):
+        integration_verified = False
+        delivery_ready = False
+    elif integration_verified is not None and delivery_ready is None:
+        delivery_ready = False
     content = render_mission_markdown(
         run=run,
         tasks=tasks,
@@ -1395,16 +1714,22 @@ def update_mission_file(
         review_convergence=review_convergence,
         disabled_agents=disabled_agents,
         active_amendments=amendments,
+        integration_verified=integration_verified,
+        delivery_ready=delivery_ready,
     )
     mission_path = run_dir / "MISSION.md"
+    content_bytes = content.encode("utf-8", errors="replace")
     needs_write = True
     try:
-        if mission_path.is_file() and mission_path.read_bytes() == content.encode("utf-8", errors="replace"):
+        if mission_path.is_file() and mission_path.read_bytes() == content_bytes:
             needs_write = False
     except OSError:
         pass
     if needs_write:
         mission_path = write_text_atomic(mission_path, content)
+    if written_sha256_out is not None:
+        written_sha256_out.clear()
+        written_sha256_out.append(hashlib.sha256(content_bytes).hexdigest())
     if write_recovery:
         try:
             write_recovery_view_file(

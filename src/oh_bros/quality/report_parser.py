@@ -46,6 +46,16 @@ _SECTION_RE = re.compile(
 )
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _LIST_MARKER_RE = re.compile(r"^([ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+)")
+_OPEN_QUESTION_FLAGS = re.IGNORECASE | re.ASCII
+_ASSUMPTION_RE = re.compile(
+    r"^[`*_]*\s*assumption[\s`*_]*:(?u:[\s`*_]*[^\s`*_])",
+    _OPEN_QUESTION_FLAGS,
+)
+_EMPTY_QUESTION = re.compile(r"(?:none|n/a|无)[.。]?", _OPEN_QUESTION_FLAGS)
+_ASSUMPTION_AFTER_NONE = re.compile(
+    r"^(?:none|n/a|无)\s*[.,;:，；。]\s*(.+)$",
+    _OPEN_QUESTION_FLAGS,
+)
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"(?:[ \t]{0,3}>[ \t]?)+")
 _FINDING_LINE_RE = re.compile(
     r"^\s*(?:[-*+]|\d{1,9}[.)])\s*(?:\[(?P<sev>blocker|high|medium|low|info)\])?"
@@ -67,6 +77,28 @@ _VERDICT_RE = re.compile(
 )
 _VERDICT_DECOR = " \t`*_\"'[](){}<>#>\u2014-"
 _UPSTREAM_CLOSE_RE = re.compile(r"<\s*/\s*upstream\s*>", re.IGNORECASE)
+
+
+def normalize_open_question(value: object) -> str:
+    """Normalize an open-question entry, dropping placeholders and unwrapping one decor pair."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    candidate = text
+    for marker in ("**", "__", "*", "_", "`"):
+        if (
+            len(candidate) > 2 * len(marker)
+            and candidate.startswith(marker)
+            and candidate.endswith(marker)
+        ):
+            candidate = candidate[len(marker):-len(marker)].strip()
+            break
+    if _EMPTY_QUESTION.fullmatch(candidate):
+        return ""
+    match = _ASSUMPTION_AFTER_NONE.fullmatch(candidate)
+    if match and _ASSUMPTION_RE.match(match[1]):
+        return match[1]
+    return text
 
 
 def _split_blockquote_prefix(line: str) -> tuple[str, str]:
@@ -588,10 +620,12 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
                         )
                     elif isinstance(item, str):
                         findings.append(ParsedFinding(detail=item))
-                oqs = [
-                    str(q.get("question", q)) if isinstance(q, dict) else str(q)
-                    for q in (obj.get("open_questions", []) if isinstance(obj.get("open_questions"), list) else [])
-                ]
+                oqs: list[str] = []
+                for q in (obj.get("open_questions", []) if isinstance(obj.get("open_questions"), list) else []):
+                    raw_question = q.get("question", q) if isinstance(q, dict) else q
+                    normalized = normalize_open_question(raw_question)
+                    if normalized:
+                        oqs.append(normalized)
                 raw_status = obj.get("status", "done")
                 json_status = (
                     _normalize_status(raw_status) if isinstance(raw_status, str) else "unknown"
@@ -664,9 +698,10 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
     open_qs: list[str] = []
     oq_body = sections.get("open questions", "") or sections.get("open_questions", "")
     for line in oq_body.splitlines():
-        s = line.strip().lstrip("-* ").strip()
-        if s and s.lower() not in ("none", "n/a", "无"):
-            open_qs.append(s)
+        value = _LIST_MARKER_RE.sub("", line, count=1).strip()
+        question = normalize_open_question(value)
+        if question:
+            open_qs.append(question)
 
     return ClaimedReport(
         status=status,

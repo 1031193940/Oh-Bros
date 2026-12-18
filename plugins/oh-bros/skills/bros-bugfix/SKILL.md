@@ -136,7 +136,7 @@ to true on direct authority.
    numbered pending CL. By default, get separate confirmation before writing the
    original workspace. Skip it only if the user explicitly pre-authorized that
    write by name and all checks, blind reviews and delivery gates pass cleanly
-   under Rule 3. Stop and escalate failures, anomalies or uncontracted impacts.
+   under Rule 3. Repair authorized in-scope failures within limits, then recheck. Stop and escalate unresolved failures, anomalies or uncontracted impacts.
    Do not take files from other CLs. Preserve partial failure receipts. Verify
    content and ownership. After successful handoff record the receipt outside the
    worker, close the disposable writer with `cancel` and explanatory feedback,
