@@ -490,6 +490,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("telemetry", "missing_fields_json", "TEXT"),
     ("telemetry", "usage_conflict_json", "TEXT"),
     ("telemetry", "attribution_status", "TEXT"),
+    ("telemetry", "context_json", "TEXT"),
     # M2 Wave 1: integration verification CAS generation + task author-family attribution.
     ("runs", "integration_verify_gen", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "author_families_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1130,8 +1131,12 @@ def _update_telemetry(conn: sqlite3.Connection, row_id: int, changes: Mapping[st
         conn.execute(f"UPDATE telemetry SET {assignments} WHERE id = ?", (*changes.values(), row_id))
 
 
-def _upsert_telemetry(conn: sqlite3.Connection, values: dict[str, Any], *, authoritative: bool = False) -> None:
+def _upsert_telemetry(
+    conn: sqlite3.Connection, values: dict[str, Any], *, authoritative: bool = False, context_json: str | None = None,
+) -> None:
     """Caller owns the immediate transaction and has checked issuance and ownership for keyed rows."""
+    if values.get("context_json") is None:
+        values = {**values, "context_json": context_json}
     row = conn.execute("SELECT * FROM telemetry WHERE task_id = ? AND task_id != '' AND attempt = ?",
                        (values["task_id"], values["attempt"])).fetchone()
     if row is None:
@@ -1145,6 +1150,8 @@ def _upsert_telemetry(conn: sqlite3.Connection, values: dict[str, Any], *, autho
         _update_telemetry(conn, row["id"], {**values, "usage_conflict_json": None})
         return
     changes = _merge_usage(row, values)
+    if values["context_json"] is not None and values["context_json"] != row["context_json"]:
+        changes["context_json"] = values["context_json"]
     if authoritative:
         for field in ("agent_id", "family", "role", "model", "effort", "succeeded", "scope_violated",
                       "tool_degraded", "failure_kind", "duration_s", "tool_use_count"):
@@ -1160,6 +1167,7 @@ def _result_telemetry(result: TaskExecutionResult, role: str, now: str) -> dict[
                 succeeded=result.state == TaskState.SUCCEEDED, scope_violated=bool(obs.scope_violations),
                 tool_degraded=obs.tool_degraded, failure_kind=obs.failure_kind.value, duration_s=obs.duration_s,
                 created_at=now, tool_use_count=obs.tool_use_count, attribution_status="known",
+                context_json=obs.context.model_dump_json() if obs.context is not None else None,
                 missing_fields_json=json.dumps(sorted(set(obs.missing_fields))) if obs.missing_fields is not None else None,
                 **{field: getattr(obs, field) for field in _USAGE_FIELDS})
 
@@ -1808,6 +1816,19 @@ class Ledger:
                     created_at=timestamp,
                 )
             return {**lease, "expired": False}
+
+    def list_active_run_leases(
+        self, *, owner_id: str | None = None, now_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        now = _now() if now_iso is None else _parse_iso(now_iso)
+        if now is None:
+            raise ValueError("Invalid now_iso for run leases")
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM run_leases WHERE (? IS NULL OR owner_id = ?) ORDER BY run_id", (owner_id, owner_id),
+            )
+            return [dict(row, expired=False) for row in rows
+                    if (expires := _parse_iso(row["expires_at"])) is not None and expires > now]
 
     def renew_run_lease(self, run_id: str, *, owner_id: str, ttl_s: int = 1800) -> dict[str, Any]:
         owner_id = self._validate_run_lease(owner_id, ttl_s)
@@ -3833,7 +3854,28 @@ class Ledger:
         reasoning_output_tokens: int | None = None, cost_usd: float | None = None,
         source: str = "", outcome: str = "ok",
     ) -> None:
+        self.record_host_usage_checked(
+            run_id, host_call_id, attribution=attribution, input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens, output_tokens=output_tokens,
+            reasoning_output_tokens=reasoning_output_tokens, cost_usd=cost_usd, source=source, outcome=outcome,
+        )
+
+    def record_host_usage_checked(
+        self, run_id: str, host_call_id: str, *, attribution: str = "", input_tokens: int | None = None,
+        cached_input_tokens: int | None = None, output_tokens: int | None = None,
+        reasoning_output_tokens: int | None = None, cost_usd: float | None = None,
+        source: str = "", outcome: str = "ok",
+    ) -> dict[str, Any]:
+        """Serialize attribution across runs while allowing existing rows to fill missing usage."""
         with self._tx(immediate=True) as conn:
+            other = conn.execute(
+                "SELECT run_id FROM host_usage WHERE host_call_id=? AND run_id<>? ORDER BY id LIMIT 1",
+                (host_call_id, run_id),
+            ).fetchone()
+            if other and not conn.execute(
+                "SELECT 1 FROM host_usage WHERE run_id=? AND host_call_id=?", (run_id, host_call_id),
+            ).fetchone():
+                return {"recorded": False, "duplicate_run_id": other["run_id"], "conflict": True}
             conn.execute(
                 """INSERT INTO host_usage(run_id,host_call_id,attribution,input_tokens,cached_input_tokens,
                            output_tokens,reasoning_output_tokens,cost_usd,source,outcome,created_at)
@@ -3848,6 +3890,22 @@ class Ledger:
                 (run_id, host_call_id, attribution, input_tokens, cached_input_tokens, output_tokens,
                  reasoning_output_tokens, cost_usd, source, outcome, utc_now_iso()),
             )
+            return {"recorded": True, "duplicate_run_id": other["run_id"] if other else None, "conflict": bool(other)}
+
+    def find_host_call_run_id(self, host_call_id: str) -> str | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT run_id FROM host_usage WHERE host_call_id=? ORDER BY id LIMIT 1", (host_call_id,),
+            ).fetchone()
+            return row["run_id"] if row else None
+
+    def list_host_usage_cross_run_conflicts(self, run_id: str) -> int:
+        """Count this run's distinct calls also present in another run in legacy data."""
+        with self._tx() as conn:
+            return int(conn.execute(
+                """SELECT COUNT(*) FROM host_usage WHERE run_id=? AND host_call_id IN
+                   (SELECT host_call_id FROM host_usage WHERE run_id<>?)""", (run_id, run_id),
+            ).fetchone()[0])
 
     def list_host_usage(self, run_id: str) -> list[dict[str, Any]]:
         with self._tx() as conn:
@@ -3887,6 +3945,7 @@ class Ledger:
         rounds_total: int | None = None,
         rounds_missing_usage: int | None = None,
         missing_fields: Sequence[str] | None = None,
+        context_json: str | None = None,
     ) -> None:
         """Merge usage for an issued attempt. Anonymous observations remain independent rows."""
         with self._tx(immediate=True) as conn:
@@ -3901,7 +3960,7 @@ class Ledger:
                 reasoning_output_tokens=reasoning_output_tokens, cost_usd=cost_usd, rounds_total=rounds_total,
                 rounds_missing_usage=rounds_missing_usage, attribution_status="known" if task_id else "unknown",
                 missing_fields_json=json.dumps(sorted(set(missing_fields))) if missing_fields is not None else None,
-            ))
+            ), context_json=context_json)
 
     def get_scorecard(self, agent_id: str) -> dict[str, Any]:
         conn = self._connect()
@@ -4608,6 +4667,7 @@ class Ledger:
         expected_upstream_commit: str | None = None,
         expected_integration_seq: int | None = None,
         phase_timings: dict[str, Any] | AttemptPhaseTimings | None = None,
+        context_json: str | None = None,
         expected_attempt: int | None = None, expected_revision: int | None = None, lease_token: str | None = None,
         _request_sha256: str | None = None, _report_receipt: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -4624,12 +4684,14 @@ class Ledger:
                 raise KeyError(f"Task '{result.task_id}' not found in run '{result.run_id}'")
             if not lease_token and not str(task["agent_id"]).startswith("native:"):
                 raise ConflictError("Only native subagent tasks can use report_submit")
+            # Preserve legacy grant digests unless a separate telemetry payload is used.
+            extra_context = [context_json] if result.observed.context is None and context_json is not None else []
             payload_sha256 = _request_sha256 or hashlib.sha256(json.dumps(
                 [result.model_dump(mode="json", exclude={"completed_at": True, "observed": {
                     field for field in ("rounds_total", "rounds_missing_usage", "missing_fields")
                     if getattr(result.observed, field) is None}}),
                  phase_timings.model_dump(mode="json") if isinstance(phase_timings, AttemptPhaseTimings)
-                 else phase_timings], sort_keys=True, separators=(",", ":"),
+                 else phase_timings, *extra_context], sort_keys=True, separators=(",", ":"),
             ).encode()).hexdigest()
             grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, payload_sha256)
             next_attempt = grant["target_attempt"]
@@ -4792,7 +4854,8 @@ class Ledger:
             self._record_task_change(conn, result.task_id, f"native_{result_fixed.state.value}", now)
             conn.execute("DELETE FROM leases WHERE task_id = ?", (result.task_id,))
             conn.execute("INSERT OR IGNORE INTO issued_attempts VALUES(?,?)", (result.task_id, next_attempt))
-            _upsert_telemetry(conn, _result_telemetry(result_fixed, task["role"], now), authoritative=True)
+            _upsert_telemetry(conn, _result_telemetry(result_fixed, task["role"], now),
+                              authoritative=True, context_json=context_json)
             native_timings: dict[str, Any] | AttemptPhaseTimings
             if phase_timings is not None:
                 native_timings = phase_timings
