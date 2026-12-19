@@ -289,6 +289,19 @@ def test_invalid_review_mode_is_rejected(project):
     assert "review_mode" in reply["error"]
 
 
+@pytest.mark.parametrize("options", [{"review_paths": ["value.py"]}, {"review_target": "workspace_diff"}])
+def test_forced_delta_never_dispatches_a_shard_or_workspace_review(project, paths, monkeypatch, options):
+    run_id = "forced-delta"
+    ledger, _ = _delta_run(project, paths, run_id, review_verdict="fail")
+    tip = _commit(project, {"value.py": "x = 12\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{tip}"))
+    before = ledger.list_tasks(run_id)
+    reply = _prepare(project, run_id, "forced", review_mode="delta", **options)
+    assert reply.get("error") == "delta_rereview_ineligible"
+    assert ledger.list_tasks(run_id) == before
+    assert _prepare(project, run_id, "auto", review_mode="auto", **options)["review_pack_mode"] == "full"
+
+
 def test_decide_persists_adjudications_and_rejects_malformed(project):
     ledger = _db()
     run_id = "m3s2c-adjudications"

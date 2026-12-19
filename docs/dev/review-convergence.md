@@ -17,7 +17,9 @@
 
 ## 回归与离线回放结果
 
-按用例去重后，相关回归 1,093 项通过，2 项因 Windows 无法创建符号链接跳过。Ruff、mypy 和 `git diff --check` 通过。核心行为用例见 [收敛与增量](../../tests/test_m3_mcp_convergence_delta_spec.py)、[交付门禁](../../tests/test_m4_state_machine_ledger_spec.py) 和 [命令回放](../../tests/test_p0_review_replay_spec.py)。
+按用例去重后，相关回归 1,095 项通过，2 项因 Windows 无法创建符号链接跳过。Ruff、mypy 和 `git diff --check` 通过。核心行为用例见 [收敛与增量](../../tests/test_m3_mcp_convergence_delta_spec.py)、[交付门禁](../../tests/test_m4_state_machine_ledger_spec.py) 和 [命令回放](../../tests/test_p0_review_replay_spec.py)。
+
+合入审查补测了分片与工作区两种请求。显式要求增量时，均在创建任务前返回 `delta_rereview_ineligible`。自动模式仍按原范围审查。
 
 按每次审查开始前的任务快照，使用已记录的验证结果和隔离 Git 副本重新判定。逐个历史状态独立回放，后续状态不代表新流程会实际执行到该轮。
 

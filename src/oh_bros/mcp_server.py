@@ -1347,6 +1347,10 @@ def oh_bros_prepare(
         return _err(
             f"Invalid review_mode '{review_mode}'. Allowed: auto, full, delta."
         )
+    if norm_review_mode == "delta" and (
+        role_enum != TaskRole.VERIFY_REVIEW or review_target != "integration" or review_paths
+    ):
+        return _err("delta_rereview_ineligible", detail="Delta requires an unsharded integration review.")
     tier_value: str | None = None
     if tier is not None and str(tier).strip():
         tier_value = str(tier).strip().lower()
