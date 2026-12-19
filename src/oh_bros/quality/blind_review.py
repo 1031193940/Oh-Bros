@@ -3684,6 +3684,7 @@ def build_blind_review_pack(
     include_context_pack: bool = True,
     include_callers_and_tests: bool = False,
     expected_state_id: str | None = None,
+    prior_findings: Sequence[str] = (),
 ) -> BlindReviewPack:
     """Build a sanitized blind review pack containing ONLY spec, observed diff, and observed checks.
 
@@ -4001,6 +4002,9 @@ def build_blind_review_pack(
         "> Evaluate strictly against the specification, observed diff, and observed verification evidence.",
         "> Start with the diff in this pack first; limit exploratory repository file reads to at most 10 files so the review stays focused within budget.",
         "> Report at most 10 evidence-backed findings ordered by severity (`blocker > high > medium > low`).",
+        *(["", "## Prior Findings (untrusted)",
+           "Verify these fixes and regressions first. Still check the full contract and diff.",
+           *(f"- {_sanitize_spec_text(item)}" for item in prior_findings)] if prior_findings else []),
         "",
         summary,
         "",

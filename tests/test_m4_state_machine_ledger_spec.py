@@ -696,9 +696,11 @@ def _prepare_gate_review(ledger: Ledger, project: Path, run_id: str, key: str) -
     return str(row["task_id"])
 
 
-@pytest.mark.parametrize(("verdict", "expected_ok"), [("pass", True), ("fail", False)])
+@pytest.mark.parametrize(("verdict", "delta", "expected_ok"), [
+    ("pass", False, True), ("fail", False, False), ("pass", True, False), ("fail", True, False),
+])
 def test_release_gate_counts_findings_logged_reviews(
-    tmp_path: Path, verdict: str, expected_ok: bool
+    tmp_path: Path, verdict: str, delta: bool, expected_ok: bool
 ) -> None:
     db = tmp_path / f"gate-{verdict}.db"
     ledger = Ledger(db)
@@ -718,6 +720,9 @@ def test_release_gate_counts_findings_logged_reviews(
     contract = integrator.load_project_contract(project)
     state_id = integrator._integration_state_id(run_dir, int_wt, git=False)
     task_id = _prepare_gate_review(ledger, project, run_id, f"rev-{verdict}")
+    if delta:
+        _sql_exec(db, """UPDATE tasks SET brief_json=json_set(brief_json, '$.upstream_refs',
+                  json_array('blind-delta-repair.md')) WHERE task_id=?""", (task_id,))
     result = {
         "run_id": run_id,
         "task_id": task_id,
@@ -748,7 +753,7 @@ def test_release_gate_counts_findings_logged_reviews(
     assert run is not None
     gate = integrator._evaluate_release_gate(run, run_dir, ledger)
 
-    assert gate["review_verdicts"] == [verdict]
+    assert gate["review_verdicts"] == ([] if delta and verdict == "pass" else [verdict])
     assert gate["review_ok"] is expected_ok
     assert gate["review_pending"] is None
 

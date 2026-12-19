@@ -55,6 +55,7 @@ from oh_bros.quality.baseline import (
     tree_fingerprint,
 )
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
+from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
     VerificationSummary,
@@ -5990,6 +5991,8 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             if eff_fam in latest_by_family:
                 continue
             verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
+            if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
+                continue
             if verdict == "pass" and obs.get("review_coverage_ok") is False:
                 verdict = "unverified"
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)

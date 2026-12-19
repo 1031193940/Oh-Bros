@@ -151,7 +151,7 @@ from oh_bros.quality.blind_review import (
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.quality.review_pack_meta import (
-    _sanitize_spec_text, ac_read_confirmed, ac_sidecar_path, legacy_ac_missing, pack_ac_catalog_flag,
+    _sanitize_spec_text, ac_read_confirmed, ac_sidecar_path, has_delta_pack, legacy_ac_missing, pack_ac_catalog_flag,
     pack_diff_truncated, review_declarative_criteria, verified_ac_body,
 )
 from oh_bros.quality.review_orchestrator import (
@@ -820,7 +820,7 @@ def _completed_integration_reviews(tasks: list[dict[str, Any]]) -> list[tuple[di
     """Completed integration reviews in chronological task order."""
     reviews: list[tuple[dict[str, Any], TaskBrief, dict[str, Any], dict[str, Any]]] = []
     for task in tasks:
-        if str(task.get("state")) not in _COMPLETED_REVIEW_STATES:
+        if task.get("role") != TaskRole.VERIFY_REVIEW or str(task.get("state")) not in _COMPLETED_REVIEW_STATES:
             continue
         raw_brief = task.get("brief_json")
         if not isinstance(raw_brief, (str, bytes, bytearray)) or not raw_brief:
@@ -1002,19 +1002,32 @@ def _effective_run_write_risk(
 
 
 def _evaluate_run_review_convergence(
-    run_id: str, ledger: Ledger, contract: ProjectContract
+    run_id: str, ledger: Ledger, contract: ProjectContract, tasks: list[dict[str, Any]] | None = None,
 ) -> ConvergenceDecision:
-    """Decision 3: tiered 5/8-round cap plus 2.5x non-test file-growth oscillation."""
-    tasks = ledger.list_tasks(run_id)
+    """Evaluate hard stops and non-blocking repair guidance from the same snapshot."""
+    if tasks is None:
+        tasks = ledger.list_tasks(run_id)
     risk_effective = _effective_run_write_risk(ledger, run_id, tasks)
     reviews = _completed_integration_reviews(tasks)
     rounds = _group_review_rounds(reviews)
 
     wave1: dict[str, int] = {}
     current: dict[str, int] = {}
-    first_review_at = str(reviews[0][0].get("created_at") or "") if reviews else ""
-    for task, _brief in _integrated_write_tasks(tasks):
-        additions = _observed_file_additions(_task_result_parts(task)[1])
+    first_review_at = next((str(task["created_at"]) for task, brief, _, _ in reviews
+                            if not brief.review_paths and not has_delta_pack(brief.upstream_refs)), "")
+    repair_net_lines = 0
+    for task in tasks:
+        if task.get("access") != AccessMode.WRITE:
+            continue
+        observed = _task_result_parts(task)[1]
+        if (first_review_at and task.get("state") == TaskState.ACCEPTED
+                and str(task.get("created_at") or "") > first_review_at):
+            added, removed = observed.get("added_lines", 0), observed.get("removed_lines", 0)
+            if isinstance(added, int) and isinstance(removed, int):
+                repair_net_lines += added - removed
+        if not task.get("integrated"):
+            continue
+        additions = _observed_file_additions(observed)
         task_stamp = str(task.get("updated_at") or task.get("created_at") or "")
         for path, count in additions.items():
             current[path] = current.get(path, 0) + count
@@ -1026,7 +1039,7 @@ def _evaluate_run_review_convergence(
     return evaluate_review_convergence(
         risk_effective=risk_effective, round_count=len(rounds), wave1_source_additions=wave1,
         current_source_additions=current, recent_rounds_high_files=recent_rounds_high_files,
-        test_path_patterns=contract.verification.regression_test_paths,
+        test_path_patterns=contract.verification.regression_test_paths, repair_net_lines=repair_net_lines,
     )
 
 
@@ -1034,23 +1047,28 @@ def _prior_full_integration_review(
     run_id: str,
     ledger: Ledger,
     paths: OhBrosPaths,
+    tasks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Latest completed full unsharded integration review with a Git-anchored blind pack."""
-    tasks = ledger.list_tasks(run_id)
-    has_criteria = any(brief.acceptance_criteria for _, brief in _integrated_write_tasks(tasks))
-    reviews = _completed_integration_reviews(tasks)
-    rounds = _group_review_rounds(reviews)
-    reviews_dir = (paths.runs_dir / run_id / "reviews").resolve()
-    for round_rows in reversed(rounds):
-        eligible: list[dict[str, Any]] = []
-        round_state = ""
+    """Only the latest round can anchor a single delta. Never skip over an unverified round."""
+    if tasks is None:
+        tasks = ledger.list_tasks(run_id)
+    rounds = _group_review_rounds(_completed_integration_reviews(tasks))
+    if rounds:
+        round_rows = rounds[-1]
+        if has_delta_pack(round_rows[-1][1].upstream_refs):
+            return None
+        baseline = [task for task in tasks if task["created_at"] <= round_rows[0][0]["created_at"]]
+        has_criteria = any(brief.acceptance_criteria for _, brief in _integrated_write_tasks(baseline))
+        reviews_dir = (paths.runs_dir / run_id / "reviews").resolve()
+        latest: dict[str, Any] = {}
+        findings: list[str] = []
+        prev_files: list[str] = []
+        failed = False
         for task, brief, claimed, observed in round_rows:
             if brief.review_paths:
                 continue
             state_id = str(observed.get("integration_state_id") or "").strip()
             if _GIT_STATE_SHA_RE.fullmatch(state_id) is None:
-                continue
-            if round_state and state_id != round_state:
                 continue
             pack_ref: Path | None = None
             fallback_ref: Path | None = None
@@ -1073,8 +1091,11 @@ def _prior_full_integration_review(
                 meta = parse_blind_review_pack_metadata(pack_ref)
             except OSError:
                 continue
-            if meta.get("review_target") != "integration":
-                continue
+            if meta.get("review_target") != "integration" or meta.get("integration_state_id") != state_id:
+                return None
+            if any(observed.get(key) and observed[key] != meta.get(key)
+                   for key in ("diff_sha256", "spec_digest", "review_policy_digest", "contract_sha256")):
+                return None
             if has_criteria and ("spec_truncated" not in meta
                                  or verified_ac_body(pack_ref, meta, run_id=run_id) is None):
                 return None
@@ -1086,7 +1107,7 @@ def _prior_full_integration_review(
                 return None
             if str(observed.get("review_verdict") or "").strip().casefold() not in ("pass", "fail"):
                 continue
-            if observed.get("review_coverage_ok") is False:
+            if observed.get("review_coverage_ok") is not True:
                 continue
             is_truncated = str(meta.get("truncated") or "").strip().casefold() == "true"
             omitted_p0_p1 = parse_pack_file_list(meta, "p0_p1_omitted_files") or []
@@ -1094,43 +1115,20 @@ def _prior_full_integration_review(
                 verdict = str(observed.get("review_verdict") or "").strip().casefold()
                 if verdict != "pass" or observed.get("review_coverage_ok") is not True:
                     return None
-            round_state = state_id
-            eligible.append({
-                "task": task,
-                "brief": brief,
-                "claimed": claimed,
-                "pack_ref": pack_ref,
-                "meta": meta,
-            })
-        if not eligible:
-            continue
-        findings: list[str] = []
-        prev_files: list[str] = []
-        spec_digest = ""
-        contract_spec_digest = ""
-        for item in eligible:
-            for finding in _prior_finding_texts(item["claimed"]):
+            if latest and any(meta.get(key) != latest["meta"].get(key)
+                              for key in ("spec_digest", "contract_spec_digest")):
+                return None
+            latest = {"task": task, "brief": brief, "pack_ref": pack_ref, "meta": meta, "state_id": state_id}
+            failed |= observed.get("review_verdict") == "fail"
+            for finding in _prior_finding_texts(claimed):
                 if finding not in findings:
                     findings.append(finding)
-            declared_files = parse_pack_file_list(item["meta"], "target_diff_files") or []
-            for name in declared_files:
+            for name in parse_pack_file_list(meta, "target_diff_files") or []:
                 normalized = _normalize_review_path(name)
                 if normalized and normalized not in prev_files:
                     prev_files.append(normalized)
-            spec_digest = spec_digest or str(item["meta"].get("spec_digest") or "").strip()
-            contract_spec_digest = (
-                contract_spec_digest
-                or str(item["meta"].get("contract_spec_digest") or "").strip()
-            )
-        latest = eligible[-1]
-        meta = dict(latest["meta"])
-        if spec_digest and not str(meta.get("spec_digest") or "").strip():
-            meta["spec_digest"] = spec_digest
-        if contract_spec_digest and not str(meta.get("contract_spec_digest") or "").strip():
-            meta["contract_spec_digest"] = contract_spec_digest
-        return {"task": latest["task"], "brief": latest["brief"], "state_id": round_state,
-                "pack_ref": latest["pack_ref"], "meta": meta, "prev_files": prev_files,
-                "findings": findings, "round_index": 1 if len(rounds) == 1 else 2}
+        if latest:
+            return {**latest, "prev_files": prev_files, "findings": findings, "baseline": baseline, "failed": failed}
     return None
 
 
@@ -1163,13 +1161,33 @@ def _live_contract_spec_digest(
     )
 
 
-def _build_eligible_delta_pack(run_id: str, ledger: Ledger, paths: OhBrosPaths, contract: ProjectContract, contract_root: Path, run_row: dict[str, Any], verified_state_id: str | None) -> tuple[Any | None, str]:
+def _build_eligible_delta_pack(
+    run_id: str, ledger: Ledger, paths: OhBrosPaths, contract: ProjectContract, contract_root: Path,
+    run_row: dict[str, Any], verified_state_id: str | None, tasks: list[dict[str, Any]] | None = None,
+) -> tuple[Any | None, str]:
     """Return `(delta_pack, escalation_reason)`; a `None` pack means full review is required."""
     if not run_row.get("base_commit") or not verified_state_id:
         return None, ""
-    prior = _prior_full_integration_review(run_id, ledger, paths)
+    if tasks is None:
+        tasks = ledger.list_tasks(run_id)
+    prior = _prior_full_integration_review(run_id, ledger, paths, tasks)
     if prior is None:
         return None, ""
+    # Recheck the reviewed contract against today's policy and intent. The new pack and
+    # delivery gate still bind every integrated criterion, including repair evidence.
+    baseline = prior["baseline"]
+    repairs = _integrated_write_tasks(tasks[len(baseline):])
+    risk = _effective_run_write_risk(ledger, run_id, tasks)
+    if repairs:
+        if not prior["failed"] or risk != _effective_run_write_risk(ledger, run_id, baseline):
+            return None, "New work or increased risk requires a full review."
+        original_criteria = {ac.id: ac for _, b in _integrated_write_tasks(baseline) for ac in b.acceptance_criteria}
+        for _, repair in repairs:
+            if (not repair.write_scope or repair.allow_frozen_path_updates or repair.allow_dependency_changes
+                    or not {_normalize_review_path(p) for p in repair.write_scope}.issubset(prior["prev_files"])
+                    or any(ac.id in original_criteria and original_criteria[ac.id] != ac
+                           for ac in repair.acceptance_criteria)):
+                return None, "Repair scope or acceptance contract changed."
     root = Path(str(run_row.get("integration_worktree") or contract_root))
     prior_ref = _resolve_git_state_ref(root, str(prior["state_id"]))
     head_res = _run_git(root, ["rev-parse", "--verify", "HEAD^{commit}"])
@@ -1185,10 +1203,9 @@ def _build_eligible_delta_pack(run_id: str, ledger: Ledger, paths: OhBrosPaths, 
 
     delta_diff, delta_file_set = _workspace_diff_git(root, None, prior_ref, head_sha)
     delta_files = sorted({_normalize_review_path(name) for name in delta_file_set if _normalize_review_path(name)})
-    tasks = ledger.list_tasks(run_id)
-    spec_digest, contract_spec_digest = _live_contract_spec_digest(ledger, run_id, contract, contract_root, tasks)
+    spec_digest, contract_spec_digest = _live_contract_spec_digest(ledger, run_id, contract, contract_root, baseline)
     decision = check_delta_rereview_eligibility(
-        round_index=int(prior["round_index"]),
+        round_index=1,  # First delta since the latest complete baseline.
         prev_spec_digest=str(prior["meta"].get("spec_digest") or ""),
         cur_spec_digest=spec_digest,
         prev_files=prior["prev_files"],
@@ -1197,7 +1214,7 @@ def _build_eligible_delta_pack(run_id: str, ledger: Ledger, paths: OhBrosPaths, 
         prev_findings_count=len(prior["findings"]),
         prev_was_full_unsharded=True,
         delta_diff_text=delta_diff,
-        prev_risk=_effective_run_write_risk(ledger, run_id, tasks),
+        prev_risk=risk,
         project_root=root,
         prev_contract_spec_digest=str(prior["meta"].get("contract_spec_digest") or "") or None,
         cur_contract_spec_digest=contract_spec_digest,
@@ -1481,6 +1498,7 @@ def _prepare_targeted_review(
 
     # Auto-build sanitized blind review pack & auto-exclude implementer families
     review_pack_mode = "full"
+    convergence = None
     arena_meta_path = None
     delta_escalation_reason = ""
     suggested_shards: list[list[str]] = []
@@ -1488,10 +1506,11 @@ def _prepare_targeted_review(
 
     # Decision 3: never open an unbounded review loop (round_count == 0 is always allowed).
     if review_target == "integration" and not brief.review_paths:
-        convergence = _evaluate_run_review_convergence(run_id, ledger, contract)
+        tasks = ledger.list_tasks(run_id)
+        convergence = _evaluate_run_review_convergence(run_id, ledger, contract, tasks)
         same_open_round = False
-        if verified_state_id and convergence.round_count > 0:
-            rounds = _group_review_rounds(_completed_integration_reviews(ledger.list_tasks(run_id)))
+        if verified_state_id and convergence.should_halt:
+            rounds = _group_review_rounds(_completed_integration_reviews(tasks))
             same_open_round = bool(rounds) and any(
                 str(row[3].get("integration_state_id") or "").strip() == verified_state_id
                 for row in rounds[-1]
@@ -1539,6 +1558,7 @@ def _prepare_targeted_review(
                     contract_root,
                     existing_run,
                     verified_state_id,
+                    tasks,
                 )
             except _DeltaStateMismatch as exc:
                 return _err(str(exc))
@@ -1561,6 +1581,16 @@ def _prepare_targeted_review(
                 if verified_state_id is not None
                 else {}
             )
+            if convergence and convergence.round_count and norm_review_mode == "auto":
+                latest = _group_review_rounds(_completed_integration_reviews(tasks))[-1]
+                findings = [finding for _, previous, claimed, observed in latest
+                            if not previous.review_paths and observed.get("review_verdict") == "fail"
+                            and observed.get("review_coverage_ok") is True
+                            for finding in _prior_finding_texts(claimed)]
+                if findings:
+                    state_pin_kwargs.update(_supported_kwargs(
+                        build_blind_review_pack, prior_findings=findings[:10], include_context_pack=False,
+                    ))
             pack = build_blind_review_pack(
                 run_id,
                 target=review_target,
@@ -1587,6 +1617,8 @@ def _prepare_targeted_review(
         oversized_single_files = shard_plan.oversized_single_files[:6]
 
     info: dict[str, Any] = {"blind_review_pack": blind_pack_ref, "review_pack_mode": review_pack_mode}
+    if convergence and convergence.trigger in ("checkpoint", "simplify"):
+        info["review_convergence"] = convergence.model_dump(exclude={"oscillating_files", "recommended_options"})
     if arena_meta_path is not None:
         info["arena_meta_ref"] = str(arena_meta_path)
     if delta_escalation_reason:
@@ -2431,13 +2463,15 @@ def oh_bros_status(
          t["role"], t["agent_id"], t["family"], t.get("digest"), hash(t.get("result_json") or ""))
         for t in tasks
     ]
-    review = _evaluate_run_review_convergence(run_id, ledger, status_contract)
-    convergence_dict = None
-    if review.round_count > 0 and review.should_halt:
+    review = _evaluate_run_review_convergence(run_id, ledger, status_contract, tasks)
+    convergence_dict: dict[str, Any] | None = None
+    if review.trigger != "none":
         convergence_dict = {
-            "should_halt": True, "trigger": review.trigger, "round_count": review.round_count,
+            "should_halt": review.should_halt, "trigger": review.trigger, "round_count": review.round_count,
             "round_limit": review.round_limit, "oscillating_files": review.oscillating_files[:4],
         }
+        if not review.should_halt:
+            convergence_dict["reason"] = review.reason
     signature = _snapshot_digest((
         run_row, task_stamps, checkpoint_stamp, decisions, convergence_dict, risk_meta_map, active_breakers, disabled_breakers,
     ))
@@ -2581,6 +2615,8 @@ def oh_bros_status(
         for item in decisions["pending_human_decisions"]
         if isinstance(item, dict)
     ]
+    if convergence_dict is not None:
+        payload["review_convergence"] = convergence_dict
     if view == "focus":
         blocking = {item["task_id"] for item in pending if item.get("task_id")}
 
@@ -2647,8 +2683,6 @@ def oh_bros_status(
             {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
             for b in disabled_breakers
         ]
-    if convergence_dict is not None:
-        payload["review_convergence"] = convergence_dict
     _fit_first_pending_decision(payload)
     return _projection_output(paths, run_id, "status", cap_mcp_json(payload), cfg)
 

@@ -109,6 +109,10 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def has_delta_pack(refs: Sequence[str]) -> bool:
+    return any(Path(ref).name.startswith("blind-delta-") for ref in refs if isinstance(ref, str))
+
+
 def build_delta_rereview_pack(
     *,
     prior_findings: Sequence[str],

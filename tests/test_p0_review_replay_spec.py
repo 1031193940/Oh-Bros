@@ -1275,6 +1275,7 @@ def test_replay_passing_integration_and_task_reviews_return_no_receipts(db, tmp_
 
 
 def test_report_submit_read_only_clears_diff_files(db, tmp_path):
+    from oh_bros.mcp_server import oh_bros_report_submit
     from oh_bros.paths import resolve_paths
 
     paths = resolve_paths()
@@ -1282,7 +1283,10 @@ def test_report_submit_read_only_clears_diff_files(db, tmp_path):
     pack = _write_pack(paths, RUN, target="workspace_diff", target_files=["src/app.py"], omitted=[], diff_sha=_live_workspace_sha(root))
     task_id, lease_token = _native_review_task(db, root, pack)
 
-    _submit(task_id, lease_token, "Verdict: pass\nInspected src/app.py:1.", files_touched=["src/app.py"])
+    report = "Verdict: pass\nInspected src/app.py:1."
+    denied = json.loads(oh_bros_report_submit(RUN, task_id, report, files_touched=["src/app.py"], lease_token=lease_token))
+    assert denied["error"] == "Read-only native tasks cannot report file edits"
+    _submit(task_id, lease_token, report)
 
     observed = _stored_observed(db, task_id)
     assert observed["diff_files"] == []
@@ -1977,6 +1981,29 @@ def test_replay_integration_freezes_only_scope_overlapping_path_gates(db, tmp_pa
 
     assert [receipt.verdict for receipt in receipts] == ["contradicted"], receipts[0].excerpt
     assert marker.is_file()
+
+
+def test_integration_replays_same_command_once_per_review_with_per_id_verdicts(db, tmp_path):
+    root, _ = _integration_freeze_repo(tmp_path, db, snapshot=True)
+    hits = tmp_path / "hits.txt"
+    command = _m5b_hit_cmd(hits, 0)
+    specs = {
+        "first": _m5b_spec(command), "other": _m5b_spec(_py_cmd(1)),
+        "again": _m5b_spec(command), "red": _m5b_spec(command, "expect_red"),
+    }
+    meta = _integration_freeze_meta(root)
+    meta["approved_check_specs"] = json.dumps(specs)
+
+    for review_number in (1, 2):
+        receipts = _replay(
+            db, root, review_target="integration", review_text="Verdict: fail", verdict="fail",
+            findings=[ParsedFinding(severity="high", criterion_id=name) for name in specs], meta=meta,
+        )
+        assert [receipt.criterion_id for receipt in receipts] == list(specs)
+        assert [receipt.verdict for receipt in receipts] == [
+            "contradicted", "reproduced", "contradicted", "reproduced",
+        ]
+        assert hits.read_text() == str(review_number)
 
 
 def test_replay_integration_missing_freeze_snapshot_fails_closed(db, tmp_path):

@@ -2414,8 +2414,14 @@ def replay_cited_frozen_checks(
                     excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
                 )
         return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
+    # Integration checks share one verified tree and frozen overlay. Group identical
+    # commands only within this replay, then interpret the output per criterion.
+    command_ids: dict[str, list[str]] = {}
+    if review_target == "integration":
+        for criterion_id in executable_ids:
+            command_ids.setdefault(catalog[criterion_id]["cmd"], []).append(criterion_id)
     for cid, kind in ordered_items:
-        if kind != "executable":
+        if kind != "executable" or (cid, kind) in receipts_by_key:
             continue
         spec = catalog.get(cid, {})
         cmd = str(spec.get("cmd") or "")
@@ -2430,6 +2436,7 @@ def replay_cited_frozen_checks(
                 excerpt="replay working directory is missing or not a directory",
             )
             continue
+        matching_ids = command_ids.pop(cmd, [])
         try:
             rc, output, tampered_files = _run_replay_check(
                 criterion_id=cid,
@@ -2451,7 +2458,12 @@ def replay_cited_frozen_checks(
                 excerpt=f"replay could not run: {exc}"[:400],
             )
             continue
-        receipts_by_key[(cid, kind)] = _check_receipt(cid, cmd, spec, rc, output, tampered_files)
+        if tampered_files or rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
+            matching_ids = []
+        for criterion_id in matching_ids or [cid]:
+            receipts_by_key[(criterion_id, kind)] = _check_receipt(
+                criterion_id, cmd, catalog[criterion_id], rc, output, tampered_files
+            )
     return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
 
 

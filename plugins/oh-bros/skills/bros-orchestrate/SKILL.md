@@ -10,7 +10,7 @@ description: >-
 # Oh-Bros orchestration
 
 > Do not use without explicit Oh-Bros invocation.
-> Default `review.threat_model`: `local_trusted_host`. `review_mode="auto"` uses eligible deltas. Forced `"delta"` fails if ineligible.
+> Default `review.threat_model`: `local_trusted_host`. Use `review_mode="auto"`. Forced `"delta"` fails if ineligible.
 
 ## Routing
 
@@ -43,7 +43,8 @@ Use `oh_bros_status(view="focus", cursor=...)` or `view="recovery"` after compac
 
 ## Review and delivery
 
-Full unsharded `bros-review`: writer task ID for full uncommitted `/bros-bugfix` candidate, `review_target="integration"` for integration or `review_target="workspace_diff"` for direct host edits. Check final risk coverage. Low/medium/high: one independent cross-family flagship. Critical: never downgrade, two blocking reviews from distinct eligible families at xhigh. Verify receipt family, tier and effort.
+Full unsharded `bros-review` first and before delivery. Use writer task ID for uncommitted `/bros-bugfix`, `review_target="integration"` for batches or `review_target="workspace_diff"` for host edits. Low/medium/high: one independent cross-family flagship. Critical: never downgrade, two blocking reviews from distinct eligible families at xhigh. Verify receipt family, tier and effort.
+Recheck fixes and regressions first. Continue on `checkpoint`. On `simplify`, remove duplication before adding code. A delta pass needs full review.
 On `review_convergence_needs_decision`, stop, inspect and escalate. No `continue` here or on `same_cause_halt`. Authorized adjudication: `oh_bros_decide(adjudicate_findings=...)`. Approved extra round only: `override_reason`.
 
 Require passing checks, intact frozen paths, blind reviews (`pass`, full coverage, 0 open blocker/high) and release gates (`allowed=true`, no `override_reason`). Repair authorized in-scope failures within limits, then recheck. Stop and escalate unresolved failures, conflicts, scope/tampering, halts, risk ratchets, anomalies or uncontracted impacts. By default, show diff, checks, open questions and apply status for explicit user confirmation before `oh-bros apply` or other one-way acts. Run only explicitly pre-authorized named acts without reconfirming. Then report full results per Rule 3.

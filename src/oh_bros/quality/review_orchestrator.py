@@ -47,6 +47,7 @@ _DELTA_MAX_LOC = 60
 _DELTA_MAX_FINDINGS = 3
 _ROUND_LIMIT_LOW_MEDIUM = 5
 _ROUND_LIMIT_HIGH_CRITICAL = 8
+_REPAIR_GROWTH_CHECKPOINT = 500
 _DEFAULT_TEST_PATH_PATTERNS = (
     "tests/**",
     "test/**",
@@ -149,6 +150,8 @@ class ConvergenceDecision(BaseModel):
     should_halt: bool = False
     trigger: Literal[
         "none",
+        "checkpoint",
+        "simplify",
         "round_cap_low_medium",
         "round_cap_high_critical",
         "file_growth_oscillation",
@@ -900,6 +903,7 @@ def evaluate_review_convergence(
     wave1_source_additions: Mapping[str, int] | None = None,
     current_source_additions: Mapping[str, int] | None = None,
     recent_rounds_high_files: Sequence[Sequence[str]] = (),
+    repair_net_lines: int = 0,
     growth_multiplier: float = 2.5,
     test_path_patterns: Sequence[str] | None = None,
 ) -> ConvergenceDecision:
@@ -976,13 +980,15 @@ def evaluate_review_convergence(
             oscillating_files=oscillating_files,
             recommended_options=list(_CONVERGENCE_OPTIONS),
         )
-    return ConvergenceDecision(
-        should_halt=False,
-        trigger="none",
-        reason=f"no convergence cap reached ({round_count}/{round_limit})",
-        round_count=round_count,
-        round_limit=round_limit,
-    )
+    decision = ConvergenceDecision(round_count=round_count, round_limit=round_limit)
+    if repair_net_lines > _REPAIR_GROWTH_CHECKPOINT:
+        decision.trigger = "simplify"
+        decision.reason = (f"Repairs added {repair_net_lines} net lines. Delete, replace or merge redundant "
+                           "code before adding more. Preserve required checks.")
+    elif round_count >= (2 if low_medium else 3):
+        decision.trigger = "checkpoint"
+        decision.reason = "Focus on open findings and regressions. Fix only verified in-scope defects."
+    return decision
 
 
 

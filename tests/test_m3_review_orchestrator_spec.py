@@ -260,6 +260,16 @@ def test_delta_pack_without_new_metadata_keeps_legacy_shape() -> None:
     assert "## Threat Model & Accepted Risk Scope" not in pack
 
 
+@pytest.mark.parametrize(("risk", "checkpoint"), [
+    (RiskLevel.LOW, 2), (RiskLevel.MEDIUM, 2), (RiskLevel.HIGH, 3), (RiskLevel.CRITICAL, 3),
+])
+def test_convergence_checkpoint_advises_without_halting(risk, checkpoint):
+    assert evaluate_review_convergence(risk_effective=risk, round_count=checkpoint - 1).trigger == "none"
+    decision = evaluate_review_convergence(risk_effective=risk, round_count=checkpoint)
+    assert not decision.should_halt and decision.trigger == "checkpoint"
+    assert decision.reason
+
+
 @pytest.mark.parametrize("risk", [RiskLevel.LOW, RiskLevel.MEDIUM])
 def test_convergence_low_medium_cap_is_five_rounds(risk: RiskLevel) -> None:
     before = evaluate_review_convergence(risk_effective=risk, round_count=4)

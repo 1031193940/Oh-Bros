@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from oh_bros import mcp_server as mcp
-from oh_bros.contracts import AccessMode, AgentRecord, ModelOption, RiskLevel, TaskBrief, TaskRole
+from oh_bros.contracts import AccessMode, AgentRecord, DecisionKind, ModelOption, RiskLevel, TaskBrief, TaskRole
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import blind_review as blind
 from oh_bros.routing.router import Router
@@ -143,6 +143,34 @@ def _seed_review(ledger: Ledger, repo: Path, run_id: str, request_id: str, *, st
     _sql(ledger.db_path, "UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?",
          (json.dumps(result), str(row["task_id"])))
     return str(row["task_id"])
+
+
+def test_repair_growth_advisory_spans_tasks_and_rounds(project):
+    ledger = _db()
+    run_id = "repair-growth"
+    head, _ = _seed_integration(ledger, project, run_id)
+
+    def accept(path, added, removed=0):
+        brief = TaskBrief(goal="repair", access=AccessMode.WRITE, write_scope=[path])
+        task = _prepare_row(ledger, run_id, project, path, brief, base_commit=head)
+        result = {"attempt": 1, "observed": {"added_lines": added, "removed_lines": removed}}
+        _sql(ledger.db_path, "UPDATE tasks SET state='succeeded', attempt=1, result_json=? WHERE task_id=?",
+             (json.dumps(result), task["task_id"]))
+        ledger.record_decision(run_id=run_id, task_id=task["task_id"], expected_revision=task["revision"],
+                               decision=DecisionKind.ACCEPT)
+
+    _seed_review(ledger, project, run_id, "r1", review_verdict="fail")
+    accept("source.py", 350, 50)
+    _seed_review(ledger, project, run_id, "r2", review_verdict="fail")
+    accept("tests/test_source.py", 200)
+    assert json.loads(mcp.oh_bros_status(run_id)).get("review_convergence", {}).get("trigger") != "simplify"
+    accept("more.py", 1)
+    advice = json.loads(mcp.oh_bros_status(run_id))["review_convergence"]
+    assert advice["trigger"] == "simplify" and not advice["should_halt"]
+    assert "501" in advice["reason"]
+    assert json.loads(mcp.oh_bros_status(run_id, view="focus"))["review_convergence"] == advice
+    accept("simplify.py", 0, 10)
+    assert json.loads(mcp.oh_bros_status(run_id)).get("review_convergence", {}).get("trigger") != "simplify"
 
 
 def _gate(state_id: str) -> dict[str, Any]:
@@ -337,6 +365,59 @@ def test_prepare_uses_delta_pack_when_eligible(project, paths, monkeypatch):
         assert key in header
 
 
+@pytest.mark.parametrize("change", ["repair", "original", "risk", "scope", "intent"])
+def test_repair_evidence_preserves_baseline_and_live_binding(project, paths, monkeypatch, change):
+    run_id = "repair-" + change
+    ledger, head = _delta_run(project, paths, run_id, review_verdict="fail")
+    baseline = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
+    if change == "original":
+        _sql(ledger.db_path, """UPDATE tasks SET brief_json=json_set(brief_json, '$.frozen_paths',
+             json_array('config')) WHERE task_id=?""", (baseline["task_id"],))
+    if change == "intent":
+        _sql(ledger.db_path, "UPDATE runs SET intent_revision=1 WHERE run_id=?", (run_id,))
+    repair = TaskBrief(goal="repair", access=AccessMode.WRITE,
+                       risk=RiskLevel.HIGH if change == "risk" else RiskLevel.MEDIUM,
+                       write_scope=["other.py" if change == "scope" else "value.py"],
+                       acceptance_criteria=[{"id": "R1", "text": "Check repaired value"}])
+    row = _prepare_row(ledger, run_id, project, "fix", repair, base_commit=head)
+    _sql(ledger.db_path, "UPDATE tasks SET integrated=1, state='accepted' WHERE task_id=?", (row["task_id"],))
+    tip = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{tip}"))
+    if change != "repair":
+        assert _prepare(project, run_id, "forced", review_mode="delta")["error"] == "delta_rereview_ineligible"
+    reply = _prepare(project, run_id, "auto", review_mode="auto")
+    assert reply["ok"], reply
+    if change != "repair":
+        assert reply["review_pack_mode"] == "full"
+        return
+    assert reply["review_pack_mode"] == "delta", reply
+    pack = Path(reply["blind_review_pack"])
+    meta = blind.parse_blind_review_pack_metadata(pack)
+    assert meta["integration_state_id"] == f"git:{tip}"
+    assert meta["spec_digest"] == blind.compute_spec_digest([TaskBrief.model_validate_json(baseline["brief_json"]), repair])
+    assert "Check repaired value" in pack.read_text("utf8")
+
+
+def test_latest_full_round_can_anchor_one_delta_then_requires_full(project, paths, monkeypatch):
+    run_id = "repeated-full"
+    ledger, _ = _delta_run(project, paths, run_id)
+    baseline = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
+    head = _commit(project, {"value.py": "x = 2\n"})
+    pack = _prior_pack(paths, run_id, project, f"git:{head}", TaskBrief.model_validate_json(baseline["brief_json"]),
+                       "value.py", name="blind-second.md")
+    _seed_review(ledger, project, run_id, "second", state_id=f"git:{head}", pack=pack, review_verdict="fail",
+                 findings=[{"severity": "high", "location": "value.py:1", "detail": "wrong value"}])
+    tip = _commit(project, {"value.py": "x = 3\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{tip}"))
+    reply = _prepare(project, run_id, "delta", review_mode="auto")
+    assert reply["review_pack_mode"] == "delta", reply
+    delta = Path(reply["blind_review_pack"])
+    assert "wrong value" in delta.read_text("utf8")
+    _seed_review(ledger, project, run_id, "delta-pass", state_id=f"git:{tip}", pack=delta)
+    assert _prepare(project, run_id, "final", review_mode="auto")["review_pack_mode"] == "full"
+    assert _prepare(project, run_id, "again", review_mode="delta")["error"] == "delta_rereview_ineligible"
+
+
 def test_explicit_delta_errors_when_delta_loc_exceeds_limit(project, paths, monkeypatch):
     run_id = "m3s2c-delta-loc"
     _delta_run(project, paths, run_id)
@@ -348,6 +429,26 @@ def test_explicit_delta_errors_when_delta_loc_exceeds_limit(project, paths, monk
     auto = _prepare(project, run_id, "delta-auto", review_mode="auto")
     assert auto["ok"] is True, auto
     assert auto["review_pack_mode"] == "full" and "delta_loc" in auto["delta_escalation_reason"]
+
+
+def test_large_repair_focuses_full_pack_without_losing_diff(project, paths, monkeypatch):
+    run_id = "large-repair"
+    ledger, head = _delta_run(project, paths, run_id, review_verdict="fail")
+    pack = paths.runs_dir / run_id / "reviews" / "blind-prior.md"
+    _seed_review(ledger, project, run_id, "peer", state_id=f"git:{head}", pack=pack, review_verdict="fail",
+                 findings=[{"severity": "high", "location": "value.py:1", "detail": "wrong value"}])
+    tip = _commit(project, {"value.py": "x = 2\n" + "".join(f"v{i} = {i}\n" for i in range(70))})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{tip}"))
+    reply = _prepare(project, run_id, "large", review_mode="auto")
+    assert reply["review_pack_mode"] == "full"
+    full = _prepare(project, run_id, "explicit", review_mode="full")
+    focused = Path(reply["blind_review_pack"]).read_text("utf8")
+    assert "wrong value" in focused and "+v69 = 69" in focused
+    assert "## Self-Contained Review Context" not in focused
+    auto_meta = blind.parse_blind_review_pack_metadata(Path(reply["blind_review_pack"]))
+    full_meta = blind.parse_blind_review_pack_metadata(Path(full["blind_review_pack"]))
+    for key in ("diff_sha256", "spec_digest", "contract_spec_digest", "integration_state_id", "target_diff_files"):
+        assert auto_meta[key] == full_meta[key]
 
 
 def test_delta_escalates_on_high_ast_trigger(project, paths, monkeypatch):
@@ -702,13 +803,15 @@ def test_high_three_clean_rounds_allows_round_four(project, monkeypatch, tmp_pat
     reply = _prepare(project, run_id, "high-clean-round-four", risk="high", review_mode="full")
     assert reply["ok"] is True, reply
     status = json.loads(mcp.oh_bros_status(run_id))
-    assert "review_convergence" not in status
+    assert status["review_convergence"]["trigger"] == "checkpoint"
+    assert not status["review_convergence"]["should_halt"]
+    assert reply["review_convergence"]["trigger"] == "checkpoint"
     convergence = mcp._evaluate_run_review_convergence(
         run_id, ledger, load_project_contract(project)
     )
     assert convergence.round_count == 3
     assert convergence.round_limit == 8
-    assert convergence.trigger == "none"
+    assert convergence.trigger == "checkpoint"
 
 
 @pytest.mark.parametrize(("risk", "rounds"), [("medium", 5), ("high", 8)])

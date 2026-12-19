@@ -245,4 +245,5 @@ def test_executable_check_can_supply_the_only_file(run_task):
 @pytest.mark.parametrize("lab", [{"binary.dat": b"\x00\xff"}], indirect=True)
 def test_review_with_no_renderable_text_omits_reference(run_task):
     obs, prompt = run_task("binary-file", files=["binary.dat"])
+    assert "unavailable=[binary.dat]" in prompt
     assert HEADING not in prompt and obs["context_pack_ref"] is None and not obs["context_pack_cache_hit"]

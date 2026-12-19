@@ -14,6 +14,7 @@ from oh_bros import ports
 from oh_bros.contracts import AccessMode, HostStateSnapshot, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import load_yaml_file, resolve_paths
 from oh_bros.quality.report_parser import _ASSUMPTION_RE, normalize_open_question
+from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing.circuit_breaker import project_breakers_for_display
 from oh_bros.routing.lanes import ProcessLane, select_lane
@@ -671,6 +672,8 @@ def _latest_reviews_by_family(
         if task_fam in latest:
             continue
         verdict = str(observed.get("review_verdict") or "").strip().casefold() or "unknown"
+        if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
+            continue
         coverage_ok = observed.get("review_coverage_ok") is True
         latest[task_fam] = {
             "task_id": str(task.get("task_id") or ""),

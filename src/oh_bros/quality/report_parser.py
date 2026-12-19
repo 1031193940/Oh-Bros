@@ -445,7 +445,9 @@ def render_worker_prompt(
             scope = f" [{target}]" if target and target != "run" else ""
             lines.append(f"- [rev {revision}] ({action}){scope} {text}")
 
-    if delivery_notice.strip():
+    if delivery_notice.strip() and not context_pack_markdown.strip():
+        lines.append("\n" + delivery_notice.strip())
+    elif delivery_notice.strip():
         lines.append(
             "\n## Pre-Hydrated Workspace Context (Host-Verified)\n"
             "Only files delivered in full are embedded verbatim; inspect any outline/omitted/unavailable "
