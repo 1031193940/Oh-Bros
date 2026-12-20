@@ -163,6 +163,7 @@ def test_packaged_plugin_files_stay_byte_identical(rel: str) -> None:
         ("rules/AGENTS.md", 2600),
         ("skills/bros-orchestrate/SKILL.md", 7200),
         ("skills/bros-review/SKILL.md", 3200),
+        ("skills/bros-bugfix/SKILL.md", 8175),
     ],
 )
 def test_host_prompt_byte_budget(relative_path: str, max_bytes: int) -> None:

@@ -124,11 +124,14 @@ def _target_task(
     frozen_paths: list[str] | None = None,
     criterion_id: str = "AC-1",
     run_id: str = RUN,
+    writer_profile: str | None = None,
 ) -> tuple[str, TaskBrief]:
     criteria = [AcceptanceCriterion(id=criterion_id, text="Invariant holds", check=check)] if check else []
     brief = TaskBrief(
         goal="Implement amount",
-        access=AccessMode.READ_ONLY,
+        access=AccessMode.WRITE if writer_profile else AccessMode.READ_ONLY,
+        task_profile=writer_profile,
+        write_scope=[SOURCE] if writer_profile else [],
         acceptance_criteria=criteria,
         frozen_paths=frozen_paths or [],
     )
@@ -1981,6 +1984,41 @@ def test_replay_integration_freezes_only_scope_overlapping_path_gates(db, tmp_pa
 
     assert [receipt.verdict for receipt in receipts] == ["contradicted"], receipts[0].excerpt
     assert marker.is_file()
+
+
+@pytest.mark.parametrize("profile, failure, runs", [
+    ("bugfix", None, 1), ("BUG_FIX", None, 1), ("feature", None, 3),
+    ("bugfix", "launch", 3), ("bugfix", "timeout", 3), ("bugfix", "tampered", 3),
+])
+def test_bugfix_writer_replay_shares_only_valid_observations(db, tmp_path, monkeypatch, profile, failure, runs):
+    from unittest.mock import Mock
+
+    from oh_bros.quality import review_replay
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    root = _plain_project(tmp_path)
+    target, brief = _target_task(db, root, request_id="writer", writer_profile=profile)
+    hits = tmp_path / "hits.txt"
+    command = _m5b_hit_cmd(hits, 0)
+    specs = {"first": _m5b_spec(command), "again": _m5b_spec(command), "red": _m5b_spec(command, "expect_red")}
+    meta = {"spec_digest": compute_spec_digest([brief]), "diff_sha256": DIFF_SHA, "approved_check_specs": json.dumps(specs)}
+    if failure:
+        run = Mock(side_effect=OSError() if failure == "launch" else None, return_value=(
+            review_replay.TIMEOUT_EXIT_CODE if failure == "timeout" else 0, "", [SOURCE] if failure == "tampered" else [],
+        ))
+        monkeypatch.setattr(review_replay, "_run_replay_check", run)
+    for attempt in (1, 2):
+        receipts = _replay(
+            db, root, review_target=target, review_text="Verdict: fail", verdict="fail",
+            findings=[ParsedFinding(severity="high", criterion_id=name) for name in specs], meta=meta,
+        )
+        assert [receipt.criterion_id for receipt in receipts] == list(specs)
+        if failure:
+            assert run.call_count == runs * attempt
+            assert all(receipt.verdict == "inconclusive" for receipt in receipts)
+        else:
+            assert [receipt.verdict for receipt in receipts] == ["contradicted", "contradicted", "reproduced"]
+            assert hits.read_text() == str(runs * attempt)
 
 
 def test_integration_replays_same_command_once_per_review_with_per_id_verdicts(db, tmp_path):

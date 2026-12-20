@@ -350,8 +350,8 @@ def test_review_integration_requires_current_proof(project, evidence):
         ok(review(project, "integration"))
 
 
-def complete_review(project, agent, key="review", verdict="pass"):
-    task = ok(review(project, "integration", key, agent))
+def complete_review(project, agent, key="review", verdict="pass", *, review_mode="auto"):
+    task = ok(review(project, "integration", key, agent, review_mode=review_mode))
     tid = task["task_id"]
     if agent.startswith("native:"):
         assert submit(task, f"Inspected value.txt:1.\nVerdict: {verdict}")["state"] == "succeeded"
@@ -414,7 +414,7 @@ def test_release_rejects_stale_review_even_with_current_passing_proof(project, c
                                                     passed=True, checks=json.loads(previous["checks_json"]))
     denied(apply(), "release_gate_blocked")
     assert (project / "value.txt").read_bytes() == b"red\n"
-    complete_review(project, "native:research", "fresh")
+    complete_review(project, "native:research", "fresh", review_mode="full")
     ok(apply())
     assert (project / "value.txt").read_bytes() == (tree() / "value.txt").read_bytes()
 

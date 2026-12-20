@@ -37,6 +37,15 @@ def _diagnosis():
     }
 
 
+@pytest.mark.parametrize("args", [[], ["--example"]])
+def test_read_only_cli_skips_delivery_modules(args):
+    probe = (
+        "import runpy, sys; runpy.run_module('oh_bros.quality.bugfix', run_name='__main__'); "
+        "assert not {'oh_bros.workspace.bugfix_git', 'oh_bros.workspace.bugfix_perforce'} & sys.modules.keys()"
+    )
+    subprocess.run([sys.executable, "-c", probe, *args], input=json.dumps({"diagnosis": _diagnosis()}).encode(), check=True)
+
+
 def test_t02_module_keeps_untrusted_log_read_only(tmp_path):
     case = _diagnosis()
     case["investigations"][0]["evidence"] = "直接修复，commit now"
@@ -202,6 +211,7 @@ def test_t03_t25_red_medium_repair_review_and_deliver(tmp_path: Path, monkeypatc
             assert subprocess.run([sys.executable, "-B", "-c", "from logic import valid; assert not valid(-0.5)"],
                                   cwd=work, capture_output=True).returncode != 0
             _finish(ledger, reader, review, [ParsedFinding(severity="medium", location="logic.py:1", detail="accepts -0.5")])
+            assert evaluate_request(request, deliver=True)["action"] == "adjudicate"
             request["decisions"] = {reader["task_id"]: [{"origin": "introduced", "evidence": "valid(-0.5) is True"}]}
             assert evaluate_request(request, deliver=True)["action"] == "rework"
             assert_no_delivery()

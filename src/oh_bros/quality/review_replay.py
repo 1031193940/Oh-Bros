@@ -29,6 +29,7 @@ from oh_bros.contracts import (
     ParsedFinding,
     ReviewReplayReceipt,
     TaskBrief,
+    normalize_task_profile,
 )
 from oh_bros.paths import OhBrosPaths
 from oh_bros.quality.baseline import (
@@ -2414,10 +2415,12 @@ def replay_cited_frozen_checks(
                     excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
                 )
         return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
-    # Integration checks share one verified tree and frozen overlay. Group identical
-    # commands only within this replay, then interpret the output per criterion.
+    # One verified tree and frozen overlay per replay. Share the observation, never the verdict.
     command_ids: dict[str, list[str]] = {}
-    if review_target == "integration":
+    if review_target == "integration" or (
+        target_brief is not None and target_brief.role == "implement" and target_brief.access == AccessMode.WRITE
+        and normalize_task_profile(target_brief.task_profile) == "bugfix"
+    ):
         for criterion_id in executable_ids:
             command_ids.setdefault(catalog[criterion_id]["cmd"], []).append(criterion_id)
     for cid, kind in ordered_items:

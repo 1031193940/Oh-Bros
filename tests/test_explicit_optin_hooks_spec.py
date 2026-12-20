@@ -4882,6 +4882,11 @@ def test_pre_tool_before_session_start_never_creates_unsnapshotted_session(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _release_dispatch_lease(paths: OhBrosPaths, repo: Path, conversation: str) -> None:
+    """Independent controls share a fixture run, so finish one owner before starting the next."""
+    assert Ledger(paths.db_path).release_run_lease(f"run-{repo.name}", owner_id=conversation)
+
+
 def _completed_turn_4(paths: OhBrosPaths, conversation: str, repo: Path) -> dict:
     """Turn A completes at (4, 4) with its final floors snapshotted."""
     turn = {"conversationId": conversation, "workspaceRoot": str(repo),
@@ -4944,6 +4949,7 @@ def test_text_bearing_live_dispatch_opens_next_turn_after_completed_turn(
     ) == {}
     assert _state(paths, conversation)["explicit_oh_bros"] is True
     assert _codex_decision(conversation) == "deny"
+    _release_dispatch_lease(paths, repo, conversation)
 
     # Mixed-stale, replayed, and sequence-less text-bearing dispatches never consume a completed turn.
     for label, seq in (
@@ -4959,6 +4965,7 @@ def test_text_bearing_live_dispatch_opens_next_turn_after_completed_turn(
         assert unchanged["explicit_oh_bros"] is True and unchanged["turn_completed"] is True
         assert unchanged["turn_seq"] == 1
         assert unchanged["explicit_turn_hash"] == hooks_cmd._turn_hash(EXPLICIT)
+        _release_dispatch_lease(paths, repo, conv)
 
 
 def test_paused_dispatch_activation_survives_completed_turn_sibling_step(
@@ -5016,6 +5023,7 @@ def test_paused_dispatch_binds_next_turn_opened_after_completion(
     assert activated["explicit_turn_hash"] == hooks_cmd._turn_hash(NORMAL)
     assert activated["dispatch_activated"] is False
     assert _codex_decision(conversation) == "deny"
+    _release_dispatch_lease(paths, repo, conversation)
 
     # Negative controls: a completed next turn or an opened third turn wins instead.
     for case in ("completed", "turn3"):
@@ -5043,6 +5051,7 @@ def test_paused_dispatch_binds_next_turn_opened_after_completion(
             assert after["turn_completed"] is True and after["completed_seq"] == 2
         else:
             assert after["turn_seq"] == 3 and after["turn_completed"] is False
+        _release_dispatch_lease(paths, repo, conv)
 
 
 def test_paused_dispatch_floor_uses_completed_turn_not_sibling_bumped_counter(
@@ -5669,6 +5678,7 @@ def test_paused_and_delayed_dispatch_sequences_become_next_turn_floors(
     assert replayed["max_step_idx"] == 6 and replayed["max_invocation_num"] == 4
     assert replayed["max_invocation_turn_seq"] == 1
     assert replayed["core_files"] == []
+    _release_dispatch_lease(paths, repo, conversation)
 
     # A dispatch delayed entirely in transport never publishes (4, 4); Turn B's explicit step 6
     # alone still fences step 5 and every lower sequence.
@@ -5795,6 +5805,7 @@ def test_duplicate_clean_stop_never_drops_paused_dispatch_for_completed_turn(
     assert activated["explicit_oh_bros"] is True and activated["dispatch_activated"] is True
     assert activated["completed_seq"] == 2 and activated["max_step_idx"] == 5
     assert activated["max_step_turn_seq"] == 2
+    _release_dispatch_lease(paths, repo, conversation)
 
     # (2) A peer opens Turn B during the scan: the next-turn bind still accepts the dispatch.
     conversation = "duplicate-stop-next-turn"
@@ -5823,6 +5834,7 @@ def test_duplicate_clean_stop_never_drops_paused_dispatch_for_completed_turn(
     assert bound["explicit_turn_hash"] == hooks_cmd._turn_hash(NORMAL)
     assert bound["dispatch_activated"] is False and bound["completed_seq"] == 2
     assert _codex_decision(conversation) == "deny"
+    _release_dispatch_lease(paths, repo, conversation)
 
     # (3) A real post-review shell edit reopens/re-completes Turn A: the dispatch must be dropped.
     conversation = "duplicate-stop-post-review-edit"
@@ -5881,6 +5893,7 @@ def test_duplicate_completed_stop_uses_initial_edit_seq_across_retry(
     assert scans[0] == 1
     assert activated["turn_seq"] == 2 and activated["turn_completed"] is False
     assert activated["completed_seq"] == 2 and activated["edit_seq"] == 0
+    _release_dispatch_lease(paths, repo, conversation)
 
     # (2) A post-review edit reopens Turn A before attempt=0 (forcing the retry), and Turn A
     # re-completes during the retry scan: attempt=1 must reject it instead of activating over it.
@@ -6077,6 +6090,7 @@ def test_r34_archived_dispatch_prompt_binds_from_post_tool_and_stop(
     assert tracked["explicit_turn_hash"] == turn_a_hash
     assert tracked["core_files"] == [hooks_cmd._normalize_root(str(repo / "src" / "a.py"))]
     assert tracked["edit_seq"] == 1
+    _release_dispatch_lease(paths, repo, conversation)
 
     # Stop: the same prompt delivery binds Turn 2 and completes it at its own (6, 6) sequences.
     conversation = "r34-stop"
@@ -6125,6 +6139,7 @@ def test_r34_archived_dispatch_old_and_missing_sequence_replays_stay_rejected(
         assert rejected["dispatch_activated"] is True
         assert rejected["explicit_turn_hash"] is None
         assert rejected["max_step_idx"] == 5 and rejected["max_invocation_num"] == 5
+        _release_dispatch_lease(paths, repo, conversation)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -8135,6 +8150,7 @@ def test_r44_stale_stop_binds_unbound_dispatch_without_completing_open_turn(
     assert completed["turn_completed"] is True and completed["completed_seq"] == 2
     assert completed["completed_max_inv"] == 6 and completed["completed_max_step"] == 6
     assert _codex_decision(conversation) == "ask"
+    _release_dispatch_lease(paths, repo, conversation)
 
     # Positive control: a fresh (6, 6) Stop as the FIRST prompt of an unbound dispatch BOTH
     # binds and completes that turn cleanly (no live-counter gap).

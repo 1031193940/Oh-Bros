@@ -209,6 +209,8 @@ def test_host_usage_per_run_and_call_preserves_known_subtotals(db):
                              outcome="failed", attribution="planning")
         db.record_host_usage("run", "call", input_tokens=99, output_tokens=7, reasoning_output_tokens=3, cost_usd=0)
     db.record_host_usage("other", "call", input_tokens=10)
+    assert db.list_host_usage("other") == []  # A replay cannot charge another run.
+    db.record_host_usage("other", "other-call", input_tokens=10)
     row, = db.list_host_usage("run")
     assert (row["input_tokens"], row["cached_input_tokens"], row["output_tokens"], row["reasoning_output_tokens"],
             row["cost_usd"], row["outcome"], row["attribution"], row["source"]) == (11, 8, 7, 3, 0, "failed", "planning", "host")

@@ -14,7 +14,7 @@ description: >-
 
 1. Call `oh_bros_discover`, then `oh_bros_prepare` with `role="verify_review"`, `access="read_only"`, `review_target="<task_id>"` (candidate), `review_target="workspace_diff"` (direct host edits) or `review_target="integration"` (accepted batch). `summary` 用 10–30 字中文概括审查内容。 A `review_paths` shard or delta is a scoped audit. Only full unsharded integration review earns `review_ok`.
 
-2. R-IQ: Use one independent cross-family flagship at high effort for low/medium/high, two blocking flagships from distinct families at xhigh for critical. Exclude writer families and host for host edits. Never downgrade. Report `review_independence: degraded` if unavailable. Verify receipt family, tier and effort.
+2. R-IQ: Use one independent cross-family flagship at high effort for low/medium/high, two blocking flagships from distinct families at xhigh for critical. Exclude writer families and host for host edits. Never downgrade to a weaker model. Report `review_independence: degraded` if unavailable. Verify receipt family, tier and effort.
 
 3. First review the full blind diff, spec, checks and integration proof. On re-review prioritize previous findings and regressions. Exclude author identity and self-reports. Explore <=10 files. Read omitted P0/P1 only in the authorized tree. Report gaps as `unverified`. Cite only supplied IDs. Declarative items run no commands. For truncated specs read all criteria and cite each outside fences on one line like `criterion: AC-0001 src/app.py:4`.
 

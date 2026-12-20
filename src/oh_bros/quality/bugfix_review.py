@@ -63,7 +63,8 @@ def evaluate_bugfix_review(
     verdicts = []
     efforts = ("xhigh", "max") if effective_risk == RiskLevel.CRITICAL else ("high", "xhigh", "max")
     author_families = {_text(author).casefold() for author in authors}
-    unknown = not author_families or bool(author_families & {"", "unknown"})
+    unresolved_finding = False
+    incomplete_review = not author_families or bool(author_families & {"", "unknown"})
     for review in reviews:
         if review.get("candidate_id") != candidate_id:
             continue
@@ -76,34 +77,34 @@ def evaluate_bugfix_review(
             or review.get("tier", "flagship") != "flagship"
             or review.get("effort", "high") not in efforts
         ):
-            unknown = True
+            incomplete_review = True
         findings = review.get("findings")
         if not isinstance(findings, list):
-            unknown = True
+            unresolved_finding = True
             continue
         for finding in findings:
             if not isinstance(finding, Mapping):
-                unknown = True
+                unresolved_finding = True
                 continue
             severity = _text(finding.get("severity")).casefold()
             origin = _text(finding.get("origin"))
             if severity in {"low", "info"}:
                 reported.append(finding)
             elif not _text(finding.get("evidence")) or severity not in {"medium", "high", "blocker"}:
-                unknown = True
+                unresolved_finding = True
             elif origin in {"unrelated", "refuted"}:
                 reported.append(finding)
             elif origin in {"introduced", "aggravated", "unresolved", "required"}:
                 remaining.append(finding)
             else:
-                unknown = True
+                unresolved_finding = True
 
     gate = check_delivery_gate(
         risk_effective_final=effective_risk, delivered_review_families=families,
         primary_author_families=authors, review_verdicts=verdicts,
     )
     reasons.extend(gate.missing_requirements)
-    if unknown or not _text(candidate_id):
+    if incomplete_review or unresolved_finding or not _text(candidate_id):
         reasons.append("Incomplete review coverage, independence or finding evidence")
     if remaining or "fail" in verdicts:
         review_status = "Fail"
@@ -130,6 +131,9 @@ def evaluate_bugfix_review(
         reasons.append("Scope or complexity increased: revisit the plan")
     elif not minimal or remaining or status == "Failed" or checks_passed is not True:
         action = "rework"
+    elif unresolved_finding or review_status == "Fail":
+        action = "adjudicate"
+        reasons.append("Check existing findings against the baseline. An outstanding fail still blocks delivery.")
     elif review_status != "Pass":
         action = "review"
     else:

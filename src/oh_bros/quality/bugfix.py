@@ -9,29 +9,23 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from oh_bros.check_rules import _excerpt_is_zero_test_only, compute_spec_digest
-from oh_bros.contracts import TaskBrief, TaskExecutionResult, normalize_task_profile
 from oh_bros.paths import resolve_paths
-from oh_bros.quality.blind_review import compute_contract_sha256, compute_patch_diff_sha256
 from oh_bros.quality.bugfix_diagnosis import evaluate_diagnosis
-from oh_bros.quality.bugfix_review import evaluate_bugfix_review
-from oh_bros.quality.verifier import is_clean_red_exit, merge_effective_checks
 from oh_bros.recursion_guard import check_recursion_guard
-from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families
-from oh_bros.workspace.bugfix_git import deliver_git_fix
-from oh_bros.workspace.bugfix_perforce import deliver_p4_bugfix
-from oh_bros.workspace.isolation import compute_workspace_diff_sha256, is_reparse_or_symlink
-from oh_bros.workspace.project_contract import compute_review_policy_digest, load_project_contract
-from oh_bros.workspace.scope_lock import path_matches_any
-from oh_bros.workspace.snapshot_evidence import _is_safe_repo_rel, _sha256, _snapshot_diff
+
+if TYPE_CHECKING:
+    from oh_bros.contracts import TaskExecutionResult
 
 
 def _confirmed_failure(proof: dict[str, Any]) -> bool:
     """Do not reinterpret an unsuccessful test setup as non-executable evidence."""
     expected = proof.get("expected", "").strip()
     if "exit_code" in proof or "output" in proof:
+        from oh_bros.check_rules import _excerpt_is_zero_test_only
+        from oh_bros.quality.verifier import is_clean_red_exit
+
         output, code = proof.get("output", ""), proof.get("exit_code")
         return bool(
             expected and isinstance(output, str) and expected in output and type(code) is int
@@ -51,6 +45,8 @@ def _reviews(
     spec_digest: str, contract_digest: str, policy_digest: str, decisions: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], int]:
     """Use the engine's observed verdicts. Only attribution and proof come from the host."""
+    from oh_bros.contracts import TaskBrief, TaskExecutionResult
+
     reviews = []
     versions: dict[str, dict[str, int]] = {}
     for task in tasks:
@@ -95,6 +91,17 @@ def _reviews(
 
 
 def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
+    from oh_bros.check_rules import compute_spec_digest
+    from oh_bros.contracts import TaskBrief, TaskExecutionResult, normalize_task_profile
+    from oh_bros.quality.blind_review import compute_contract_sha256, compute_patch_diff_sha256
+    from oh_bros.quality.bugfix_review import evaluate_bugfix_review
+    from oh_bros.quality.verifier import merge_effective_checks
+    from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families
+    from oh_bros.workspace.isolation import compute_workspace_diff_sha256, is_reparse_or_symlink
+    from oh_bros.workspace.project_contract import compute_review_policy_digest, load_project_contract
+    from oh_bros.workspace.scope_lock import path_matches_any
+    from oh_bros.workspace.snapshot_evidence import _is_safe_repo_rel, _sha256, _snapshot_diff
+
     paths = resolve_paths()
     if not paths.db_path.is_file():
         raise ValueError("Missing Oh-Bros ledger")
@@ -162,6 +169,8 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
         return result
     delivery = request["delivery"]
     if base:
+        from oh_bros.workspace.bugfix_git import deliver_git_fix
+
         destination = Path(delivery["destination"])
         if not destination.is_absolute():
             raise ValueError("Git destination must be an absolute path")
@@ -170,6 +179,8 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
                                     expected_files=files, expected_content_sha256=observed.diff_sha256)
         result["delivery"] = {"directory": str(directory), "branch": delivery["branch"], "committed": False}
     else:
+        from oh_bros.workspace.bugfix_perforce import deliver_p4_bugfix
+
         if delivery.get("client_authorized") is not True:
             raise ValueError("P4 client write permission required")
         baseline, snapshot = run_dir / "baseline_snapshot", Path(observed.cwd)

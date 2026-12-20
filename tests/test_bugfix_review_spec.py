@@ -71,7 +71,8 @@ def test_t15_rework_is_scoped_by_cause_not_file_or_age():
     assert [issue["origin"] for issue in result["remaining"]] == ["introduced", "aggravated"]
     assert [issue["origin"] for issue in result["reported"]] == ["unrelated"]
     assert _assess(reviews=[_review(old, _finding(severity="low"))])["action"] == "deliver"
-    assert _assess(reviews=[_review(old, verdict="fail")])["review"] == "Fail"
+    veto = _assess(reviews=[_review(old, verdict="fail")])
+    assert (veto["review"], veto["action"]) == ("Fail", "adjudicate")
 
 
 @pytest.mark.parametrize("fields", [
@@ -80,7 +81,7 @@ def test_t15_rework_is_scoped_by_cause_not_file_or_age():
 ])
 def test_t15_unsupported_or_deferred_finding_is_not_cleared(fields):
     result = _assess(reviews=[_review(_finding(**fields))])
-    assert result["review"] != "Pass" and result["action"] != "deliver"
+    assert result["review"] != "Pass" and result["action"] == "adjudicate"
 
 
 @pytest.mark.parametrize("missing_field", ["origin", "evidence"])
@@ -88,7 +89,7 @@ def test_t15_missing_finding_evidence_blocks_pass(missing_field):
     issue = _finding()
     del issue[missing_field]
     result = _assess(reviews=[_review(issue)])
-    assert result["review"] != "Pass" and result["action"] != "deliver"
+    assert result["review"] != "Pass" and result["action"] == "adjudicate"
 
 
 def test_t16_rechallenge_on_growth_and_honor_existing_stop_conditions():
@@ -99,6 +100,7 @@ def test_t16_rechallenge_on_growth_and_honor_existing_stop_conditions():
                      {"stop_reason": "same_root_cause_x2"}):
         result = _assess(reviews=pending, scope_growth=True, **boundary)
         assert result["action"] == "stop" and result["reasons"]
+        assert _assess(reviews=[_review(_finding(origin="uncertain"))], **boundary)["action"] == "stop"
     for before_cap in ({"round_count": 4}, {"risk": "high", "round_count": 7}):
         assert _assess(reviews=pending, **before_cap)["action"] == "rework"
     for capped in ({"round_count": 5}, {"risk": "high", "round_count": 8}):
@@ -111,7 +113,7 @@ def test_t16_rechallenge_on_growth_and_honor_existing_stop_conditions():
 ])
 def test_t17_current_independent_review_is_required(reviews):
     result = _assess(reviews=reviews)
-    assert result["review"] == "Unverified" and result["action"] != "deliver"
+    assert result["review"] == "Unverified" and result["action"] == "review"
 
 
 @pytest.mark.parametrize("authors", [[], [""], ["unknown"], ["first", "Reader"]])
