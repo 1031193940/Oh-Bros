@@ -80,12 +80,14 @@ Wave 2 同步扩展 `quality/blind_review.py`。当 `norm(project_root) = norm(i
 
 **关联 Run 集合**。首轮 `handle_stop` 和巡检查全 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen` 的 **0..N 个队列 Run**。`queue_items.run_id` 仅供跳转。显式合入按 R-08 扩大集合。
 
-**已物化变更归属**。PostToolUse 观察到合规 `oh-bros apply <R1> --mode apply` 成功时，以及 `handle_stop` Phase 2 推进 `effective_last_edit_at` 前，均核对关联集合中最新已物化写 Run。仅当其 `applied_state='applied'`、同 Run 的 `review_target="integration"` 盲审通过，且隔离树相对初始基线的全部变更路径和内容哈希与物化结果完全一致，才只同步 `seen_dirty_fingerprints`，不推进编辑时间，采信该盲审。任何额外增删改均按新编辑推进时间，须对新 `FP_final` 重新盲审或按下述快速路径重验。
+**已物化变更归属**。Stop、出队和 R-08 合入共用基线连续性校验。仅当写 Run `R_k` 已物化（`applied_state='applied'`）、同 Run 的 `review_target="integration"` 盲审通过，且建单基线（Git `R_k.base_commit`、P4 `R_k/baseline_snapshot` 或据 `rollback_manifest.json` 还原的物化前基线）等于卡片初始基线 `O`（`base_fingerprint` / `base_manifest.json`）或前一有效 `FP_reviewed`，其物化结果才成为新 `FP_reviewed`。基线差值仅可按下述累计单文件 `<=50` 行且有正常 Stop 依据的快速路径豁免，额度不因物化重置。建单前超额未审直改（含本地提交）必须由覆盖 `O -> FP_final` 的 `review_target="workspace_diff"` 盲审补齐。
+
+`handle_stop` Phase 2 统一以最新有效 `FP_reviewed` 为已审基线，逐路径从 `dirty_core_files` 和行数统计中抵扣存在状态和内容哈希一致的文件，同步 `seen_dirty_fingerprints`。首轮或跨轮 apply 后扫描成功且无偏离时，该根待审集合为空、`needs_review = False`，不受本轮 `turn_started_at` 影响。仅相对该基线的新增、修改、删除推进 `effective_last_edit_at`，须对新 `FP_final` 重新盲审或按下述快速路径重验。PostToolUse 不注册 `_SHELL_EXEC_TOOL_NAMES`，仅增补 `oh_bros_prepare`、`oh_bros_prepare_dag`、`oh_bros_native_ack`，普通聊天与日常 Shell 零新增触发。
 
 **出队前物化**。`accept` 只集成到 Run。正常 Stop 最终 `allow` 或连续两次 `RUN_STATE_IDLE` 后，仅当本卡本代有集成写任务的 Run 中唯一未物化者是最新写 Run、其 `applied_state='unapplied'` 且前序有集成写任务的 Run 均为 `applied`，才考虑自动物化。该 Run 须无待决策项、任务均命中下述白名单、检查和同 Run 的 `review_target="integration"` 盲审通过且隔离根无未提交冲突改动，方按 R-07 同一无 override 门禁将 `integration_worktree` 物化到 `isolation_path`，成功记 `applied_state='applied'`，不重复写入。随后才读取隔离树指纹 `FP_final` 和相对 `base_fingerprint` 的实测 Diff 行区间，按下表分类。物化冲突或未确认时保留成果和占用，禁止以旧树待审核或合入。
 
 1. **逐 Run 结清**。每个关联 Run 须 `pending_decision_count == 0`，且每个任务均命中白名单。`access='write'` 仅接受 `state IN ('accepted', 'cancelled', 'superseded')`。`access='read_only'` 仅接受 `state IN ('findings_logged', 'accepted', 'cancelled', 'superseded')`，或 `state='succeeded'` 且（`role != 'verify_review'` 或权威 `observed.review_verdict == 'pass'`）。自动物化后（含跳过时），凡有 `tasks.integrated=1` 的写任务，其 Run 须满足 `runs.applied_state='applied'`，仅豁免显式回滚废弃且不再作为交付依据的 `rolled_back`。`unapplied`、`branch_ready`、`patch_exported`、`applying` 或 `rolling_back` 均未结清。任一未结清均阻止 `[待审核]` 和合入。
-2. **最终隔离树聚合证明**。检查取停在 `FP_final` 的最新已物化写 Run 的 `integration_verifications` 通过记录，或本卡 `last_verified_ok=1 AND last_verified_fp=FP_final`。独立跨家族盲审取该写 Run 的 `review_target="integration"` 或独立评审 Run 的 `review_target="workspace_diff"`，也须通过且覆盖同一指纹。已结清的中间 Run 无需重验最终树。
+2. **最终隔离树聚合证明**。检查取停在 `FP_final` 的最新已物化写 Run 的 `integration_verifications` 通过记录，或本卡 `last_verified_ok=1 AND last_verified_fp=FP_final`。独立跨家族盲审须满足其一。该写 Run 的 `review_target="integration"` 通过且按上述连续性校验得到 `FP_reviewed = FP_final`，或独立评审 Run 的 `review_target="workspace_diff"` 通过并覆盖 `O -> FP_final`。已结清的中间 Run 无需重验最终树。
 
 首轮全程零 Run 或移交后第 2+ 轮微调，仅当自最近盲审通过版本（无则自隔离基线）起**累计全部未盲审改动**符合低风险单文件 `<=50` 行快速路径（保留 `/bros-bugfix` 等例外），且有正常 Stop 放行依据，才免增量盲审。拦截上限强制放行、离线降级、漏 Stop 巡检均不授予豁免。零 Run 须经 R-08 的 `queue verify` 验证，5 秒 Stop Hook 内不跑测试。
 
