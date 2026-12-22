@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS queue_items (
     isolation_path TEXT,
     isolation_ref TEXT,
     base_fingerprint TEXT,
+    last_verified_fp TEXT,
+    last_verified_ok INTEGER NOT NULL DEFAULT 0 CHECK (last_verified_ok IN (0,1)),
     outcome TEXT CHECK (outcome IN ('review','decision','interrupted')),
     replaced_item_id TEXT UNIQUE REFERENCES queue_items(item_id),
     requeue_requested INTEGER NOT NULL DEFAULT 0 CHECK (requeue_requested IN (0,1)),
@@ -237,7 +239,11 @@ WHERE origin_kind='queue' AND queue_item_id=:item AND queue_dispatch_gen=:gen
 
 **关联 Run 集合**。首轮 `handle_stop` 和巡检分类器取 §2.1 的全部队列 Run（`origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen`）。显式合入再并入移交后在本卡隔离根创建的全部交互 Run（§5.2）。均不得以主 Run 指针或最后一个成功的 Run 代替集合。
 
-**唯一分类器**。Hook 和巡检共用下表，从上至下取首项。事务外读取隔离实测 Diff、最终内容指纹 `FP_final` 及关联集合的任务和验证证据。事务内复核代次、Run 集合和结果版本，变化则重判。
+**先物化，再测量**。[accept](../../../src/oh_bros/task_ops.py#L3609) 只集成到 Run 的 `integration_worktree` / `integration_branch`，[初始状态](../../../src/oh_bros/storage/sqlite_ledger.py#L450)为 `applied_state='unapplied'`。若后续要做独立 workspace_diff，先按 §4.1 显式 apply，让评审看到实际内容。
+
+正常根 `handle_stop` 最终 `allow` 或巡检连续两次 `RUN_STATE_IDLE` 后，出队处理器在隔离根落盘锁内复核在途代次、无销毁意图和 §4.1 归属。若本卡本代最新有集成成果的写 Run 仍为 `unapplied`，该 Run 已结清、检查及 `review_target="integration"` 盲审均通过且隔离根无未提交冲突改动，则按同一无 override 发布门禁自动将 `integration_worktree` 物化到 `isolation_path`。核实落盘后记 `applied_state='applied'`，重入跳过已物化项。冲突、门禁失败或物化未确认时保留成果与占用，禁止以旧树判待审核或合入。中断不自动物化。
+
+**唯一分类器**。Hook 和巡检此时才从 `isolation_path` 读取最终内容指纹 `FP_final`、相对 `base_fingerprint` 的实测 Diff 行区间及对应证明，按下表取首项。事务内复核代次、Run 集合和结果版本，变化则重判。
 
 | 条件 | outcome | 标题与处理 |
 | --- | --- | --- |
@@ -245,18 +251,23 @@ WHERE origin_kind='queue' AND queue_item_id=:item AND queue_dispatch_gen=:gen
 | 非空实测改动、无待决策项且通过下述两层判定 | review | `[待审核]`，保留占用 |
 | 其他正常停止，含未调用 oh_bros_prepare 就提问、分析、证明过期或需要拍板 | decision | `[待决策]`，`starred: true` |
 
-**第一层，逐 Run 结清**。每个关联 Run（包括只读探索、独立评审和历史写 Run）都须无未完成任务（`prepared`、`running`、`interrupted`），且无未决 `needs_decision`。任一未结清均阻止 `[待审核]` 与合入。已结清的前序 Run 即便 `FP_old != FP_final` 也无需重新覆盖最终树。
+**第一层，逐 Run 结清**。每个关联 Run 都须 `pending_decision_count == 0` 且每个任务命中下列 [TaskState 白名单](../../../src/oh_bros/contracts.py#L189)。任一不符即阻止 `[待审核]` 和 `oh-bros queue merge`，包括[排队等槽](../../../src/oh_bros/storage/sqlite_ledger.py#L2712)的 `queued`、`failed` 和未接受的写任务 `succeeded`。
 
-**第二层，最终隔离树聚合证明**。`isolation_path` 相对 `base_fingerprint` 有非空改动时，在整个关联集合及隔离目录的验证记录中联合核验下列两项。两项可分属不同 Run，必须对应同一 `FP_final`，不能拼接不同版本的证据。
+| 任务 | 允许的结清状态 |
+| --- | --- |
+| `access='write'` | `state IN ('accepted', 'cancelled', 'superseded')` |
+| `access='read_only'` | `state IN ('findings_logged', 'accepted', 'cancelled', 'superseded')`，或 `state='succeeded'` 且（`role != 'verify_review'` 或[权威结果](../../../src/oh_bros/hooks_cmd.py#L5269) `observed.review_verdict == 'pass'`） |
+
+**第二层，最终隔离树聚合证明**。非空改动的两项证明可分属不同 Run，均须覆盖同一 `FP_final`。已结清的中间 Run 无需重验最终树。
 
 | 证明 | 可接受的通过记录 |
 | --- | --- |
-| 检查验证 | 最新已集成写 Run 停在 `FP_final` 时的 [`integration_verifications`](../../../src/oh_bros/storage/sqlite_ledger.py#L306)，或隔离目录自身针对 `FP_final` 的验证记录 |
+| 检查验证 | 停在 `FP_final` 的最新已物化写 Run 的 [`integration_verifications`](../../../src/oh_bros/storage/sqlite_ledger.py#L306) 通过，或本卡 `queue_items.last_verified_ok=1 AND last_verified_fp=FP_final`（§6.1） |
 | 独立跨家族盲审 | 该写 Run 针对 `FP_final` 的 `review_target="integration"`，或独立评审 Run 覆盖 `FP_final` 的 `review_target="workspace_diff"` |
 
-仅以下两种情形免额外盲审，均不免检查和逐 Run 结清。首轮全程零 Run 且隔离目录自身验证通过，豁免仅覆盖该首轮指纹。移交后用户第 2+ 轮仅做符合既有前台单文件 `<=50` 行快速路径的微调且重验通过，按 §5.2 处理。读取失败不得当作零 Run、空改动或证明通过，保守保留范围。
+**仅免增量盲审**。首轮全程零 Run 或移交后第 2+ 轮微调，须从最近通过盲审的隔离版本（无则从 `base_fingerprint` 对应基线）累计全部未盲审改动，符合[低风险单文件 `<=50` 行快速路径](../../../README.md#L46)（显式 `/bros-bugfix` 等例外除外）。换轮、重验不能重置基线。仍须逐 Run 结清、最终检查通过且前序应有盲审齐全。
 
-例如 explore → implement → 独立 workspace_diff，三者结清后可由写 Run 提供检查、评审 Run 提供盲审。若先后两次写入 FP1 → FP2，前者只需结清，后者的 FP2 必须具备两项证明。
+在 [Hook 会话记录](../../../src/oh_bros/hooks_cmd.py#L454) 中按卡、代次、编辑轮次及树指纹保留 Stop 放行原因，合入时复核各未盲审轮次。[`_stop_cap_unblock_message`](../../../src/oh_bros/hooks_cmd.py#L5616) 强制放行、[`_is_confirmed_external_offline`](../../../src/oh_bros/hooks_cmd.py#L5538) 离线降级或漏 Stop 巡检均不授予豁免。零 Run 超限、缺正常放行依据或未通过 `queue verify`，正常移交一律标星待决策。读取失败不得视作零 Run、空改动或证明通过。
 
 终止写事务用下列位置参数，最后两项为捕获的 item_id、dispatch_gen。
 
@@ -351,7 +362,8 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 | 首轮入口 | 允许条件 | 必须拒绝 |
 | --- | --- | --- |
 | write_file、edit_file、write_to_file、replace_file_content、multi_replace_file_content | 所有写目标均在本卡 isolation_path 内 | 主目录、其他卡、未解析路径、链接跳出、批量参数混入越界项 |
-| run_command、bash、shell、exec_command | 本卡授权的独立 `oh-bros exec <task_id>`，只读状态探测，或在隔离写边界内开发验证 | 改写 `<real_root>` 的脚本、重定向、拼接命令、`oh-bros apply`、`git push`、主目录 `git merge` / `git checkout` |
+| run_command、bash、shell、exec_command | 只读探测、隔离内开发验证、本卡授权的独立 `oh-bros exec <task_id>` 或 `oh-bros queue verify <item_id>` | 脚本、重定向或拼接命令越界写入，`git push`、主目录 `git merge` / `git checkout` |
+| Shell 独立执行 [`oh-bros apply <run_id> --mode apply`](../../../src/oh_bros/cli.py#L847) | PreToolUse 查目标 Run，须 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen AND norm_project_root=norm(isolation_path) AND norm(isolation_path)<>norm(<real_root>)`，经[检查与盲审发布门禁](../../../src/oh_bros/workspace/integrator.py#L6698)仅写本卡隔离根 | 指向 `<real_root>`、他卡、旧代、归属不明、拼接或附加参数（含 `--override-reason`、`--mark-applied`） |
 | P4 命令 | 只读探测或获准的独立隔离操作 | 主 P4 Client 的 `p4 edit`、`add`、`delete`、`integrate`、`submit`、`unshelve` |
 
 **首轮统一 Hook 上下文解析器**。`hooks_cmd.py` 各入口在上述身份识别后、普通会话早退前复用同一解析结果。根或子孙会话命中 RUNNING 的 `(item_id, dispatch_gen)` 时，写保护禁区固定为真实 `projectId` 对应的 `<real_root>`，任务与变更的 `effective_workspace_root = isolation_path`。不得再以宿主 `workspaceRoot` 或 `_workspace_root(payload)` 覆盖执行根。
@@ -405,7 +417,8 @@ WHERE run_id=:run_id AND origin_kind='interactive' AND owner_conversation_id='';
 **移交后的双工作区**。当 `conversation_id=:root` 关联 `state='handed_off' AND scope_released=0` 的卡，原对话的合法工作区集合为 `{norm(<real_root>), norm(isolation_path)}`，即使 IDE 的 `workspaceRoot` 仍为主目录。`scope_released=1` 后集合收敛到 `{norm(<real_root>)}`，旧缓存不得保留隔离根。普通写工具复用已核实的会话映射，维持 §4.1 的零 SQLite 快路径，在归属和任务查询时核对账本。
 
 - PostToolUse 建单和 ack 回填、`_activate_explicit_session`、`_live_ledger_task_workspace`、`_handle_invoke_subagent`、`_auto_lease_run`、`_active_native_review_tasks` 和下表各查询都允许 `runs.norm_project_root` 命中集合任一根。回填仍须核实任务或响应和空 owner，已绑定时仍校验归属。`_record_native_review_read` 以命中 Run 自身的 `project_root` 解析相对读路径，不能把一根的读凭证记给另一根。
-- `_edit_context` / `handle_post_tool` 按文件真实落点记录 `edit_workspaces`，隔离目录记 `norm(isolation_path)`，主目录记 `norm(<real_root>)`。若触发盲审，`handle_stop` 对每个发生编辑的 `edit_workspace` 分别要求 `runs.norm_project_root` 等于该目标根的有效盲审。两根均改则分别核验，集合内任一根通过不能替另一根放行。
+- [`handle_pre_invocation`](../../../src/oh_bros/hooks_cmd.py#L4318) 在本轮编辑前对两根分别采集 `preexisting_dirty[root]`。`_edit_context` / `handle_post_tool` 按真实落点记入 `edit_workspaces`。
+- [`handle_stop` Phase 2](../../../src/oh_bros/hooks_cmd.py#L5462) 遍历**两个根**，逐根执行 `_discover_dirty_core_files_compat`、对比基线和上次文件指纹、以各自 repo top 调用 `_count_git_changed_lines`。即使 Shell 绕过 `PostToolUse(WRITE_TOOL_NAMES)`，新变更也要补记该根并推进其 `effective_last_edit_at`。隔离根多文件改写使旧盲审失效，触发门禁的每一根都须有 `runs.norm_project_root` 匹配的新盲审，不能互借。
 
 **按调用方分流**。[`_prepared_task_ids`](../../../src/oh_bros/hooks_cmd.py#L4533)、[`_has_fresh_passing_external_review`](../../../src/oh_bros/hooks_cmd.py#L5214)、非冲突用途的 [`_bound_run_ids`](../../../src/oh_bros/hooks_cmd.py#L3733) 和 [PreInvocation 经 `_has_external_task`](../../../src/oh_bros/hooks_cmd.py#L4477) 调用的 [`_external_task_ids`](../../../src/oh_bros/hooks_cmd.py#L2378) 共用下表。保留原任务类型、时效、跨家族和通过状态等条件。
 
@@ -417,7 +430,7 @@ WHERE run_id=:run_id AND origin_kind='interactive' AND owner_conversation_id='';
 
 在途首轮按 §4.1 解析角色和执行根，Stop 对本代全部 Run 汇总 prepared 和最终树的盲审证据。提醒去重不改变 §2.4 两层判定。移交后的前台 Hook 只查交互 Run，显式合入另按 §5.2 查并集。
 
-在 [PreInvocation 汇合处](../../../src/oh_bros/hooks_cmd.py#L4505) 为 [`_check_run_lease_conflict_steps`](../../../src/oh_bros/hooks_cmd.py#L4094) 独立取同一 `logical_workspace_root` 下**全部活跃** `origin_kind='interactive'` Run，检查有效租约的 `run_leases.owner_id != :current_conv`。不得复用按本根收窄的列表，保留跨前台冲突预警。
+[PreInvocation](../../../src/oh_bros/hooks_cmd.py#L4509) **仅对前台调用方**（interactive / HANDED_OFF）执行 [`_check_run_lease_conflict_steps`](../../../src/oh_bros/hooks_cmd.py#L4094)。独立取同一 `logical_workspace_root` 下全部活跃 `origin_kind='interactive'` Run，对其他会话持有的有效租约（`run_leases.owner_id != :current_conv`）预警。RUNNING 首轮隔离执行，跳过此告警。
 
 ### 4.3 底层槽位优先级（IQ-08）
 
@@ -451,7 +464,7 @@ WHERE isolation_path IS NOT NULL
 1. §2.4 本卡保留的 `(item_id, dispatch_gen)` 对应的全部队列 Run。
 2. 移交后新建且 `origin_kind='interactive' AND norm_project_root = norm(isolation_path)` 的全部 Run。按该卡独占的隔离执行根匹配，排除同逻辑项目的主目录及其他卡。首轮零 Run 也必须查此项。
 
-对并集执行 §2.4 两层判定。任一队列或交互 Run 仍有未完成任务或未决 `needs_decision` 即拒绝。第二轮将 FP1 改为 FP2 时，已结清的首轮 Run 可停在 FP1，由最新隔离树的 FP2 检查与盲审联合证明交付。仅当移交后的全部改动符合既有前台单文件 `<=50` 行快速路径（保留原有例外）且 `FP_final` 重验通过，才免微调的额外盲审。前序应有的盲审仍须通过。跳转指针、首轮标签和范围释放均不能代替证明。
+按 §2.4 白名单逐 Run 核实结清，确认待交付的集成成果已从 `integration_worktree` 物化到 `isolation_path`。Git 和无分支的 P4 快照均从隔离根重取 `FP_final` 与完整 Diff。缺匹配的通过检查时先调用 §6.1 同一可信验证器，再核验最终盲审或 §2.4 的有限豁免。检查通过不能替代应有的盲审，任一门禁不满足均拒绝合入并保留隔离成果。
 
 修改或基线变化使旧证明失效。先对全部候选在临时空间预检，落盘前复核上述并集、任务与证明、隔离内容和目标指纹，变化则重验。任何冲突 hunk 在主工作区零副作用中止。
 
@@ -482,10 +495,12 @@ WHERE isolation_path IS NOT NULL
 
 | 入口 | 契约 |
 | --- | --- |
-| `oh-bros queue` | 管理候选、配置 K、全局或工作区 pause/resume、检查状态，含 `merge <item_id>` 与 `requeue <item_id>` |
+| `oh-bros queue` | 管理候选、配置 K、全局或工作区 pause/resume、检查状态，含 `verify <item_id>`、`merge <item_id>` 与 `requeue <item_id>` |
 | `oh_bros_queue` | 单一模型可见工具，显式操作，权限和幂等性与 CLI 一致 |
 | `oh_bros_ui_queue_snapshot(cursor, limit, state_filter)` | app-only 只读分页，返回卡片摘要、截断标记、下一游标和适用的版本信息 |
 | `oh_bros_ui_queue_mutate` | app-only 写入口，检查目标、操作、预期版本和必要的用户确认。陈旧版本拒绝并提示刷新 |
+
+**隔离验证**。`oh-bros queue verify <item_id>` 与 merge 复用唯一可信执行器，在账本指定的 `isolation_path` 用 [quality/verifier.py](../../../src/oh_bros/quality/verifier.py#L1840) 跑项目检查。仅该执行器可写 `queue_items` 的验证字段，开始时将 `last_verified_ok` 置 0，检查通过且前后树指纹、卡片代次和路径一致才原子写入 `last_verified_fp` 与 `last_verified_ok=1`。不接受调用方自报结果，不为零 Run 伪造 `integration_verifications.run_id`。[5 秒 Stop Hook](../../../src/oh_bros/setup_cmd.py#L896) 只核对已有检查证据，绝不跑测试。
 
 [ui/service.py](../../../src/oh_bros/ui/service.py#L1339) 中 `_fit_snapshot` 会在超限时重建 [minimal 白名单](../../../src/oh_bros/ui/service.py#L1475)。`build_snapshot` 仅增加固定键的 `queue_counts`，例如 `{"queued":3,"deferred":1,"running":1,"handed_off":7,"deleted":0}`。限制为五个非负计数，按 UTF-8 序列化含字段名 <200B。把它加入 minimal 并在所有降级路径保留。总览绝不携带卡片列表、需求或桥接信息。
 
@@ -505,7 +520,7 @@ WHERE isolation_path IS NOT NULL
 | --- | --- | --- |
 | Wave 1 | `storage/sqlite_ledger.py` Schema v7 四表、runs 五列、lease_queue.priority、建单归属和两条领槽排序。同步 README.md 和全部 Schema 版本断言。新增 `src/oh_bros/queue/{__init__,prescan,conflict}.py`，**当波**在 `tests/test_v08_p0_p1_arch_guards_spec.py` 注册上述 W 层包根 | 新库、v6 升级、重复启动和失败回滚，双路径绑定、老化与同项目 writer cap，共根、异区、模块头、截断和签名依赖。保持原公开入口 |
 | Wave 2 | 新增 `src/oh_bros/queue/{ag_bridge,dispatcher,delivery}.py` 并**当波**补齐 LAYERS。更新 setup_cmd.py 的 matcher 和 _collect_db_clean_state、hooks_cmd.py 的哨兵、祖先链、精确 Stop 与 Run 隔离，贯通 prepare 调用，storage/artifacts.py 的 _SENSITIVE_NAMES。同步 `tests/test_wave3_hooks_setup_spec.py` | 用内部入口与宿主替身验证抢牌、首工具先到、崩溃接管、销毁竞争、空闲兜底、冷却、写边界、并行前台和 clean。验证 Git 与 P4 三方合入，做真实窗口能力冒烟，未具备能力的窗口禁发 |
-| Wave 3 | `mcp_server.py` 注册 oh_bros_queue，`cli.py` 注册 oh-bros queue 含 merge / requeue，`ui/app_tools.py` 和 `ui/service.py` 接入 queue_counts、两项 app-only 工具及唤醒。完成 frontend/ 单文件构建、README 和公开面断言 | 锁步更新 `tests/test_docs_surface_drift_spec.py`、`tests/test_ui_mcp_app.py` 及下列固定集合测试。验证 UI、CLI、MCP 同语义，超限分页和全流程 AC-01 至 AC-17 |
+| Wave 3 | `mcp_server.py` 注册 oh_bros_queue，`cli.py` 注册 oh-bros queue 含 verify / merge / requeue，`ui/app_tools.py` 和 `ui/service.py` 接入 queue_counts、两项 app-only 工具及唤醒。完成 frontend/ 单文件构建、README 和公开面断言 | 锁步更新 `tests/test_docs_surface_drift_spec.py`、`tests/test_ui_mcp_app.py` 及下列固定集合测试。验证 UI、CLI、MCP 同语义，超限分页和全流程 AC-01 至 AC-17 |
 
 **全绿规则**。每一波均在仅含本波及前序波的干净检出上运行 `uv run --frozen --extra dev pytest -q`。必须全量通过方可合入，不能依赖下一波补断言、跳过现有测试或放宽 DAG。以下为容易遗漏的同步点。
 

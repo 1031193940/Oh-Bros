@@ -74,16 +74,20 @@ stateDiagram-v2
 
 RUNNING 期间，根和子孙会话统一使用 R-07 的隔离执行根。绑定即显式跟踪，普通自然语言需求也记录隔离内的直接编辑。Stop 在查询 prepared 前即使用 `isolation_path`，Phase 2 只在该根发现脏核心文件和统计改动行数。前台并发修改主目录不阻塞队列，隔离内直接产生的大改动仍须过原门禁。
 
-**关联 Run 集合**。首轮 `handle_stop` 和下表分类器查全 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen` 的 **0..N 个队列 Run**。`queue_items.run_id` 仅供跳转。显式合入按 R-08 扩大集合。两处共用以下两层判定。
+**关联 Run 集合**。首轮 `handle_stop` 和巡检查全 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen` 的 **0..N 个队列 Run**。`queue_items.run_id` 仅供跳转。显式合入按 R-08 扩大集合。
 
-1. **逐 Run 结清**。每个关联 Run（含只读探索）均无 `prepared`、`running`、`interrupted` 任务和未决 `needs_decision`。任一未结清均阻止 `[待审核]` 和合入。已结清的中间 Run 无需重验最终内容。
-2. **最终隔离树聚合证明**。`isolation_path` 相对 `base_fingerprint` 有非空改动时，检查与独立跨家族盲审可由不同 Run 提供，均须通过并覆盖同一最终内容指纹 `FP_final`。检查取停在该指纹的最新已集成写 Run 的 `integration_verifications` 或隔离目录自身验证记录。盲审取该写 Run 的 `review_target="integration"` 或独立评审 Run 的 `review_target="workspace_diff"`。首轮全程零 Run 且隔离目录自身验证通过时，仅该首轮指纹免额外盲审。另一项豁免仅适用于 R-08 的移交后微调。
+**出队前物化**。`accept` 只集成到 Run。正常 Stop 最终 `allow` 或连续两次 `RUN_STATE_IDLE` 后，若本卡本代最新有集成成果的写 Run 已结清、检查和 `review_target="integration"` 盲审通过、仍为 `applied_state='unapplied'` 且隔离根无未提交冲突改动，按 R-07 同一无 override 门禁自动将 `integration_worktree` 物化到 `isolation_path`，成功记 `applied_state='applied'`，不重复写入。随后才读取隔离树指纹 `FP_final` 和相对 `base_fingerprint` 的实测 Diff 行区间，按下表分类。物化冲突或未确认时保留成果和占用，禁止以旧树待审核或合入。
+
+1. **逐 Run 结清**。每个关联 Run 须 `pending_decision_count == 0`，且每个任务均命中白名单。`access='write'` 仅接受 `state IN ('accepted', 'cancelled', 'superseded')`。`access='read_only'` 仅接受 `state IN ('findings_logged', 'accepted', 'cancelled', 'superseded')`，或 `state='succeeded'` 且（`role != 'verify_review'` 或权威 `observed.review_verdict == 'pass'`）。任一未结清均阻止 `[待审核]` 和合入。
+2. **最终隔离树聚合证明**。检查取停在 `FP_final` 的最新已物化写 Run 的 `integration_verifications` 通过记录，或本卡 `last_verified_ok=1 AND last_verified_fp=FP_final`。独立跨家族盲审取该写 Run 的 `review_target="integration"` 或独立评审 Run 的 `review_target="workspace_diff"`，也须通过且覆盖同一指纹。已结清的中间 Run 无需重验最终树。
+
+首轮全程零 Run 或移交后第 2+ 轮微调，仅当自最近盲审通过版本（无则自隔离基线）起**累计全部未盲审改动**符合低风险单文件 `<=50` 行快速路径（保留 `/bros-bugfix` 等例外），且有正常 Stop 放行依据，才免增量盲审。拦截上限强制放行、离线降级、漏 Stop 巡检均不授予豁免。零 Run 须经 R-08 的 `queue verify` 验证，5 秒 Stop Hook 内不跑测试。
 
 | 优先级 | 首个命中条件 | 移交结果 |
 | --- | --- | --- |
 | 1 | `ERROR`、`USER_CANCELED` 或对话 `NotFound` | `[已中断]`，保留可查证的原因 |
 | 2 | 隔离目录有非空实测改动，且上述两层判定均通过 | `[待审核]` |
-| 3 | 其他正常结束，包括先提问、纯分析、缺验证、`needs_decision` | `[待决策]`，设置 `starred: true` |
+| 3 | 其他正常结束，包括先提问、纯分析、缺验证、零 Run 超限或缺豁免依据、`needs_decision` | `[待决策]`，设置 `starred: true` |
 
 没有调用 `oh_bros_prepare` 也能完成移交。按 `item_id`、running 状态和 `dispatch_gen` 比较并交换（CAS），每代只释放一次名额，只由胜出的处理者刷新哨兵并对仍存在的对话调用一次 `UpdateConversation`。对话已消失时在卡片历史显示结果，标题更新失败不会重新发牌。
 
@@ -97,9 +101,11 @@ RUNNING 期间，根和子孙会话统一使用 R-07 的隔离执行根。绑定
 
 - **在途首轮**只认 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen`，排除所有交互 Run，包括空 owner 的 CLI。
 - **前台及移交后第 2 轮起**只认合法工作区内 `origin_kind='interactive' AND owner_conversation_id=:root` 的 Run。纯终端 CLI 和历史空 owner 行仅在无前台归属冲突时单独兼容。若宿主缺少 MCP PostToolUse 回填，同仓多个未绑定前台在 exec 前只能按会话激活时间窗尽力提醒，不互借盲审。经 IDE 执行 exec 即永久精确绑定。
-- **租约冲突预警**由 `_check_run_lease_conflict_steps` 独立检查同一 `logical_workspace_root` 的全部活跃交互 Run，其他会话持有的有效租约仍须预警。
+- **租约冲突预警**仅对前台（interactive / HANDED_OFF）执行。`_check_run_lease_conflict_steps` 独立检查同一 `logical_workspace_root` 的全部活跃交互 Run，其他会话持有有效租约时预警。RUNNING 首轮跳过。
 
-原对话 `:root` 关联 `state='handed_off' AND scope_released=0` 的卡时，即使 IDE 仍报告主目录，合法工作区集合也为 `{norm(<real_root>), norm(isolation_path)}`。`scope_released=1` 后仅余主目录。建单回填、激活、exec、原生子任务、自动续租、读凭证和非冲突查询均按集合匹配执行根。读路径相对命中 Run 的 `project_root` 解析，直接编辑按真实落点记入 `edit_workspaces`。Stop 对每个有编辑的根分别核验应有的同根盲审，两根不能互相作证。
+原对话 `:root` 关联 `state='handed_off' AND scope_released=0` 的卡时，即使 IDE 仍报告主目录，合法工作区集合也为 `{norm(<real_root>), norm(isolation_path)}`。`scope_released=1` 后仅余主目录。建单回填、激活、exec、原生子任务、自动续租、读凭证和非冲突查询均按集合匹配执行根。读路径相对命中 Run 的 `project_root` 解析，直接编辑按真实落点记入 `edit_workspaces`。
+
+PreInvocation 分根采集 `preexisting_dirty[root]`，Stop Phase 2 对两个根分别发现脏文件、比对文件指纹并统计改动行数。即使 Shell 多文件改写隔离目录未触发写工具 PostToolUse，也须推进该根的 `effective_last_edit_at`、使旧盲审失效并要求同根新盲审。两根不能互相作证。
 
 ### R-06　代码块防撞与两种解锁（IQ-07、IQ-08）
 
@@ -114,7 +120,9 @@ Git 工作树位于 `data_dir/queue_worktrees/<item_id>`，分支为 `oh-bros/qu
 
 首轮按 `conversationId`、`parentConversationId`、`rootConversationId` 和缓存的子到根关系保护整条祖先链。写保护禁区固定为 `<real_root>`，所有 Hook 的 `effective_workspace_root` 统一为 `isolation_path`。首次绑定或首个 Hook 即以 `workspace_root = isolation_path`、`explicit_oh_bros = True` 和干净隔离基线的空 `preexisting_dirty` 初始化，不依赖 `/bros-*`。激活、续租、原生盲审读凭证、编辑跟踪、PreInvocation 和 Stop 均使用隔离根。
 
-PreToolUse 仅放行可核实属于本卡本代隔离根的独立 `oh-bros exec <task_id>` 和托管原生子 Agent，拒绝主目录、他卡、旧代或身份不明的任务。直接写工具和 Shell 仅允许只读探测和隔离内开发验证及上述合规 exec。禁止脚本绕写、`oh-bros apply`、`git push`、主目录 merge/checkout 和主 P4 Client 的 edit、add、delete、integrate、submit、unshelve。
+PreToolUse 允许只读探测、隔离内开发验证、本卡 `oh-bros queue verify <item_id>`，以及已核实属于本卡本代隔离根的独立 `oh-bros exec <task_id>` 和托管原生子 Agent。禁止脚本绕写、`git push`、主目录 merge/checkout 和主 P4 Client 的 edit、add、delete、integrate、submit、unshelve。
+
+首轮仅允许独立执行 `oh-bros apply <run_id> --mode apply`。PreToolUse 须核实目标 Run 满足 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen AND norm_project_root=norm(isolation_path) AND norm(isolation_path)<>norm(<real_root>)`，拒绝主目录、他卡、旧代、归属不明或带 `--override-reason` 的 apply。仍须通过既有检查与集成盲审发布门禁，只把 `integration_worktree` 物化进本卡隔离根，`<real_root>` 零改动。
 
 无哨兵或确认与在途首轮无关的非 Shell 写工具，在队列判断中直接返回 `{"decision": "allow"}`，不打开 SQLite，不弹 `ask`，目标 <1ms。前后台共享原有底层槽位；前台优先，排队老化防止后台饥饿，不抢占在跑任务。
 
@@ -124,7 +132,7 @@ PreToolUse 仅放行可核实属于本卡本代隔离根的独立 `oh-bros exec 
 
 合入前取两组 Run 的**并集**。第一组为 R-04 本卡本代全部队列 Run。第二组为移交后新建且满足 `origin_kind='interactive' AND norm_project_root = norm(isolation_path)` 的全部 Run。即使首轮零 Run 也查第二组，不按当前会话 owner 缩小集合。对并集逐 Run 核实结清，再对最新隔离树按 R-04 聚合证明，不能只看主 Run 或首轮标签。
 
-移交后改动使旧指纹证明失效。仅当用户第 2+ 轮的全部微调符合既有前台单文件 `<=50` 行快速路径（保留原有例外），且 `FP_final` 重验检查通过，才免这些微调的额外盲审。前序应有的盲审和逐 Run 结清要求仍然有效。
+仅 `oh-bros queue verify <item_id>` 的可信执行器可写 `queue_items.last_verified_fp` 与 `last_verified_ok`。它复用 `quality/verifier.py` 在 `isolation_path` 跑项目检查，仅在通过且树未变时记录该指纹和成功值 1。合入缺匹配 `FP_final` 的通过记录时先执行同一验证。微调也须重验，R-04 豁免不覆盖前序应有盲审，超限或降级放行的改动缺最终盲审时禁止合入。
 
 同文件异区的两张牌应能先后无损交付。任何冲突 hunk 在改主文件、索引或 CL 前中止，列出位置，保留隔离成果及占用供用户处理。成功才自动释放范围、清理隔离空间并重新评估缓发牌。
 
@@ -145,13 +153,13 @@ PreToolUse 仅放行可核实属于本卡本代隔离根的独立 `oh-bros exec 
 | AC-01 | 空队列、另一个项目正在跑、同项目另一会话在跑、移交后编辑四种情况下，普通写工具均无 SQLite 打开、无弹窗，保留 50 行快速路径。 | IQ-02 |
 | AC-02 | K=1 时两个窗口同时抢牌只创建一个对话。让第一个写工具早于 HTTP 回包，主目录写入被拒，迟到回包不覆盖绑定。 | IQ-01 |
 | AC-03 | 分别在领牌后、宿主创建后回写前杀掉发牌器。45 秒后查标签，确认未创建只恢复一个候选，已创建只补绑，网络未知只冷却复查。 | IQ-01 |
-| AC-04 | 根、子、孙会话尝试直接写主目录、脚本绕写、主库 Git/P4 操作或执行主目录任务，均被拒。隔离内开发和本卡合规 exec 可用。前台改两个核心文件不阻塞首轮，隔离内同样改动触发门禁。 | IQ-02 |
+| AC-04 | 根、子、孙会话写主目录、脚本绕写、主库 Git/P4 写操作、主目录任务及越界、旧代或 override 的 apply 均被拒。本卡合规 exec、verify 和隔离 apply 可用。前台改两个核心文件不阻塞首轮，隔离内同样改动触发门禁。 | IQ-02 |
 | AC-05 | 子会话 Stop、中间步骤、继续和阻断不退槽。根取消或错误优先标中断。并发正常 Stop 与巡检、重放旧代事件只允许一次生效。 | IQ-03 |
 | AC-06 | 缺 Stop 时，空闲、忙、空闲不足以出队，再空闲一次才移交。手动删除后立即中断并释放范围，超时不当作删除。 | IQ-03 |
-| AC-07 | 首轮零 Run 且隔离验证通过的改动待审核，先提问或无改动分析待决策并标星，异常优先。explore → implement → 独立 workspace_diff，或两次写入 FP1 → FP2，全部结清且最终检查与盲审同指纹即可待审核。任一前序任务未结清、仍需决策或最终树缺应有证明，正常移交标星且拒绝合入。 | IQ-03 |
-| AC-08 | 同仓两个前台、一张在途卡和空 owner CLI，建单回填后无租约仍提醒所属前台，另一前台持租仍告警。队列能看到本代 prepared 和盲审，移交后不再串用。禁用 MCP 回填时验证时间窗提醒与 exec 精确绑定。 | IQ-04 |
+| AC-07 | 正常 Stop 下零 Run 合规单文件 50 行且 queue verify 同指纹通过才可免审待审核。未验、先提问、纯分析均标星待决策。51 行、多文件、强制放行、离线或漏 Stop 即使检查通过也须标星，缺盲审禁止合入。异常优先。Git/P4 显式或兜底物化一次后实测非空、主目录不变。explore → implement → workspace_diff 或 FP1 → FP2 须全结清且最终证明齐全。queued、failed、未接受的写 succeeded 或未通过的评审 succeeded 均挡待审核与合入。 | IQ-03 |
+| AC-08 | 同仓两个前台、一张在途卡和空 owner CLI，建单回填后无租约仍提醒所属前台，另一前台持租只向前台告警。队列能看到本代 prepared 和盲审，移交后不再串用。禁用 MCP 回填时验证时间窗提醒与 exec 精确绑定。 | IQ-04 |
 | AC-09 | 原生停止保留对话。销毁失败保留防护和原卡，确认销毁后只出现一张带锁新卡，重复请求和旧 Stop 不改变新卡。 | IQ-05 |
-| AC-10 | 运行中及移交未释放时 clean 保留成果。满槽、暂停时可继续第二轮。隔离根交互 Run 将 FP1 改为 FP2，旧证明或主目录盲审无效，结清并补齐 FP2 证明后可合入。首轮零 Run 时第二轮未决 needs_decision 仍阻止合入。合规快速微调须重验，超限则须新盲审。 | IQ-06 |
+| AC-10 | 运行中及移交未释放时 clean 保留成果。满槽、暂停时可继续第二轮。IDE 报主目录，Shell 在隔离根改多文件，双根扫描检出，旧证明和主目录盲审无效。隔离交互 Run 结清并补齐 FP2 证明才可合入。首轮零 Run 时次轮 needs_decision 仍阻止合入。合规微调缺检查由 merge 补验，累计超限须新盲审。 | IQ-06 |
 | AC-11 | 两张异区牌依次交付，Git HEAD 前移后重验，P4 同一或相继 Pending CL 保留两处修改。注入最后一个文件冲突，主目录和 CL 均不变。 | IQ-06 |
 | AC-12 | B、C 分别撞 A 的两个函数，Unlock B 后 C 仍等待。确认 A 已合入或显式释放后再复检 C。 | IQ-07 |
 | AC-13 | K=2 时暂停，已领两张正常移交，第三张保持候选。只恢复工作区不能越过全局暂停，两层恢复后按最新基线派发。 | IQ-07 |
