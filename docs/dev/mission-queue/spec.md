@@ -74,11 +74,13 @@ stateDiagram-v2
 
 RUNNING 期间，根和子孙会话统一使用 R-07 的隔离执行根。绑定即显式跟踪，普通自然语言需求也记录隔离内的直接编辑。Stop 在查询 prepared 前即使用 `isolation_path`，Phase 2 只在该根发现脏核心文件和统计改动行数。前台并发修改主目录不阻塞队列，隔离内直接产生的大改动仍须过原门禁。
 
+Wave 2 为 `hooks_cmd.py` 的 `_root_supports_dirty_scan`、`_discover_dirty_core_files_compat` 和 `_count_git_changed_lines` 增加 P4 队列快照后端。即使无 `.git` 和有效 P4 Client，也须对照 `base_manifest.json` 中的基线哈希和留存的原文副本，精确枚举新增、修改、删除的核心文件并统计增删总行数。清单或副本缺失、损坏时失败关闭，不得按空列表或 0 行放行。
+
 **关联 Run 集合**。首轮 `handle_stop` 和巡检查全 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen` 的 **0..N 个队列 Run**。`queue_items.run_id` 仅供跳转。显式合入按 R-08 扩大集合。
 
-**出队前物化**。`accept` 只集成到 Run。正常 Stop 最终 `allow` 或连续两次 `RUN_STATE_IDLE` 后，若本卡本代最新有集成成果的写 Run 已结清、检查和 `review_target="integration"` 盲审通过、仍为 `applied_state='unapplied'` 且隔离根无未提交冲突改动，按 R-07 同一无 override 门禁自动将 `integration_worktree` 物化到 `isolation_path`，成功记 `applied_state='applied'`，不重复写入。随后才读取隔离树指纹 `FP_final` 和相对 `base_fingerprint` 的实测 Diff 行区间，按下表分类。物化冲突或未确认时保留成果和占用，禁止以旧树待审核或合入。
+**出队前物化**。`accept` 只集成到 Run。正常 Stop 最终 `allow` 或连续两次 `RUN_STATE_IDLE` 后，仅当本卡本代有集成写任务的 Run 中唯一未物化者是最新写 Run、其 `applied_state='unapplied'` 且前序有集成写任务的 Run 均为 `applied`，才考虑自动物化。该 Run 须无待决策项、任务均命中下述白名单、检查和同 Run 的 `review_target="integration"` 盲审通过且隔离根无未提交冲突改动，方按 R-07 同一无 override 门禁将 `integration_worktree` 物化到 `isolation_path`，成功记 `applied_state='applied'`，不重复写入。随后才读取隔离树指纹 `FP_final` 和相对 `base_fingerprint` 的实测 Diff 行区间，按下表分类。物化冲突或未确认时保留成果和占用，禁止以旧树待审核或合入。
 
-1. **逐 Run 结清**。每个关联 Run 须 `pending_decision_count == 0`，且每个任务均命中白名单。`access='write'` 仅接受 `state IN ('accepted', 'cancelled', 'superseded')`。`access='read_only'` 仅接受 `state IN ('findings_logged', 'accepted', 'cancelled', 'superseded')`，或 `state='succeeded'` 且（`role != 'verify_review'` 或权威 `observed.review_verdict == 'pass'`）。任一未结清均阻止 `[待审核]` 和合入。
+1. **逐 Run 结清**。每个关联 Run 须 `pending_decision_count == 0`，且每个任务均命中白名单。`access='write'` 仅接受 `state IN ('accepted', 'cancelled', 'superseded')`。`access='read_only'` 仅接受 `state IN ('findings_logged', 'accepted', 'cancelled', 'superseded')`，或 `state='succeeded'` 且（`role != 'verify_review'` 或权威 `observed.review_verdict == 'pass'`）。自动物化后（含跳过时），凡有 `tasks.integrated=1` 的写任务，其 Run 须满足 `runs.applied_state='applied'`，仅豁免显式回滚废弃且不再作为交付依据的 `rolled_back`。`unapplied`、`branch_ready`、`patch_exported`、`applying` 或 `rolling_back` 均未结清。任一未结清均阻止 `[待审核]` 和合入。
 2. **最终隔离树聚合证明**。检查取停在 `FP_final` 的最新已物化写 Run 的 `integration_verifications` 通过记录，或本卡 `last_verified_ok=1 AND last_verified_fp=FP_final`。独立跨家族盲审取该写 Run 的 `review_target="integration"` 或独立评审 Run 的 `review_target="workspace_diff"`，也须通过且覆盖同一指纹。已结清的中间 Run 无需重验最终树。
 
 首轮全程零 Run 或移交后第 2+ 轮微调，仅当自最近盲审通过版本（无则自隔离基线）起**累计全部未盲审改动**符合低风险单文件 `<=50` 行快速路径（保留 `/bros-bugfix` 等例外），且有正常 Stop 放行依据，才免增量盲审。拦截上限强制放行、离线降级、漏 Stop 巡检均不授予豁免。零 Run 须经 R-08 的 `queue verify` 验证，5 秒 Stop Hook 内不跑测试。
@@ -95,17 +97,21 @@ RUNNING 期间，根和子孙会话统一使用 R-07 的隔离执行根。绑定
 
 移交后立即解除首轮写限制。原对话保留 `isolation_path` 和分支或快照上下文，第二轮要求“再改一点”默认仍在同一处工作。用户可自由指定其他位置。再次停止不改首轮结果、不占名额。未释放成果受 `oh-bros clean` 保护。继续修改会使旧验证失效，交付前按最新内容重新检查。
 
-队列 Run 按 R-01 绑定，创建中暂空的 `owner_conversation_id` 由绑定根对话的事务一次补齐本代全部 Run。前台建单写 `origin_kind='interactive'`，有可信宿主请求身份时直接记录根 ID。标准 stdio 先留空 owner，由 `oh_bros_prepare`、`oh_bros_prepare_dag` 的 PostToolUse 用宿主 `conversationId` 和响应 `run_id` 立即原子补绑。PreToolUse 放行 exec 前及 PostToolUse 处理 `oh_bros_native_ack` 时幂等补绑，已绑定的归属不可改写。新增 matcher 在普通聊天中零触发。
+队列 Run 按 R-01 绑定，创建中暂空的 `owner_conversation_id` 由绑定根对话的事务一次补齐本代全部 Run。前台新建 Run（含移交后在 `isolation_path` 新建）写 `origin_kind='interactive'`，有可信宿主请求身份时直接记录根 ID。标准 stdio 先留空 owner，由 `oh_bros_prepare`、`oh_bros_prepare_dag` 的 PostToolUse 用宿主 `conversationId` 和响应 `run_id` 立即原子补绑。PreToolUse 放行 exec 前及 PostToolUse 处理 `oh_bros_native_ack` 时幂等补绑，已绑定的归属不可改写。新增 matcher 在普通聊天中零触发。
+
+PreToolUse matcher 纳入 `oh_bros_prepare`、`oh_bros_prepare_dag` 和 `oh_bros_decide`，普通聊天零触发。即使无在途哨兵，已有 `run_id` 若已绑定其他宿主根会话，调用前直接拒绝。
+
+仅在 `state='handed_off' AND scope_released=0` 时，原对话 `:root` 可用 `oh_bros_prepare(run_id=R1, project_root=isolation_path, ...)` 续用既有队列 Run。追加前须核实 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen AND norm_project_root=norm(isolation_path) AND owner_conversation_id=:root`。可在 R1 内追加修复或 `review_target="integration"` 任务，保持队列来源、卡代和归属不变。同 Run 检查与集成盲审通过后可用 `oh-bros apply <R1> --mode apply` 无 override 物化到 `isolation_path`。
 
 准备提醒（`_prepared_task_ids`）、PreInvocation 外部任务检查（`_external_task_ids`）、盲审（`_has_fresh_passing_external_review`）和非冲突用途的 `_bound_run_ids` 按调用方分流（[技术设计 §4.2](design.md)）。
 
 - **在途首轮**只认 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen`，排除所有交互 Run，包括空 owner 的 CLI。
-- **前台及移交后第 2 轮起**只认合法工作区内 `origin_kind='interactive' AND owner_conversation_id=:root` 的 Run。纯终端 CLI 和历史空 owner 行仅在无前台归属冲突时单独兼容。若宿主缺少 MCP PostToolUse 回填，同仓多个未绑定前台在 exec 前只能按会话激活时间窗尽力提醒，不互借盲审。经 IDE 执行 exec 即永久精确绑定。
+- **前台及移交后第 2 轮起**查合法工作区内 `origin_kind='interactive' AND owner_conversation_id=:root` 的 Run，原对话另并入满足上述续用条件的本卡本代既有队列 Run，排除他卡、旧代及其他会话。纯终端 CLI 和历史空 owner 的交互 Run 仅在无前台归属冲突时单独兼容。若宿主缺少 MCP PostToolUse 回填，同仓多个未绑定前台在 exec 前只能按会话激活时间窗尽力提醒，不互借盲审。经 IDE 执行 exec 即永久精确绑定。
 - **租约冲突预警**仅对前台（interactive / HANDED_OFF）执行。`_check_run_lease_conflict_steps` 独立检查同一 `logical_workspace_root` 的全部活跃交互 Run，其他会话持有有效租约时预警。RUNNING 首轮跳过。
 
 原对话 `:root` 关联 `state='handed_off' AND scope_released=0` 的卡时，即使 IDE 仍报告主目录，合法工作区集合也为 `{norm(<real_root>), norm(isolation_path)}`。`scope_released=1` 后仅余主目录。建单回填、激活、exec、原生子任务、自动续租、读凭证和非冲突查询均按集合匹配执行根。读路径相对命中 Run 的 `project_root` 解析，直接编辑按真实落点记入 `edit_workspaces`。
 
-PreInvocation 分根采集 `preexisting_dirty[root]`，Stop Phase 2 对两个根分别发现脏文件、比对文件指纹并统计改动行数。即使 Shell 多文件改写隔离目录未触发写工具 PostToolUse，也须推进该根的 `effective_last_edit_at`、使旧盲审失效并要求同根新盲审。两根不能互相作证。
+`handle_pre_invocation` 与由 exec 或 `invoke_subagent` 触发的 `_activate_explicit_session` 无论哪个首次激活本轮，均在编辑前对两根分别采集 `preexisting_dirty[root]`，同轮不重置。Stop Phase 2 对两个根分别发现脏文件、比对文件指纹并统计改动行数，P4 快照的采集与统计均走 R-04 清单后端。即使 Shell 多文件改写或单文件直改 `>50` 行未触发写工具 PostToolUse，也须推进该根的 `effective_last_edit_at`、使旧盲审失效并要求同根新盲审。两根不能互相作证。
 
 ### R-06　代码块防撞与两种解锁（IQ-07、IQ-08）
 
@@ -130,7 +136,7 @@ PreToolUse 允许只读探测、隔离内开发验证、本卡 `oh-bros queue ve
 
 用户在面板或通过 `oh-bros queue merge <item_id>` 交付已移交的成果。Git 以原基线、当前 HEAD、隔离分支做三方预检和合并，基线前移必须重验。P4 以基线原文、隔离修改和主 Client 当前内容逐文件三方合并，可新建 Pending CL 或并入指定 Pending CL，不自动 submit。选配 `p4_staging_client` 只进入项目 `.oh-bros.yaml` 和工作区策略。
 
-合入前取两组 Run 的**并集**。第一组为 R-04 本卡本代全部队列 Run。第二组为移交后新建且满足 `origin_kind='interactive' AND norm_project_root = norm(isolation_path)` 的全部 Run。即使首轮零 Run 也查第二组，不按当前会话 owner 缩小集合。对并集逐 Run 核实结清，再对最新隔离树按 R-04 聚合证明，不能只看主 Run 或首轮标签。
+合入前取两组 Run 的**并集**。第一组为 R-04 本卡本代全部队列 Run。第二组为移交后新建且满足 `origin_kind='interactive' AND norm_project_root = norm(isolation_path)` 的全部 Run。即使首轮零 Run 也查第二组，不按当前会话 owner 缩小集合。对并集逐 Run 核实结清，凡有 `tasks.integrated=1` 的写任务均须 `runs.applied_state='applied'`（仅豁免 R-04 明确废弃的 `rolled_back`），再对最新隔离树按 R-04 聚合证明，不能只看主 Run 或首轮标签。
 
 仅 `oh-bros queue verify <item_id>` 的可信执行器可写 `queue_items.last_verified_fp` 与 `last_verified_ok`。它复用 `quality/verifier.py` 在 `isolation_path` 跑项目检查，仅在通过且树未变时记录该指纹和成功值 1。合入缺匹配 `FP_final` 的通过记录时先执行同一验证。微调也须重验，R-04 豁免不覆盖前序应有盲审，超限或降级放行的改动缺最终盲审时禁止合入。
 
