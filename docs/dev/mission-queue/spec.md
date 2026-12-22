@@ -47,7 +47,9 @@ stateDiagram-v2
 
 只需自然语言需求和目标工作区。用户可从 Dashboard 的 Queue 页签、`oh-bros queue` 或显式调用 `oh_bros_queue` 入队。根目录解析真实路径后上溯至 Git 顶层或 P4 client_root，子目录只作提示。父子目录、别名不得形成两个冲突域。
 
-按规范根分别维护 IDE 窗口绑定。项目从未打开、对应窗口关闭或身份失效时，仅该项目卡片显示 `missing_project_binding`，提示打开对应项目。其他窗口照常派发。界面、日志和制品均不得暴露桥接凭据。
+按规范根分别维护 IDE 窗口绑定。宿主按窗口拉起的轻量 SessionStart、PreInvocation、Stop Hook 用注入的窗口环境刷新 `ag_bridge.json`。多标签共享的无状态 stdio MCP 仅在检测到有效宿主桥接环境变量时辅助刷新，不能假定每次调用都带有窗口凭据或标签身份。项目从未打开、对应窗口关闭或身份失效时，仅该项目卡片显示 `missing_project_binding`，提示打开对应项目。其他窗口照常派发。界面、日志和制品均不得暴露桥接凭据。
+
+真实项目用于窗口绑定、同项目 `writer_cap` 和看板聚合。首轮建单传 `project_root = isolation_path`，账本按在途卡的规范化隔离路径绑定本卡本代，无需 MCP 会话头。`runs.project_root` 和 `runs.norm_project_root` 保留隔离执行根，`logical_workspace_root` 指向真实项目规范根。worker 工作树、测试、集成和盲审都基于隔离内容。
 
 ### R-02　管理候选牌与在途重排（IQ-05、IQ-07）
 
@@ -56,7 +58,7 @@ stateDiagram-v2
 首轮在途时，用户有两种选择。
 
 1. **保留对话**。在 Antigravity 点击原生停止，根回合收到 `Stop(USER_CANCELED)` 后移交为 `HANDED_OFF`，标为 `[已中断]`。直接在原对话中调整需求。
-2. **销毁在途对话并重入队（Delete & Re-queue）**。面板说明会销毁对话及旧隔离成果。确认后取消关联子任务，调用 `ConversationService/DeleteConversation`，再由 `GetConversation` 确认销毁。成功才递增旧卡 `dispatch_gen`、关闭为 `DELETED`，同时创建带编辑锁的 `QUEUED` 副本，回收旧工作树。失败或无法确认时保持 `RUNNING`、名额和写保护，显示可重试原因，不创建副本。创建中先查明对话身份，绝不盲删。
+2. **销毁在途对话并重入队（Delete & Re-queue）**。面板说明会销毁对话及旧隔离成果。确认后取消并核实本卡本代全部队列 Run 的子任务已停止，调用 `ConversationService/DeleteConversation`，再由 `GetConversation` 确认销毁。成功才递增旧卡 `dispatch_gen`、关闭为 `DELETED`，同时创建带编辑锁的 `QUEUED` 副本，回收旧工作树。失败或无法确认时保持 `RUNNING`、名额和写保护，显示可重试原因，不创建副本。创建中先查明对话身份，绝不盲删。
 
 ### R-03　延迟发牌与首个工具保护（IQ-01、IQ-02）
 
@@ -70,10 +72,14 @@ stateDiagram-v2
 
 仅根对话第一轮结束可移交。子 Agent 停止、非根事件、`fullyIdle is False`、`continuationActive is True` 或 Hook 要求 `continue` / `block` 都不出队。根异常在原有早退之前处理，正常停止必须等 `handle_stop` 最终判定 `allow`。漏掉 Stop 时只轮询已绑定的 `active` 卡，连续两次观察 `RUN_STATE_IDLE` 才兜底。手动删除造成的权威 `NotFound` 立即移交并释放占用。用户主动销毁重排由 R-02 独占处理。
 
+RUNNING 期间，命中本卡的根和子孙会话都禁止写 `<real_root>`。PreToolUse 用 `isolation_path` 校验 `oh-bros exec <task_id>`，主目录任务或无法证实属于本卡本代的任务直接拒绝。Stop Phase 2 只在该隔离根发现脏核心文件和统计改动行数。前台并发修改主目录不阻塞队列，隔离内直接产生的大改动仍须过原门禁。
+
+同卡同代 `(item_id, dispatch_gen)` 允许 **0..N 个队列 Run**。`queue_items.run_id` 仅供跳转到最近关联的主 Run。Stop 门禁和下表分类均按 `runs.(queue_item_id, queue_dispatch_gen)` 查全本代队列 Run。任一 Run 有未完成任务或 `needs_decision` 都不得标为待审核。
+
 | 优先级 | 首个命中条件 | 移交结果 |
 | --- | --- | --- |
 | 1 | `ERROR`、`USER_CANCELED` 或对话 `NotFound` | `[已中断]`，保留可查证的原因 |
-| 2 | 隔离目录有非空且已验证的改动，无待决策项。若绑定 `run_id`，还须集成检查和盲审通过 | `[待审核]` |
+| 2 | 隔离目录有非空且已验证的改动，无未完成任务或待决策项。涉及写改动或交付校验的关联 Run 的集成检查和盲审全部通过，覆盖最终 `isolation_path` 内容指纹。零 Run 时须有同指纹的隔离验证记录 | `[待审核]` |
 | 3 | 其他正常结束，包括先提问、纯分析、缺验证、`needs_decision` | `[待决策]`，设置 `starred: true` |
 
 没有调用 `oh_bros_prepare` 也能完成移交。按 `item_id`、running 状态和 `dispatch_gen` 比较并交换（CAS），每代只释放一次名额，只由胜出的处理者刷新哨兵并对仍存在的对话调用一次 `UpdateConversation`。对话已消失时在卡片历史显示结果，标题更新失败不会重新发牌。
@@ -82,7 +88,13 @@ stateDiagram-v2
 
 移交后立即解除首轮写限制。原对话保留 `isolation_path` 和分支或快照上下文，第二轮要求“再改一点”默认仍在同一处工作。用户可自由指定其他位置。再次停止不改首轮结果、不占名额。未释放成果受 `oh-bros clean` 保护。继续修改会使旧验证失效，交付前按最新内容重新检查。
 
-建单即记录 `runs.owner_conversation_id` 和 `origin_kind`。前台准备提醒和盲审证据只认本根交互会话或无绑定的纯 CLI 交互 Run。其他会话和后台队列不得代为满足门禁，也不得让白天会话反复继续。跨前台会话的有效租约冲突仍须预警。
+队列 Run 按 R-01 绑定，创建中暂空的 `owner_conversation_id` 由绑定根对话的事务一次补齐本代全部 Run。前台建单写 `origin_kind='interactive'`，有可信宿主请求身份时直接记录根 ID。标准 stdio 先留空 owner，由 `oh_bros_prepare`、`oh_bros_prepare_dag` 的 PostToolUse 用宿主 `conversationId` 和响应 `run_id` 立即原子补绑。PreToolUse 放行 exec 前及 PostToolUse 处理 `oh_bros_native_ack` 时幂等补绑，已绑定的归属不可改写。新增 matcher 在普通聊天中零触发。
+
+准备提醒（`_prepared_task_ids`）、PreInvocation 外部任务检查（`_external_task_ids`）、盲审（`_has_fresh_passing_external_review`）和非冲突用途的 `_bound_run_ids` 按调用方分流（[技术设计 §4.2](design.md)）。
+
+- **在途首轮**只认 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen`，排除所有交互 Run，包括空 owner 的 CLI。
+- **前台及移交后第 2 轮起**只认同工作区 `origin_kind='interactive' AND owner_conversation_id=:root`。纯终端 CLI 和历史空 owner 行仅在无前台归属冲突时单独兼容。若宿主缺少 MCP PostToolUse 回填，同仓多个未绑定前台在 exec 前只能按会话激活时间窗尽力提醒，不互借盲审。经 IDE 执行 exec 即永久精确绑定。
+- **租约冲突预警**由 `_check_run_lease_conflict_steps` 独立检查同一 `logical_workspace_root` 的全部活跃交互 Run，其他会话持有的有效租约仍须预警。
 
 ### R-06　代码块防撞与两种解锁（IQ-07、IQ-08）
 
@@ -103,6 +115,8 @@ Git 工作树位于 `data_dir/queue_worktrees/<item_id>`，分支为 `oh-bros/qu
 
 用户在面板或通过 `oh-bros queue merge <item_id>` 交付已移交的成果。Git 以原基线、当前 HEAD、隔离分支做三方预检和合并，基线前移必须重验。P4 以基线原文、隔离修改和主 Client 当前内容逐文件三方合并，可新建 Pending CL 或并入指定 Pending CL，不自动 submit。选配 `p4_staging_client` 只进入项目 `.oh-bros.yaml` 和工作区策略。
 
+合入前按 `(item_id, dispatch_gen)` 重查全部队列 Run。任一未完成任务或 `needs_decision` 均阻止合入。涉及写改动或交付校验的关联 Run 必须全部通过集成检查与盲审，证明覆盖最终隔离内容指纹。零 Run 仍按 R-04 核验，不能只看主 Run 或首轮标签。
+
 同文件异区的两张牌应能先后无损交付。任何冲突 hunk 在改主文件、索引或 CL 前中止，列出位置，保留隔离成果及占用供用户处理。成功才自动释放范围、清理隔离空间并重新评估缓发牌。
 
 ### R-09　暂停、唤醒和可见性（IQ-07、IQ-09）
@@ -122,11 +136,11 @@ Git 工作树位于 `data_dir/queue_worktrees/<item_id>`，分支为 `oh-bros/qu
 | AC-01 | 空队列、另一个项目正在跑、同项目另一会话在跑、移交后编辑四种情况下，普通写工具均无 SQLite 打开、无弹窗，保留 50 行快速路径。 | IQ-02 |
 | AC-02 | K=1 时两个窗口同时抢牌只创建一个对话。让第一个写工具早于 HTTP 回包，主目录写入被拒，迟到回包不覆盖绑定。 | IQ-01 |
 | AC-03 | 分别在领牌后、宿主创建后回写前杀掉发牌器。45 秒后查标签，确认未创建只恢复一个候选，已创建只补绑，网络未知只冷却复查。 | IQ-01 |
-| AC-04 | 根、子、孙会话分别尝试直接写、脚本绕写、主库 Git/P4 操作，均被拒。隔离内开发和本卡合规 exec 可用。 | IQ-02 |
+| AC-04 | 根、子、孙会话尝试直接写主目录、脚本绕写、主库 Git/P4 操作或执行主目录任务，均被拒。隔离内开发和本卡合规 exec 可用。前台改两个核心文件不阻塞首轮，隔离内同样改动触发门禁。 | IQ-02 |
 | AC-05 | 子会话 Stop、中间步骤、继续和阻断不退槽。根取消或错误优先标中断。并发正常 Stop 与巡检、重放旧代事件只允许一次生效。 | IQ-03 |
 | AC-06 | 缺 Stop 时，空闲、忙、空闲不足以出队，再空闲一次才移交。手动删除后立即中断并释放范围，超时不当作删除。 | IQ-03 |
-| AC-07 | 无 Run 已验证改动待审核，先提问或无改动分析待决策并标星，有 Run 缺盲审或需决策也标星，异常覆盖所有正常分类。 | IQ-03 |
-| AC-08 | 同仓两个前台和一个队列 Run，准备后尚无租约仍提醒所属前台，评审不可串用，另一前台持租仍告警。 | IQ-04 |
+| AC-07 | 无 Run 已验证改动待审核，先提问或无改动分析待决策并标星，异常覆盖正常分类。多 Run 中仅末个通过，前序仍有未完成任务、需决策或缺应有盲审时，正常移交标星且拒绝合入。 | IQ-03 |
+| AC-08 | 同仓两个前台、一张在途卡和空 owner CLI，建单回填后无租约仍提醒所属前台，另一前台持租仍告警。队列能看到本代 prepared 和盲审，移交后不再串用。禁用 MCP 回填时验证时间窗提醒与 exec 精确绑定。 | IQ-04 |
 | AC-09 | 原生停止保留对话。销毁失败保留防护和原卡，确认销毁后只出现一张带锁新卡，重复请求和旧 Stop 不改变新卡。 | IQ-05 |
 | AC-10 | 运行中及移交未释放时执行 clean 均保留成果。满槽、暂停时可继续第二轮，默认沿用原隔离目录，旧验证不可复用。 | IQ-06 |
 | AC-11 | 两张异区牌依次交付，Git HEAD 前移后重验，P4 同一或相继 Pending CL 保留两处修改。注入最后一个文件冲突，主目录和 CL 均不变。 | IQ-06 |

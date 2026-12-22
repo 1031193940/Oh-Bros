@@ -132,12 +132,17 @@ CREATE INDEX IF NOT EXISTS idx_queue_scope_path ON queue_item_scopes(relpath, sc
 ALTER TABLE runs ADD COLUMN owner_conversation_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE runs ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'interactive'
     CHECK (origin_kind IN ('interactive','queue'));
+ALTER TABLE runs ADD COLUMN queue_item_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE runs ADD COLUMN queue_dispatch_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN logical_workspace_root TEXT NOT NULL DEFAULT '';
 ALTER TABLE lease_queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_lease_queue_priority
     ON lease_queue(bucket_key, priority DESC, ticket ASC);
 ```
 
-`queue_items` 的空阶段只用于非在途记录。令牌与根 ID 可保留在终态供审计，匹配时必须限定 `state='running'`。范围阻塞集合只含同规范根的 running 与 `handed_off AND scope_released=0`。deleted 天然不在集合内，不借用全局释放来实现删除。卡片状态枚举不扩展现有 TaskState。
+`runs` 新增五列。每卡每代 `(item_id, dispatch_gen)` 可有 **0..N 个队列 Run**，例如先 explore，再 implement，最后另建 workspace_diff 评审。`queue_items.run_id` 仅为最近关联的主 Run 指针，供界面跳转。权威集合按 `origin_kind='queue'` 和 `runs.(queue_item_id, queue_dispatch_gen)` 精确查询，指针为空也要查全。§4.2 区分执行根与逻辑项目根，历史行空 `logical_workspace_root` 按原规范项目根兼容。
+
+`queue_items` 的空阶段只用于非在途记录。令牌与根 ID 可保留在终态供审计，匹配在途会话时必须限定 `state='running'`。范围阻塞集合只含同规范根的 running 与 `handed_off AND scope_released=0`。deleted 天然不在集合内，不借用全局释放来实现删除。卡片状态枚举不扩展现有 TaskState。
 
 ### 2.2 领牌、编辑锁和哨兵（IQ-01、IQ-02）
 
@@ -166,7 +171,7 @@ tags = ["oh-bros-dispatch", "item:<item_id>", "dt:<dispatch_token>"]
 prompt =
 [oh-bros-dispatch item_id=<item_id> dispatch_token=<dispatch_token> dispatch_gen=<gen>]
 project_root=<real_root> isolation_path=<path> isolation_ref=<branch_or_manifest>
-开发和验证均在上述隔离空间。禁止改主目录。后续继续修改时默认沿用此处。
+开发和验证均在上述隔离空间，建单工具的 project_root 必须传 isolation_path。禁止改主目录。后续继续修改时默认沿用此处。
 <用户需求>
 ```
 
@@ -200,7 +205,15 @@ WHERE item_id=:item AND state='running' AND dispatch_gen=:gen
   AND conversation_id IS NULL AND norm_project_root=:project;
 ```
 
-零行时重读。同代同根 active 是成功重放；终态或过时代次丢弃迟到回包；身份冲突不覆盖，阻止可疑写并触发对账。Stop 先到时可在绑定后立即走终止流程，迟到 HTTP 不得重新激活。
+CAS 命中时在**同一写事务**回填 creating 期间已建的全部队列 Run，后建的 Run 直接读取已绑定根（§4.2）。
+
+```sql
+UPDATE runs SET owner_conversation_id=:root
+WHERE origin_kind='queue' AND queue_item_id=:item AND queue_dispatch_gen=:gen
+  AND owner_conversation_id='';
+```
+
+卡片 CAS 零行时重读。同代同根 active 是成功重放；终态或过时代次丢弃迟到回包；身份冲突不覆盖，阻止可疑写并触发对账。Stop 先到时可在绑定后立即走终止流程，迟到 HTTP 不得重新激活。
 
 **45 秒到期仅触发核对**。接管者先确保旧发送者不能在检查后补发（同代发送互斥，发送前重读所有权，失去租约即退出）。按目标项目分页 `ListConversations`，要求匹配完整标签、令牌与本代。唯一命中即补绑。若预分配明确失败且未发送，或宿主已确认创建结束且完整查询证明未创建，事务性关闭失败代、恢复一个新 ID 的 queued 候选，原顺序不变，释放槽位并清理空目录。不得对已发出的请求仅凭一次空列表判失败。
 
@@ -212,23 +225,27 @@ WHERE item_id=:item AND state='running' AND dispatch_gen=:gen
 
 | 判定顺序 | 处理 |
 | --- | --- |
-| 身份不匹配、`_is_trusted_subagent` 为真或 `conversationId != 根 ID` | 不移交，子代只继承写保护 |
+| 身份不匹配、`_is_trusted_subagent` 为真或 `conversationId != 根 ID` | 不移交，子代继承本卡写保护、检查根和查询范围 |
 | `fullyIdle is False` 或 `continuationActive is True` | 不移交，清空连续空闲计数 |
 | 已登记销毁重排意图 | 由销毁流程处理，避免把预期删除当作手动删除 |
 | `terminationReason in {"USER_CANCELED", "ERROR"}` | 在原异常早退之前按中断执行出队 CAS |
-| 正常根 Stop | 先运行原提醒、验证和盲审逻辑。最终 `continue` 或 `block` 保留槽位和保护，只有最终 `allow` 才出队 |
+| 正常根 Stop | 以本卡 `isolation_path` 和本代全部队列 Run 运行原提醒、验证和盲审逻辑（§4.2）。最终 `continue` 或 `block` 保留槽位和保护，只有最终 `allow` 才出队 |
+
+首轮 [handle_stop 的工作区选择](../../../src/oh_bros/hooks_cmd.py#L5402) 必须在查询 prepared 前切到隔离根。Phase 2 的 [`_discover_dirty_core_files_compat`](../../../src/oh_bros/hooks_cmd.py#L5462) 和 [`_count_git_changed_lines`](../../../src/oh_bros/hooks_cmd.py#L5524) 均以 `isolation_path` 为根。已有脏文件基线、直接编辑记录、repo top、Diff 和评审工作区也只取该隔离空间。前台在 `<real_root>` 改动多个文件不触发队列门禁，隔离内直接编辑仍按原文件数和行数规则验证、盲审。
 
 **漏事件兜底**。巡检器只为 `dispatch_phase == 'active'` 的在途行调用 `GetConversation` 做停止判断。按 (item_id, dispatch_gen, conversation_id) 跨两个独立轮询周期连续观察到 `RUN_STATE_IDLE` 才补做正常判定。忙、网络错误、代次变化、接管、继续执行均清零。存在未完成的 continue/block 或新活动时不得用瞬时空闲绕过门禁，须等后续回合确实结束。权威 `NotFound` 表示用户在 IDE 删除对话，立即按 `[已中断]`、`scope_released=1` 移交，不等待第二次。鉴权失败、窗口失效、超时不属于 NotFound。
 
-**唯一分类器**。事务外读取隔离实测 Diff 及其对应的验证证据，记录内容指纹，事务内复核代次和结果版本。按下表从上至下取首项，Hook 和巡检共用。
+**唯一分类器**。Hook 和巡检共用下表，从上至下取首项。事务外读取隔离实测 Diff、最终内容指纹及 §2.1 本代全部 Run 的任务和验证证据。事务内复核代次、Run 集合和结果版本，变化则重判。
 
 | 条件 | outcome | 标题与处理 |
 | --- | --- | --- |
 | ERROR、USER_CANCELED、NotFound | interrupted | `[已中断]`。仅确知空改动或 NotFound 才随移交释放范围 |
-| 非空实测改动且验证覆盖当前内容，无 needs_decision，若关联 Run 则集成检查、盲审均通过 | review | `[待审核]`，保留占用 |
+| 非空实测改动已验证，无待决策项，且通过下述全量校验 | review | `[待审核]`，保留占用 |
 | 其他正常停止，含未调用 oh_bros_prepare 就提问、分析、证明过期或需要拍板 | decision | `[待决策]`，`starred: true` |
 
-无 `run_id` 可用隔离目录本身的验证记录，不允许把“没有 Run”当通过或一律判失败。读取失败保守保留范围。终止写事务用下列位置参数，最后两项为捕获的 item_id、dispatch_gen。
+**全量校验**。任一关联 Run 有未完成任务或 `needs_decision`，均不得标为待审核或合入。有 Run 时，所有涉及写改动或交付校验的关联 Run 均须有通过的集成检查和盲审，证据须覆盖最终 `isolation_path` 内容指纹。只读探索也检查任务和决策状态，不能用最后一个 Run 的成功抵消其他 Run 的失败。确认为零 Run 时查隔离目录自身覆盖最终指纹的验证记录。读取失败不能当零 Run 或验证通过，保守保留范围。
+
+终止写事务用下列位置参数，最后两项为捕获的 item_id、dispatch_gen。
 
 ```sql
 UPDATE queue_items
@@ -243,7 +260,7 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 **Delete & Re-queue**。宿主没有可保留对话且只取消在途回合的 Cancel RPC。原生停止走上表。面板或 `oh-bros queue requeue <item_id>` 明示销毁范围后执行以下协议。
 
 1. 若仍 creating，先对账绑定，确认无对话走创建失败恢复。对 active 按代次与 revision 登记 `requeue_requested=1`，禁止该代继续创建子任务。此位只用于串行化，仍属 RUNNING，防护保持。若自然移交先胜，拒绝销毁已移交对话。
-2. 取消并核实本卡关联子任务已停止，再调用 `ConversationService/DeleteConversation`，随后用同项目 `GetConversation` 确认 NotFound。请求成功回包本身不解锁。不可达或失败保留 RUNNING，不删树、不建副本。巡检接管时恢复意图并先查结果，明确未删除且操作终止可撤销意图并重查正常停止。并发 Stop 不得绕过该意图。
+2. 按旧 `(item_id, dispatch_gen)` 枚举全部队列 Run，逐一取消未完成子任务并复查全部已停止，再调用 `ConversationService/DeleteConversation`，随后用同项目 `GetConversation` 确认 NotFound。请求成功回包本身不解锁。不可达或失败保留 RUNNING，不删树、不建副本。巡检接管时恢复意图并先查结果，明确未删除且操作终止可撤销意图并重查正常停止。并发 Stop 不得绕过该意图。
 3. 统一替代事务使用 `BEGIN IMMEDIATE`，按旧 ID、running、原代次及分支前提 CAS。销毁要求 active、该意图及销毁证明；创建失败恢复要求 creating、无绑定和未创建证明。唯一胜者把旧行置 deleted，`dispatch_gen=dispatch_gen+1`，清空阶段、期限和意图。同事务 INSERT 新 ID，`replaced_item_id` 唯一指向旧行。只复制需求、项目、子目录提示和顺序，重建预估，清空令牌、代次、Run、会话、隔离与忽略项。用户重排设置 `edit_owner` 和 `edit_lock_until`，自动恢复无需编辑锁，宿主故障按冷却策略重试。任一步失败整笔回滚。
 4. 提交后同步哨兵、回收经所有权校验的旧工作树或快照并唤醒。重复请求返回已建副本，迟到 Stop 或 HTTP 不能跨代。清理失败只重试清理，不重建新卡。
 
@@ -253,7 +270,7 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 
 入队、Hook、预扫描、合入和桥接使用同一个规范化函数。解析绝对真实路径、符号链接和平台大小写规则，Git 用 `git rev-parse --show-toplevel`，Perforce 用当前映射的 `client_root`，对顶层再规范化得到 `norm_project_root`。原始子目录只保存相对 `subdir_hint`。已登记的隔离路径通过本卡映射回真实根，不能形成新的调度域。不能证实归属时拒绝猜测。快路径复用已核实的根映射，禁止每次工具调用启动 VCS 子进程。
 
-`queue/ag_bridge.py` 在轻量 SessionStart 和 MCP 入口从可信宿主上下文刷新 `data_dir/runtime/ag_bridge.json`，结构如下。
+宿主按窗口拉起的轻量 `SessionStart`、`PreInvocation`、`Stop` Hook 凭宿主注入的窗口环境调用 `queue/ag_bridge.py` 刷新 `data_dir/runtime/ag_bridge.json`。多标签共享的无状态 stdio MCP 仅在显式检测到有效宿主桥接环境变量并核验窗口归属时辅助刷新。不得假定每次工具调用都带有独立的窗口凭据或会话身份。文件结构如下。
 
 ```json
 {
@@ -313,7 +330,7 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 
 [setup_cmd.py](../../../src/oh_bros/setup_cmd.py#L865) 当前仅给 run_command 和 invoke_subagent 注册 PreToolUse。[handle_pre_tool](../../../src/oh_bros/hooks_cmd.py#L3312) 中非 Shell 的 `cmd is None` 默认返回 `{"decision": "ask"}`。只扩大 matcher 会让普通编辑也弹窗。必须同波修改注册和处理顺序。
 
-1. matcher 取 `WRITE_TOOL_NAMES`、`_SHELL_EXEC_TOOL_NAMES`、`invoke_subagent` 并集，保留 PostToolUse 现有读写跟踪。按真实工具名区分类型，非 Shell 参数里即使有 command 也不改判为 Shell。
+1. PreToolUse matcher 取 `WRITE_TOOL_NAMES`、`_SHELL_EXEC_TOOL_NAMES`、`invoke_subagent` 并集。PostToolUse 保留现有读写跟踪并增补 §4.2 的归属回填。按真实工具名区分类型，非 Shell 参数里即使有 command 也不改判为 Shell。
 2. 对非 Shell 的 `WRITE_TOOL_NAMES` 在默认分支之前查哨兵。若无哨兵，立即返回 `{"decision": "allow"}`。若有哨兵，比较 `(conversationId, parentConversationId, rootConversationId)`、可信首轮信封和会话缓存。确认未命中任何 running 同样立即 allow。两条普通路径均零 SQLite 打开、无模型发现、无 VCS 进程，目标 <1ms。无关 Shell 仍走既有策略，不把所有非 Shell 或所有命令一概放行。
 3. 从可信宿主派生事件建立跨 Hook 的 `child -> root` 缓存（含项目和代次），首次见到子会话也沿 parent 链回溯，去环并校验 root。原生 `invoke_subagent` 及孙代继承同一围栏，原有任务凭证和授权检查继续生效。创建中先按 §2.3 绑定再裁决首个工具。已知队列身份却无法解析祖先、索引损坏或边界不清时拒绝可疑写并触发修复。移交后旧缓存不能单独触发限制。
 4. [\_is_worker_hook](../../../src/oh_bros/hooks_cmd.py#L2462) 会检查深度、进程 cwd 和 payload 路径。真实项目绑定和队列专用目录避开 `<project_root>/.oh-bros-wt/`。已识别的队列根及原生子代在 worker 早退之前执行队列边界，不能靠传入某个 cwd 绕过。普通受管 worker 沿用原递归保护。
@@ -321,24 +338,51 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 | 首轮入口 | 允许条件 | 必须拒绝 |
 | --- | --- | --- |
 | write_file、edit_file、write_to_file、replace_file_content、multi_replace_file_content | 所有写目标均在本卡 isolation_path 内 | 主目录、其他卡、未解析路径、链接跳出、批量参数混入越界项 |
-| run_command、bash、shell、exec_command | 本卡授权的独立 `oh-bros exec <task_id>`，只读状态探测，或在隔离写边界内开发验证 | 改写 project_root 的脚本、重定向、拼接命令、`oh-bros apply`、`git push`、主目录 `git merge` / `git checkout` |
+| run_command、bash、shell、exec_command | 本卡授权的独立 `oh-bros exec <task_id>`，只读状态探测，或在隔离写边界内开发验证 | 改写 `<real_root>` 的脚本、重定向、拼接命令、`oh-bros apply`、`git push`、主目录 `git merge` / `git checkout` |
 | P4 命令 | 只读探测或获准的独立隔离操作 | 主 P4 Client 的 `p4 edit`、`add`、`delete`、`integrate`、`submit`、`unshelve` |
+
+命中 RUNNING 的根或祖先链时，真实项目 `projectId` 仍指向禁写的 `<real_root>`。对 `oh-bros exec <task_id>`，[handle_pre_tool 调用 `_live_ledger_task_workspace`](../../../src/oh_bros/hooks_cmd.py#L3367) 必须传本卡规范化 `isolation_path`，并核实任务存活、所属 Run 命中 §4.2 本卡本代。主目录任务、其他卡或代次、无法核实的任务均由 PreToolUse 直接拒绝，不激活会话、不取租约，也不落入原透传 allow。
 
 检查实际工作目录、路径实参、环境覆盖、Git 目标仓库和 P4 Client。相对路径按执行目录解析，对尚不存在的目标校验最近存在父目录真实路径，按路径组件判断包含关系。禁止仅以字符串前缀或命令子串判安全。任意脚本即使从隔离目录启动也可能写外部，只能在可强制限制写入范围的执行环境内放行。不可证明安全就拒绝，不能转为无人应答的 ask。首轮也不得通过队列写接口自行合入或解除保护。
 
 ### 4.2 Run 归属与租约（IQ-04）
 
-[prepare_task](../../../src/oh_bros/storage/sqlite_ledger.py#L2033) 可直接建 Run 和任务，并不同时写 run_leases。租约可过期或易主，不能表示会话归属。调用链把可信根会话和来源传至建单事务。新建 Run 同时写 `owner_conversation_id` 和 `origin_kind`，后台必须是本卡已绑定根和 `queue`，前台为 `interactive`，纯 CLI 无会话时 owner 为空。已有 Run 校验根和归属，幂等重试不抢占他人 Run。队列首次建单同事务关联卡片 run_id，执行目录仍为隔离空间。
+[服务端使用 stdio](../../../src/oh_bros/mcp_server.py#L4211)。同一窗口多标签共享该无状态入口，[oh_bros_prepare](../../../src/oh_bros/mcp_server.py#L1264) 和 [oh_bros_prepare_dag](../../../src/oh_bros/mcp_server.py#L1772) 的普通 `@mcp.tool()` 调用默认没有可信的逐标签 `conversationId`。模型参数、进程环境和可易主的 run_leases 都不能证明会话归属。
 
-除[常规建单调用](../../../src/oh_bros/task_ops.py#L1878)和 DAG 路径，还要覆盖 [workspace_diff 评审提前建 Run](../../../src/oh_bros/mcp_server.py#L1540) 的分支。[ensure_run](../../../src/oh_bros/storage/sqlite_ledger.py#L1657) 在该路径也从同一可信上下文写入归属，后续 prepare_task 事务核对一致性，不能把提前建好的后台行留为默认交互来源。
+**队列按执行路径绑定**。两个建单工具及 [workspace_diff 提前建 Run](../../../src/oh_bros/mcp_server.py#L1540) 均传 `project_root = isolation_path`。[prepare_task](../../../src/oh_bros/storage/sqlite_ledger.py#L2033) 和 [ensure_run](../../../src/oh_bros/storage/sqlite_ledger.py#L1657) 在各自建单写事务内先用规范化执行路径匹配 `queue_items WHERE state='running' AND isolation_path=:path`，包括 creating。路径按同一规则规范化后存取，匹配前不得折回真实项目根。命中即原子写入以下映射，无需 MCP 传输头。
 
-| 读取者 | 规范根内允许的数据 |
+| runs 字段 | 本卡值与用途 |
 | --- | --- |
-| [\_prepared_task_ids](../../../src/oh_bros/hooks_cmd.py#L4533) 和 [\_has_fresh_passing_external_review](../../../src/oh_bros/hooks_cmd.py#L5214) | 只取 `origin_kind='interactive' AND (owner_conversation_id=:root OR owner_conversation_id='')`，空值兼容未绑定的 CLI 和历史交互。保留时效、外族、通过等原有证据要求 |
-| [\_bound_run_ids](../../../src/oh_bros/hooks_cmd.py#L3733) 的 Stop、恢复与盲审用途 | 按调用方限定根与来源，其他会话的 queue Run 一律排除。队列自身通过卡片绑定读取本代 Run 证据，不从前台提醒查询借用结果 |
-| [\_check_run_lease_conflict_steps](../../../src/oh_bros/hooks_cmd.py#L4094) | 单独传入同工作区全部相关活跃 interactive Run ID，再查 run_leases 有效期与不同 owner，保留跨前台冲突提示 |
+| `project_root`、`norm_project_root` | 保持为 `isolation_path` 及其规范值，worker worktree、测试、集成和盲审都针对隔离目录 |
+| `origin_kind`、`queue_item_id`、`queue_dispatch_gen` | 分别为 `'queue'`、`item_id`、`dispatch_gen`。同事务刷新主 Run 跳转指针，不覆盖此前的 Run 关联 |
+| `logical_workspace_root` | `queue_item.norm_project_root`，供同项目 [writer_cap](../../../src/oh_bros/storage/sqlite_ledger.py#L2422) 和看板聚合，避免各隔离目录独占一份配额 |
+| `owner_conversation_id` | `COALESCE(queue_item.conversation_id, '')`，creating 时由 §2.3 根绑定 CAS 同事务补齐本代所有 Run |
 
-不要把按自身 owner 过滤后的列表传给冲突检测。在 [PreInvocation 汇合处](../../../src/oh_bros/hooks_cmd.py#L4505) 分离两组输入。无绑定的旧行无法追溯真实来源，按迁移默认兼容，新增 IDE 记录不得冒充 CLI。
+已有 Run 必须核对执行根、来源、卡片代次和已知归属，重试不得抢占或改写历史。销毁意图生效后禁止本代新建 Run 或任务。移交后沿用隔离路径新建的 Run 走前台协议。
+
+**前台两阶段绑定**。未命中在途卡时写 `origin_kind='interactive'`、`logical_workspace_root=canonicalize(project_root)`（§3.1）。若宿主请求元数据提供可信会话身份，建单直接写根 ID。标准 stdio 先写 `owner_conversation_id=''`，再由以下事件绑定。
+
+1. [setup_cmd.py 的 PostToolUse matcher](../../../src/oh_bros/setup_cmd.py#L877) 增量注册 `oh_bros_prepare`、`oh_bros_prepare_dag` 和 `oh_bros_native_ack`。普通聊天对新增项零触发。建单返回时，[handle_post_tool](../../../src/oh_bros/hooks_cmd.py#L3641) 从宿主权威 `conversationId` 解析 `:root`，用成功工具响应中的 `run_id` 核对账本与工作区，立即执行下述原子 CAS。
+2. PreToolUse 放行 `oh-bros exec <task_id>` 前，从已核实任务反查 Run。PostToolUse 处理成功的 [oh_bros_native_ack](../../../src/oh_bros/mcp_server.py#L3984) 时核对任务和 Run。两处均幂等补绑，已属同根视为成功，绝不覆盖其他根或更新队列 Run。
+
+```sql
+UPDATE runs SET owner_conversation_id=:root
+WHERE run_id=:run_id AND origin_kind='interactive' AND owner_conversation_id='';
+```
+
+纯终端 CLI 无 IDE Hook，owner 保持空。宿主不支持 MCP PostToolUse 回填时，同仓两个前台在 exec 前都可能留空，只能按各自会话激活时间窗尽力提醒，不能据此认领或互借评审。经 IDE Hook 执行 exec 即永久精确绑定，队列不受此降级影响。
+
+**按调用方分流**。[`_prepared_task_ids`](../../../src/oh_bros/hooks_cmd.py#L4533)、[`_has_fresh_passing_external_review`](../../../src/oh_bros/hooks_cmd.py#L5214)、非冲突用途的 [`_bound_run_ids`](../../../src/oh_bros/hooks_cmd.py#L3733) 和 [PreInvocation 经 `_has_external_task`](../../../src/oh_bros/hooks_cmd.py#L4477) 调用的 [`_external_task_ids`](../../../src/oh_bros/hooks_cmd.py#L2378) 共用下表。保留原任务类型、时效、跨家族和通过状态等条件。
+
+| 当前调用方 | 允许的 Run 集合 |
+| --- | --- |
+| 根或祖先链命中 RUNNING 卡 | 只查 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen`，以 `isolation_path` 校验执行根。覆盖本代全部 Run，不按 owner 放宽，不混入空 owner 的 CLI、interactive 或其他卡代 |
+| 前台根 `:root`，含 HANDED_OFF 后第 2 轮起 | 同工作区只查 `origin_kind='interactive' AND owner_conversation_id=:root`，排除全部队列及其他会话，即便路径或根 ID 与首轮相同 |
+| 前台兼容分支 | 纯 CLI 或历史空 owner 的 interactive 行单独匹配，仅限同工作区且无其他前台会话或租约归属冲突。归属有歧义时只适用上述时间窗提醒，不作为盲审证明 |
+
+在途首轮先解析角色和执行根，再进入 §4.1 的 exec 校验和 §2.4 的 Stop 检查，不能因真实项目与隔离根不同而走普通聊天早退。Stop 对本代全部 Run 汇总 prepared 和应验的盲审证据，不能命中一条通过记录就判整卡通过。提醒去重不改变分类和交付所需的全量校验。
+
+在 [PreInvocation 汇合处](../../../src/oh_bros/hooks_cmd.py#L4505) 为 [`_check_run_lease_conflict_steps`](../../../src/oh_bros/hooks_cmd.py#L4094) 独立取同一 `logical_workspace_root` 下**全部活跃** `origin_kind='interactive'` Run，检查有效租约的 `run_leases.owner_id != :current_conv`。不得复用按本根收窄的列表，保留跨前台冲突预警。
 
 ### 4.3 底层槽位优先级（IQ-08）
 
@@ -367,7 +411,9 @@ WHERE isolation_path IS NOT NULL
 
 ### 5.2 共用交付边界
 
-由 `src/oh_bros/queue/delivery.py` 承接用户显式 `oh-bros queue merge <item_id>`。复用规范根落盘互斥，核对 HANDED_OFF、成果归属、完整 Diff、目标基线和当前验证状态。范围释放本身不能当作交付成功证据。无 Run 的成果仍需相应验证，有 Run 时检查集成、盲审和无待决策项。修改或基线变化使旧证明失效。先对全部候选在临时空间预检，再核对目标指纹并执行；任何冲突 hunk 在主工作区零副作用中止。
+由 `src/oh_bros/queue/delivery.py` 承接用户显式 `oh-bros queue merge <item_id>`。复用规范根落盘互斥，核对 HANDED_OFF、成果归属、完整 Diff 和目标基线。按该卡保留的 `(item_id, dispatch_gen)` 重查**全部队列 Run**，执行 §2.4 全量校验。任一未完成任务或 `needs_decision` 都阻止合入。涉及写改动或交付校验的关联 Run 的集成检查与盲审必须全部通过并覆盖最终 `isolation_path` 内容指纹，零 Run 仍须验证隔离成果。跳转指针、首轮标签和范围释放均不能代替证明。
+
+修改或基线变化使旧证明失效。先对全部候选在临时空间预检，落盘前复核本代任务与证明、隔离内容和目标指纹，变化则重验。任何冲突 hunk 在主工作区零副作用中止。
 
 落盘后核验实际内容，记录可复查的提交或 CL 及内容指纹，再 CAS 设置 `scope_released=1`，唤醒缓发复检，最后回收本卡隔离空间。崩溃在落盘与记账之间时先查实际包含关系，禁止重复应用。清理失败保留路径和诊断，不撤销已验证交付。显式释放只解除占用和清理保护，不伪造提交或自动销毁未合入成果。
 
@@ -407,18 +453,23 @@ WHERE isolation_path IS NOT NULL
 
 ### 6.2 三波次，每波可独立合入
 
-遵循 [物理分层与导入图](../../../tests/test_v08_p0_p1_arch_guards_spec.py#L17)。建议把 queue 包入口及 dispatcher 置 G，prescan、conflict、delivery 置 W，独立宿主桥接 ag_bridge 置 A。按最长模块名登记，包初始化不反向导入。E 入口调用 G，G 组合下层，W/A 只依赖允许的同层无环模块或更低层。交付所需高层验证由调用方传入，storage 不反向导入 queue，UI 不导入 mcp_server。不新增向上依赖、循环或豁免。
+遵循 [物理分层与导入图](../../../tests/test_v08_p0_p1_arch_guards_spec.py#L17) 的 `RANK = "EBGTXVIKQDRWASC"`。[`_layer` 按最长模块名匹配，`_imports` 也记录相对导入的包根](../../../tests/test_v08_p0_p1_arch_guards_spec.py#L38)。沿用 workspace 在 W、workspace.feature_partitioner 在 G 的两层布局。
+
+- **Wave 1** 在 `LAYERS["W"]` 追加 `"queue"`，覆盖 `queue/__init__.py`、`queue/prescan.py`、`queue/conflict.py`。包根只含文档字符串和纯常量，绝不重导出 dispatcher 或 delivery。
+- **Wave 2** 的 `queue/ag_bridge.py` 继承包根 W，与预扫描共用 W 层 workspace 的 Git/P4 根规范化。仅在 `LAYERS["G"]` 追加 `"queue.dispatcher queue.delivery"`，分别负责调度和落盘协调。
+
+队列依赖方向为 `E(0) → G(2)/W(11)`、`G(2) → I(6)/Q(8)/W(11)/S(13)/C(14)`、`W(11) → W(11，同层无环)/S(13)/C(14)`。交付所需高层验证由调用方传入，storage 不反向导入 queue，UI 不导入 mcp_server。每波全图零向上边、零循环，不增豁免。
 
 | 波次 | 当波实现和锁步改动 | 当波独立验收 |
 | --- | --- | --- |
-| Wave 1 | `storage/sqlite_ledger.py` Schema v7 四表、runs 两列、lease_queue.priority、建单归属和两条领槽排序。同步 README.md 和全部 Schema 版本断言。新增 `src/oh_bros/queue/{__init__,prescan,conflict}.py`，**当波**在 `tests/test_v08_p0_p1_arch_guards_spec.py` 的 LAYERS 注册 queue、queue.prescan、queue.conflict | 新库、v6 升级、重复启动和失败回滚，老化与 writer cap，共根、异区、模块头、截断和签名依赖。保持原公开入口 |
+| Wave 1 | `storage/sqlite_ledger.py` Schema v7 四表、runs 五列、lease_queue.priority、建单归属和两条领槽排序。同步 README.md 和全部 Schema 版本断言。新增 `src/oh_bros/queue/{__init__,prescan,conflict}.py`，**当波**在 `tests/test_v08_p0_p1_arch_guards_spec.py` 注册上述 W 层包根 | 新库、v6 升级、重复启动和失败回滚，双路径绑定、老化与同项目 writer cap，共根、异区、模块头、截断和签名依赖。保持原公开入口 |
 | Wave 2 | 新增 `src/oh_bros/queue/{ag_bridge,dispatcher,delivery}.py` 并**当波**补齐 LAYERS。更新 setup_cmd.py 的 matcher 和 _collect_db_clean_state、hooks_cmd.py 的哨兵、祖先链、精确 Stop 与 Run 隔离，贯通 prepare 调用，storage/artifacts.py 的 _SENSITIVE_NAMES。同步 `tests/test_wave3_hooks_setup_spec.py` | 用内部入口与宿主替身验证抢牌、首工具先到、崩溃接管、销毁竞争、空闲兜底、冷却、写边界、并行前台和 clean。验证 Git 与 P4 三方合入，做真实窗口能力冒烟，未具备能力的窗口禁发 |
 | Wave 3 | `mcp_server.py` 注册 oh_bros_queue，`cli.py` 注册 oh-bros queue 含 merge / requeue，`ui/app_tools.py` 和 `ui/service.py` 接入 queue_counts、两项 app-only 工具及唤醒。完成 frontend/ 单文件构建、README 和公开面断言 | 锁步更新 `tests/test_docs_surface_drift_spec.py`、`tests/test_ui_mcp_app.py` 及下列固定集合测试。验证 UI、CLI、MCP 同语义，超限分页和全流程 AC-01 至 AC-17 |
 
 **全绿规则**。每一波均在仅含本波及前序波的干净检出上运行 `uv run --frozen --extra dev pytest -q`。必须全量通过方可合入，不能依赖下一波补断言、跳过现有测试或放宽 DAG。以下为容易遗漏的同步点。
 
 - Wave 1 同时检查 `SCHEMA_VERSION`、`schema_meta` 的字符串/元组断言和升级测试名。覆盖 tests 下的 context_policy_and_ledger、governance_v3、m2/m3/m4、p1b、p2b、token_opt_wave1、v05、v08_f01、v08_f14_f15、wave2a、wave3_audit 等账本用例。保留真实 v6 迁移输入，只更新目标版本。README 的 [Schema 锚点](../../../tests/test_docs_surface_drift_spec.py#L79) 同波改。
-- Wave 2 修改[精确 matcher 断言](../../../tests/test_wave3_hooks_setup_spec.py#L137)，覆盖原有 Shell、invoke_subagent 和新增写工具，保留 PostToolUse 和冷启动限制。真实会话录制需去除凭据。模拟宿主只能证明本地协议，不能替代实际事件次序和工具覆盖验证。
+- Wave 2 修改 [test_wave3_hooks_setup_spec.py 的精确 matcher 断言](../../../tests/test_wave3_hooks_setup_spec.py#L137)，覆盖原有 Shell、invoke_subagent 和新增写工具。PostToolUse 保留读写跟踪，增测 `oh_bros_prepare`、`oh_bros_prepare_dag` 建单归属及 `oh_bros_native_ack` 回填，保留冷启动限制。验证窗口 Hook 刷新桥接、共享 stdio 缺凭据时不刷新、缺 MCP 回调时 exec 补绑。真实会话录制需去除凭据。模拟宿主只能证明本地协议，不能替代实际事件次序和工具覆盖验证。
 - Wave 3 同步[公开集合](../../../tests/test_v08_p0_p1_arch_guards_spec.py#L173)中的 CLI、模型工具和 UI 名称，[独立冷启动断言](../../../tests/test_v08_p6_f2_f5_integration_spec.py#L152)的 app-only 数从 8 到 10，[MCP 线协议](../../../tests/test_ui_mcp_app.py#L121)的 CORE_TOOLS 和工具样例。README 中按 [服务端工具统计口径](../../../tests/test_docs_surface_drift_spec.py#L35) 将 8 个普通工具更新为 9 个，Dashboard 入口单列。运行 `npm --prefix frontend test` 和 `npm --prefix frontend run build`，核查 [Vite 单文件与 CSP](../../../frontend/vite.config.ts#L6) 产物 `src/oh_bros/assets/ui/dashboard.html`。
 
 ### 6.3 验证方法与取舍
