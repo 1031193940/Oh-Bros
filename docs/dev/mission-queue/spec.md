@@ -76,7 +76,11 @@ RUNNING 期间，根和子孙会话统一使用 R-07 的隔离执行根。绑定
 
 Wave 2 为 `hooks_cmd.py` 的 `_root_supports_dirty_scan`、`_discover_dirty_core_files_compat` 和 `_count_git_changed_lines` 增加 P4 队列快照后端。即使无 `.git` 和有效 P4 Client，也须对照 `base_manifest.json` 中的基线哈希和留存的原文副本，精确枚举新增、修改、删除的核心文件并统计增删总行数。清单或副本缺失、损坏时失败关闭，不得按空列表或 0 行放行。
 
+Wave 2 同步扩展 `quality/blind_review.py`。当 `norm(project_root) = norm(isolation_path)` 且卡片满足 `state IN ('running','handed_off') AND scope_released=0`，`build_blind_review_pack(target="workspace_diff")` 与 `compute_live_workspace_diff_sha256` 共用初始基线。Git 以 `queue_items.base_fingerprint` 替换 `HEAD`，覆盖已提交、已暂存、未暂存和新增文件。P4 复用上述清单和原文副本生成真实 unified diff hunk，两入口算得相同、确定且非空的 `diff_sha256`，基线缺失或损坏即失败关闭。
+
 **关联 Run 集合**。首轮 `handle_stop` 和巡检查全 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen` 的 **0..N 个队列 Run**。`queue_items.run_id` 仅供跳转。显式合入按 R-08 扩大集合。
+
+**已物化变更归属**。PostToolUse 观察到合规 `oh-bros apply <R1> --mode apply` 成功时，以及 `handle_stop` Phase 2 推进 `effective_last_edit_at` 前，均核对关联集合中最新已物化写 Run。仅当其 `applied_state='applied'`、同 Run 的 `review_target="integration"` 盲审通过，且隔离树相对初始基线的全部变更路径和内容哈希与物化结果完全一致，才只同步 `seen_dirty_fingerprints`，不推进编辑时间，采信该盲审。任何额外增删改均按新编辑推进时间，须对新 `FP_final` 重新盲审或按下述快速路径重验。
 
 **出队前物化**。`accept` 只集成到 Run。正常 Stop 最终 `allow` 或连续两次 `RUN_STATE_IDLE` 后，仅当本卡本代有集成写任务的 Run 中唯一未物化者是最新写 Run、其 `applied_state='unapplied'` 且前序有集成写任务的 Run 均为 `applied`，才考虑自动物化。该 Run 须无待决策项、任务均命中下述白名单、检查和同 Run 的 `review_target="integration"` 盲审通过且隔离根无未提交冲突改动，方按 R-07 同一无 override 门禁将 `integration_worktree` 物化到 `isolation_path`，成功记 `applied_state='applied'`，不重复写入。随后才读取隔离树指纹 `FP_final` 和相对 `base_fingerprint` 的实测 Diff 行区间，按下表分类。物化冲突或未确认时保留成果和占用，禁止以旧树待审核或合入。
 
@@ -99,7 +103,7 @@ Wave 2 为 `hooks_cmd.py` 的 `_root_supports_dirty_scan`、`_discover_dirty_cor
 
 队列 Run 按 R-01 绑定，创建中暂空的 `owner_conversation_id` 由绑定根对话的事务一次补齐本代全部 Run。前台新建 Run（含移交后在 `isolation_path` 新建）写 `origin_kind='interactive'`，有可信宿主请求身份时直接记录根 ID。标准 stdio 先留空 owner，由 `oh_bros_prepare`、`oh_bros_prepare_dag` 的 PostToolUse 用宿主 `conversationId` 和响应 `run_id` 立即原子补绑。PreToolUse 放行 exec 前及 PostToolUse 处理 `oh_bros_native_ack` 时幂等补绑，已绑定的归属不可改写。新增 matcher 在普通聊天中零触发。
 
-PreToolUse matcher 纳入 `oh_bros_prepare`、`oh_bros_prepare_dag` 和 `oh_bros_decide`，普通聊天零触发。即使无在途哨兵，已有 `run_id` 若已绑定其他宿主根会话，调用前直接拒绝。
+PreToolUse matcher 纳入 `oh_bros_prepare`、`oh_bros_prepare_dag` 和 `oh_bros_decide`，在 `cmd is None` 默认返回 `ask` 前单独处理。RUNNING 首轮按 R-07 校验建单根和卡代。前台及 HANDED_OFF 的 `:root` 即使无哨兵也须按下述归属和续用条件核对已有 Run。校验失败即 `deny`，通过一律显式返回 `{"decision": "allow"}`，含日常 `/bros-*` 新建 Run。
 
 仅在 `state='handed_off' AND scope_released=0` 时，原对话 `:root` 可用 `oh_bros_prepare(run_id=R1, project_root=isolation_path, ...)` 续用既有队列 Run。追加前须核实 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen AND norm_project_root=norm(isolation_path) AND owner_conversation_id=:root`。可在 R1 内追加修复或 `review_target="integration"` 任务，保持队列来源、卡代和归属不变。同 Run 检查与集成盲审通过后可用 `oh-bros apply <R1> --mode apply` 无 override 物化到 `isolation_path`。
 
@@ -111,7 +115,7 @@ PreToolUse matcher 纳入 `oh_bros_prepare`、`oh_bros_prepare_dag` 和 `oh_bros
 
 原对话 `:root` 关联 `state='handed_off' AND scope_released=0` 的卡时，即使 IDE 仍报告主目录，合法工作区集合也为 `{norm(<real_root>), norm(isolation_path)}`。`scope_released=1` 后仅余主目录。建单回填、激活、exec、原生子任务、自动续租、读凭证和非冲突查询均按集合匹配执行根。读路径相对命中 Run 的 `project_root` 解析，直接编辑按真实落点记入 `edit_workspaces`。
 
-`handle_pre_invocation` 与由 exec 或 `invoke_subagent` 触发的 `_activate_explicit_session` 无论哪个首次激活本轮，均在编辑前对两根分别采集 `preexisting_dirty[root]`，同轮不重置。Stop Phase 2 对两个根分别发现脏文件、比对文件指纹并统计改动行数，P4 快照的采集与统计均走 R-04 清单后端。即使 Shell 多文件改写或单文件直改 `>50` 行未触发写工具 PostToolUse，也须推进该根的 `effective_last_edit_at`、使旧盲审失效并要求同根新盲审。两根不能互相作证。
+`handle_pre_invocation` 与由 exec 或 `invoke_subagent` 触发的 `_activate_explicit_session` 无论哪个首次激活本轮，均在编辑前对两根分别采集 `preexisting_dirty[root]`，同轮不重置。Stop Phase 2 对两个根分别发现脏文件、比对文件指纹并统计改动行数，P4 快照的采集与统计均走 R-04 清单后端。未释放隔离根沿用 R-04 的 `workspace_diff` 初始基线和已物化变更归属核对。除此之外，即使 Shell 多文件改写或单文件直改 `>50` 行未触发写工具 PostToolUse，也须推进该根的 `effective_last_edit_at`、使旧盲审失效并要求同根新盲审。两根不能互相作证。
 
 ### R-06　代码块防撞与两种解锁（IQ-07、IQ-08）
 
@@ -127,6 +131,8 @@ Git 工作树位于 `data_dir/queue_worktrees/<item_id>`，分支为 `oh-bros/qu
 首轮按 `conversationId`、`parentConversationId`、`rootConversationId` 和缓存的子到根关系保护整条祖先链。写保护禁区固定为 `<real_root>`，所有 Hook 的 `effective_workspace_root` 统一为 `isolation_path`。首次绑定或首个 Hook 即以 `workspace_root = isolation_path`、`explicit_oh_bros = True` 和干净隔离基线的空 `preexisting_dirty` 初始化，不依赖 `/bros-*`。激活、续租、原生盲审读凭证、编辑跟踪、PreInvocation 和 Stop 均使用隔离根。
 
 PreToolUse 允许只读探测、隔离内开发验证、本卡 `oh-bros queue verify <item_id>`，以及已核实属于本卡本代隔离根的独立 `oh-bros exec <task_id>` 和托管原生子 Agent。禁止脚本绕写、`git push`、主目录 merge/checkout 和主 P4 Client 的 edit、add、delete、integrate、submit、unshelve。
+
+首轮两个 `prepare` 入口即使新建 Run 也须满足 `norm(args.project_root) == norm(isolation_path)`，缺参、主目录或其他路径均在落库前 `deny`。若 `run_id` 已存在或调用 `oh_bros_decide`，目标必须是本卡本代隔离根的队列 Run。三者均拒绝 `requeue_requested=1` 或未授权的 `override_reason`，通过即按 R-05 显式放行。
 
 首轮仅允许独立执行 `oh-bros apply <run_id> --mode apply`。PreToolUse 须核实目标 Run 满足 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen AND norm_project_root=norm(isolation_path) AND norm(isolation_path)<>norm(<real_root>)`，拒绝主目录、他卡、旧代、归属不明或带 `--override-reason` 的 apply。仍须通过既有检查与集成盲审发布门禁，只把 `integration_worktree` 物化进本卡隔离根，`<real_root>` 零改动。
 

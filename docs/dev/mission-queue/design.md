@@ -239,7 +239,7 @@ WHERE origin_kind='queue' AND queue_item_id=:item AND queue_dispatch_gen=:gen
 
 **关联 Run 集合**。首轮 `handle_stop` 和巡检分类器取 §2.1 的全部队列 Run（`origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen`）。显式合入再并入移交后在本卡隔离根创建的全部交互 Run（§5.2）。均不得以主 Run 指针或最后一个成功的 Run 代替集合。
 
-**先物化，再测量**。[accept](../../../src/oh_bros/task_ops.py#L3609) 只集成到 Run 的 `integration_worktree` / `integration_branch`，[初始状态](../../../src/oh_bros/storage/sqlite_ledger.py#L450)为 `applied_state='unapplied'`。若后续要做独立 workspace_diff，先按 §4.1 显式 apply，让评审看到实际内容。
+**先物化，再测量**。[accept](../../../src/oh_bros/task_ops.py#L3609) 只集成到 Run 的 `integration_worktree` / `integration_branch`，[初始状态](../../../src/oh_bros/storage/sqlite_ledger.py#L450)为 `applied_state='unapplied'`。独立 `workspace_diff` 前先按 §4.1 显式 apply。打包与实时指纹计算均比较卡片初始基线和当前隔离树，不能因 [Git 推进 HEAD](../../../src/oh_bros/workspace/integrator.py#L6110) 或 P4 评审 Run 缺少 `baseline_snapshot` 漏掉物化改动。
 
 正常根 `handle_stop` 最终 `allow` 或巡检连续两次 `RUN_STATE_IDLE` 后，出队处理器在隔离根落盘锁内复核在途代次、无销毁意图和 §4.1 归属。仅当本卡本代有集成写任务的 Run 中唯一未物化者是最新写 Run、其 `applied_state='unapplied'` 且前序有集成写任务的 Run 均为 `applied`，才考虑自动物化。该 Run 须无待决策项、任务均命中下述白名单、检查及同 Run 的 `review_target="integration"` 盲审均通过且隔离根无未提交冲突改动，方按同一无 override 发布门禁将 `integration_worktree` 物化到 `isolation_path`。核实落盘后记 `applied_state='applied'`，重入跳过已物化项。冲突、门禁失败或物化未确认时保留成果与占用，禁止以旧树判待审核或合入。中断不自动物化。
 
@@ -356,7 +356,9 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 
 [setup_cmd.py](../../../src/oh_bros/setup_cmd.py#L865) 当前仅给 run_command 和 invoke_subagent 注册 PreToolUse。[handle_pre_tool](../../../src/oh_bros/hooks_cmd.py#L3312) 中非 Shell 的 `cmd is None` 默认返回 `{"decision": "ask"}`。只扩大 matcher 会让普通编辑也弹窗。必须同波修改注册和处理顺序。
 
-1. PreToolUse matcher 取 `WRITE_TOOL_NAMES`、`_SHELL_EXEC_TOOL_NAMES`、`invoke_subagent`、`oh_bros_prepare`、`oh_bros_prepare_dag`、`oh_bros_decide` 并集。后三项在普通聊天中零触发，调用时先按宿主根核对已有 `run_id`，已绑定其他根则直接拒绝，队列 Run 还须满足 §4.2 的归属条件。此检查不依赖在途哨兵。PostToolUse 保留现有读写跟踪并增补 §4.2 的归属回填。按真实工具名区分类型，非 Shell 参数里即使有 command 也不改判为 Shell。
+1. PreToolUse matcher 取 `WRITE_TOOL_NAMES`、`_SHELL_EXEC_TOOL_NAMES`、`invoke_subagent`、`oh_bros_prepare`、`oh_bros_prepare_dag`、`oh_bros_decide` 并集。后三项在普通聊天中零触发，`handle_pre_tool` 按真实工具名在 [`cmd is None` 默认 ask](../../../src/oh_bros/hooks_cmd.py#L3327) 前专设分支，不按参数中的 command 改判 Shell。PostToolUse 保留读写跟踪并增补 §4.2 的归属回填。
+   - 调用方命中 RUNNING 的 `(item_id, dispatch_gen)` 时，两个 `prepare` 入口即使 `run_id` 全新也强制 `norm(args.project_root) == norm(isolation_path)`，缺参、`<real_root>` 或他处一律在落库前 `deny`。若 `run_id` 已存在或调用 `oh_bros_decide`，目标必须是本卡本代隔离根的队列 Run。三者均须 `requeue_requested=0`，拒绝未授权的 `override_reason`。
+   - 前台及 HANDED_OFF 的 `:root` 即使无哨兵也按 §4.2 核对已有 Run 的归属及移交续用条件，已绑定其他宿主根或不符合条件即 `deny`。上述三工具校验通过一律显式返回 `{"decision": "allow"}`，含普通 `/bros-*` 新建 Run。
 2. 对非 Shell 的 `WRITE_TOOL_NAMES` 在默认分支之前查哨兵。若无哨兵，立即返回 `{"decision": "allow"}`。若有哨兵，比较 `(conversationId, parentConversationId, rootConversationId)`、可信首轮信封和会话缓存。确认未命中任何 running 同样立即 allow。两条普通路径均零 SQLite 打开、无模型发现、无 VCS 进程，目标 <1ms。无关 Shell 仍走既有策略，不把所有非 Shell 或所有命令一概放行。
 3. 从可信宿主派生事件建立跨 Hook 的 `child -> root` 缓存（含项目和代次），首次见到子会话也沿 parent 链回溯，去环并校验 root。原生 `invoke_subagent` 及孙代继承同一围栏，原有任务凭证和授权检查继续生效。创建中先按 §2.3 绑定再裁决首个工具。已知队列身份却无法解析祖先、索引损坏或边界不清时拒绝可疑写并触发修复。移交后旧缓存不能单独触发限制。
 4. [\_is_worker_hook](../../../src/oh_bros/hooks_cmd.py#L2462) 会检查深度、进程 cwd 和 payload 路径。真实项目绑定和队列专用目录避开 `<project_root>/.oh-bros-wt/`。已识别的队列根及原生子代在 worker 早退之前执行队列边界，不能靠传入某个 cwd 绕过。普通受管 worker 沿用原递归保护。
@@ -382,6 +384,15 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 
 **Wave 2 P4 快照扫描**。在 `hooks_cmd.py` 扩展 [`_root_supports_dirty_scan`](../../../src/oh_bros/hooks_cmd.py#L4844)、[`_discover_dirty_core_files_compat`](../../../src/oh_bros/hooks_cmd.py#L5138) 和 [`_count_git_changed_lines`](../../../src/oh_bros/hooks_cmd.py#L4626)，按卡片登记的快照根选择 `base_manifest.json` 后端，无需 `.git` 或 P4 Client。对照清单路径、基线哈希和原文副本，精确枚举新增、修改、删除的核心文件并累加新增与删除行数。清单或基线副本缺失、损坏即失败关闭，禁止以空列表或 0 行放行。
 
+**Wave 2 隔离根盲审**。`quality/blind_review.py` 的 [`build_blind_review_pack(target="workspace_diff")`](../../../src/oh_bros/quality/blind_review.py#L3763) 与 [`compute_live_workspace_diff_sha256`](../../../src/oh_bros/quality/blind_review.py#L1524) 在常规仓库探测前共查 `norm(project_root) = norm(isolation_path) AND state IN ('running','handed_off') AND scope_released=0`。命中时按同一初始基线和评审范围生成 Diff，计算一致、确定且非空的 `diff_sha256`。
+
+- Git 调用 `_workspace_diff_git` 时以 `queue_items.base_fingerprint` 替换 `"HEAD"` 作为唯一的 `base_ref`，覆盖已提交、已暂存、未暂存及未跟踪新增文件。
+- P4 复用上述 `base_manifest.json` 和留存原文副本生成真实 unified diff hunk。清单或副本缺失、损坏即失败关闭，不回退到[全目录清单](../../../src/oh_bros/quality/blind_review.py#L2203)。
+
+**已物化 Run 指纹归属**。`hooks_cmd.py` 在 PostToolUse 观察到合规 `oh-bros apply <R1> --mode apply` 成功时，以及 [`handle_stop` Phase 2 推进编辑时间前](../../../src/oh_bros/hooks_cmd.py#L5489)，均核对 §4.2 关联集合中该隔离根最新的 `applied_state='applied'` 写 Run，须有同 Run 通过的 `review_target="integration"` 盲审。以 Git `base_fingerprint` 或 P4 `base_manifest.json` 为起点，对比当前树与物化结果的全部变更路径、增删改状态和内容哈希。物化结果取已物化隔离树指纹或用物化前基线叠加 [`rollback_manifest.json` 的 ops](../../../src/oh_bros/workspace/integrator.py#L6393) 还原，不能只检查本次写入的文件。
+
+仅完全一致时同步 `seen_dirty_fingerprints`，不推进 `effective_last_edit_at`，由 [`_has_fresh_passing_external_review`](../../../src/oh_bros/hooks_cmd.py#L5252) 采信该 Run 的集成盲审。任何额外增删改或哈希偏离均按新编辑正常推进时间，须有覆盖新 `FP_final` 的盲审或按 §2.4 快速路径重验。无法核实不得豁免。
+
 检查实际工作目录、路径实参、环境覆盖、Git 目标仓库和 P4 Client。相对路径按执行目录解析，对尚不存在的目标校验最近存在父目录真实路径，按路径组件判断包含关系。禁止仅以字符串前缀或命令子串判安全。任意脚本即使从隔离目录启动也可能写外部，只能在可强制限制写入范围的执行环境内放行。不可证明安全就拒绝，不能转为无人应答的 ask。首轮也不得通过队列写接口自行合入或解除保护。
 
 ### 4.2 Run 归属与租约（IQ-04）
@@ -404,7 +415,7 @@ WHERE item_id=? AND state='running' AND dispatch_gen=?
 | `logical_workspace_root` | `queue_item.norm_project_root`，供同项目 [writer_cap](../../../src/oh_bros/storage/sqlite_ledger.py#L2422) 和看板聚合，避免各隔离目录独占一份配额 |
 | `owner_conversation_id` | `COALESCE(queue_item.conversation_id, '')`，creating 时由 §2.3 根绑定 CAS 同事务补齐本代所有 Run |
 
-已有 Run 必须核对执行根、来源、卡片代次和已知归属，重试不得抢占或改写历史。销毁意图生效后禁止本代新建 Run 或任务。
+§4.1 的 PreToolUse 专用分支先按调用方校验首轮建单根（含新 Run），已有 Run 和 `oh_bros_decide` 按下文“按调用方分流”表核对执行根、来源、卡片代次和已知归属，符合才显式 `allow`。重试不得抢占或改写历史。销毁意图生效后禁止本代新建 Run 或任务。
 
 **移交后续用**。仅在 `state='handed_off' AND scope_released=0` 时，原对话 `:root` 可用 `oh_bros_prepare(run_id=R1, project_root=isolation_path, ...)` 续用既有队列 Run。追加前核实宿主根身份（标准 stdio 由宿主 PreToolUse 核实），并核对 R1 的 `origin_kind='queue' AND queue_item_id=:item_id AND queue_dispatch_gen=:gen AND norm_project_root=norm(isolation_path) AND owner_conversation_id=:root`。可向未物化的 R1 追加修复或 `review_target="integration"` 任务，保持来源、卡代和 owner 不变。通过[同 Run 检查与盲审](../../../src/oh_bros/workspace/integrator.py#L5979)后，用 `oh-bros apply <R1> --mode apply` 无 override 物化到 `isolation_path`。
 
@@ -424,7 +435,7 @@ WHERE run_id=:run_id AND origin_kind='interactive' AND owner_conversation_id='';
 
 - PostToolUse 建单和 ack 回填、`_activate_explicit_session`、`_live_ledger_task_workspace`、`_handle_invoke_subagent`、`_auto_lease_run`、`_active_native_review_tasks` 和下表各查询都允许 `runs.norm_project_root` 命中集合任一根。回填仍须核实任务或响应和空 owner，已绑定时仍校验归属。`_record_native_review_read` 以命中 Run 自身的 `project_root` 解析相对读路径，不能把一根的读凭证记给另一根。
 - [`handle_pre_invocation`](../../../src/oh_bros/hooks_cmd.py#L4318) 与由 exec 或 `invoke_subagent` 触发的 [`_activate_explicit_session`](../../../src/oh_bros/hooks_cmd.py#L1974) 无论哪个首次激活本轮，均在编辑前对两根分别采集 `preexisting_dirty[root]`，同轮不重置。`_edit_context` / `handle_post_tool` 按真实落点记入 `edit_workspaces`。
-- [`handle_stop` Phase 2](../../../src/oh_bros/hooks_cmd.py#L5462) 遍历**两个根**，逐根执行 `_discover_dirty_core_files_compat`、对比基线和上次文件指纹、调用 `_count_git_changed_lines`，P4 快照的基线采集与 Stop 均走 §4.1 清单后端。即使 Shell 绕过 `PostToolUse(WRITE_TOOL_NAMES)`，新变更也要补记该根并推进其 `effective_last_edit_at`。隔离根多文件改写使旧盲审失效，触发门禁的每一根都须有 `runs.norm_project_root` 匹配的新盲审，不能互借。
+- [`handle_stop` Phase 2](../../../src/oh_bros/hooks_cmd.py#L5462) 遍历**两个根**，逐根执行 `_discover_dirty_core_files_compat`、对比基线和上次文件指纹、调用 `_count_git_changed_lines`，P4 快照的基线采集与 Stop 均走 §4.1 清单后端。隔离根先按 §4.1 复核已物化 Run 指纹，即使缺 Shell PostToolUse 也只对实际新编辑推进该根的 `effective_last_edit_at`。额外多文件改写使旧盲审失效，触发门禁的每一根都须有 `runs.norm_project_root` 匹配的新盲审，不能互借。
 
 **按调用方分流**。[`_prepared_task_ids`](../../../src/oh_bros/hooks_cmd.py#L4533)、[`_has_fresh_passing_external_review`](../../../src/oh_bros/hooks_cmd.py#L5214)、非冲突用途的 [`_bound_run_ids`](../../../src/oh_bros/hooks_cmd.py#L3733) 和 [PreInvocation 经 `_has_external_task`](../../../src/oh_bros/hooks_cmd.py#L4477) 调用的 [`_external_task_ids`](../../../src/oh_bros/hooks_cmd.py#L2378) 共用下表。保留原任务类型、时效、跨家族和通过状态等条件。
 
@@ -519,6 +530,7 @@ WHERE isolation_path IS NOT NULL
 - **Wave 1** 在 `LAYERS["W"]` 追加 `"queue"`，覆盖 `queue/__init__.py`、`queue/prescan.py`、`queue/conflict.py`。包根只含文档字符串和纯常量，绝不重导出 dispatcher 或 delivery。
 - **Wave 1 当波注入逻辑根**。T 层 [task_ops.py](../../../src/oh_bros/task_ops.py#L1878) 和 E 层 [mcp_server.py](../../../src/oh_bros/mcp_server.py#L1540)、[cli.py](../../../src/oh_bros/cli.py#L545) 在建单前调用 W 层 VCS 根规范化函数，向 §4.2 两个账本入口传入 `logical_workspace_root`。当波验证同项目子目录和多路径共享 writer_cap。S(13) 只查同库映射或接收参数，不启动 VCS，不得向 W(11) 导入 workspace 或 queue，包括延迟导入，保持 [`SW` 零边](../../../tests/test_v08_p0_p1_arch_guards_spec.py#L122)。
 - **Wave 2** 的 `queue/ag_bridge.py` 继承包根 W，与预扫描共用 W 层 workspace 的 Git/P4 根规范化。仅在 `LAYERS["G"]` 追加 `"queue.dispatcher queue.delivery"`，分别负责调度和落盘协调。
+- **Wave 2** 同步扩展 `src/oh_bros/quality/blind_review.py` 的两个 `workspace_diff` 入口，按 §4.1 从 Q(8) 向下读取 W(11) 的基线和 S(13) 的卡片映射。验证 Git 推进 HEAD、P4 无 Run 基线时打包与实时指纹一致，基线损坏拒绝放行。
 
 队列依赖方向为 `E(0) → G(2)/W(11)`、`G(2) → I(6)/Q(8)/W(11)/S(13)/C(14)`、`W(11) → W(11，同层无环)/S(13)/C(14)`。交付所需高层验证由调用方传入，storage 不反向导入 queue，UI 不导入 mcp_server。每波全图零向上边、零循环，不增豁免。
 
@@ -531,7 +543,7 @@ WHERE isolation_path IS NOT NULL
 **全绿规则**。每一波均在仅含本波及前序波的干净检出上运行 `uv run --frozen --extra dev pytest -q`。必须全量通过方可合入，不能依赖下一波补断言、跳过现有测试或放宽 DAG。以下为容易遗漏的同步点。
 
 - Wave 1 同时检查 `SCHEMA_VERSION`、`schema_meta` 的字符串/元组断言和升级测试名。覆盖 tests 下的 context_policy_and_ledger、governance_v3、m2/m3/m4、p1b、p2b、token_opt_wave1、v05、v08_f01、v08_f14_f15、wave2a、wave3_audit 等账本用例。保留真实 v6 迁移输入，只更新目标版本。README 的 [Schema 锚点](../../../tests/test_docs_surface_drift_spec.py#L79) 同波改。
-- Wave 2 修改 [test_wave3_hooks_setup_spec.py 的精确 matcher 断言](../../../tests/test_wave3_hooks_setup_spec.py#L137)，PreToolUse 覆盖原有 Shell、invoke_subagent、新增写工具及 `oh_bros_prepare`、`oh_bros_prepare_dag`、`oh_bros_decide`，验证无哨兵时原根可续用、跨根调用被拒。PostToolUse 保留读写跟踪，增测 `oh_bros_prepare`、`oh_bros_prepare_dag` 建单归属及 `oh_bros_native_ack` 回填，保留冷启动限制。验证窗口 Hook 刷新桥接、共享 stdio 缺凭据时不刷新、缺 MCP 回调时 exec 补绑。真实会话录制需去除凭据。模拟宿主只能证明本地协议，不能替代实际事件次序和工具覆盖验证。
+- Wave 2 修改 [test_wave3_hooks_setup_spec.py 的精确 matcher 断言](../../../tests/test_wave3_hooks_setup_spec.py#L137)，PreToolUse 覆盖原有 Shell、invoke_subagent、新增写工具及 `oh_bros_prepare`、`oh_bros_prepare_dag`、`oh_bros_decide`，验证首轮新 Run 错根拒绝、合规调用显式放行、无哨兵时原根可续用、跨根调用被拒。PostToolUse 保留读写跟踪，纳入 Shell 以识别成功的 apply，验证 P4 物化不使同 Run 盲审过期、追加编辑使其失效。增测 `oh_bros_prepare`、`oh_bros_prepare_dag` 建单归属及 `oh_bros_native_ack` 回填，保留冷启动限制。验证窗口 Hook 刷新桥接、共享 stdio 缺凭据时不刷新、缺 MCP 回调时 exec 补绑。真实会话录制需去除凭据。模拟宿主只能证明本地协议，不能替代实际事件次序和工具覆盖验证。
 - Wave 3 同步[公开集合](../../../tests/test_v08_p0_p1_arch_guards_spec.py#L173)中的 CLI、模型工具和 UI 名称，[独立冷启动断言](../../../tests/test_v08_p6_f2_f5_integration_spec.py#L152)的 app-only 数从 8 到 10，[MCP 线协议](../../../tests/test_ui_mcp_app.py#L121)的 CORE_TOOLS 和工具样例。README 中按 [服务端工具统计口径](../../../tests/test_docs_surface_drift_spec.py#L35) 将 8 个普通工具更新为 9 个，Dashboard 入口单列。运行 `npm --prefix frontend test` 和 `npm --prefix frontend run build`，核查 [Vite 单文件与 CSP](../../../frontend/vite.config.ts#L6) 产物 `src/oh_bros/assets/ui/dashboard.html`。
 
 ### 6.3 验证方法与取舍
