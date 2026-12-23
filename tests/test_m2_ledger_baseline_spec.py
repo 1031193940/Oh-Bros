@@ -248,8 +248,8 @@ def test_task_brief_and_observed_report_new_fields_and_defaults() -> None:
 # ── integration_verifications schema + generation CAS ───────────────────────
 
 
-def test_schema_version_stays_six_and_fresh_schema_has_wave1_columns(tmp_path: Path) -> None:
-    assert sqlite_ledger.SCHEMA_VERSION == 6
+def test_schema_version_seven_and_fresh_schema_has_wave1_columns(tmp_path: Path) -> None:
+    assert sqlite_ledger.SCHEMA_VERSION == 7
     db = tmp_path / "fresh.db"
     Ledger(db)
 

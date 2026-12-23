@@ -318,12 +318,12 @@ def test_pre_m4_v6_attempt_phases_upgrade_is_idempotent(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    assert sqlite_ledger.SCHEMA_VERSION == 6
+    assert sqlite_ledger.SCHEMA_VERSION == 7
     Ledger(db)
     Ledger(db)  # idempotent second open
     assert "agent_id" in _sql_columns(db, "attempt_phases")
     assert _sql_rows(db, "SELECT * FROM attempt_phases WHERE task_id = 't-old'")[0]["agent_id"] == ""
-    assert _sql_rows(db, "SELECT value FROM schema_meta WHERE key = 'version'") == [{"value": "6"}]
+    assert _sql_rows(db, "SELECT value FROM schema_meta WHERE key = 'version'") == [{"value": "7"}]
 
 
 def test_commit_attempt_result_persists_agent_id_and_timings(tmp_path: Path) -> None:

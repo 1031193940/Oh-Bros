@@ -378,6 +378,7 @@ def test_setup_routes_new_hooks_through_shim_with_graceful_fallback(paths: OhBro
     hooks = json.loads((plugin_dir / "hooks.json").read_text(encoding="utf-8"))["oh-bros-lifecycle"]
     post_tool = hooks["PostToolUse"][0]
     assert set(post_tool["matcher"].split("|")) == {
+        "oh_bros_prepare", "oh_bros_prepare_dag", "oh_bros_native_ack",
         "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
         "read_file", "Read", "view_file", "view_file_outline", "view_code_item",
     }

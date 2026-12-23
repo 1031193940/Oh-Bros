@@ -42,12 +42,12 @@ class TestRunPolicies(TestCase):
             self.assertEqual((change["revision"], change["attempt"]), (0, 0))
 
     def test_existing_v6_upgrades_in_place_and_reopens(self):
-        self.assertEqual(SCHEMA_VERSION, 6)
+        self.assertEqual(SCHEMA_VERSION, 7)
         with self.ledger._tx(immediate=True) as conn:
             conn.execute("DROP TABLE run_leases")
             conn.execute("ALTER TABLE runs DROP COLUMN retry_count")
             conn.execute("ALTER TABLE runs DROP COLUMN max_run_retries")
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()[0], "6")
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()[0], "7")
         upgraded = Ledger(self.path)
         self.assertEqual(upgraded.get_run("run")["objective"], "Keep this objective")
         self.assertEqual(upgraded.get_run_retry_budget("run"), {

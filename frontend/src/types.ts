@@ -1,5 +1,5 @@
 export type Data = Record<string, any>; // Arbitrary YAML documents and extensible tool result metadata.
-export type Tab = "monitor" | "agents" | "config" | "ops";
+export type Tab = "monitor" | "queue" | "agents" | "config" | "ops";
 export type Rows = Data[];
 export type WorkerBucket = "cli_running" | "native_dispatched" | "prepared_pending";
 
@@ -311,7 +311,46 @@ export type Agent = {
   login_job?: Data | null;
 };
 
+export type QueueState = "queued" | "deferred" | "running" | "handed_off" | "deleted";
+export type QueueCard = {
+  item_id: string;
+  revision: number;
+  state: QueueState;
+  sort_key: number;
+  norm_project_root: string;
+  subdir_hint: string;
+  title: string;
+  prompt_preview: string;
+  truncated: boolean;
+  prompt_preview_truncated: boolean;
+  blockers: string[];
+  blockers_truncated: boolean;
+  ignored_blockers: string[];
+  defer_reason: string;
+  edit_lock_until: string | null;
+  edit_owner: string | null;
+  dispatch_phase: string;
+  conversation_id: string | null;
+  run_id: string | null;
+  isolation_path: string | null;
+  isolation_ref: string | null;
+  outcome: "review" | "decision" | "interrupted" | null;
+  last_verified_ok: number;
+  scope_released: number;
+  requeue_requested: number;
+  actions: string[];
+};
+export type QueuePolicy = { paused: boolean; revision: string };
+export type QueuePage = {
+  global_config: QueuePolicy & { max_concurrent: number; cooldown_until: string | null; cooldown_reason: string };
+  workspaces: (QueuePolicy & { norm_project_root: string; binding_ready: boolean })[];
+  workspaces_truncated: boolean;
+  items: QueueCard[];
+  next_cursor: string | null;
+};
+
 export type Snapshot = {
+  queue_counts?: Record<QueueState, number>;
   initial_tab?: Tab;
   overview_summary?: OverviewSummary | null;
   paths: Record<string, string>;
@@ -336,6 +375,8 @@ export type Snapshot = {
 
 export type Replies = {
   snapshot: Snapshot;
+  queue_snapshot: QueuePage;
+  queue_mutate: { item?: QueueCard; prompt?: string; receipt?: { change?: string; commit?: string } };
   task_detail: TaskDetail;
   task_decide: Data;
   run_action: Data;

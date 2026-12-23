@@ -348,7 +348,7 @@ def _columns(db_path: Path, table: str) -> set[str]:
         return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def test_sqlite_telemetry_migration_is_idempotent_and_version_stays_6(tmp_path: Path) -> None:
+def test_sqlite_telemetry_migration_is_idempotent_and_version_reaches_7(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
     with sqlite3.connect(db_path) as conn:
         conn.executescript(_LEGACY_TELEMETRY_DDL)
@@ -359,10 +359,10 @@ def test_sqlite_telemetry_migration_is_idempotent_and_version_stays_6(tmp_path: 
 
     for _ in range(2):  # Opening twice proves the ALTER TABLE migration is idempotent.
         Ledger(db_path)
-        assert sqlite_ledger.SCHEMA_VERSION == 6
+        assert sqlite_ledger.SCHEMA_VERSION == 7
         assert {"cached_input_tokens", "reasoning_output_tokens"} <= _columns(db_path, "telemetry")
         with sqlite3.connect(db_path) as conn:
-            assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("6",)
+            assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("7",)
 
 
 def test_record_telemetry_persists_token_breakdown(tmp_path: Path) -> None:

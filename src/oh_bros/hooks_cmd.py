@@ -14,11 +14,13 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
@@ -30,6 +32,7 @@ from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
 from oh_bros.recursion_guard import is_worker_depth, path_inside_worker_worktree
 
 if TYPE_CHECKING:
+    from oh_bros.queue.dispatcher import ReviewedBaseline
     from oh_bros.storage.sqlite_ledger import Ledger
 
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path).
@@ -92,7 +95,7 @@ READ_TOOL_NAMES = ("read_file", "Read", "view_file", "view_file_outline", "view_
 _READ_TOOL_NAMES = frozenset(READ_TOOL_NAMES)
 _READ_PATH_ARG_KEYS = ("Path", "path", "file_path", "AbsolutePath", "target_file")
 # ONLY these host tools execute a shell command; any other tool's `command`-shaped args are inert.
-_SHELL_EXEC_TOOL_NAMES = frozenset({"run_command", "bash", "shell", "exec_command"})
+_SHELL_EXEC_TOOL_NAMES = ("run_command", "bash", "shell", "exec_command")
 
 _BLOCKED_CLIS = frozenset({"claude", "codex", "agy", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp", "cursor-agent"})
 _UV_RUN_VALUE_FLAGS = frozenset({
@@ -1196,7 +1199,7 @@ def _sync_passthrough_session(payload: dict[str, Any], *, read_only_post_tool: b
 def _turn_needs_baseline_snapshot(state: dict[str, Any], payload: dict[str, Any]) -> bool:
     """True when a *new* explicit turn follows an earlier turn and needs a fresh dirty baseline."""
     raw_input = _extract_user_input(payload)
-    if raw_input is None or not _has_explicit_oh_bros_command(raw_input):
+    if raw_input is None or not (_scope.get().dual or _has_explicit_oh_bros_command(raw_input)):
         return False
     turn_hash = _turn_hash(raw_input)
     is_new_turn = turn_hash != state.get("explicit_turn_hash") or state.get("turn_completed") is True
@@ -1453,6 +1456,9 @@ def _sync_explicit_turn_state(
     past its own sequence numbers or its hash was archived in a prior finished turn. Replays with
     old (`<= dispatch_prev_max_*`) or missing sequence numbers remain strictly rejected.
     """
+    if _scope.get().running:
+        # All events up to handoff belong to the same already activated dispatch.
+        return False, False, False
     raw_input = _extract_user_input(payload)
     step_idx = _step_idx(payload)
     inv_num = _invocation_num(payload)
@@ -1607,7 +1613,7 @@ def _sync_explicit_turn_state(
             changed = _record_bound_seqs(state, inv_num, step_idx) or changed
         return changed, False, False
 
-    is_explicit = _has_explicit_oh_bros_command(raw_input)
+    is_explicit = _scope.get().dual or _has_explicit_oh_bros_command(raw_input)
     if (
         current_hash is None
         and state.get("explicit_oh_bros") is True
@@ -1768,6 +1774,7 @@ def _sync_explicit_turn_state(
         state["stop_review_blocks"] = 0
         state["reminded_stop_review"] = False
         state["last_edit_at"] = None
+        state.pop("workspace_edits", None)
     return True, bool(had_prior_turn and is_explicit), stale_stop_behind_live
 
 
@@ -1859,7 +1866,7 @@ def _activate_explicit_session(
 ) -> None:
     """Best-effort: a real managed Oh-Bros execution (exec/invoke) opts this conversation in."""
     conversation_id = payload.get("conversationId")
-    if not isinstance(conversation_id, str) or not conversation_id.strip():
+    if not isinstance(conversation_id, str) or not conversation_id.strip() or _scope.get().running:
         return
     inv_num = _invocation_num(payload)
     step_idx = _step_idx(payload)
@@ -1884,6 +1891,7 @@ def _activate_explicit_session(
                 expected_task_workspace is not None
                 and isinstance(session_ws, str)
                 and session_ws
+                and not (_scope.get().dual and expected_task_workspace in _scope.get().roots)
                 and _normalize_root(session_ws) != expected_task_workspace
             ):
                 # The session is bound to another workspace: never activate a cross-repo task.
@@ -1971,11 +1979,10 @@ def _activate_explicit_session(
             if advanced:
                 _write_session(session_path, state)
 
-        snapshot: dict[str, str] | None = None
+        snapshot: dict[str, Any] | None = None
         scan_ok = True
-        if ws_root and _root_supports_dirty_scan(Path(ws_root), allow_p4=True):
-            dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
-            snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
+        if ws_root and (_scope.get().dual or _root_supports_dirty_scan(Path(ws_root), allow_p4=True)):
+            snapshot, scan_ok = _dirty_snapshot(ws_root)
 
         for attempt in range(2):
             retry = False
@@ -1986,6 +1993,7 @@ def _activate_explicit_session(
                     expected_task_workspace is not None
                     and isinstance(session_ws, str)
                     and session_ws
+                    and not (_scope.get().dual and expected_task_workspace in _scope.get().roots)
                     and _normalize_root(session_ws) != expected_task_workspace
                 ):
                     # A concurrent workspace binding moved this session: never activate cross-repo.
@@ -2165,15 +2173,15 @@ def _activate_explicit_session(
                     state["stop_review_blocks"] = 0
                     state["reminded_stop_review"] = False
                     state["last_edit_at"] = None
+                    state.pop("workspace_edits", None)
                     if snapshot is not None and _int_field(state.get("edit_seq")) == pre_edit_seq:
                         state["preexisting_dirty"] = snapshot
                         state["dirty_snapshotted"] = scan_ok
                     _write_session(session_path, state)
             if not retry:
                 break
-            if ws_root and _root_supports_dirty_scan(Path(ws_root), allow_p4=True):
-                dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
-                snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
+            if ws_root and (_scope.get().dual or _root_supports_dirty_scan(Path(ws_root), allow_p4=True)):
+                snapshot, scan_ok = _dirty_snapshot(ws_root)
 
 
 def _current_turn_is_explicit(payload: dict[str, Any]) -> bool:
@@ -2343,6 +2351,8 @@ def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
         or args.get("TargetFile")
         or args.get("FilePath")
         or args.get("AbsolutePath")
+        or args.get("file_path")
+        or args.get("target_file")
     )
     if not isinstance(target, str) or not target.strip():
         return workspace_root, None
@@ -2350,6 +2360,10 @@ def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     if not _is_core_source_file(source):
         return workspace_root, None
     base = Path(os.path.abspath(os.path.expanduser(raw_workspace))) if raw_workspace else Path.cwd()
+    if _scope.get().card:
+        base = _execution_dir(payload, args)
+        if not any(_inside(ws, base, target) for ws in _scope.get().roots):
+            return workspace_root, None
     absolute = Path(os.path.abspath(base / source))
     abs_lex = Path(os.path.normcase(str(absolute)))
     abs_real = Path(_normalize_root(str(absolute)))
@@ -2390,15 +2404,11 @@ def _external_task_ids(
         if "executor" in columns:
             external += " AND tasks.executor IS NOT 'native'"
         query = "SELECT tasks.task_id FROM tasks"
-        if workspace_root is not None:
+        if workspace_root is not None or _scope.get().roots or _scope.get().owner:
             query += " JOIN runs ON runs.run_id = tasks.run_id"
-            run_columns = {column[1] for column in conn.execute("PRAGMA table_info(runs)")}
-            conn.create_function("normalize_root", 1, _normalize_root)
-            root = "normalize_root(runs.project_root)"
-            if "norm_project_root" in run_columns:
-                root = f"COALESCE(runs.norm_project_root, {root})"
-            condition += f" AND {root} = ?"
-            parameters = (*parameters, workspace_root)
+            where, values = _run_filter(conn, workspace_root, purpose="lookup" if first_only else "remind")
+            condition += f" AND {where}"
+            parameters = (*parameters, *values)
         query += f" WHERE {external} AND ({condition})"
         query += " LIMIT 1" if first_only else " ORDER BY tasks.created_at, tasks.task_id"
         return [task_id for (task_id,) in conn.execute(query, parameters)]
@@ -2483,7 +2493,7 @@ def _pre_tool_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str | 
     args = tool_call["args"] if isinstance(tool_call.get("args"), dict) else {}
     # Unicode lookalikes (e.g. ſhell) must never match shell tool names via casefold.
     if name.isascii() and name.lower() in _SHELL_EXEC_TOOL_NAMES:
-        return name, args, str(args.get("CommandLine") or args.get("command") or "")
+        return name, args, str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
     return name, args, None
 
 
@@ -2499,10 +2509,676 @@ def _worker_hook_response(event: str, payload: dict[str, Any]) -> dict[str, str]
     return {"decision": "allow"} if event in ("pre-tool", "stop") else {}
 
 
+
+_PREPARE = ("oh_bros_prepare", "oh_bros_prepare_dag")
+_ENVELOPE = re.compile(
+    r"\[oh-bros-dispatch item_id=(\S+) dispatch_token=(\S+) dispatch_gen=([0-9]{1,18})\]"
+)
+_HOOK_ERRORS = (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+@dataclass
+class _HookScope:
+    owner: str = ""
+    card: dict[str, Any] | None = None
+    roots: tuple[str, ...] = ()
+    released: bool = False
+    stop_turn: str = ""
+    baseline: ReviewedBaseline | None = None
+    isolation_counts: dict[str, int] | None = None
+
+    @property
+    def running(self) -> bool:
+        return bool(self.card and self.card["state"] == "running")
+
+    @property
+    def dual(self) -> bool:
+        return len(self.roots) == 2
+
+
+# One synchronous hook invocation, including nested helpers. Reset even on exceptions/reentrant hooks.
+_scope: ContextVar[_HookScope] = ContextVar("hook_scope", default=_HookScope())
+
+
+def _host_id(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _ancestor_path(data: Path, cid: str) -> Path:
+    return data / "runtime" / "hook_ancestors" / (sha256(cid.encode()).hexdigest()[:32] + ".json")
+
+
+def _host_root(data: Path, payload: dict[str, Any], index: list[dict[str, Any]]) -> str:
+    cid = _host_id(payload, "conversationId")
+    declared = _host_id(payload, "rootConversationId")
+    parent = _host_id(payload, "parentConversationId")
+    active = {r["conversation_id"]: r for r in index if r["conversation_id"]}
+    seen: set[str] = set()
+    current = cid or parent or declared
+    while current:
+        if current in seen or len(seen) >= 64:
+            raise ValueError("ambiguous host ancestry")
+        seen.add(current)
+        path = _ancestor_path(data, current)
+        cached = json.loads(path.read_bytes()) if path.is_file() else {}
+        if not isinstance(cached, dict) or (cached and not isinstance(cached.get("root"), str)):
+            raise ValueError("invalid host ancestry")
+        prior = cached.get("root")
+        if prior and prior in active:
+            row = active[prior]
+            if cached.get("item") and (
+                cached["item"], cached["gen"], cached["project"]
+            ) != (row["item_id"], row["dispatch_gen"], row["norm_project_root"]):
+                raise ValueError("stale queue ancestry")
+        if current in active:
+            if (declared and declared != current) or (current == cid and parent):
+                raise ValueError("conflicting host roots")
+            return current
+        if prior and prior in active and parent and current == cid and parent != prior:
+            parent_link = _read_json_dict(_ancestor_path(data, parent))
+            if parent_link.get("root") != prior:
+                raise ValueError("conflicting parent")
+        if prior and prior in active and declared and prior != declared:
+            raise ValueError("conflicting cached root")
+        next_id = (parent if current == cid else "") or prior
+        if not next_id:
+            break
+        current = next_id
+    if declared and declared in seen and declared != current:
+        raise ValueError("cyclic host root")
+    root = declared or current
+    if root == cid and _is_trusted_subagent(payload):
+        return ""
+    return root
+
+
+def _remember_root(data: Path, cid: str, scope: _HookScope) -> None:
+    if not cid or not scope.owner or cid == scope.owner:
+        return
+    link: dict[str, Any] = {"root": scope.owner}
+    if scope.card:
+        link.update(item=scope.card["item_id"], gen=scope.card["dispatch_gen"], project=scope.card["norm_project_root"])
+    path = _ancestor_path(data, cid)
+    with _session_lock(path):
+        if _read_json_dict(path) != link:
+            _write_session(path, link)
+
+
+def _activate_queue_session(data: Path, cid: str, card: dict[str, Any]) -> None:
+    path = _session_path({"conversationId": cid}, data)
+    if not path:
+        raise ValueError("missing host identity")
+    generation = [card["item_id"], card["dispatch_gen"]]
+    with _session_lock(path):
+        state = _read_session(path)
+        if state.get("queue_generation") == generation:
+            return
+        state = _default_session()
+        state.update(queue_generation=generation, workspace_root=card["isolation_path"],
+                     explicit_oh_bros=True, explicit_ever=True, dirty_snapshotted=True,
+                     is_subagent=cid != card["conversation_id"])
+        _write_session(path, state)
+
+
+def _dispatch_header(payload: dict[str, Any]) -> re.Match[str] | None:
+    # Never search tool arguments, quoted lines or history for a dispatch credential.
+    keys: tuple[str, ...] = ("rootInitialPrompt", "initialPrompt", "lastUserInput")
+    if not _is_trusted_subagent(payload) or _host_id(payload, "rootConversationId") or _host_id(payload, "parentConversationId"):
+        keys += ("userPrompt", "prompt")
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            value = value[0].get("text")
+        if isinstance(value, str) and value:
+            match = _ENVELOPE.fullmatch(value.partition("\n")[0].removesuffix("\r"))
+            if match:
+                return match
+    return None
+
+
+def _running_scope(data: Path, payload: dict[str, Any]) -> _HookScope:
+    from oh_bros.queue import ag_bridge
+
+    try:
+        index = ag_bridge.read_running_flag(data)
+    except ag_bridge.BridgeError:
+        ag_bridge.rebuild_running_flag(_queue_hook_ledger(resolve_paths().db_path, read_only=False))
+        raise
+    owner = _host_root(data, payload, index)
+    cid = _host_id(payload, "conversationId")
+    header = _dispatch_header(payload)
+    matches = [r for r in index if (owner and owner == r["conversation_id"]) or (
+        header and (r["item_id"] == header[1] or r["dispatch_token"] == header[2])
+    )]
+    if not matches:
+        if index and not owner and _is_trusted_subagent(payload):
+            raise ValueError("unresolved dispatch")
+        return _HookScope(owner)
+    if len(matches) != 1 or not owner or not cid:
+        raise ValueError("ambiguous dispatch")
+    row = matches[0]
+    ledger = _queue_hook_ledger(resolve_paths().db_path, read_only=False)
+    if header and (header[1], header[2], int(header[3])) != (
+        row["item_id"], row["dispatch_token"], row["dispatch_gen"]
+    ):
+        raise ValueError("dispatch credential mismatch")
+    if not row["conversation_id"]:
+        from oh_bros.queue.dispatcher import bind_running_conversation
+
+        workspace = _workspace_root(payload)
+        if not header or (workspace and workspace not in (row["norm_project_root"], row["isolation_path"])):
+            raise ValueError("unverified dispatch project")
+        if not bind_running_conversation(
+            ledger, row["item_id"], row["dispatch_gen"], row["dispatch_token"], row["norm_project_root"], owner
+        ):
+            raise ValueError("dispatch already claimed")
+    with ag_bridge.runtime_lock(data, "queue_publish"):
+        card = ledger.get_queue_item(row["item_id"])
+    if not card or card["state"] != "running":
+        return _HookScope(owner)
+    if card["conversation_id"] != owner or any(
+        card[k] != row[k] for k in ("dispatch_gen", "dispatch_token", "isolation_path", "norm_project_root")
+    ):
+        raise ValueError("dispatch changed")
+    isolation = card["isolation_path"]
+    main = Path(card["norm_project_root"])
+    if (not Path(isolation).is_dir() or _normalize_root(isolation) != isolation
+            or Path(isolation).is_relative_to(main) or main.is_relative_to(Path(isolation))):
+        raise ValueError("invalid isolation")
+    scope = _HookScope(owner, card, (isolation,))
+    _remember_root(data, cid, scope)
+    if _host_id(payload, "rootConversationId") == owner:
+        # The first event can be a grandchild. Its host-supplied parent may
+        # subsequently emit a tool event without repeating the root ID.
+        _remember_root(data, _host_id(payload, "parentConversationId"), scope)
+    for session_id in {owner, cid}:
+        _activate_queue_session(data, session_id, card)
+    return scope
+
+
+def _foreground_scope(paths: OhBrosPaths, owner: str, payload: dict[str, Any]) -> _HookScope:
+    workspace = _workspace_root(payload)
+    if not workspace and owner and _pre_tool_call(payload)[0] in (*_PREPARE, "oh_bros_decide", "oh_bros_native_ack"):
+        path = _session_path({"conversationId": owner}, paths.data_dir)
+        if path and path.is_file():
+            cached = _read_json_dict(path).get("workspace_root")
+            if isinstance(cached, str) and cached:
+                workspace = _normalize_root(cached)
+    if owner and paths.db_path.is_file():
+        with suppress(sqlite3.Error), _queue_hook_ledger(paths.db_path, read_only=True)._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM queue_items WHERE conversation_id=? AND state='handed_off'", (owner,)
+            ).fetchone()
+            if row:
+                main = row["norm_project_root"]
+                if row["scope_released"]:
+                    return _HookScope(owner, roots=(main,), released=True)
+                return _HookScope(owner, dict(row), (main, row["isolation_path"]))
+    return _HookScope(owner, roots=(workspace,) if workspace else ())
+
+
+def _resume_foreground(paths: OhBrosPaths, payload: dict[str, Any], scope: _HookScope) -> None:
+    # Watcher handoff and interruption may have bypassed the normal Stop completion.
+    # Retire first-turn activation exactly once before the next activation can snapshot.
+    path = _session_path(payload, paths.data_dir)
+    if not path or not path.exists():
+        return
+    with _session_lock(path):
+        state = _read_session(path)
+        if state.pop("queue_generation", None) is None:
+            return
+        state.update(workspace_root=scope.roots[0], explicit_oh_bros=False, dirty_snapshotted=False,
+                     turn_completed=False, preexisting_dirty={}, core_files=[], edit_workspaces=[],
+                     seen_dirty_fingerprints={}, workspace_edits={}, last_edit_at=None)
+        _write_session(path, state)
+
+
+def _refresh_window(paths: OhBrosPaths, payload: dict[str, Any], scope: _HookScope) -> None:
+    if not all(os.environ.get("ANTIGRAVITY_" + k) for k in ("PROJECT_ID", "LS_ADDRESS", "CSRF_TOKEN")):
+        return
+    from oh_bros.queue import ag_bridge, dispatcher
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    root = scope.card["norm_project_root"] if scope.card else _workspace_root(payload)
+    if root:
+        if not paths.db_path.is_file():
+            Ledger(paths.db_path)
+        ledger = _queue_hook_ledger(paths.db_path, read_only=False)
+        ag_bridge.refresh_bridge(ledger, root)
+        dispatcher.quick_check_and_wake(ledger)
+
+
+_Hook = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+def _has_host_identity(payload: dict[str, Any]) -> bool:
+    return bool(
+        _host_id(payload, "conversationId") or _host_id(payload, "parentConversationId")
+        or _host_id(payload, "rootConversationId") or _dispatch_header(payload)
+    )
+
+
+def _write_data_dir() -> Path:
+    # On Windows resolving config, cache and every ancestor costs more than the
+    # entire ordinary-write budget. An absolute data override needs only one stat.
+    for key in ("OH_BROS_DATA_DIR", "PLUGIN_DATA"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            path = Path(raw)
+            if path.is_absolute() and ".." not in path.parts:
+                return path
+            return path.expanduser().resolve()
+    return resolve_paths().data_dir
+
+
+def _host_hook(event: str) -> Callable[[_Hook], _Hook]:
+    def decorate(handler: _Hook) -> _Hook:
+        @wraps(handler)
+        def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+            if event in ("pre-invocation", "stop"):
+                payload = _transcript_session_payload(payload)
+            name, args, _ = _pre_tool_call(payload)
+            write = event == "pre-tool" and name in WRITE_TOOL_NAMES
+            identified = _has_host_identity(payload)
+            # Identified file writes share the same fence and default allow regardless of cwd.
+            worker = (not write or not identified) and _is_worker_hook(payload)
+            if worker and not identified:
+                return _worker_hook_response(event, payload)
+            try:
+                known_paths = None if write or worker else resolve_paths()
+                data = _write_data_dir() if known_paths is None else known_paths.data_dir
+                flag = data / "runtime/queue_running.flag"
+                if flag.exists():
+                    scope = _running_scope(data, payload)
+                elif worker or write:
+                    scope = _HookScope()
+                else:
+                    scope = _HookScope(_host_root(data, payload, []))
+                if worker and not scope.running:
+                    return _worker_hook_response(event, payload)
+                if write and not scope.running:
+                    return {"decision": "allow"}
+                paths = known_paths or resolve_paths()
+                if not scope.running:
+                    scope = _foreground_scope(paths, scope.owner, payload)
+                    _remember_root(paths.data_dir, _host_id(payload, "conversationId"), scope)
+                if event in ("session-start", "pre-invocation", "stop") and not worker:
+                    with suppress(*_HOOK_ERRORS):
+                        _refresh_window(paths, payload, scope)
+                if scope.card or scope.released:
+                    if not scope.running and event in ("pre-invocation", "pre-tool"):
+                        _resume_foreground(paths, payload, scope)
+                    payload = {
+                        **payload, "cwd": payload.get("cwd") or _resolve_workspace_root(payload),
+                        "workspaceRoot": scope.roots[0], "workspacePaths": list(scope.roots),
+                    }
+                    if scope.owner != payload.get("conversationId"):
+                        payload["isSubagent"] = True
+                    if scope.running and event == "session-start":
+                        return {}
+            except _HOOK_ERRORS:
+                if event == "pre-tool":
+                    return {"decision": "deny"}
+                return {"decision": "continue"} if event == "stop" else {}
+
+            token = _scope.set(scope)
+            try:
+                if event == "stop" and scope.card:
+                    return _queue_stop(paths, payload, scope, handler)
+                if event == "pre-tool":
+                    try:
+                        if scope.running and scope.card and scope.card["requeue_requested"]:
+                            return {"decision": "deny"}
+                        if name == "oh_bros_queue":
+                            # Only the host hook sees trusted per-conversation ancestry.
+                            if args.get("action") in ("list", "status"):
+                                return _decision(True)
+                            if scope.running:
+                                return _decision(bool(scope.card and args.get("action") == "verify"
+                                                      and args.get("item_id") == scope.card["item_id"]))
+                            return _decision(bool(scope.owner) or not flag.exists())
+                        if name in (*_PREPARE, "oh_bros_decide"):
+                            return _guard_prepare(paths, name, args)
+                        if write:
+                            return _decision(_safe_targets(payload, args, scope.roots[0]))
+                        if scope.running and name.lower() in _SHELL_EXEC_TOOL_NAMES:
+                            return _queue_shell(paths, payload, args)
+                    except _HOOK_ERRORS:
+                        return {"decision": "deny"}
+                if event == "post-tool" and name in (*_PREPARE, "oh_bros_native_ack"):
+                    with suppress(*_HOOK_ERRORS):
+                        _bind_response(paths, payload, name, args)
+                    return {}
+                result = handler(payload)
+                if scope.running and name == "invoke_subagent" and result.get("decision") == "ask":
+                    return {"decision": "deny"}
+                return result
+            finally:
+                _scope.reset(token)
+        return dispatch
+    return decorate
+
+
+def _decision(allowed: bool) -> dict[str, Any]:
+    return {"decision": "allow" if allowed else "deny"}
+
+
+def _run_filter(
+    conn: sqlite3.Connection, workspace: str | None, *, exact: bool = False, purpose: str = "lookup",
+) -> tuple[str, tuple[Any, ...]]:
+    """One predicate for tasks, receipts, proofs and runs. Leases never confer ownership."""
+    scope = _scope.get()
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+    conn.create_function("normalize_root", 1, _normalize_root)
+    root = "normalize_root(runs.project_root)"
+    if "norm_project_root" in cols:
+        root = f"COALESCE(runs.norm_project_root, {root})"
+    roots = scope.roots if scope.roots and not exact else ((workspace,) if workspace else ())
+    where = f"{root} IN ({','.join('?' for _ in roots)})" if roots else "1"
+    if "origin_kind" not in cols:
+        return ("0", ()) if scope.card else (where, roots)
+    card = scope.card
+    if purpose == "conflict":
+        if scope.running or not roots:
+            return "0", ()
+        return (
+            f"runs.origin_kind='interactive' AND COALESCE(NULLIF(runs.logical_workspace_root,''),{root}) IN "
+            f"(SELECT ? UNION SELECT logical_workspace_root FROM runs WHERE {root}=?)",
+            (roots[0], roots[0]),
+        )
+    alternatives: list[str] = []
+    params: list[Any] = list(roots)
+    if not scope.owner and purpose == "lookup" and not scope.card:
+        # Legacy transcript callers supply a workspace but no hook identity.
+        return f"{where} AND runs.origin_kind='interactive' AND runs.owner_conversation_id=''", roots
+    if not scope.card and purpose == "dispatch":
+        # An explicit exec can take a transferable lease without transferring the
+        # immutable conversation owner or inheriting its reminders/proofs.
+        return f"{where} AND runs.origin_kind='interactive'", roots
+    if not scope.running:
+        blank = "runs.owner_conversation_id=''"
+        params.append(scope.owner)
+        if purpose != "remind":
+            blank += (
+                " AND NOT EXISTS (SELECT 1 FROM run_leases l WHERE l.run_id=runs.run_id "
+                "AND l.owner_id<>? AND julianday(l.expires_at)>julianday('now'))"
+            )
+            params.append(scope.owner)
+        if purpose in ("proof", "lookup", "guard"):
+            blank += (
+                " AND NOT EXISTS (SELECT 1 FROM runs other WHERE other.origin_kind='interactive' "
+                "AND other.norm_project_root=runs.norm_project_root AND other.owner_conversation_id NOT IN ('',?) "
+                "AND other.status='active')"
+            )
+            params.append(scope.owner)
+        alternatives.append(
+            f"(runs.origin_kind='interactive' AND ((runs.owner_conversation_id<>'' AND runs.owner_conversation_id=?) "
+            f"OR ({blank})))"
+        )
+    if card:
+        queue = (
+            "(runs.origin_kind='queue' AND runs.queue_item_id=? AND runs.queue_dispatch_gen=? "
+            "AND runs.norm_project_root=?"
+        )
+        params.extend((card["item_id"], card["dispatch_gen"], card["isolation_path"]))
+        if not scope.running:
+            queue += " AND runs.owner_conversation_id=?"
+            params.append(scope.owner)
+        alternatives.append(queue + ")")
+    return f"{where} AND ({' OR '.join(alternatives)})", tuple(params)
+
+
+def _authorized_run(
+    db_path: Path, run_id: str, *, workspace: str | None = None, task_id: str = "", bind: bool = False,
+    native: bool = False, new: bool = False, dispatch: bool = False, lease_check: bool = False,
+) -> bool:
+    scope = _scope.get()
+    if not db_path.is_file():
+        return new and not scope.running
+    adapter = _existing_hook_ledger if lease_check else _queue_hook_ledger
+    with adapter(db_path, read_only=True)._tx() as conn:
+        if task_id:
+            task = conn.execute("SELECT run_id, agent_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not task or (run_id and task["run_id"] != run_id) or (native and not task["agent_id"].startswith("native:")):
+                return False
+            run_id = task["run_id"]
+        if not conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+            return new
+        purpose = "dispatch" if dispatch else ("bind" if bind else "guard")
+        condition, params = _run_filter(conn, workspace, purpose=purpose)
+        run = conn.execute(f"SELECT * FROM runs WHERE run_id=? AND {condition}", (run_id, *params)).fetchone()
+        if not run or (workspace and _normalize_root(run["project_root"]) != workspace):
+            return False
+        if scope.card and _normalize_root(run["project_root"]) != run["norm_project_root"]:
+            return False
+        if "origin_kind" not in run.keys():
+            return not scope.card
+        if run["origin_kind"] == "queue":
+            if new and not workspace:
+                return False
+            return bool(scope.card and not scope.card["requeue_requested"] and (
+                scope.running or not new or run["applied_state"] == "unapplied"
+            ))
+        if not bind or (dispatch and run["owner_conversation_id"]):
+            return True
+        if not scope.owner or (not scope.roots and not (dispatch and workspace)):
+            return False
+    return _queue_hook_ledger(db_path, read_only=False).bind_interactive_run_owner(run_id, scope.owner)
+
+
+def _guard_prepare(paths: OhBrosPaths, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    scope = _scope.get()
+    prepare = name in _PREPARE
+    raw = args.get("project_root")
+    root = _normalize_root(raw) if isinstance(raw, str) and raw.strip() else None
+    if scope.running and (args.get("override_reason") or (prepare and root != scope.roots[0])):
+        return _decision(False)
+    if root and scope.roots and root not in scope.roots:
+        return _decision(False)
+    run_id = args.get("run_id") or ""
+    if not isinstance(run_id, str) or (not prepare and not run_id):
+        return _decision(False)
+    if paths.db_path.is_file() and root and not scope.running:
+        with _queue_hook_ledger(paths.db_path, read_only=True)._tx() as conn:
+            if conn.execute(
+                "SELECT 1 FROM queue_items WHERE isolation_path=? AND state='running'", (root,)
+            ).fetchone():
+                return _decision(False)
+    if prepare and not run_id:
+        return _decision(True)
+    if (not scope.roots or not scope.owner) and paths.db_path.is_file():
+        with _queue_hook_ledger(paths.db_path, read_only=True)._tx() as conn:
+            if conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                return _decision(False)
+    return _decision(_authorized_run(paths.db_path, run_id, workspace=root, new=prepare))
+
+
+def _failed_response(value: dict[str, Any]) -> bool:
+    return bool(
+        value.get("isError") or value.get("error")
+        or value.get("ok", True) is not True or value.get("success", True) is not True
+        or str(value.get("status", "")).lower() in {"failed", "error", "cancelled", "canceled"}
+    )
+
+
+def _bind_response(paths: OhBrosPaths, payload: dict[str, Any], name: str, args: dict[str, Any]) -> None:
+    scope = _scope.get()
+    if not scope.owner or scope.running or _failed_response(payload):
+        return
+    value = payload.get("toolResponse", payload.get("toolResult", payload.get("result", payload.get("toolOutput"))))
+    for _ in range(6):
+        if isinstance(value, str):
+            value = json.loads(value)
+        elif isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        elif isinstance(value, dict):
+            if _failed_response(value):
+                return
+            if "run_id" in value:
+                break
+            if name == "oh_bros_native_ack" and value.get("ok") is True and "content" not in value:
+                value = {**value, "run_id": args.get("run_id")}
+                break
+            value = next((value[k] for k in ("structuredContent", "content", "text", "result", "output") if k in value), None)
+        else:
+            return
+    if not isinstance(value, dict):
+        return
+    run_id = value.get("run_id")
+    if not isinstance(run_id, str) or not run_id or (args.get("run_id") and args["run_id"] != run_id):
+        return
+    ack = name == "oh_bros_native_ack"
+    task_id = (value.get("task_id") or args.get("task_id")) if ack else ""
+    if not isinstance(task_id, str) or (ack and (not task_id or args.get("task_id", task_id) != task_id)):
+        return
+    supplied = args.get("project_root")
+    root = _normalize_root(supplied) if isinstance(supplied, str) and supplied.strip() else None
+    _authorized_run(paths.db_path, run_id, workspace=root, task_id=task_id, bind=True, native=ack)
+
+
+def _execution_dir(payload: dict[str, Any], args: dict[str, Any]) -> Path:
+    values = [v for k, v in args.items() if k.lower().replace("_", "") in {"cwd", "workdir", "workingdir", "workingdirectory"}]
+    if not values:
+        # The queue wrapper preserved the original host directory in cwd.
+        # A missing directory cannot make a relative target isolation-local.
+        if not payload.get("cwd"):
+            return Path()
+        values = [payload["cwd"]]
+    if len(values) != 1 or not isinstance(values[0], str) or not Path(values[0]).is_absolute():
+        raise ValueError("unknown execution directory")
+    return Path(values[0])
+
+
+def _inside(root: str, cwd: Path, raw: str, *, directory: bool = False) -> bool:
+    if not raw.strip() or "\0" in raw or raw.startswith(("~", "\\\\", "//")):
+        return False
+    path = cwd / Path(raw.replace("\\", "/"))
+    if ".." in path.parts or ":" in str(path)[len(path.anchor):]:
+        return False
+    base = Path(root)
+    if not path.is_relative_to(base) or _has_reparse_or_symlink_ancestor(path, stop_at=base):
+        return False
+    # Resolve the nearest existing ancestor strictly. Missing leaves are legitimate edits.
+    existing = path
+    while True:
+        try:
+            existing.lstat()
+            break
+        except FileNotFoundError:
+            if existing == base:
+                return False
+            existing = existing.parent
+    resolved = existing.resolve(strict=True) / path.relative_to(existing)
+    if not resolved.is_relative_to(base) or (not directory and resolved == base):
+        return False
+    return not any(part.lower().rstrip(". ") in {".git", ".baseline", "base_manifest.json"}
+                   for part in resolved.relative_to(base).parts)
+
+
+def _safe_targets(payload: dict[str, Any], args: dict[str, Any], root: str) -> bool:
+    cwd = _execution_dir(payload, args)
+    keys = {"path", "filepath", "targetfile", "absolutepath", "file", "target", "targetpath",
+            "paths", "files", "filepaths", "targetfiles", "targets"}
+    targets: list[str] = []
+
+    def visit(obj: Any, target: bool = False) -> None:
+        if isinstance(obj, dict):
+            before = len(targets)
+            for key, value in obj.items():
+                visit(value, key.replace("_", "").lower() in keys)
+            if target and before == len(targets):
+                raise ValueError("unresolved batch entry")
+        elif isinstance(obj, list):
+            for child in obj:
+                visit(child, target)
+        elif target:
+            if not isinstance(obj, str):
+                raise ValueError("invalid target")
+            targets.append(obj)
+
+    visit(args)
+    return bool(targets) and all(_inside(root, cwd, target) for target in targets)
+
+
+def _queue_shell(paths: OhBrosPaths, payload: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    scope = _scope.get()
+    card = scope.card
+    assert card
+    root = scope.roots[0]
+    cmd = _pre_tool_call(payload)[2] or ""
+    if sum(bool(args.get(k)) for k in ("CommandLine", "command", "cmd")) != 1:
+        return _decision(False)
+    if any(k.lower().replace("_", "") in {"env", "environment", "environmentvariables", "envvars"} and v
+           for source in (args, payload) for k, v in source.items()):
+        return _decision(False)
+    if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        return _decision(False)
+    if any(c in cmd for c in "\n\r;|<>$%{}()[]\x00" + chr(96)) or "&" in cmd.lstrip().removeprefix("&"):
+        return _decision(False)
+    if match := _ALLOWED_EXEC_RE.fullmatch(cmd):
+        task_id = match[1].lower()
+        if not _is_live_ledger_task(paths.db_path, task_id, root):
+            return _decision(False)
+        _auto_lease_run(payload, task_id=task_id)
+        return _decision(True)
+    if re.fullmatch(_OH_BROS_PREFIX + r"queue[ \t]+verify[ \t]+" + re.escape(card["item_id"]) + r"[ \t]*", cmd):
+        return _decision(True)
+    apply = re.fullmatch(_OH_BROS_PREFIX + r"apply[ \t]+([\w.-]+)[ \t]+--mode[ \t]+apply[ \t]*", cmd)
+    if apply:
+        return _decision(bool(_SAFE_RUN_ID_RE.fullmatch(apply[1])) and
+                         _authorized_run(paths.db_path, apply[1], workspace=root))
+    words = [v for v, _, _ in _tokenize_segment_with_spans(cmd, require_closed=True)]
+    if not words or any(not w or w.startswith("@") or "=" in w for w in words):
+        return _decision(False)
+    cwd = _execution_dir(payload, args)
+    tool, *rest = words
+    if tool in {"pwd", "ls", "dir", "cat", "head", "tail", "wc", "Get-Location", "Get-Content", "Get-ChildItem"}:
+        return _decision(all(not t.startswith("-") or t in {"-a", "-l", "-la", "-n", "-Force"} for t in rest))
+    if tool == "rg":
+        return _decision(bool(rest) and all(not t.startswith("-") or t in {"-n", "-i", "-l", "--files", "--"}
+                                            for t in rest))
+    if tool == "p4":
+        return _decision(bool(rest) and rest[0] in {"info", "opened", "have", "where", "files", "fstat"}
+                         and all(not t.startswith("-") for t in rest[1:]))
+    if tool == "git":
+        if len(rest) >= 3 and rest[0] == "-C":
+            cwd, rest = cwd / rest[1], rest[2:]
+        if not rest:
+            return _decision(False)
+        verb, *rest = rest
+        if verb in {"status", "diff", "log", "show", "rev-parse", "ls-files", "branch"}:
+            if verb == "branch":
+                return _decision(rest == ["--show-current"])
+            flags = {"-s", "-z", "--short", "--stat", "--cached", "--staged", "--name-only", "--oneline",
+                     "--no-ext-diff", "--show-toplevel", "--porcelain", "--", "-1", "--check", "--no-pager"}
+            return _decision(all(not t.startswith("-") or t in flags for t in rest))
+        return _decision(verb == "add" and (Path(root) / ".git").is_file() and _inside(root, cwd, ".", directory=True) and
+                         all(t in {"--", "-A"} or (not t.startswith("-") and _inside(root, cwd, t, directory=True))
+                             for t in rest))
+    if not _inside(root, cwd, ".", directory=True):
+        return _decision(False)
+    if tool == "uv" and rest[:2] == ["run", "--frozen"]:
+        rest = rest[2:]
+        if rest[:2] == ["--extra", "dev"]:
+            rest = rest[2:]
+        if not rest:
+            return _decision(False)
+        tool, *rest = rest
+    if tool in {"python", "python3"} and rest[:1] == ["-m"] and len(rest) >= 2:
+        tool, *rest = rest[1:]
+    if tool == "ruff" and rest[:1] == ["check"]:
+        rest = rest[1:]
+    elif tool != "pytest":
+        return _decision(False)
+    return _decision(all(t in {"-q", "-v", "-x", "--quiet", "--no-cache"} or (
+        not t.startswith("-") and _inside(root, cwd, t, directory=True)
+    ) for t in rest))
+
+
+@_host_hook("session-start")
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Initialize session state; inject the roster ONLY when Oh-Bros was explicitly invoked."""
-    if _is_worker_hook(payload):
-        return _worker_hook_response("session-start", payload)
     _record_host_model(payload)
     paths = resolve_paths()
     ensure_dirs(paths)
@@ -2515,7 +3191,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     explicit_active = False
     snapshot_turn_seq = 0
     preexisting_dirty: dict[str, str] | None = None
-    if session_path is not None and ws_root:
+    if session_path is not None and ws_root and not _scope.get().dual:
         # ONLY a genuinely brand-new session may snapshot. A late-arriving SessionStart after an
         # explicit PreInvocation (or shell writes) must never whitelist post-start edits as
         # preexisting dirty. PreInvocation never creates a session file on empty sessions, so a
@@ -2578,7 +3254,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         explicit_active = raw_input is not None and _has_explicit_oh_bros_command(raw_input)
 
-    if trusted_subagent or already_subagent or has_token:
+    if _scope.get().dual or trusted_subagent or already_subagent or has_token:
         return {}
 
     if not explicit_active:
@@ -3042,7 +3718,8 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
                 + ("runs.norm_project_root AS norm_project_root " if has_norm_root else "NULL AS norm_project_root ")
                 + f"FROM tasks JOIN runs ON runs.run_id = tasks.run_id WHERE tasks.task_id IN ({placeholders})"
             )
-            for row in conn.execute(query, all_tids):
+            where, params = _run_filter(conn, workspace_root, purpose="bind")
+            for row in conn.execute(query + f" AND {where}", (*all_tids, *params)):
                 info = dict(row)
                 if info.get("integration_worktree") and (info.get("task_access") == "read_only" or not has_access):
                     info["integration_seq"] = conn.execute(
@@ -3096,7 +3773,7 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
             if workspace_root is not None:
                 raw_norm = row.get("norm_project_root")
                 task_root = str(raw_norm) if isinstance(raw_norm, str) and raw_norm else _normalize_root(str(row["project_root"]))
-                if task_root != workspace_root:
+                if task_root not in (_scope.get().roots or (workspace_root,)):
                     return {
                         "decision": "deny",
                         "reason": f"Task `{tid}` belongs to a different workspace (`{row['project_root']}`).",
@@ -3190,11 +3867,8 @@ def _live_ledger_task_workspace(
                     f"SELECT tasks.state, {root_expr} AS task_ws FROM tasks "
                     "JOIN runs ON runs.run_id = tasks.run_id WHERE tasks.task_id = ?"
                 )
-                params: tuple[str, ...] = (task_id,)
-                if workspace_root is not None:
-                    query += f" AND {root_expr} = ?"
-                    params = (task_id, workspace_root)
-                row = conn.execute(query, params).fetchone()
+                where, values = _run_filter(conn, workspace_root, purpose="dispatch")
+                row = conn.execute(query + f" AND {where}", (task_id, *values)).fetchone()
             elif workspace_root is None:
                 # Legacy schema without `runs.project_root`: existence/liveness only.
                 row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
@@ -3213,9 +3887,18 @@ def _is_live_ledger_task(db_path: Path, task_id: str, workspace_root: str | None
     return _live_ledger_task_workspace(db_path, task_id, workspace_root)[0]
 
 
-@lru_cache(maxsize=2)  # Reuse the lightweight adapters across transcript rows, never their connections.
 def _existing_hook_ledger(db_path: Path, *, read_only: bool) -> Ledger:
     """Use ledger transactions without migrations or lock waits on the hook path."""
+    return _hook_ledger(db_path, read_only=read_only, timeout=0)
+
+
+def _queue_hook_ledger(db_path: Path, *, read_only: bool) -> Ledger:
+    """Allow brief writer contention for queue transitions and ownership backfills."""
+    return _hook_ledger(db_path, read_only=read_only, timeout=0.25 if read_only else 1.5)
+
+
+@lru_cache(maxsize=4)  # Cache adapters by mode and timeout, never their connections.
+def _hook_ledger(db_path: Path, *, read_only: bool, timeout: float) -> Ledger:
     from oh_bros.storage.sqlite_ledger import Ledger
 
     class HookLedger(Ledger):
@@ -3225,7 +3908,7 @@ def _existing_hook_ledger(db_path: Path, *, read_only: bool) -> Ledger:
         def _connect(self) -> sqlite3.Connection:
             mode = "ro" if read_only else "rw"
             conn = sqlite3.connect(
-                f"{self.db_path.resolve().as_uri()}?mode={mode}", uri=True, isolation_level=None, timeout=0,
+                f"{self.db_path.resolve().as_uri()}?mode={mode}", uri=True, isolation_level=None, timeout=timeout,
             )
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
@@ -3275,7 +3958,7 @@ def _lease_command_target(cmd: str) -> tuple[str, str] | None:
 
 
 def _auto_lease_run(payload: dict[str, Any], *, run_id: str | None = None, task_id: str | None = None) -> None:
-    owner = payload.get("conversationId") or payload.get("conversation_id")
+    owner = _scope.get().owner or payload.get("conversationId") or payload.get("conversation_id")
     if not isinstance(owner, str) or not owner.strip():
         return
     from oh_bros.storage.sqlite_ledger import ConflictError
@@ -3300,7 +3983,10 @@ def _auto_lease_run(payload: dict[str, Any], *, run_id: str | None = None, task_
                     return
                 workspace = state.get("workspace_root")
         run = ledger.get_run(run_id)
-        if not run or (workspace and (run.get("norm_project_root") or _normalize_root(run["project_root"])) != workspace):
+        if not run or not _authorized_run(
+            paths.db_path, run_id, workspace=None if _scope.get().dual else workspace, dispatch=bool(task_id),
+            lease_check=True,
+        ):
             return
         lease = ledger.get_run_lease(run_id)
         if not lease:
@@ -3309,10 +3995,9 @@ def _auto_lease_run(payload: dict[str, Any], *, run_id: str | None = None, task_
             ledger.renew_run_lease(run_id, owner_id=owner)
 
 
+@_host_hook("pre-tool")
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate `run_command` (allow `oh-bros exec`, block direct CLIs) and `invoke_subagent`."""
-    if _is_worker_hook(payload):
-        return _worker_hook_response("pre-tool", payload)
     _record_host_model(payload)
     tool_name, args, cmd = _pre_tool_call(payload)
 
@@ -3367,10 +4052,22 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
             live, task_ws = _live_ledger_task_workspace(
                 resolve_paths().db_path, task_id, effective_ws
             )
+            if live and effective_ws and task_ws != effective_ws and not _scope.get().dual:
+                live = False
             if live:
+                if _scope.get().owner and task_ws:
+                    try:
+                        if not _authorized_run(
+                            resolve_paths().db_path, "", workspace=task_ws, task_id=task_id, bind=True, dispatch=True,
+                        ):
+                            return _decision(False)
+                    except _HOOK_ERRORS:
+                        return _decision(False)
                 _activate_explicit_session(payload, expected_task_workspace=task_ws)
                 _auto_lease_run(payload, task_id=task_id)
             else:
+                if _scope.get().dual or _scope.get().released:
+                    return _decision(False)
                 _sync_existing_session_passthrough(payload)
         else:
             _sync_existing_session_passthrough(payload)
@@ -3550,17 +4247,11 @@ def _active_native_review_tasks(
         if task_id is not None:
             conditions.append("tasks.task_id = ?")
             parameters.append(task_id)
-        if workspace_root:
-            # Even with an explicit task token, a payload-declared workspace must match the run's
-            # project root: a token from repo A must never harvest reads performed in repo B.
-            conn.create_function("normalize_root", 1, _normalize_root)
-            root_expr = "normalize_root(runs.project_root)"
-            if "norm_project_root" in run_cols:
-                root_expr = f"COALESCE(runs.norm_project_root, {root_expr})"
-            conditions.append(f"{root_expr} = ?")
-            parameters.append(workspace_root)
+        where, params = _run_filter(conn, workspace_root, purpose="bind")
+        conditions.append(where)
+        parameters.extend(params)
         query = (
-            "SELECT tasks.task_id, tasks.run_id, tasks.attempt, tasks.state "
+            "SELECT tasks.task_id, tasks.run_id, tasks.attempt, tasks.state, runs.project_root "
             "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
             f"WHERE {' AND '.join(conditions)} "
             "ORDER BY tasks.created_at, tasks.task_id"
@@ -3598,6 +4289,10 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
     rows = _active_native_review_tasks(paths.db_path, _payload_task_id(payload), workspace_root)
     if not rows:
         return
+    if _scope.get().card:
+        workspace_root = rows[0]["project_root"]
+        if not _inside(workspace_root, Path(workspace_root), raw_path):
+            return
     recorded_path = raw_path
     if workspace_root:
         # Receipts are version-bound to the reviewed tree: store an absolute path resolved against
@@ -3638,10 +4333,9 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
                 stream.write(line)
 
 
+@_host_hook("post-tool")
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Track direct core-source edits only while an explicit Oh-Bros turn is active."""
-    if _is_worker_hook(payload):
-        return _worker_hook_response("post-tool", payload)
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         _record_native_review_read(payload)
@@ -3655,7 +4349,8 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
             if session_path is not None:
                 source_fp = _content_fingerprint(source_path) if source_path is not None else None
                 with _session_lock(session_path):
-                    state = _load_session(session_path, workspace_root)
+                    scope = _scope.get()
+                    state = _load_session(session_path, scope.roots[0] if scope.card else workspace_root)
                     if _extract_user_input(payload) is None and state.get("turn_completed") is True:
                         # A text-less PostToolUse belongs to the finished turn: it must never
                         # mutate edit counters, fingerprints, or core_files.
@@ -3678,7 +4373,8 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
                                 state["core_files"] = sorted(core_files | {source_path})
                             raw_pre = state.get("preexisting_dirty")
                             if isinstance(raw_pre, dict):
-                                raw_pre.pop(_normalize_root(source_path), None)
+                                base_map = raw_pre.get(workspace_root, {}) if scope.dual else raw_pre
+                                base_map.pop(_normalize_root(source_path), None)
                             edit_ws = workspace_root or state.get("workspace_root")
                             if isinstance(edit_ws, str) and edit_ws:
                                 raw_ews = state.get("edit_workspaces")
@@ -3693,9 +4389,13 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
                                 fp_key = _fingerprint_key(
                                     source_path, key_root if isinstance(key_root, str) and key_root else None
                                 )
+                                if scope.card:
+                                    fp_key = _normalize_root(source_path)
                                 seen_fps[fp_key] = source_fp
                                 state["seen_dirty_fingerprints"] = seen_fps
                             state["last_edit_at"] = _utc_now_iso()
+                            if scope.card:
+                                state.setdefault("workspace_edits", {})[edit_ws] = state["last_edit_at"]
                             state["edit_seq"] = _int_field(state.get("edit_seq")) + 1
                             state["stop_review_blocks"] = 0
                             state["reminded_stop_review"] = False
@@ -3730,16 +4430,15 @@ def _host_transcript_polling_enabled(paths: OhBrosPaths) -> bool:
     return not isinstance(host, dict) or host.get("transcript_polling") is not False
 
 
-def _bound_run_ids(db_path: Path, workspace_root: str | None) -> list[str]:
+def _bound_run_ids(db_path: Path, workspace_root: str | None, *, conflict: bool = False) -> list[str]:
     """Use the explicit conversation's workspace. Never fall back to global runs."""
     if not workspace_root or not db_path.is_file():
         return []
     with closing(_connect_readonly(db_path)) as conn:
-        conn.create_function("normalize_root", 1, _normalize_root)
+        where, params = _run_filter(conn, workspace_root, purpose="conflict" if conflict else "lookup")
         rows = conn.execute(
             "SELECT run_id FROM runs WHERE status = 'active' AND applied_state != 'applied' "
-            "AND COALESCE(norm_project_root, normalize_root(project_root)) = ? ORDER BY updated_at DESC, run_id",
-            (workspace_root,),
+            f"AND {where} ORDER BY updated_at DESC, run_id", params,
         )
         return [run_id for (run_id,) in rows if _SAFE_RUN_ID_RE.fullmatch(run_id)]
 
@@ -4218,10 +4917,9 @@ def _host_pressure_hint_step(
     return {"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": user_markdown}}}, True
 
 
+@_host_hook("pre-invocation")
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """Sync the current turn; inject roster/delegation hints ONLY in explicit Oh-Bros turns."""
-    if _is_worker_hook(payload):
-        return _worker_hook_response("pre-invocation", payload)
     payload = _transcript_session_payload(payload)
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
@@ -4233,7 +4931,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         trusted_subagent = _is_trusted_subagent(payload)
         has_token = _has_oh_bros_task_token(payload)
         pending_input = _extract_user_input(payload)
-        pending_explicit = pending_input is not None and _has_explicit_oh_bros_command(pending_input)
+        pending_explicit = pending_input is not None and (_scope.get().dual or _has_explicit_oh_bros_command(pending_input))
         inv_num = _invocation_num(payload)
         step_idx = _step_idx(payload)
 
@@ -4275,9 +4973,9 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 pending_explicit and (not existed or state.get("dirty_snapshotted") is not True)
             )
             needs_baseline = bool(
-                baseline_candidate
+                baseline_candidate and not _scope.get().running
                 and ws_root
-                and _root_supports_dirty_scan(Path(ws_root), allow_p4=True)
+                and (_scope.get().dual or _root_supports_dirty_scan(Path(ws_root), allow_p4=True))
             )
             if needs_baseline:
                 pre_turn_seq = _int_field(state.get("turn_seq"))
@@ -4315,10 +5013,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             expected_turn_seq = _int_field(state.get("turn_seq"))
 
         if needs_baseline and ws_root:
-            dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
-            snapshot = (
-                {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
-            )
+            snapshot, scan_ok = _dirty_snapshot(ws_root)
             raced_turn = False
             for attempt in range(2):
                 retry = False
@@ -4389,10 +5084,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                         expected_turn_seq = _int_field(state.get("turn_seq"))
                 if not retry:
                     break
-                dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
-                snapshot = (
-                    {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
-                )
+                snapshot, scan_ok = _dirty_snapshot(ws_root)
             if raced_turn:
                 with _session_lock(session_path):
                     state = _read_session(session_path)
@@ -4506,12 +5198,14 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     intent_steps, intent_changed = _check_intent_revision_steps(paths, bound_run_ids, state)
                     steps.extend(intent_steps)
                     changed |= intent_changed
-                    lease_steps, lease_changed = _check_run_lease_conflict_steps(
-                        paths, conversation_id=str(payload.get("conversationId") or ""),
-                        bound_run_ids=bound_run_ids, state=state,
-                    )
-                    steps.extend(lease_steps)
-                    changed |= lease_changed
+                    if not _scope.get().running:
+                        lease_steps, lease_changed = _check_run_lease_conflict_steps(
+                            paths, conversation_id=_scope.get().owner,
+                            bound_run_ids=_bound_run_ids(paths.db_path, state.get("workspace_root"), conflict=True),
+                            state=state,
+                        )
+                        steps.extend(lease_steps)
+                        changed |= lease_changed
                     hint, hint_changed = _host_pressure_hint_step(
                         paths, conversation_id=str(payload.get("conversationId") or ""),
                         bound_run_ids=bound_run_ids, turn_seq=expected_turn_seq, state=state,
@@ -4533,7 +5227,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 def _prepared_task_ids(db_path: Path, workspace_root: str | None, started_at: str | None = None) -> list[str]:
     condition = "tasks.state = 'prepared'"
     parameters: tuple[str, ...] = ()
-    if started_at is not None:
+    if started_at is not None and not _scope.get().running:
         condition += " AND tasks.created_at >= ?"
         parameters = (started_at,)
     return _external_task_ids(db_path, condition, parameters, workspace_root)
@@ -4633,6 +5327,16 @@ def _count_git_changed_lines(
     `repo_top` may be supplied when the caller already resolved the Git top-level (Stop fast path),
     avoiding a redundant `git rev-parse --show-toplevel`.
     """
+    if workspace_root:
+        try:
+            root = Path(workspace_root)
+            if card := _isolation_card(root):
+                counts = _scope.get().isolation_counts
+                if counts is None:
+                    counts = {_normalize_root(k): v for k, v in _isolation_delta(root, card).items()}
+                return sum(counts.get(_normalize_root(p), 0) for p in core_files)
+        except _HOOK_ERRORS:
+            return _STOP_FAST_PATH_LINE_LIMIT + 1
     if not core_files:
         return 0
     if repo_top is None:
@@ -4841,7 +5545,199 @@ def _detect_p4_info_for_hooks(root: Path) -> Any:
         return P4WorkspaceInfo(False)
 
 
+
+def _isolation_card(root: Path) -> dict[str, Any] | None:
+    scope = _scope.get()
+    if scope.card:
+        return scope.card if _lexical_path_key(root) == scope.card["isolation_path"] else None
+    # Direct scan callers may not be in a hook. A manifest alone cannot select this backend.
+    if root.parent.name != "queue_snapshots" and not (root / "base_manifest.json").is_file():
+        return None
+    db = resolve_paths().db_path
+    if db.is_file():
+        return _queue_hook_ledger(db, read_only=True).get_queue_item_for_isolation(root)
+    return None
+
+
+def _isolation_delta(root: Path, card: dict[str, Any]) -> dict[str, int]:
+    """Absolute core paths and added + deleted lines against the latest proven tree."""
+    from oh_bros.queue import dispatcher as d
+    from oh_bros.queue.prescan import _local, _p4_changes
+
+    scope = _scope.get()
+    baseline = scope.baseline
+    counts: dict[str, int] = {}
+
+    def core(name: str) -> bool:
+        path = Path(name)
+        return _is_core_source_file(path) and not any(part.lower() in _IGNORED_DIRS for part in path.parts[:-1])
+
+    if not root.is_dir() or _normalize_root(str(root)) != card["isolation_path"]:
+        raise ValueError("isolation root moved")
+    if card["base_fingerprint"].startswith("p4:"):
+        d.validate_snapshot_pin(root, card)
+        if not (root / ".baseline").is_dir():
+            raise ValueError("missing baseline copies")
+        if not baseline or baseline.files is None or baseline.snapshot is None:
+            for change in _p4_changes(root, card["base_fingerprint"]):
+                if core(change.path):
+                    counts[str(root / change.path)] = d._lines(change.old or b"", change.new or b"")
+            return counts
+        current = d._snapshot_files(root)
+        for name in current.keys() | baseline.files.keys():
+            if not core(name) or current.get(name) == baseline.files.get(name):
+                continue
+            old = _local(baseline.snapshot, name).read_bytes() if name in baseline.files else b""
+            if name in baseline.files and sha256(old).hexdigest() != baseline.files[name]:
+                raise ValueError("reviewed snapshot changed")
+            new = _local(root, name).read_bytes() if name in current else b""
+            counts[str(root / name)] = d._lines(old, new)
+        return counts
+
+    def git(*args: str) -> list[str]:
+        result = _run_git_stop(root, list(args))
+        if result.returncode or "\ufffd" in result.stdout:
+            raise ValueError("unavailable queue diff")
+        return [part for part in result.stdout.split("\0") if part]
+
+    if not (root / ".git").exists() or any(
+        os.environ.get(k) for k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+    ):
+        raise ValueError("unverified Git workspace")
+    ref = baseline.fingerprint if baseline else card["base_fingerprint"]
+    if not re.fullmatch("[a-f0-9]{40,64}", ref):
+        raise ValueError("unknown queue tree")
+    current_tree = d.live_tree(root)
+    for entry in git("diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ref, current_tree, "--"):
+        added, removed, name = entry.split("\t", 2)
+        if core(name):
+            count = int(added) + int(removed) if added.isdigit() and removed.isdigit() else 51
+            counts[str(root / name)] = count
+    return counts
+
+
+def _dirty_snapshot(workspace: str) -> tuple[dict[str, Any], bool]:
+    scope = _scope.get()
+    snapshot: dict[str, Any] = {}
+    valid = True
+    for root in scope.roots if scope.dual else (workspace,):
+        dirty, ok = _discover_dirty_core_files_compat(root, confirmed_p4=True)
+        valid &= ok
+        values = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty} if ok else {}
+        if not scope.dual:
+            return values, ok
+        snapshot[root] = values
+    return snapshot, valid
+
+
+def _queue_gate(
+    paths: OhBrosPaths, state: dict[str, Any], started_at: str, seen: dict[str, str],
+) -> tuple[dict[str, Any] | None, dict[str, str], dict[str, str], str | None]:
+    """Stop Phase 2. Each root has its own baseline, edit clock, and review obligation."""
+    from oh_bros.queue import dispatcher
+
+    scope = _scope.get()
+    card = scope.card
+    assert card
+    clocks = dict(state.get("workspace_edits") or {})
+    updated: dict[str, str] = {}
+    bumped = None
+    passed = True
+    family = resolve_host_native_family(paths)[0]
+    for root in scope.roots:
+        isolation = root == card["isolation_path"]
+        tops: list[Path] = []
+        dirty: list[str] = []
+        ok = False
+        if isolation:
+            try:
+                scope.baseline = dispatcher.compute_reviewed_isolation_baseline(
+                    _queue_hook_ledger(paths.db_path, read_only=True), card["item_id"]
+                )
+            except _HOOK_ERRORS:
+                scope.baseline = None
+        try:
+            dirty, ok = _discover_dirty_core_files_compat(root, tops)
+        except _HOOK_ERRORS:
+            pass
+        prior = state.get("preexisting_dirty", {}).get(root, {}) if scope.dual else {}
+        current: dict[str, str] = {}
+        for path in dirty:
+            key, digest = _normalize_root(path), _content_fingerprint(path)
+            if digest in ("<unreadable>", "<non-file>"):
+                ok = False
+            if digest != prior.get(key):
+                current[key] = digest
+        # The isolation diff is exhaustive against FP_reviewed, even after HEAD moves.
+        # An edit receipt for an already reviewed path cannot add it back to the gate.
+        if not isolation:
+            for path in state["core_files"]:
+                if _core_file_rel(path, Path(root)):
+                    current[_normalize_root(path)] = _content_fingerprint(path)
+        updated.update(current)
+        seen_for_root = {path: digest for path, digest in seen.items() if Path(path).is_relative_to(root)}
+        if current != seen_for_root:
+            bumped = _utc_now_iso()
+            clocks[root] = bumped
+        needs = not ok or len(current) >= 2
+        if not needs and current:
+            count = _count_git_changed_lines(list(current), root, repo_top=tops[0] if tops else None)
+            if isolation:
+                needs |= "/bros-bugfix" in card["prompt"].casefold()
+                if base := scope.baseline:
+                    if base.exempt_path and _normalize_root(str(Path(root) / base.exempt_path)) not in current:
+                        needs = True
+                    count += base.exempt_lines
+            needs |= count > _STOP_FAST_PATH_LINE_LIMIT
+        if needs and (not ok or not _has_fresh_passing_external_review(
+            paths.db_path, root, clocks.get(root, started_at), family
+        )):
+            passed = False
+    candidate: dict[str, Any] | None = None
+    if passed:
+        candidate = _decision(True)
+    elif _is_confirmed_external_offline(paths.db_path, family):
+        candidate = {**_decision(True), "systemMessage": "review_independence: degraded (no healthy external-family agent available)."}
+    return candidate, updated, clocks, bumped
+
+
+def _queue_stop(paths: OhBrosPaths, payload: dict[str, Any], scope: _HookScope, gate: _Hook) -> dict[str, Any]:
+    from oh_bros.queue import dispatcher
+
+    card = scope.card
+    assert card
+    if _is_trusted_subagent(payload) or payload.get("conversationId") != scope.owner or card["requeue_requested"]:
+        return _decision(True)
+    reason = str(payload.get("terminationReason") or "").upper()
+    idle = payload.get("fullyIdle") is not False
+    continuation = payload.get("continuationActive") is True
+    ledger = _queue_hook_ledger(paths.db_path, read_only=False)
+    identity = (card["item_id"], card["dispatch_gen"], scope.owner)
+    try:
+        if not idle or continuation or reason in {"USER_CANCELED", "ERROR"}:
+            if scope.running:
+                dispatcher.handoff_running_item(
+                    ledger, *identity, reason=reason, fully_idle=idle, continuation_active=continuation
+                )
+            return _decision(True)
+        result = gate(payload)
+        decision = result.get("decision", "block")
+        normal = decision == "allow" and "systemMessage" not in result
+        if scope.running:
+            if decision != "allow" or scope.stop_turn:
+                dispatcher.handoff_running_item(
+                    ledger, *identity, decision=decision, normal_allow=normal, turn=scope.stop_turn or "pending"
+                )
+        elif decision == "allow" and scope.stop_turn:
+            dispatcher.record_stop_evidence(ledger, *identity, normal_allow=normal, turn=scope.stop_turn)
+        return result
+    except _HOOK_ERRORS:
+        return {"decision": "continue", "reason": "Oh-Bros could not confirm queue Stop. Retry the root Stop."}
+
+
 def _root_supports_dirty_scan(root: Path, *, allow_p4: bool) -> bool:
+    if _isolation_card(root):
+        return True
     if _is_git_workspace(root):
         return True
     if not allow_p4:
@@ -5142,6 +6038,16 @@ def _discover_dirty_core_files_compat(
     confirmed_p4: bool = False,
 ) -> tuple[list[str], bool]:
     """Forward `confirmed_p4` when the current discover callable accepts it (test doubles may not)."""
+    if workspace_root:
+        try:
+            root = Path(workspace_root)
+            if card := _isolation_card(root):
+                counts = _isolation_delta(root, card)
+                if _scope.get().card:
+                    _scope.get().isolation_counts = {_normalize_root(k): v for k, v in counts.items()}
+                return sorted(counts), True
+        except _HOOK_ERRORS:
+            return [], False
     fn = _discover_dirty_core_files
     defaults = getattr(fn, "__kwdefaults__", None)
     code = getattr(fn, "__code__", None)
@@ -5211,6 +6117,20 @@ def _discover_dirty_core_files(
     return found, True
 
 
+def _ambiguous_frontend(db_path: Path, workspace: str, owner: str) -> bool:
+    """With no MCP receipt, two open tabs cannot claim the same anonymous review."""
+    own = _session_path({"conversationId": owner}, db_path.parent)
+    if own:
+        for path in own.parent.glob("*.json"):
+            if path == own:
+                continue
+            peer = _read_json_dict(path)
+            if (peer.get("workspace_root") == workspace and peer.get("explicit_oh_bros")
+                    and not peer.get("turn_completed") and not peer.get("is_subagent")):
+                return True
+    return False
+
+
 def _has_fresh_passing_external_review(
     db_path: Path,
     workspace_root: str | None,
@@ -5235,17 +6155,15 @@ def _has_fresh_passing_external_review(
             external = "tasks.agent_id NOT LIKE 'native:%'"
             if "executor" in task_cols:
                 external += " AND tasks.executor IS NOT 'native'"
-            conn.create_function("normalize_root", 1, _normalize_root)
-            root_expr = "normalize_root(runs.project_root)"
-            if "norm_project_root" in run_cols:
-                root_expr = f"COALESCE(runs.norm_project_root, {root_expr})"
+            where, params = _run_filter(conn, workspace_root, exact=True, purpose="proof")
+            owner_column = "runs.owner_conversation_id" if "owner_conversation_id" in run_cols else "''"
             query = (
-                "SELECT tasks.family, tasks.created_at, tasks.result_json, tasks.brief_json "
+                f"SELECT tasks.family, tasks.created_at, tasks.result_json, tasks.brief_json, {owner_column} AS owner "
                 "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
                 f"WHERE {external} AND tasks.role = 'verify_review' "
-                f"AND tasks.state IN ('succeeded', 'accepted', 'findings_logged') AND {root_expr} = ?"
+                f"AND tasks.state IN ('succeeded', 'accepted', 'findings_logged') AND {where}"
             )
-            rows = conn.execute(query, (workspace_root,)).fetchall()
+            rows = conn.execute(query, params).fetchall()
     except (OSError, ValueError, sqlite3.Error):
         return False
 
@@ -5281,6 +6199,11 @@ def _has_fresh_passing_external_review(
                 if isinstance(brief, dict):
                     review_target = brief.get("review_target")
         # Targetless design interrogations also use verify_review, but cannot cover workspace edits.
+        scope = _scope.get()
+        if not row["owner"] and scope.owner and not scope.running and _ambiguous_frontend(db_path, workspace_root, scope.owner):
+            continue
+        if scope.card and review_target != "workspace_diff":
+            continue
         if isinstance(review_target, str) and review_target.strip() in _VALID_STOP_REVIEW_TARGETS:
             return True
 
@@ -5329,11 +6252,10 @@ def _is_confirmed_external_offline(db_path: Path, host_family: str) -> bool:
     return fresh_rows >= 1
 
 
+@_host_hook("stop")
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     """Bounded Stop hook (Decision 5A): pending tasks, out-of-lock diff gate, strict review check,
     a 2-block burst cap, and a 3-block per-session ceiling across fingerprint bumps."""
-    if _is_worker_hook(payload):
-        return _worker_hook_response("stop", payload)
     payload = _transcript_session_payload(payload)
     _record_host_model(payload)
     if (
@@ -5369,7 +6291,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             if not existing_session and workspace_root is None:
                 return {"decision": "allow"}
             state = _load_session(session_path, workspace_root)
-            if _extract_user_input(payload) is None and state.get("turn_completed") is True:
+            if not _scope.get().running and _extract_user_input(payload) is None and state.get("turn_completed") is True:
                 # A text-less Stop cannot open a new turn. If the tracked turn already completed,
                 # this belongs to that finished turn: allow without consulting prepared tasks or
                 # running git (another tab's task must never hijack it).
@@ -5446,100 +6368,107 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
 
         # Phase 2: Out of lock — ALWAYS union session core_files with git-truth dirty/untracked core files
         # (mixed tool+shell edits & post-review shell writes), track content fingerprints, then count lines + verify review.
-        dirty_core_files: list[str] = []
-        current_dirty_fps: dict[str, str] = {}
-        git_scan_ok = True
-        repo_tops: list[Path] = []
-        is_git_ws = bool(isinstance(effective_root, str) and effective_root and _is_git_workspace(Path(effective_root)))
-        is_p4_ws = bool(
-            isinstance(effective_root, str)
-            and effective_root
-            and not is_git_ws
-            and _root_supports_dirty_scan(Path(effective_root), allow_p4=True)
-        )
-        scan_ws = is_git_ws or is_p4_ws
-        if isinstance(effective_root, str) and effective_root and scan_ws:
-            discovered, git_scan_ok = _discover_dirty_core_files_compat(
-                effective_root, repo_tops, confirmed_p4=is_p4_ws,
+        scope = _scope.get()
+        workspace_clocks = None
+        if scope.card:
+            candidate_allow, updated_seen_fps, workspace_clocks, bumped_edit_at = _queue_gate(
+                paths, state, turn_started_at, seen_dirty_fps
             )
-            for fp in discovered:
-                fp_norm = _normalize_root(fp)
-                cur_fp = _content_fingerprint(fp)
-                if fp_norm in preexisting_dirty and preexisting_dirty[fp_norm] == cur_fp:
-                    continue
-                dirty_core_files.append(fp)
-                current_dirty_fps[_fingerprint_key(fp, effective_root)] = cur_fp
-            if (dirty_core_files or not git_scan_ok) and effective_root not in review_workspaces:
-                review_workspaces.append(effective_root)
-        repo_top = repo_tops[0] if repo_tops and is_git_ws else None
+        else:
+            dirty_core_files: list[str] = []
+            current_dirty_fps: dict[str, str] = {}
+            git_scan_ok = True
+            repo_tops: list[Path] = []
+            is_git_ws = bool(isinstance(effective_root, str) and effective_root and _is_git_workspace(Path(effective_root)))
+            is_p4_ws = bool(
+                isinstance(effective_root, str)
+                and effective_root
+                and not is_git_ws
+                and _root_supports_dirty_scan(Path(effective_root), allow_p4=True)
+            )
+            scan_ws = is_git_ws or is_p4_ws
+            if isinstance(effective_root, str) and effective_root and scan_ws:
+                discovered, git_scan_ok = _discover_dirty_core_files_compat(
+                    effective_root, repo_tops, confirmed_p4=is_p4_ws,
+                )
+                for fp in discovered:
+                    fp_norm = _normalize_root(fp)
+                    cur_fp = _content_fingerprint(fp)
+                    if fp_norm in preexisting_dirty and preexisting_dirty[fp_norm] == cur_fp:
+                        continue
+                    dirty_core_files.append(fp)
+                    current_dirty_fps[_fingerprint_key(fp, effective_root)] = cur_fp
+                if (dirty_core_files or not git_scan_ok) and effective_root not in review_workspaces:
+                    review_workspaces.append(effective_root)
+            repo_top = repo_tops[0] if repo_tops and is_git_ws else None
 
-        updated_seen_fps: dict[str, str] | None = None
-        if scan_ws and git_scan_ok:
-            preserved_external = {k: v for k, v in seen_dirty_fps.items() if os.path.isabs(k)}
-            merged_seen_fps = {**preserved_external, **current_dirty_fps}
-            fingerprints_changed = merged_seen_fps != seen_dirty_fps
+            updated_seen_fps = None
+            if scan_ws and git_scan_ok:
+                preserved_external = {k: v for k, v in seen_dirty_fps.items() if os.path.isabs(k)}
+                merged_seen_fps = {**preserved_external, **current_dirty_fps}
+                fingerprints_changed = merged_seen_fps != seen_dirty_fps
+                if fingerprints_changed:
+                    updated_seen_fps = merged_seen_fps
+            else:
+                fingerprints_changed = any(
+                    seen_dirty_fps.get(rel_key) != digest
+                    for rel_key, digest in current_dirty_fps.items()
+                )
+
+            effective_last_edit_at = last_edit_at
+            bumped_edit_at = None
             if fingerprints_changed:
-                updated_seen_fps = merged_seen_fps
-        else:
-            fingerprints_changed = any(
-                seen_dirty_fps.get(rel_key) != digest
-                for rel_key, digest in current_dirty_fps.items()
-            )
+                now_iso = _utc_now_iso()
+                base_dt = _parse_utc_dt(effective_last_edit_at)
+                now_dt = _parse_utc_dt(now_iso)
+                if base_dt is None or (now_dt is not None and now_dt > base_dt):
+                    effective_last_edit_at = now_iso
+                bumped_edit_at = effective_last_edit_at
 
-        effective_last_edit_at = last_edit_at
-        bumped_edit_at: str | None = None
-        if fingerprints_changed:
-            now_iso = _utc_now_iso()
-            base_dt = _parse_utc_dt(effective_last_edit_at)
-            now_dt = _parse_utc_dt(now_iso)
-            if base_dt is None or (now_dt is not None and now_dt > base_dt):
-                effective_last_edit_at = now_iso
-            bumped_edit_at = effective_last_edit_at
+            seen_core = {_normalize_root(p) for p in core_files}
+            merged_core_files = list(core_files)
+            for fp in dirty_core_files:
+                fp_norm = _normalize_root(fp)
+                if fp_norm not in seen_core:
+                    seen_core.add(fp_norm)
+                    merged_core_files.append(fp)
 
-        seen_core = {_normalize_root(p) for p in core_files}
-        merged_core_files = list(core_files)
-        for fp in dirty_core_files:
-            fp_norm = _normalize_root(fp)
-            if fp_norm not in seen_core:
-                seen_core.add(fp_norm)
-                merged_core_files.append(fp)
-
-        candidate_allow: dict[str, Any] | None = None
-        needs_review = (not git_scan_ok) or len(merged_core_files) >= 2
-        if not needs_review:
-            diff_root = (
-                review_workspaces[0]
-                if len(review_workspaces) == 1 and review_workspaces[0]
-                else effective_root
-            )
-            # Only reuse the discovered repo top when the diff root is the same workspace;
-            # a cross-workspace review must resolve its own top-level (never borrow another repo's).
-            reuse_repo_top = bool(
-                repo_top is not None
-                and isinstance(effective_root, str)
-                and isinstance(diff_root, str)
-                and os.path.normcase(os.path.realpath(diff_root))
-                == os.path.normcase(os.path.realpath(effective_root))
-            )
-            changed_lines = _count_git_changed_lines(
-                merged_core_files, diff_root, repo_top=repo_top if reuse_repo_top else None
-            )
-            needs_review = changed_lines > _STOP_FAST_PATH_LINE_LIMIT
-        if not needs_review:
-            candidate_allow = {"decision": "allow"}
-        else:
-            host_family = resolve_host_native_family(paths)[0]
-            review_passed = git_scan_ok and bool(review_workspaces) and all(
-                bool(ws) and _has_fresh_passing_external_review(paths.db_path, ws, effective_last_edit_at, host_family)
-                for ws in review_workspaces
-            )
-            if review_passed:
+            candidate_allow = None
+            needs_review = (not git_scan_ok) or len(merged_core_files) >= 2
+            if not needs_review:
+                diff_root = (
+                    review_workspaces[0]
+                    if len(review_workspaces) == 1 and review_workspaces[0]
+                    else effective_root
+                )
+                # Only reuse the discovered repo top when the diff root is the same workspace;
+                # a cross-workspace review must resolve its own top-level (never borrow another repo's).
+                reuse_repo_top = bool(
+                    repo_top is not None
+                    and isinstance(effective_root, str)
+                    and isinstance(diff_root, str)
+                    and os.path.normcase(os.path.realpath(diff_root))
+                    == os.path.normcase(os.path.realpath(effective_root))
+                )
+                changed_lines = _count_git_changed_lines(
+                    merged_core_files, diff_root, repo_top=repo_top if reuse_repo_top else None
+                )
+                needs_review = changed_lines > _STOP_FAST_PATH_LINE_LIMIT
+            if not needs_review:
                 candidate_allow = {"decision": "allow"}
-            elif _is_confirmed_external_offline(paths.db_path, host_family):
-                candidate_allow = {
-                    "decision": "allow",
-                    "systemMessage": "review_independence: degraded (no healthy external-family agent available).",
-                }
+            else:
+                host_family = resolve_host_native_family(paths)[0]
+                review_passed = git_scan_ok and bool(review_workspaces) and all(
+                    bool(ws) and _has_fresh_passing_external_review(paths.db_path, ws, effective_last_edit_at, host_family)
+                    for ws in review_workspaces
+                )
+                if review_passed:
+                    candidate_allow = {"decision": "allow"}
+                elif _is_confirmed_external_offline(paths.db_path, host_family):
+                    candidate_allow = {
+                        "decision": "allow",
+                        "systemMessage": "review_independence: degraded (no healthy external-family agent available).",
+                    }
 
         # Phase 3: Re-acquire lock — evaluate every CAS check read-only before any state mutation,
         # so a stale Stop may never block or pollute a newer turn.
@@ -5578,6 +6507,8 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 # A peer Stop completed this turn after our snapshot: allow without writing.
                 return {"decision": "allow"}
             # All CAS checks passed: only now may this Stop persist fingerprints / reopen the turn.
+            if workspace_clocks is not None:
+                state["workspace_edits"] = workspace_clocks
             if updated_seen_fps is not None:
                 state["seen_dirty_fingerprints"] = updated_seen_fps
             if bumped_edit_at is not None:
@@ -5592,6 +6523,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             if candidate_allow is not None:
                 _mark_turn_completed(state)
                 _write_session(session_path, state)
+                scope.stop_turn = turn_started_at
                 return candidate_allow
             blocks = _int_field(state.get("stop_review_blocks"))
             total_blocks = _int_field(state.get("stop_review_blocks_total"))
@@ -5611,6 +6543,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             _mark_turn_completed(state)
             _write_session(session_path, state)
+            scope.stop_turn = turn_started_at
             return {
                 "decision": "allow",
                 "systemMessage": _stop_cap_unblock_message(
@@ -5633,7 +6566,9 @@ def run_hook(event: str) -> int:
     if not isinstance(payload, dict):
         payload = {}
 
-    if _is_worker_hook(payload):
+    if event in ("pre-invocation", "stop"):
+        payload = _transcript_session_payload(payload)
+    if not _has_host_identity(payload) and _is_worker_hook(payload):
         out = _worker_hook_response(event, payload)
     elif event == "session-start":
         out = handle_session_start(payload)

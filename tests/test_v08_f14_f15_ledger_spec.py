@@ -253,7 +253,7 @@ def test_legacy_v6_migration_archives_before_dedup_and_keeps_anonymous(db, nulla
         assert query(db, "SELECT id,task_id,input_tokens FROM telemetry WHERE task_id IS NULL OR task_id = '' ORDER BY id") == [
             dict(id=3, task_id=anon, input_tokens=4), dict(id=4, task_id=anon, input_tokens=4)]
         assert query(db, "SELECT attribution_status FROM telemetry WHERE task_id='orphan'") == [{"attribution_status": "unknown"}]
-        assert query(db, "SELECT value FROM schema_meta WHERE key='version'") == [{"value": "6"}]
+        assert query(db, "SELECT value FROM schema_meta WHERE key='version'") == [{"value": "7"}]
         with db._tx() as conn, pytest.raises(sqlite3.IntegrityError):
             conn.execute("INSERT INTO telemetry(task_id,attempt) VALUES(?,1)", (tid,))
     for task_id in (None, ""):

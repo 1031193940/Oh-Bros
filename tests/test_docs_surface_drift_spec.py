@@ -80,6 +80,7 @@ def test_readme_anchors_schema_version_and_tool_surface() -> None:
     readme = README.read_text(encoding="utf-8")
     assert f"Schema v{SCHEMA_VERSION}" in readme
     assert f"{len(SERVER_TOOLS)}-tool MCP server" in readme
+    assert f"{len(UI_TOOL_NAMES)} app-only" in readme
     missing = sorted(name for name in MODEL_VISIBLE_TOOLS if name not in readme)
     assert not missing, f"README omits registered model-visible MCP tools: {missing}"
 

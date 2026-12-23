@@ -149,7 +149,7 @@ def test_f5_zero_scc_upward_edges_and_ui_cold_start() -> None:
          "from oh_bros.ui.app_tools import UI_TOOL_NAMES\n"
          "tools = asyncio.run(mcp.list_tools())\n"
          "app_only = {t.name for t in tools if ((t.meta or {}).get('ui') or {}).get('visibility') == ['app']}\n"
-         "assert app_only == set(UI_TOOL_NAMES) and len(UI_TOOL_NAMES) == 8\n"
+         "assert app_only == set(UI_TOOL_NAMES) and len(UI_TOOL_NAMES) == 10\n"
          "assert 'oh_bros.ui.service' in sys.modules and 'oh_bros.ui.app_tools' in sys.modules\n"],
         check=True, cwd=ROOT, timeout=120, capture_output=True, text=True,
     )

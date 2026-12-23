@@ -134,11 +134,15 @@ def test_hook_cold_import_and_generated_matchers(plugin):
     cold = "import sys, oh_bros.hooks_cmd; assert not {'oh_bros.cli', 'oh_bros.discovery.engine', 'oh_bros.storage.sqlite_ledger'}.intersection(sys.modules)"
     subprocess.run([sys.executable, "-B", "-c", cold], check=True, timeout=10)
     cfg = read(plugin / "hooks.json")["oh-bros-lifecycle"]
-    assert set(cfg["PreToolUse"][0]["matcher"].split("|")) == {"run_command", "invoke_subagent"}
+    assert cfg["PreToolUse"][0]["matcher"].split("|") == [
+        *hooks.WRITE_TOOL_NAMES, "run_command", "bash", "shell", "exec_command", "invoke_subagent",
+        "oh_bros_prepare", "oh_bros_prepare_dag", "oh_bros_decide", "oh_bros_queue",
+    ]
     post_tools = set(cfg["PostToolUse"][0]["matcher"].split("|"))
     assert hooks._READ_TOOL_NAMES <= post_tools
     assert set(hooks.WRITE_TOOL_NAMES).isdisjoint(hooks._READ_TOOL_NAMES)
     assert post_tools == hooks._READ_TOOL_NAMES | {
+        "oh_bros_prepare", "oh_bros_prepare_dag", "oh_bros_native_ack",
         "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
 
 

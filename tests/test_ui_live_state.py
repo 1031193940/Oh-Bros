@@ -167,7 +167,11 @@ def test_ledger_inspection(local_paths, tmp_path, monkeypatch):
         for key, expiry in [("expired", "2000"), ("orphan", "2999")]:
             conn.execute("INSERT INTO leases VALUES (?,?,?,1,1,'',?)", (key, key, key, expiry))
         for key, expiry in [("a", "2999"), ("b", "2000"), ("c", "2999")]:
-            conn.execute("INSERT INTO lease_queue VALUES(NULL,?,'key',1,'','',?)", (key, expiry))
+            conn.execute(
+                "INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at) "
+                "VALUES(?,'key',1,'','',?)",
+                (key, expiry),
+            )
         for run, task in [("r", "a"), ("r", "b"), ("r", "a"), ("s", "c")]:
             conn.execute("INSERT INTO decisions(run_id,task_id,revision,decision,created_at) VALUES(?,?,1,'accept','')", (run, task))
         for agent, success, duration in [("A", 1, 3), ("B", 1, 9), ("A", 0, 6)]:

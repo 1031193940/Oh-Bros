@@ -108,7 +108,7 @@ def test_p01_v5_migration_atomic_idempotent_and_lossless(tmp_path, monkeypatch):
     from oh_bros.storage.sqlite_ledger import SCHEMA_VERSION
 
     path, tid, old_task, old_run = legacy_db(tmp_path)
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     schema = "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
     with closing(sqlite3.connect(path)) as conn:
         before = conn.execute(schema).fetchall()
@@ -137,7 +137,7 @@ def test_p01_v5_migration_atomic_idempotent_and_lossless(tmp_path, monkeypatch):
         db = Ledger(path)
         assert db.get_task(tid) == old_task and db.get_run(RUN) == old_run
         with closing(sqlite3.connect(path)) as conn:
-            assert conn.execute(version).fetchone() == ("6",)
+            assert conn.execute(version).fetchone() == ("7",)
             assert conn.execute("SELECT agent_id,duration_s,task_id,run_id,tool_use_count,input_tokens,"
                                 "output_tokens FROM telemetry").fetchall() == [("old", 3.75, "", "", 0, None, None)]
             tables = {"attempt_phases": ["attempt", *SECONDS, *HITS],

@@ -162,7 +162,7 @@ def _decisions(ledger: Ledger, task_id: str) -> list[dict]:
 # ── 1. Schema v3 -> v4 migration ────────────────────────────────────────────
 
 
-def test_schema_v3_to_v4_migration_is_idempotent_and_preserves_rows(tmp_path: Path) -> None:
+def test_schema_v3_to_v7_migration_is_idempotent_and_preserves_rows(tmp_path: Path) -> None:
     db = tmp_path / "legacy.db"
     conn = sqlite3.connect(str(db))
     conn.executescript(sqlite_ledger.SCHEMA_SQL)
@@ -194,7 +194,7 @@ def test_schema_v3_to_v4_migration_is_idempotent_and_preserves_rows(tmp_path: Pa
         conn = sqlite3.connect(str(db))
         conn.row_factory = sqlite3.Row
         try:
-            assert conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0] == "6"
+            assert conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0] == "7"
             task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
             dec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(decisions)")}
             dec = dict(conn.execute("SELECT * FROM decisions WHERE task_id='t-old'").fetchone())
@@ -208,7 +208,7 @@ def test_schema_v3_to_v4_migration_is_idempotent_and_preserves_rows(tmp_path: Pa
             "", 0, 0, 0,
         )
         assert (dec["feedback"], dec["failure_sig"], dec["override_reason"]) == ("old feedback", "", "")
-    assert sqlite_ledger.SCHEMA_VERSION == 6
+    assert sqlite_ledger.SCHEMA_VERSION == 7
 
 
 # ── 2. NEEDS_DECISION ───────────────────────────────────────────────────────

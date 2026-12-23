@@ -1,4 +1,4 @@
-"""SQLite WAL ledger with idempotent task creation, revision CAS, fencing leases and a FIFO lease queue.
+"""SQLite WAL ledger with idempotent task creation, revision CAS, fencing leases and an aging priority lease queue.
 
 Schema history:
 - v1: M1 tables (runs/tasks/leases/agents_cache/circuit_breakers/decisions/telemetry)
@@ -10,6 +10,7 @@ Schema history:
 - v5: Integration proofs, recurring findings, task access, and competing groups.
 - v6: Per-attempt phase timings (`attempt_phases`), per-check runs (`check_runs`), monotonic `risk_ratchet`,
       and enriched `telemetry` (`task_id`, `run_id`, `tool_use_count`, `input_tokens`, `output_tokens`).
+- v7: Mission queue, run ownership, logical workspaces and lease priorities.
 """
 
 from __future__ import annotations
@@ -65,7 +66,8 @@ from oh_bros.storage.host_context import (
     validate_intent_amendment,
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+LEASE_QUEUE_AGING_SECONDS = 120.0
 
 MAX_CONTINUES = 2
 SAME_ROOT_CAUSE_LIMIT = 2
@@ -441,6 +443,91 @@ CREATE TABLE IF NOT EXISTS risk_ratchet (
 );
 
 CREATE INDEX IF NOT EXISTS idx_risk_ratchet_task ON risk_ratchet(task_id, id);
+
+CREATE TABLE IF NOT EXISTS queue_global_config (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    max_concurrent INTEGER NOT NULL DEFAULT 1 CHECK (max_concurrent IN (1,2)),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+    cooldown_until TEXT,
+    cooldown_reason TEXT NOT NULL DEFAULT '',
+    watcher_pid INTEGER,
+    watcher_expires_at TEXT,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO queue_global_config(singleton_id, updated_at)
+VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+
+CREATE TABLE IF NOT EXISTS queue_workspace_policies (
+    norm_project_root TEXT PRIMARY KEY NOT NULL,
+    project_root TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+    p4_staging_client TEXT,
+    last_seen_head TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS queue_items (
+    item_id TEXT PRIMARY KEY NOT NULL,
+    norm_project_root TEXT NOT NULL REFERENCES queue_workspace_policies(norm_project_root),
+    subdir_hint TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL,
+    sort_key INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'queued'
+        CHECK (state IN ('queued','deferred','running','handed_off','deleted')),
+    defer_reason TEXT NOT NULL DEFAULT '' CHECK (defer_reason IN
+        ('','manual_hold','waiting_conflict','waiting_dirty_workspace','missing_project_binding')),
+    edit_lock_until TEXT,
+    edit_owner TEXT,
+    ignored_blockers_json TEXT NOT NULL DEFAULT '[]',
+    scope_released INTEGER NOT NULL DEFAULT 0 CHECK (scope_released IN (0,1)),
+    dispatch_token TEXT UNIQUE,
+    dispatch_gen INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_gen >= 0),
+    dispatch_phase TEXT NOT NULL DEFAULT '' CHECK (dispatch_phase IN ('','creating','active')),
+    dispatch_deadline TEXT,
+    conversation_id TEXT UNIQUE,
+    run_id TEXT REFERENCES runs(run_id),
+    isolation_path TEXT,
+    isolation_ref TEXT,
+    base_fingerprint TEXT,
+    last_verified_fp TEXT,
+    last_verified_ok INTEGER NOT NULL DEFAULT 0 CHECK (last_verified_ok IN (0,1)),
+    outcome TEXT CHECK (outcome IN ('review','decision','interrupted')),
+    replaced_item_id TEXT UNIQUE REFERENCES queue_items(item_id),
+    requeue_requested INTEGER NOT NULL DEFAULT 0 CHECK (requeue_requested IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((state = 'deferred') = (defer_reason <> '')),
+    CHECK (requeue_requested = 0 OR state = 'running'),
+    CHECK ((state = 'handed_off') = (outcome IS NOT NULL)),
+    CHECK (state <> 'running' OR
+           (dispatch_token IS NOT NULL AND dispatch_gen > 0 AND scope_released = 0)),
+    CHECK ((state = 'running' AND dispatch_phase = 'creating'
+            AND dispatch_deadline IS NOT NULL AND conversation_id IS NULL)
+        OR (state = 'running' AND dispatch_phase = 'active'
+            AND dispatch_deadline IS NULL AND conversation_id IS NOT NULL)
+        OR (state <> 'running' AND dispatch_phase = '' AND dispatch_deadline IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_queue_pick ON queue_items(state, sort_key, item_id);
+CREATE INDEX IF NOT EXISTS idx_queue_occupancy
+    ON queue_items(norm_project_root, state, scope_released);
+CREATE INDEX IF NOT EXISTS idx_queue_deadline ON queue_items(dispatch_phase, dispatch_deadline);
+
+CREATE TABLE IF NOT EXISTS queue_item_scopes (
+    item_id TEXT NOT NULL REFERENCES queue_items(item_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN
+        ('symbol_span','module_header_span','public_sig_write','public_sig_read','whole_file','whole_repo')),
+    relpath TEXT NOT NULL DEFAULT '',
+    symbol_key TEXT NOT NULL DEFAULT '',
+    start_line INTEGER,
+    end_line INTEGER,
+    source TEXT NOT NULL CHECK (source IN ('estimated','measured')),
+    PRIMARY KEY (item_id, ordinal),
+    CHECK ((start_line IS NULL AND end_line IS NULL) OR
+           (start_line IS NOT NULL AND end_line IS NOT NULL AND start_line >= 1 AND end_line >= start_line))
+);
+CREATE INDEX IF NOT EXISTS idx_queue_scope_path ON queue_item_scopes(relpath, scope_kind);
 """
 
 # (table, column, definition) — applied idempotently inside ONE `BEGIN IMMEDIATE` migration transaction.
@@ -508,6 +595,13 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("runs", "logged_task_count", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "max_run_retries", "INTEGER NOT NULL DEFAULT 0"),
+    # v7
+    ("runs", "owner_conversation_id", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "origin_kind", "TEXT NOT NULL DEFAULT 'interactive' CHECK (origin_kind IN ('interactive','queue'))"),
+    ("runs", "queue_item_id", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "queue_dispatch_gen", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "logical_workspace_root", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_queue", "priority", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -664,6 +758,10 @@ def host_monotonic_clock_domain() -> str:
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat()
+
+
+def _queue_timestamp() -> str:
+    return _now().astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -1292,6 +1390,10 @@ class Ledger:
                     prior_version = None
                 for table, column, col_def in _COLUMN_MIGRATIONS:
                     self._ensure_column(conn, table, column, col_def)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lease_queue_priority "
+                    "ON lease_queue(bucket_key, priority DESC, ticket ASC)"
+                )
                 _migrate_telemetry(conn)
                 self._migrate_integration_verifications_level(conn)
                 conn.execute(
@@ -1654,18 +1756,196 @@ class Ledger:
             revision=revision, change_kind="run_objective_set", created_at=now,
         )
 
+    # ── Mission queue ───────────────────────────────────────────────────────
+
+    def get_queue_global_config(self) -> dict[str, Any]:
+        with self._tx() as conn:
+            return dict(conn.execute("SELECT * FROM queue_global_config WHERE singleton_id=1").fetchone())
+
+    def update_queue_global_config(self, **changes: Any) -> dict[str, Any]:
+        allowed = {"max_concurrent", "paused", "cooldown_until", "cooldown_reason", "watcher_pid", "watcher_expires_at"}
+        if unknown := changes.keys() - allowed:
+            raise ValueError(f"Unknown queue config fields: {sorted(unknown)}")
+        changes["updated_at"] = _queue_timestamp()
+        assignments = ", ".join(f"{key}=?" for key in changes)
+        with self._tx(immediate=True) as conn:
+            conn.execute(f"UPDATE queue_global_config SET {assignments} WHERE singleton_id=1", tuple(changes.values()))
+            return dict(conn.execute("SELECT * FROM queue_global_config WHERE singleton_id=1").fetchone())
+
+    def upsert_queue_workspace_policy(
+        self, norm_project_root: str, project_root: str, **changes: Any,
+    ) -> dict[str, Any]:
+        """Refresh a workspace without resetting omitted policy fields (especially pause)."""
+        if unknown := changes.keys() - {"paused", "p4_staging_client", "last_seen_head"}:
+            raise ValueError(f"Unknown workspace policy fields: {sorted(unknown)}")
+        changes.update(project_root=project_root, updated_at=_queue_timestamp())
+        columns = ", ".join(changes)
+        values = ", ".join("?" for _ in changes)
+        assignments = ", ".join(f"{key}=excluded.{key}" for key in changes)
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                f"INSERT INTO queue_workspace_policies(norm_project_root, {columns}) VALUES (?, {values}) "
+                f"ON CONFLICT(norm_project_root) DO UPDATE SET {assignments}",
+                (norm_project_root, *changes.values()),
+            )
+            return dict(conn.execute(
+                "SELECT * FROM queue_workspace_policies WHERE norm_project_root=?", (norm_project_root,),
+            ).fetchone())
+
+    def get_queue_workspace_policy(self, norm_project_root: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM queue_workspace_policies WHERE norm_project_root=?", (norm_project_root,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_queue_item(
+        self, *, item_id: str, norm_project_root: str, prompt: str, sort_key: int,
+        subdir_hint: str = "", project_root: str | None = None, **fields: Any,
+    ) -> dict[str, Any]:
+        """Register the workspace and item atomically. Verification evidence is never caller-supplied."""
+        allowed = {
+            "state", "defer_reason", "edit_lock_until", "edit_owner", "ignored_blockers_json", "scope_released",
+            "dispatch_token", "dispatch_gen", "dispatch_phase", "dispatch_deadline", "conversation_id",
+            "isolation_path", "isolation_ref", "base_fingerprint", "outcome", "replaced_item_id", "requeue_requested",
+        }
+        if unknown := fields.keys() - allowed:
+            raise ValueError(f"Unknown queue item fields: {sorted(unknown)}")
+        if fields.get("isolation_path") is not None:
+            fields["isolation_path"] = normalize_project_root(fields["isolation_path"])
+        now = _queue_timestamp()
+        fields.update(item_id=item_id, norm_project_root=norm_project_root, prompt=prompt, sort_key=sort_key,
+                      subdir_hint=subdir_hint, created_at=now, updated_at=now)
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO queue_workspace_policies(norm_project_root, project_root, updated_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(norm_project_root) DO NOTHING",
+                (norm_project_root, project_root or norm_project_root, now),
+            )
+            conn.execute(
+                f"INSERT INTO queue_items({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
+                tuple(fields.values()),
+            )
+            return dict(conn.execute("SELECT * FROM queue_items WHERE item_id=?", (item_id,)).fetchone())
+
+    def get_queue_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM queue_items WHERE item_id=?", (item_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_queue_items(
+        self, *, norm_project_root: str | None = None, state: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT * FROM queue_items WHERE (? IS NULL OR norm_project_root=?)
+                   AND (? IS NULL OR state=?) ORDER BY sort_key, item_id""",
+                (norm_project_root, norm_project_root, state, state),
+            )
+            return [dict(row) for row in rows]
+
+    def replace_queue_item_scopes(self, item_id: str, scopes: Sequence[Mapping[str, Any]]) -> None:
+        with self._tx(immediate=True) as conn:
+            self._replace_queue_item_scopes_in_tx(conn, item_id, scopes)
+
+    @staticmethod
+    def _replace_queue_item_scopes_in_tx(
+        conn: sqlite3.Connection, item_id: str, scopes: Sequence[Mapping[str, Any]],
+    ) -> None:
+        conn.execute("DELETE FROM queue_item_scopes WHERE item_id=?", (item_id,))
+        conn.executemany(
+            """INSERT INTO queue_item_scopes(item_id, ordinal, scope_kind, relpath, symbol_key,
+               start_line, end_line, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ((item_id, s.get("ordinal", i), s["scope_kind"], s.get("relpath", ""), s.get("symbol_key", ""),
+              s.get("start_line"), s.get("end_line"), s["source"]) for i, s in enumerate(scopes)),
+        )
+
+    def list_queue_item_scopes(self, item_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM queue_item_scopes WHERE item_id=? ORDER BY ordinal", (item_id,),
+            )]
+
+    @staticmethod
+    def _isolation_item(conn: sqlite3.Connection, norm_root: str) -> sqlite3.Row | None:
+        rows = conn.execute(
+            """SELECT * FROM queue_items WHERE isolation_path=?
+               AND (state='running' OR (state='handed_off' AND scope_released=0)) LIMIT 2""",
+            (norm_root,),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ConflictError("Ambiguous queue isolation path")
+        return rows[0] if rows else None
+
+    def get_queue_item_for_isolation(self, project_root: str | Path) -> dict[str, Any] | None:
+        norm_root = normalize_project_root(project_root)
+        with self._tx() as conn:
+            item = self._isolation_item(conn, norm_root)
+            return dict(item) if item else None
+
+    def list_queue_runs(self, item_id: str, dispatch_gen: int) -> list[dict[str, Any]]:
+        """The card's run_id is a navigation pointer, not the set of runs for this dispatch."""
+        with self._tx() as conn:
+            return [dict(row) for row in conn.execute(
+                """SELECT * FROM runs WHERE origin_kind='queue' AND queue_item_id=? AND queue_dispatch_gen=?
+                   ORDER BY created_at, run_id""",
+                (item_id, dispatch_gen),
+            )]
+
+    def bind_interactive_run_owner(self, run_id: str, owner_conversation_id: str) -> bool:
+        """First owner wins. A replay by the same owner is also successful."""
+        if not owner_conversation_id.strip():
+            raise ValueError("An owner conversation ID is required")
+        with self._tx(immediate=True) as conn:
+            changed = conn.execute(
+                """UPDATE runs SET owner_conversation_id=?
+                   WHERE run_id=? AND origin_kind='interactive' AND owner_conversation_id=''""",
+                (owner_conversation_id, run_id),
+            ).rowcount
+            return bool(changed) or conn.execute(
+                "SELECT 1 FROM runs WHERE run_id=? AND origin_kind='interactive' AND owner_conversation_id=?",
+                (run_id, owner_conversation_id),
+            ).fetchone() is not None
+
+    def _insert_run(
+        self, conn: sqlite3.Connection, *, run_id: str, project_root: str, norm_root: str,
+        logical_workspace_root: str | None, item: sqlite3.Row | None, objective: str,
+        base_commit: str | None, now: str,
+    ) -> None:
+        self._assert_no_case_collision(conn, run_id)
+        logical_root = item["norm_project_root"] if item else logical_workspace_root or norm_root
+        running = item if item and item["state"] == "running" else None
+        if running and running["requeue_requested"]:
+            raise ConflictError("Queue item has requeue_requested=1")
+        conn.execute(
+            """INSERT INTO runs(run_id, project_root, objective, base_commit, status, created_at, updated_at,
+                   norm_project_root, logical_workspace_root, origin_kind, queue_item_id,
+                   queue_dispatch_gen, owner_conversation_id)
+               VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, COALESCE(?, ''))""",
+            (run_id, project_root, objective, base_commit, now, now, norm_root, logical_root,
+             "queue" if running else "interactive", running["item_id"] if running else "",
+             running["dispatch_gen"] if running else 0, running["conversation_id"] if running else None),
+        )
+        if running:
+            conn.execute("UPDATE queue_items SET run_id=?, updated_at=? WHERE item_id=?",
+                         (run_id, _queue_timestamp(), running["item_id"]))
+        self._record_context_change(
+            conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_created", created_at=now,
+        )
+
     def ensure_run(
         self,
         run_id: str,
         project_root: str,
         objective: str = "",
         base_commit: str | None = None,
-        *, run_dir: Path | None = None,
+        *, run_dir: Path | None = None, logical_workspace_root: str | None = None,
     ) -> dict[str, Any]:
         validate_run_id(run_id)
         now = utc_now_iso()
         norm_root = normalize_project_root(project_root)
         with self._tx(immediate=True) as conn:
+            item = self._isolation_item(conn, norm_root)
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is not None:
                 self._assert_run_project_root(row, norm_root)
@@ -1674,17 +1954,10 @@ class Ledger:
                     self._update_run_objective(conn, row, objective, now, run_dir)
                     row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
                 return dict(row)
-            self._assert_no_case_collision(conn, run_id)
-            conn.execute(
-                """
-                INSERT INTO runs(run_id, project_root, objective, base_commit, status, created_at, updated_at,
-                                 norm_project_root)
-                VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
-                """,
-                (run_id, project_root, objective, base_commit, now, now, norm_root),
-            )
-            self._record_context_change(
-                conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_created", created_at=now,
+            self._insert_run(
+                conn, run_id=run_id, project_root=project_root, norm_root=norm_root,
+                logical_workspace_root=logical_workspace_root, item=item,
+                objective=objective, base_commit=base_commit, now=now,
             )
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row)
@@ -2047,6 +2320,7 @@ class Ledger:
         provider_channel: str | None = None,
         account_fingerprint: str = "default",
         tier: str | None = None,
+        logical_workspace_root: str | None = None,
         _native_tasks_dir: Path | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Idempotently register a task. Returns `(task_row, created_new)`."""
@@ -2055,19 +2329,13 @@ class Ledger:
         now = utc_now_iso()
         norm_root = normalize_project_root(project_root)
         with self._tx(immediate=True) as conn:
+            item = self._isolation_item(conn, norm_root)
             run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if run_row is None:
-                self._assert_no_case_collision(conn, run_id)
-                conn.execute(
-                    """
-                    INSERT INTO runs(run_id, project_root, objective, base_commit, status, created_at, updated_at,
-                                     norm_project_root)
-                    VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
-                    """,
-                    (run_id, project_root, objective or brief.goal, base_commit, now, now, norm_root),
-                )
-                self._record_context_change(
-                    conn, run_id=run_id, entity_kind="run", entity_id=run_id, change_kind="run_created", created_at=now,
+                self._insert_run(
+                    conn, run_id=run_id, project_root=project_root, norm_root=norm_root,
+                    logical_workspace_root=logical_workspace_root, item=item,
+                    objective=objective or brief.goal, base_commit=base_commit, now=now,
                 )
             else:
                 self._assert_run_project_root(run_row, norm_root)
@@ -2086,6 +2354,9 @@ class Ledger:
                         f"Idempotency conflict: request_id '{request_id}' already exists in run '{run_id}' with different brief."
                     )
                 return dict(existing), False
+
+            if item and item["requeue_requested"]:
+                raise ConflictError("Queue item has requeue_requested=1")
 
             # Enforce parallel write-scope locks unless explicitly serialized via `depends_on`
             competing_group = (brief.competing_group or "").strip()
@@ -2425,7 +2696,9 @@ class Ledger:
         count = conn.execute(
             """SELECT COUNT(DISTINCT l.task_id) FROM leases l JOIN tasks t ON t.task_id = l.task_id
                JOIN runs r ON r.run_id = t.run_id WHERE t.access = 'write'
-               AND r.norm_project_root = (SELECT norm_project_root FROM runs WHERE run_id = ?)""",
+               AND COALESCE(NULLIF(r.logical_workspace_root, ''), r.norm_project_root) =
+                   (SELECT COALESCE(NULLIF(logical_workspace_root, ''), norm_project_root)
+                    FROM runs WHERE run_id = ?)""",
             (task["run_id"],),
         ).fetchone()[0]
         return int(count) >= limit
@@ -2566,6 +2839,36 @@ class Ledger:
                 slot_prefix="fence",
             )
 
+    @staticmethod
+    def _refresh_lease_ticket(
+        conn: sqlite3.Connection, task_id: str, bucket_key: str, pid: int, now: datetime, ttl_s: int,
+    ) -> int:
+        """Keep the original ticket, enqueue time and any promotion across heartbeats."""
+        stamp = _iso(now)
+        expires = _iso(now + timedelta(seconds=ttl_s))
+        existing = conn.execute("SELECT ticket FROM lease_queue WHERE task_id=?", (task_id,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE lease_queue SET bucket_key=?, pid=?, heartbeat_at=?, expires_at=? WHERE task_id=?",
+                (bucket_key, pid, stamp, expires, task_id),
+            )
+            return int(existing["ticket"])
+        cur = conn.execute(
+            """INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at, priority)
+               SELECT t.task_id, ?, ?, ?, ?, ?, CASE WHEN r.origin_kind='queue' THEN 0 ELSE 1 END
+               FROM tasks t JOIN runs r ON r.run_id=t.run_id WHERE t.task_id=?""",
+            (bucket_key, pid, stamp, stamp, expires, task_id),
+        )
+        return int(cur.lastrowid or 0)
+
+    @staticmethod
+    def _age_lease_tickets(conn: sqlite3.Connection, bucket_key: str, now: datetime) -> None:
+        cutoff = _iso(now - timedelta(seconds=LEASE_QUEUE_AGING_SECONDS))
+        conn.execute(
+            "UPDATE lease_queue SET priority=1 WHERE bucket_key=? AND priority=0 AND enqueued_at<=?",
+            (bucket_key, cutoff),
+        )
+
     def try_acquire_channel_lease(
         self,
         *,
@@ -2581,7 +2884,7 @@ class Ledger:
     ) -> str | None:
         """Atomically acquire a scarce model-channel lease for an already-fenced `RUNNING` attempt.
 
-        Returns `channel_slot_id` on success, `None` when busy or behind another FIFO waiter,
+        Returns `channel_slot_id` on success, `None` when busy or behind another eligible waiter,
         and raises `ConflictError` if the task is no longer `RUNNING` at `attempt`.
         """
         if bucket_key.startswith(FENCE_LEASE_PREFIX):
@@ -2613,16 +2916,9 @@ class Ledger:
                     f"(state='{task['state']}', attempt={task['attempt']})."
                 )
             else:
-                q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
-                ticket_row = conn.execute(
-                    "SELECT ticket FROM lease_queue WHERE task_id = ?", (task_id,)
-                ).fetchone()
-                if ticket_row is not None:
-                    conn.execute(
-                        "UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ? WHERE task_id = ?",
-                        (bucket_key, pid, now_iso, q_exp_iso, task_id),
-                    )
-                # Pick the first ELIGIBLE FIFO candidate. An already-fenced `running` writer is always eligible;
+                self._refresh_lease_ticket(conn, task_id, bucket_key, pid, now_dt, queue_ttl_s)
+                self._age_lease_tickets(conn, bucket_key, now_dt)
+                # Pick the first eligible candidate. An already-fenced `running` writer is always eligible;
                 # a non-running writer that would exceed the per-repo writer cap is skipped so it can never
                 # head-of-line deadlock an already-running fenced writer holding the only writer slot.
                 candidates = conn.execute(
@@ -2630,7 +2926,7 @@ class Ledger:
                        JOIN tasks t ON t.task_id = q.task_id
                        WHERE q.bucket_key = ?
                          AND t.state IN ('prepared', 'queued', 'interrupted', 'failed', 'running')
-                       ORDER BY q.ticket ASC""",
+                       ORDER BY q.priority DESC, q.ticket ASC""",
                     (bucket_key,),
                 ).fetchall()
                 head = None
@@ -2665,25 +2961,16 @@ class Ledger:
                         """,
                         (channel_slot_id, bucket_key, task_id, int(attempt), pid, now_iso, exp_iso),
                     )
-                elif ticket_row is None:
-                    conn.execute(
-                        """
-                        INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (task_id, bucket_key, pid, now_iso, now_iso, q_exp_iso),
-                    )
         if refusal is not None:
             raise refusal
         return channel_slot_id
 
-    # ── FIFO shared-pool queue ───────────────────────────────────────────────
+    # ── Priority shared-pool queue ───────────────────────────────────────────────
 
     def enqueue_task_wait(self, *, task_id: str, bucket_key: str, pid: int, ttl_s: int = 60) -> int:
-        """Enqueue (or refresh) a FIFO waiting ticket for `bucket_key`. Returns the (stable) ticket number."""
+        """Enqueue (or refresh) a waiting ticket for `bucket_key`. Returns the (stable) ticket number."""
         now_dt = _now()
         now_iso = _iso(now_dt)
-        exp_iso = _iso(now_dt + timedelta(seconds=ttl_s))
         with self._claim_or_enqueue_tx() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task is None:
@@ -2721,26 +3008,7 @@ class Ledger:
                     "UPDATE tasks SET queued_at = ?, queue_bucket = ? WHERE task_id = ?",
                     (now_iso, bucket_key, task_id),
                 )
-            existing = conn.execute(
-                "SELECT ticket FROM lease_queue WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            if existing is not None:
-                conn.execute(
-                    """
-                    UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ?
-                    WHERE task_id = ?
-                    """,
-                    (bucket_key, pid, now_iso, exp_iso, task_id),
-                )
-                return int(existing["ticket"])
-            cur = conn.execute(
-                """
-                INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (task_id, bucket_key, pid, now_iso, now_iso, exp_iso),
-            )
-            return int(cur.lastrowid or 0)
+            return self._refresh_lease_ticket(conn, task_id, bucket_key, pid, now_dt, ttl_s)
 
     def try_claim_queued_attempt(
         self,
@@ -2754,21 +3022,18 @@ class Ledger:
         queue_ttl_s: int = 60,
         max_parallel_writers: int | None = None,
     ) -> tuple[int, str] | None:
-        """In ONE `BEGIN IMMEDIATE` TX: claim a slot iff this task heads its bucket FIFO and capacity allows.
+        """In ONE `BEGIN IMMEDIATE` TX: claim a slot iff this task heads its bucket and capacity allows.
 
         Returns `(attempt, slot_id)` on success, `None` while still waiting (ticket heartbeat refreshed).
         """
         with self._claim_tx(task_id) as (conn, now_dt, task):
             # Re-verify the transitive dependency gate INSIDE this BEGIN IMMEDIATE transaction: an
-            # ancestor may have been reopened via `continue` while this descendant sat in the FIFO
+            # ancestor may have been reopened via `continue` while this descendant sat in the waiting
             # queue. Refusing here (rather than trusting the pre-queue snapshot) prevents a stale
             # claim that would run a task whose upstream write was never re-integrated.
             unmet = self._unmet_dependencies_in_tx(conn, task_id)
             if unmet:
                 raise ConflictError(f"Task '{task_id}' has unmet dependencies: {unmet}")
-            now_iso = _iso(now_dt)
-            q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
-
             stored_channel = task["provider_channel"] if "provider_channel" in task.keys() else None
             if stored_channel and str(stored_channel) != bucket_key:
                 # `reroute` switched channel/agent while this runner was waiting: its bucket (and every routing
@@ -2779,24 +3044,11 @@ class Ledger:
                     f"(queued on '{bucket_key}', now '{stored_channel}'); re-run `oh-bros exec {task_id}`."
                 )
 
-            ticket_row = conn.execute("SELECT ticket FROM lease_queue WHERE task_id = ?", (task_id,)).fetchone()
-            if ticket_row is None:
-                conn.execute(
-                    """
-                    INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (task_id, bucket_key, pid, now_iso, now_iso, q_exp_iso),
-                )
-            else:
-                conn.execute(
-                    "UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ? WHERE task_id = ?",
-                    (bucket_key, pid, now_iso, q_exp_iso, task_id),
-                )
-
+            self._refresh_lease_ticket(conn, task_id, bucket_key, pid, now_dt, queue_ttl_s)
+            self._age_lease_tickets(conn, bucket_key, now_dt)
             candidates = conn.execute(
                 """SELECT t.task_id, t.run_id, t.access FROM lease_queue q JOIN tasks t ON t.task_id = q.task_id
-                   WHERE q.bucket_key = ? ORDER BY q.ticket""",
+                   WHERE q.bucket_key = ? ORDER BY q.priority DESC, q.ticket ASC""",
                 (bucket_key,),
             )
             head = next((t for t in candidates if not self._writer_cap_reached(conn, t, max_parallel_writers)), None)
@@ -2820,8 +3072,9 @@ class Ledger:
             if row is None:
                 return None
             pos = conn.execute(
-                "SELECT COUNT(*) FROM lease_queue WHERE bucket_key = ? AND ticket < ?",
-                (row["bucket_key"], row["ticket"]),
+                """SELECT COUNT(*) FROM lease_queue WHERE bucket_key=?
+                   AND (priority > ? OR (priority = ? AND ticket < ?))""",
+                (row["bucket_key"], row["priority"], row["priority"], row["ticket"]),
             ).fetchone()[0]
             task = conn.execute("SELECT queued_at FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             since = _parse_iso(task["queued_at"] if task else None) or _parse_iso(row["enqueued_at"])
@@ -2838,7 +3091,7 @@ class Ledger:
     def dequeue_task(
         self, task_id: str, *, attempt: int | None = None, pid: int | None = None
     ) -> None:
-        """Remove this task's FIFO ticket, optionally fenced by `attempt` and owning `pid`.
+        """Remove this task's waiting ticket, optionally fenced by `attempt` and owning `pid`.
 
         A stale attempt (or a different process) must never delete a newer attempt's queue ticket.
         """
@@ -3771,7 +4024,7 @@ class Ledger:
     def list_lease_queue(self) -> list[dict[str, Any]]:
         with self._tx() as conn:
             now = _now()
-            rows = conn.execute("SELECT * FROM lease_queue ORDER BY ticket")
+            rows = conn.execute("SELECT * FROM lease_queue q ORDER BY q.priority DESC, q.ticket ASC")
             return [dict(row) for row in rows if not self._lease_is_stale(row, now)]
 
     def list_scope_leases(self, run_id: str | None = None) -> list[dict[str, Any]]:

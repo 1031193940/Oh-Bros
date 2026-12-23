@@ -12,5 +12,10 @@ export default defineConfig({
     const hashes = (tag: string) => Array.from(html.matchAll(new RegExp("<" + tag + "[^>]*>([\\s\\S]*?)</" + tag + ">", "g")), match => "'sha256-" + createHash("sha256").update(match[1]).digest("base64") + "'").join(" ");
     asset.source = html.replace("<head>", `<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${hashes("script")}; style-src ${hashes("style")}">`);
   } } }],
-  test: { environment: "jsdom", include: ["src/__tests__/**/*.{ts,tsx,js}"] }
+  test: {
+    environment: "jsdom",
+    include: ["src/__tests__/**/*.{ts,tsx,js}", "src/**/*.spec.{ts,tsx}"],
+    maxWorkers: 2,
+    testTimeout: 15000
+  }
 });

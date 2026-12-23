@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import ast
 import codecs
+import difflib
 import hashlib
 import json
 import os
 import random
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -38,10 +41,12 @@ from oh_bros.quality.review_pack_meta import (
 )
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
+from oh_bros.queue.ag_bridge import validate_snapshot_pin
+from oh_bros.queue.prescan import _GIT_OID, _p4_changes
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.host_context import read_intent_log, resolve_active_intent_amendments
 from oh_bros.storage.live_state import redact_sensitive_text
-from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, validate_run_id
+from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, normalize_project_root, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
@@ -1521,14 +1526,75 @@ def compute_patch_diff_sha256(
     )
 
 
+def _queue_diff(
+    root: Path, paths: list[str] | None, item: Mapping[str, Any],
+) -> tuple[str, set[str]]:
+    base = item["base_fingerprint"]
+    try:
+        if not base or not root.is_dir():
+            raise ValueError("missing isolation or baseline")
+        if (root / ".git").exists():
+            if not _GIT_OID.fullmatch(base):
+                raise ValueError("invalid Git baseline")
+            _run_git(root, ["rev-parse", "--verify", base + "^{commit}"]).check_returncode()
+            return _workspace_diff_git(root, paths, base)
+        validate_snapshot_pin(root, item)
+        chunks, names = [], set()
+        for change in _p4_changes(root, base):
+            rel = change.path
+            if not _visible(rel, paths):
+                continue
+            names.add(rel)
+            old, new = change.old or b"", change.new or b""
+            a = "/dev/null" if change.old is None else f"a/{rel}"
+            b = "/dev/null" if change.new is None else f"b/{rel}"
+            header = f"diff --git a/{rel} b/{rel}\n"
+            header += f"index {hashlib.sha256(old).hexdigest()}..{hashlib.sha256(new).hexdigest()}\n"
+            if _is_probably_binary(old) or _is_probably_binary(new):
+                chunks.append(header + f"Binary files {a} and {b} differ\n")
+                continue
+            lines = difflib.unified_diff(old.decode(errors="replace").splitlines(True),
+                                         new.decode(errors="replace").splitlines(True), a, b)
+            body = "".join(s if s.endswith("\n") else s + "\n\\ No newline at end of file\n" for s in lines)
+            chunks.append(header + (body or f"--- {a}\n+++ {b}\n"))
+        return "".join(chunks), names
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"cannot establish queue workspace_diff baseline: {exc}") from exc
+
+
+def _live_queue_item(root: Path, run_dir: Path | None, ledger: Ledger | None) -> Mapping[str, Any] | None:
+    if ledger is not None:
+        return ledger.get_queue_item_for_isolation(root)
+    # Replay already has the Run directory. Do not initialize or migrate a database on a read.
+    if run_dir is not None:
+        db = run_dir.parent.parent / "oh-bros.sqlite"
+    elif root.parent.name in {"queue_snapshots", "queue_worktrees"}:
+        db = root.parent.parent / "oh-bros.sqlite"
+    else:
+        db = resolve_paths().db_path
+    if not db.is_file():
+        return None
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='queue_items'").fetchone():
+            return None
+        row = Ledger._isolation_item(conn, normalize_project_root(root))
+        return dict(row) if row else None
+
+
 def compute_live_workspace_diff_sha256(
     project_root: Path,
     *,
     run_dir: Path | None = None,
     review_paths: list[str] | None = None,
+    ledger: Ledger | None = None,
 ) -> str | None:
     """Return the canonical live-workspace ``diff_sha256`` or ``None`` when it cannot be inspected."""
     root = Path(project_root)
+    item = _live_queue_item(root, run_dir, ledger)
+    if item:
+        text, files = _queue_diff(root, review_paths, item)
+        return compute_patch_diff_sha256(text, sorted(files), review_paths)
     literal_paths: set[str] | None = None
     try:
         if not root.is_dir():
@@ -1601,7 +1667,7 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
 
     def read_diff(*options: str) -> str:
         result = _run_git(project_root, [*args, *options])
-        if len(refs) == 2 and result.returncode:
+        if result.returncode:
             result.check_returncode()  # A failed commit comparison cannot establish an empty delta.
         return result.stdout or ""
 
@@ -1685,9 +1751,12 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
                 sections.append(section)
     if len(refs) > 1:
         return "\n".join(sections), files
-    untracked_raw = _run_git(
+    untracked = _run_git(
         project_root, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]
-    ).stdout or ""
+    )
+    if untracked.returncode:
+        untracked.check_returncode()
+    untracked_raw = untracked.stdout or ""
     budget = _MAX_DIFF_CHARS
     try:
         project_root_resolved = project_root.resolve()
@@ -3764,8 +3833,11 @@ def build_blind_review_pack(
         # Player-Coach Module A: review the LIVE workspace (direct native edits + integrated changes).
         project_root = Path(run_row["project_root"])
         implementer_families.add(resolve_host_native_family(paths)[0])
-        is_git, toplevel, _ = detect_git_repo(project_root)
-        if is_git and toplevel:
+        item = ledger.get_queue_item_for_isolation(project_root)
+        if item:
+            context_root = project_root
+            diff_text, ws_files = _queue_diff(project_root, review_paths, item)
+        elif (git_info := detect_git_repo(project_root))[0] and (toplevel := git_info[1]):
             context_root = toplevel
             diff_text, ws_files = _workspace_diff_git(toplevel, review_paths, "HEAD")
         else:

@@ -19,7 +19,7 @@ RANK = "EBGTXVIKQDRWASC"
 LAYERS = {
     "E": "mcp_server cli hooks_cmd setup_cmd ui assets.plugin.hook_shim",
     "B": "bench",
-    "G": "runtime workspace.feature_partitioner",
+    "G": "runtime workspace.feature_partitioner queue.dispatcher queue.delivery",
     "T": "storage.mission_view audit task_ops",
     "X": "runner execution",
     "V": "native_verify",
@@ -28,7 +28,7 @@ LAYERS = {
     "Q": "quality",
     "D": "discovery",
     "R": "routing.ratchet",
-    "W": "workspace",
+    "W": "workspace queue",
     "A": "adapters",
     "S": "storage",
     "C": "contracts ports check_rules bench_suites paths recursion_guard host_family sandbox_rules runtime_primitives",
@@ -152,6 +152,7 @@ def test_module_import_graph_admits_topological_sort() -> None:
 
 
 @pytest.mark.parametrize(("module", "forbidden"), [
+    ("queue", ("queue.prescan", "queue.conflict", "queue.dispatcher", "queue.delivery")),
     ("adapters.registry", ("discovery.engine", "execution.sandbox_policy", "routing.policy")),
     ("task_ops", ("runtime", "mcp_server", "cli", "ui.service", "hooks_cmd", "setup_cmd")),
     ("storage.sqlite_ledger", ("quality.verifier", "ui.service", "ui.live_state", "mcp_server", "cli")),
@@ -183,7 +184,7 @@ def test_public_surface_baseline() -> None:
     assert {kind.value for kind in DecisionKind} == set("accept continue reroute cancel acknowledge_findings supersede".split())
     subcommands, = (a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == set(
-        "setup doctor discover exec status run resume audit apply rollback calibrate hook clean bench uninstall".split()
+        "setup doctor discover exec status run resume audit apply rollback calibrate hook clean bench uninstall queue".split()
     )
     tools = asyncio.run(mcp.list_tools())
     app_only = {t.name for t in tools if ((t.meta or {}).get("ui") or {}).get("visibility") == ["app"]}
@@ -191,10 +192,10 @@ def test_public_surface_baseline() -> None:
     assert dashboard == {"oh_bros_dashboard"}
     assert app_only == set(UI_TOOL_NAMES) == {
         "oh_bros_ui_" + suffix for suffix in
-        "snapshot task_detail task_decide run_action agent_action config_get config_preview config_save".split()
+        "snapshot task_detail task_decide run_action agent_action config_get config_preview config_save queue_snapshot queue_mutate".split()
     }
     assert {t.name for t in tools} - dashboard - app_only == {
-        "oh_bros_" + suffix for suffix in "discover prepare prepare_dag status decide artifact report_submit native_ack".split()
+        "oh_bros_" + suffix for suffix in "discover prepare prepare_dag status decide artifact report_submit native_ack queue".split()
     }
     assert set(PLUGIN_SKILL_NAMES) == {"bros-" + n for n in "orchestrate review why how arena forge interrogate bugfix".split()}
 

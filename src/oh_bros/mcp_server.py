@@ -1,4 +1,4 @@
-"""Stateless 6-tool MCP server (`oh-bros-mcp`) with strict <=4 KiB UTF-8 payload cap.
+"""Stateless 9-tool MCP server (`oh-bros-mcp`) with strict <=4 KiB UTF-8 payload cap.
 
 Tools:
 1. oh_bros_discover      - <200ms incremental L0 + L0-L3 probes + 3-state circuit breakers,
@@ -9,8 +9,11 @@ Tools:
 4. oh_bros_decide        - accept (auto topological integration!) | continue | reroute (clean_base default) | cancel
 5. oh_bros_artifact      - bounded, escape-aware UTF-8 file pagination (runs directory only)
 6. oh_bros_report_submit - unified ledger & telemetry ingestion for native subagents
+7. oh_bros_prepare_dag   - register a dependency graph
+8. oh_bros_native_ack    - acknowledge native subagent work
+9. oh_bros_queue         - inspect and manage the mission queue
 
-MCP App (`oh_bros.ui.app_tools`): `oh_bros_dashboard` opens `ui://oh-bros/dashboard.html`; its 8 `oh_bros_ui_*`
+MCP App (`oh_bros.ui.app_tools`): `oh_bros_dashboard` opens `ui://oh-bros/dashboard.html`; its 10 `oh_bros_ui_*`
 tools are app-only (`_meta.ui.visibility=["app"]`) and are not part of the model-facing contract above.
 
 Security invariants:
@@ -39,7 +42,7 @@ from subprocess import CalledProcessError, SubprocessError, TimeoutExpired
 from typing import Any, Callable, Literal, cast
 
 import yaml
-from pydantic import StrictInt, ValidationError
+from pydantic import StrictBool, StrictInt, ValidationError
 
 from oh_bros.check_rules import compute_ready_task_ids as _compute_ready_tasks, dep_is_write, parse_task_dependency_ids
 from oh_bros import native_verify, runner, task_ops
@@ -237,6 +240,7 @@ from oh_bros.workspace.project_contract import (
     compute_review_policy_digest,
     load_project_contract,
 )
+from oh_bros.workspace.project_root import resolve_logical_workspace_root
 
 try:
     from oh_bros.discovery.engine import resolve_host_native_family
@@ -477,6 +481,39 @@ def _persist_full_roster(
     except OSError:
         return roster_path if roster_path.exists() else None
     return roster_path
+
+
+@mcp.tool()
+def oh_bros_queue(
+    action: str, item_id: str | None = None, expected_revision: StrictInt | str | None = None,
+    project_root: str | None = None, prompt: str = "", owner: str = "", ttl: StrictInt = 120,
+    before_id: str | None = None, blocker: str | None = None, max_concurrent: StrictInt | None = None,
+    p4_staging_client: str | None = None, changelist: str | None = None,
+    confirm_release: StrictBool = False, confirm_destroy: StrictBool = False,
+    cursor: str | None = None, limit: StrictInt = 25, state_filter: str | None = None,
+) -> str:
+    """Manage the mission queue. list/status support cursor, state_filter and project_root.
+    enqueue needs project_root and prompt. Pass expected_revision from the latest item or config.
+    acquire/renew/cancel/save use the edit owner. reorder moves before before_id or to the end.
+    Other actions: top, hold, unhold, unlock (blocker), delete, config, pause, resume, verify, merge.
+    release ends cleanup protection (confirm_release). requeue destroys the conversation and work
+    (confirm_destroy). The host checks first-turn permissions before invoking this shared stdio tool.
+    """
+    if guard := _check_recursion_guard():
+        return _err(guard)
+    from oh_bros.ui import service
+
+    paths = resolve_paths()
+    if action in ("list", "status"):
+        payload = service.queue_snapshot(cursor, limit, state_filter, project_root, paths=paths, mcp=True)
+    else:
+        payload = service.queue_mutate(
+            action, item_id=item_id, expected_revision=expected_revision, project_root=project_root,
+            prompt=prompt, owner=owner, ttl=ttl, before_id=before_id, blocker=blocker, max_concurrent=max_concurrent,
+            p4_staging_client=p4_staging_client, changelist=changelist, confirm_release=confirm_release,
+            confirm_destroy=confirm_destroy, paths=paths, source="mcp",
+        )
+    return cap_mcp_json(payload)
 
 
 @mcp.tool()
@@ -1476,6 +1513,7 @@ def _prepare_targeted_review(
     run_id: str, review_target: str, brief: TaskBrief, contract_root: Path, contract: ProjectContract,
     ledger: Ledger, paths: OhBrosPaths, existing_run: dict[str, Any] | None, base_commit: str | None,
     proj: Path, norm_review_mode: str, allow_deferred_integration: bool,
+    *, detected_root: Path | None = None,
 ) -> str | tuple[TaskBrief, dict[str, Any]]:
     excl = list(brief.exclude_families)
     upstream_refs = list(brief.upstream_refs)
@@ -1537,7 +1575,10 @@ def _prepare_targeted_review(
             # Create/check the run row WITHOUT binding the objective yet: every later
             # CRITICAL/routing/pack/prepare_task gate must pass before `runs.objective`
             # can be mutated. The post-prepare backfill below fills a still-blank objective.
-            ledger.ensure_run(run_id, str(proj), objective="", base_commit=base_commit)
+            ledger.ensure_run(
+                run_id, str(proj), objective="", base_commit=base_commit,
+                logical_workspace_root=resolve_logical_workspace_root(proj, detected_root=detected_root),
+            )
             families = _native_write_families(ledger.list_tasks(run_id))
             families.add(resolve_host_native_family(paths)[0].strip().casefold())
             excl.extend(sorted(families.difference(excl)))
@@ -4198,8 +4239,8 @@ def oh_bros_native_ack(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# MCP App: `ui://oh-bros/dashboard.html` + `oh_bros_dashboard` entrypoint + 8 app-only `oh_bros_ui_*` tools
-# (registered last so the 6 core model tools above keep their order and contracts).
+# MCP App: `ui://oh-bros/dashboard.html` + `oh_bros_dashboard` entrypoint + 10 app-only `oh_bros_ui_*` tools
+# (registered last so the 9 core model tools above keep their order and contracts).
 # ─────────────────────────────────────────────────────────────────────────────
 
 from oh_bros.ui.app_tools import register_ui_app  # noqa: E402 - needs the helpers defined above

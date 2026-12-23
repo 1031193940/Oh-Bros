@@ -64,6 +64,7 @@ _PRESERVED_REF_KEYS = (
 _SENSITIVE_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal", ".db", ".db-wal", ".db-shm", ".db-journal")
 _SENSITIVE_NAMES = frozenset(
     {
+        "ag_bridge.json",
         "oh_bros.db",
         "oh_bros.db-wal",
         "oh_bros.db-shm",
@@ -79,7 +80,7 @@ _SENSITIVE_NAMES = frozenset(
 
 def is_sensitive_artifact(target: Path) -> bool:
     name = target.name.lower()
-    if name in _SENSITIVE_NAMES or name.endswith(_SENSITIVE_SUFFIXES):
+    if name in _SENSITIVE_NAMES or name.startswith("ag_bridge.json.") or name.endswith(_SENSITIVE_SUFFIXES):
         return True
     return "overlay" in name and name.endswith((".yml", ".yaml"))
 
@@ -223,7 +224,7 @@ def index_artifact_file(
     path: Path, *, expected_sha256: str | None = None, max_json_bytes: int = ARTIFACT_PAGE_JSON_BYTES,
 ) -> dict[str, Any]:
     """Return a byte-bounded outline without exposing mutable cache entries."""
-    if not path.is_file():
+    if is_sensitive_artifact(path) or not path.is_file():
         return {"exists": False, "path": str(path), "total_bytes": 0, "sections": []}
     total, actual, sections = _scan_artifact_index(path, refresh=expected_sha256 is not None)
     if expected_sha256 is not None and actual != (expected := expected_sha256.strip().lower()):
@@ -259,7 +260,8 @@ def read_artifact_section(
 ) -> dict[str, Any]:
     """Resolve an indexed section and verify the digest while collecting its page."""
     empty: dict[str, Any] = {
-        "exists": path.is_file(), "path": str(path), "section": section, "content": "", "has_more": False,
+        "exists": not is_sensitive_artifact(path) and path.is_file(),
+        "path": str(path), "section": section, "content": "", "has_more": False,
     }
     if not empty["exists"]:
         return empty
@@ -300,7 +302,7 @@ def read_artifact_slice(
     """
     safe_limit = max(64, min(limit, ARTIFACT_SAFE_MAX_BYTES))
     safe_offset = max(0, offset)
-    if not path.exists() or not path.is_file():
+    if is_sensitive_artifact(path) or not path.exists() or not path.is_file():
         return {
             "exists": False,
             "path": str(path),

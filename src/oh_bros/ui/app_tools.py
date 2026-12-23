@@ -1,4 +1,4 @@
-"""MCP App wiring: the `ui://oh-bros/dashboard.html` resource, the `oh_bros_dashboard` entrypoint and 8 app-only tools.
+"""MCP App wiring: the `ui://oh-bros/dashboard.html` resource, the `oh_bros_dashboard` entrypoint and 10 app-only tools.
 
 - `oh_bros_dashboard` is model-visible and advertises Antigravity `aux_pane` + `global` entrypoints.
 - Every `oh_bros_ui_*` tool carries `_meta.ui.visibility = ["app"]` (hidden from the model, callable by the iframe).
@@ -14,6 +14,7 @@ import json
 from typing import Any, Callable
 
 from mcp.types import CallToolResult, TextContent
+from pydantic import StrictBool, StrictInt
 
 from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.ui import service as svc
@@ -32,6 +33,8 @@ DASHBOARD_META: dict[str, Any] = {
 }
 UI_TOOL_NAMES: tuple[str, ...] = (
     "oh_bros_ui_snapshot",
+    "oh_bros_ui_queue_snapshot",
+    "oh_bros_ui_queue_mutate",
     "oh_bros_ui_task_detail",
     "oh_bros_ui_task_decide",
     "oh_bros_ui_run_action",
@@ -128,6 +131,27 @@ def oh_bros_ui_snapshot(run_id: str | None = None, project_root: str | None = No
     return tool_result(payload, normalized=True)
 
 
+def oh_bros_ui_queue_snapshot(
+    cursor: str | None = None, limit: StrictInt = 25, state_filter: str | None = None, project_root: str | None = None,
+) -> CallToolResult:
+    """[app-only] Independent queue page. Restart without cursor on cursor_stale."""
+    payload = svc.queue_snapshot(cursor, limit, state_filter, project_root)
+    text = json.dumps({"ok": True, "count": len(payload["items"])}) if payload["ok"] else None
+    return tool_result(payload, text=text, normalized=True)
+
+
+def oh_bros_ui_queue_mutate(
+    action: str, item_id: str | None = None, expected_revision: StrictInt | str | None = None,
+    project_root: str | None = None, prompt: str = "", owner: str = "", ttl: StrictInt = 120,
+    before_id: str | None = None, blocker: str | None = None, max_concurrent: StrictInt | None = None,
+    p4_staging_client: str | None = None, changelist: str | None = None,
+    confirm_release: StrictBool = False, confirm_destroy: StrictBool = False,
+) -> CallToolResult:
+    """[app-only] Queue writes require the displayed revision and explicit release/destroy confirmations."""
+    params = locals()
+    return _run(lambda: svc.queue_mutate(**params), guarded=True, normalized=True)
+
+
 def oh_bros_ui_task_detail(
     run_id: str,
     task_id: str,
@@ -221,6 +245,8 @@ def oh_bros_ui_config_save(
 
 _APP_ONLY_TOOLS: tuple[Callable[..., CallToolResult], ...] = (
     oh_bros_ui_snapshot,
+    oh_bros_ui_queue_snapshot,
+    oh_bros_ui_queue_mutate,
     oh_bros_ui_task_detail,
     oh_bros_ui_task_decide,
     oh_bros_ui_run_action,
@@ -243,7 +269,7 @@ def _accepted(decorator: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
 
 
 def register_ui_app(mcp: Any) -> None:
-    """Register the dashboard resource, the `oh_bros_dashboard` entrypoint and the 8 app-only tools."""
+    """Register the dashboard resource, the `oh_bros_dashboard` entrypoint and the 10 app-only tools."""
     mcp.resource(APP_URI, **_accepted(
         mcp.resource, name="Oh-Bros Dashboard", mime_type=APP_MIME_TYPE, meta={"ui": {"prefersBorder": False}},
         description="Oh-Bros MCP App dashboard",

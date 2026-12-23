@@ -44,7 +44,7 @@ def test_generated_matcher_and_release_guard(tmp_path):
     entry = data["oh-bros-lifecycle"]["PostToolUse"][0]
     assert entry["matcher"] == (
         "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|"
-        "read_file|Read|view_file|view_file_outline|view_code_item"
+        "read_file|Read|view_file|view_file_outline|view_code_item|oh_bros_prepare|oh_bros_prepare_dag|oh_bros_native_ack"
     )
     validate = verifier["_assert_project_plugin"]
     validate(tmp_path, venv)

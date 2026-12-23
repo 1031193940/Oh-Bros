@@ -374,10 +374,81 @@ def _calibrate_dsh() -> dict:
     }
 
 
+def _queue_parser(parser: argparse.ArgumentParser) -> None:
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("add", "enqueue", "list", "status", "edit", "reorder", "top", "hold", "unhold", "unlock",
+                 "delete", "config", "pause", "resume", "verify", "merge", "release", "requeue", "watch"):
+        operation = commands.add_parser(name, allow_abbrev=False)
+        operation.add_argument("--json", action="store_true", dest="as_json")
+        if name == "watch":
+            continue
+        if name in ("add", "enqueue", "list", "status", "config", "pause", "resume"):
+            operation.add_argument("--project-root", required=name in ("add", "enqueue"))
+        else:
+            operation.add_argument("item_id")
+        if name in ("add", "enqueue"):
+            operation.add_argument("text", nargs="?")
+            operation.add_argument("--prompt")
+            continue
+        if name in ("list", "status"):
+            operation.add_argument("--state", "--state-filter", dest="state_filter")
+            operation.add_argument("--limit", type=int, default=25)
+            operation.add_argument("--cursor")
+            continue
+        operation.add_argument("--revision", "--expected-revision", dest="expected_revision",
+                               type=str if name in ("config", "pause", "resume") else int)
+        if name == "edit":
+            operation.add_argument("--owner", default="")
+            operation.add_argument("--ttl", type=int, default=120)
+            operation.add_argument("--prompt", default="")
+            operation.add_argument("--action", dest="edit_action", choices=("acquire", "renew", "cancel", "save"),
+                                   default="acquire")
+        elif name == "reorder":
+            operation.add_argument("--before", dest="before_id")
+        elif name == "unlock":
+            operation.add_argument("--blocker", required=True)
+        elif name == "config":
+            settings = operation.add_mutually_exclusive_group(required=True)
+            settings.add_argument("--max-concurrent", type=int)
+            settings.add_argument("--p4-staging-client")
+        elif name == "merge":
+            operation.add_argument("--changelist")
+        elif name == "release":
+            operation.add_argument("--confirm", dest="confirm_release", action="store_true",
+                                   help="End scope occupancy and cleanup protection without merging.")
+        elif name == "requeue":
+            operation.add_argument("--owner", default="")
+            operation.add_argument("--confirm", dest="confirm_destroy", action="store_true",
+                                   help="Destroy the running conversation and isolated work, then enqueue a copy.")
+
+
+def _queue_command(args: argparse.Namespace) -> int:
+    if (blocked := _guard_or_none()) is not None:
+        return blocked
+    from oh_bros.ui import service
+
+    options = vars(args).copy()
+    del options["command"], options["as_json"]
+    action = options.pop("action")
+    if action in ("list", "status"):
+        result = service.queue_snapshot(**options, paths=resolve_paths())
+    else:
+        if action == "edit":
+            action = options.pop("edit_action")
+        if action in ("add", "enqueue"):
+            text = options.pop("text")
+            options["prompt"] = options["prompt"] or text or ""
+        result = service.queue_mutate(action, **options, paths=resolve_paths(), source="cli")
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.as_json else 2))
+    return 0 if result["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oh-bros", description="Oh-Bros multi-agent orchestration CLI.")
     parser.add_argument("-V", "--version", action="version", version=f"oh-bros {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    _queue_parser(sub.add_parser("queue", help="Manage the mission queue and isolated delivery."))
 
     # setup
     p_setup = sub.add_parser("setup", help="Install Oh-Bros plugin/hooks and run doctor.")
@@ -518,6 +589,7 @@ def _save_status_state(args: argparse.Namespace) -> int:
     from oh_bros.storage.host_state import MAX_HOST_STATE_BYTES, host_state_rel_ref, save_host_state
     from oh_bros.storage.sqlite_ledger import Ledger
     from oh_bros.task_ops import _run_prepare_lock
+    from oh_bros.workspace.project_root import resolve_logical_workspace_root
 
     try:
         run_id = _validate_cli_run_id(args.run_id)
@@ -542,7 +614,10 @@ def _save_status_state(args: argparse.Namespace) -> int:
         ensure_dirs(paths)
         with _run_prepare_lock(run_id, paths):
             ledger = Ledger(paths.db_path)
-            ledger.ensure_run(run_id, project_root, objective=args.objective or snapshot.direction)
+            ledger.ensure_run(
+                run_id, project_root, objective=args.objective or snapshot.direction,
+                logical_workspace_root=resolve_logical_workspace_root(project_root),
+            )
             _, digest = save_host_state(paths.runs_dir / run_id, snapshot)
     except ValidationError as exc:
         _cli_error("invalid_host_state", ValueError(exc.errors(include_input=False)[0]["msg"]))
@@ -590,6 +665,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     args = build_parser().parse_args(argv)
+
+    if args.command == "queue":
+        return _queue_command(args)
 
     if args.command == "hook":
         from oh_bros.hooks_cmd import run_hook

@@ -451,7 +451,7 @@ def _decide(
 # ── AC2-1.1: v4 -> v5 Migration, Backfill & Fresh-Task Persistence ──────────
 
 
-def test_ac2_1_1_v4_to_v5_migration_backfill_and_scope_lock(tmp_path: Path) -> None:
+def test_ac2_1_1_v4_to_v7_migration_backfill_and_scope_lock(tmp_path: Path) -> None:
     db = tmp_path / "legacy_v4.db"
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -522,9 +522,9 @@ def test_ac2_1_1_v4_to_v5_migration_backfill_and_scope_lock(tmp_path: Path) -> N
     ledger: Ledger | None = None
     for _ in range(2):
         ledger = Ledger(db)
-        assert sqlite_ledger.SCHEMA_VERSION == 6
+        assert sqlite_ledger.SCHEMA_VERSION == 7
         meta = _sql_rows(db, "SELECT value FROM schema_meta WHERE key = 'version'")
-        assert meta == [{"value": "6"}]
+        assert meta == [{"value": "7"}]
         tables = _sql_tables(db)
         assert {"integration_verifications", "finding_patterns", "finding_pattern_events"} <= tables
         assert {"competing_group", "access"} <= _sql_columns(db, "tasks")

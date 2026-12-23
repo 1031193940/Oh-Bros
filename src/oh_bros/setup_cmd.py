@@ -846,7 +846,7 @@ def _copy_plugin_assets_locked(
         dest_real=dest_real, dest_fd=root_fd,
     )
 
-    from oh_bros.hooks_cmd import READ_TOOL_NAMES, WRITE_TOOL_NAMES
+    from oh_bros.hooks_cmd import READ_TOOL_NAMES, WRITE_TOOL_NAMES, _SHELL_EXEC_TOOL_NAMES
 
     shim_args = [_shim_python(py_exe), str(dest_real / "hook_shim.py"), py_exe]
     if sys.platform == "win32":
@@ -864,7 +864,10 @@ def _copy_plugin_assets_locked(
             ],
             "PreToolUse": [
                 {
-                    "matcher": "run_command|invoke_subagent",
+                    "matcher": "|".join(dict.fromkeys((
+                        *WRITE_TOOL_NAMES, *_SHELL_EXEC_TOOL_NAMES, "invoke_subagent",
+                        "oh_bros_prepare", "oh_bros_prepare_dag", "oh_bros_decide", "oh_bros_queue",
+                    ))),
                     "hooks": [
                         {
                             "type": "command",
@@ -876,7 +879,10 @@ def _copy_plugin_assets_locked(
             ],
             "PostToolUse": [
                 {
-                    "matcher": "|".join((*WRITE_TOOL_NAMES, *READ_TOOL_NAMES)),
+                    "matcher": "|".join((
+                        *WRITE_TOOL_NAMES, *READ_TOOL_NAMES,
+                        "oh_bros_prepare", "oh_bros_prepare_dag", "oh_bros_native_ack",
+                    )),
                     "hooks": [
                         {
                             "type": "command",
@@ -1189,6 +1195,13 @@ def _collect_db_clean_state(db_path: Path) -> tuple[set[Path], set[str], set[str
         conn.row_factory = sqlite3.Row
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         now = datetime.now(timezone.utc)
+
+        if "queue_items" in tables:
+            for (isolation,) in conn.execute(
+                "SELECT isolation_path FROM queue_items WHERE isolation_path IS NOT NULL "
+                "AND (state='running' OR (state='handed_off' AND scope_released=0))"
+            ):
+                _add_path_forms(protected, isolation)
 
         if "leases" in tables:
             lease_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(leases)")}
@@ -1505,6 +1518,13 @@ def clean_safe_worktrees(
             "approx_mb_freed": 0.0,
         }
 
+    def still_removable(target: Path) -> bool:
+        try:
+            _, _, latest, leases = _collect_db_clean_state(paths.db_path)
+        except (sqlite3.Error, OSError, ValueError):
+            return False
+        return not _matches_any_protected(target, latest) and not any(tid in target.name for tid in leases)
+
     all_projects: list[Path] = list(db_project_roots)
     if project_dir is not None:
         all_projects.append(Path(project_dir).expanduser())
@@ -1597,6 +1617,9 @@ def clean_safe_worktrees(
                 continue
 
             entry_size = _dir_size_no_follow(entry)
+            if not still_removable(entry):
+                _skip(str(entry))
+                continue
             _safe_remove_tree(entry)
             if not _path_still_exists_strict(entry):
                 removed.append(str(entry))
@@ -1613,7 +1636,7 @@ def clean_safe_worktrees(
                 and not _matches_any_protected(root, protected)
             ):
                 with suppress(OSError):
-                    if not any(root.iterdir()):
+                    if not any(root.iterdir()) and still_removable(root):
                         root.rmdir()
                         removed.append(str(root))
 

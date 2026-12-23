@@ -166,13 +166,13 @@ def test_v6_context_column_upgrade(ledger):
     ledger.record_telemetry(agent_id="a", family="f", role="explore", input_tokens=10)
     with ledger._tx(immediate=True) as conn:
         conn.execute("ALTER TABLE telemetry DROP COLUMN context_json")
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     for _ in range(2):
         reopened = Ledger(ledger.db_path)
         row, = reopened.list_telemetry_summary()["recent"]
         assert row["context_json"] is None and row["input_tokens"] == 10
         with reopened._tx() as conn:
-            assert conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0] == "6"
+            assert conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0] == "7"
 
 
 def prepare(ledger, agent_id):

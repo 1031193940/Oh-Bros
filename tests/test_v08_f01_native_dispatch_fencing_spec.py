@@ -254,7 +254,7 @@ def test_existing_v6_database_adds_table_without_minting_legacy_grants():
         conn.execute("DROP TABLE native_dispatch_grants")
     upgraded = Ledger(path)
     with upgraded._tx() as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0] == "6"
+        assert conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0] == "7"
         assert conn.execute("SELECT count(*) FROM native_dispatch_grants").fetchone()[0] == 0
     assert "lease_token" not in prepare(upgraded)
     with pytest.raises(ConflictError, match="missing_native_dispatch_grant"):

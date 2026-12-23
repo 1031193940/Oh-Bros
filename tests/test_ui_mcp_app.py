@@ -30,7 +30,7 @@ from oh_bros.ui import service as svc
 from oh_bros.ui.live_state import LiveActivityTracker
 
 CORE_TOOLS = {"oh_bros_discover", "oh_bros_prepare", "oh_bros_prepare_dag", "oh_bros_status", "oh_bros_decide",
-              "oh_bros_artifact", "oh_bros_report_submit", "oh_bros_native_ack"}
+              "oh_bros_artifact", "oh_bros_report_submit", "oh_bros_native_ack", "oh_bros_queue"}
 ROLES = {"explore", "design", "implement", "verify_review", "verify_ui"}
 
 
@@ -151,6 +151,8 @@ async def test_mcp_wire_contract(env, monkeypatch):
     arguments = {
         "oh_bros_dashboard": {},
         "oh_bros_ui_snapshot": {},
+        "oh_bros_ui_queue_snapshot": {},
+        "oh_bros_ui_queue_mutate": {"action": "hold", "item_id": "missing", "expected_revision": 0},
         "oh_bros_ui_task_detail": {"run_id": "missing", "task_id": "t-x"},
         "oh_bros_ui_task_decide": {"run_id": "missing", "task_id": "t-x", "revision": 1, "decision": "accept"},
         "oh_bros_ui_run_action": {"action": "apply_preview", "run_id": "missing"},
@@ -170,6 +172,8 @@ async def test_mcp_wire_contract(env, monkeypatch):
                 "runs_count": len(result.structured_content["runs"]),
             }
             assert len(result.content[0].text.encode("utf-8")) <= 2048
+        elif name == "oh_bros_ui_queue_snapshot":
+            assert json.loads(result.content[0].text) == {"ok": True, "count": len(result.structured_content["items"])}
         elif name != "oh_bros_dashboard":
             assert json.loads(result.content[0].text) == result.structured_content, name
     opened = await mcp_server.mcp.call_tool("oh_bros_dashboard", {})

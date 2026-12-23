@@ -196,8 +196,8 @@ def test_review_policy_digest_changes_for_each_policy_input() -> None:
 # ── Finding adjudications ───────────────────────────────────────────────────
 
 
-def test_finding_adjudications_schema_keeps_schema_version_six(tmp_path: Path) -> None:
-    assert sqlite_ledger.SCHEMA_VERSION == 6
+def test_finding_adjudications_schema_uses_schema_version_seven(tmp_path: Path) -> None:
+    assert sqlite_ledger.SCHEMA_VERSION == 7
     db = tmp_path / "schema.db"
     Ledger(db)
 

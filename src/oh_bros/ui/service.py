@@ -55,7 +55,7 @@ from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable, run_doctor
 from oh_bros.storage.artifacts import is_secret_bearing_artifact, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import compact_ratchet_events, compute_task_risk_meta
-from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, normalize_project_root
 from oh_bros.storage.live_state import read_live_events, read_live_state
 from oh_bros.workspace import integrator
 from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
@@ -1336,6 +1336,309 @@ def _shrink_strings(obj: Any, max_bytes: int, *, max_list: int | None = None) ->
     return obj
 
 
+QUEUE_PAGE_MAX_BYTES = 256 * 1024
+_QUEUE_STATES = ("queued", "deferred", "running", "handed_off", "deleted")
+_CARD_FIELDS = (
+    "item_id", "state", "revision", "sort_key", "norm_project_root", "subdir_hint", "defer_reason",
+    "edit_lock_until", "edit_owner", "outcome", "conversation_id", "run_id", "scope_released",
+    "requeue_requested", "updated_at", "dispatch_phase", "isolation_path", "isolation_ref", "replaced_item_id",
+    "last_verified_ok",
+)
+
+
+def _queue_counts(ledger: Ledger) -> dict[str, int]:
+    counts = dict.fromkeys(_QUEUE_STATES, 0)
+    for row in _rows(ledger, "SELECT state, COUNT(*) AS n FROM queue_items GROUP BY state"):
+        if row["state"] in counts:
+            counts[row["state"]] = row["n"]
+    return counts
+
+
+def _queue_error(code: str, message: str, *, refresh: bool = False) -> dict[str, Any]:
+    return {"ok": False, "error": code, "message": message, "refresh": refresh}
+
+
+def _queue_entry(paths: OhBrosPaths | None, project_root: str | None, *, mcp: bool = False) -> Ledger:
+    from oh_bros.queue import ag_bridge, dispatcher
+
+    ledger = Ledger(_paths(paths).db_path)
+    if mcp and (root := project_root or os.environ.get("ANTIGRAVITY_PROJECT_ROOT")) and all(
+        os.environ.get("ANTIGRAVITY_" + key) for key in ("PROJECT_ID", "LS_ADDRESS", "CSRF_TOKEN")
+    ) and (os.environ.get("ANTIGRAVITY_WINDOW_PID") or os.environ.get("ANTIGRAVITY_PID")):
+        # Only refresh an already verified matching window. Never use tool arguments as credentials.
+        with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            ag_bridge.refresh_bridge(ledger, root, source="stdio")
+    dispatcher.quick_check_and_wake(ledger)
+    return ledger
+
+
+def _queue_policy(row: dict[str, Any]) -> dict[str, Any]:
+    keys = ("norm_project_root", "paused", "p4_staging_client") if "norm_project_root" in row else (
+        "max_concurrent", "paused", "cooldown_until", "cooldown_reason",
+    )
+    return {**{k: row[k] for k in keys}, "paused": bool(row["paused"]),
+            "revision": row["updated_at"], "updated_at": row["updated_at"]}
+
+
+def _queue_card(row: dict[str, Any], blockers: list[str], *, preview_bytes: int) -> dict[str, Any]:
+    card = {k: row[k] for k in _CARD_FIELDS}
+    prompt = row["prompt"]
+    title = prompt.partition("\n")[0].strip()
+    for field, value, budget in (("title", title, 192), ("prompt_preview", prompt, preview_bytes)):
+        card[field] = _truncate_utf8(value, budget)
+        card[field + "_truncated"] = len(card[field]) < len(value)
+    ignored = _loads_list(row["ignored_blockers_json"])
+    for field, ids in (("blockers", blockers), ("ignored_blockers", ignored)):
+        shown: list[str] = []
+        remaining = min(4096, preview_bytes)
+        for key in ids:
+            if not isinstance(key, str) or (remaining := remaining - _size(key) - 2) < 0:
+                break
+            shown.append(key)
+        card[field] = shown
+        card[field + "_truncated"] = len(shown) != len(ids)
+    card["truncated"] = any(v for k, v in card.items() if k.endswith("_truncated"))
+    actions: list[str] = []
+    if row["state"] in ("queued", "deferred"):
+        if (row["edit_lock_until"] or "") > utc_now_iso().replace("+00:00", "Z"):
+            actions = ["renew", "save", "cancel"]
+        else:
+            actions = ["acquire", "reorder", "top", "delete"]
+            actions.append("unhold" if row["defer_reason"] == "manual_hold" else "hold")
+            if blockers and row["defer_reason"] == "waiting_conflict":
+                actions.append("unlock")
+    elif row["state"] == "running":
+        actions = ["requeue"] if row["requeue_requested"] else ["verify", "requeue"]
+    elif row["state"] == "handed_off" and not row["scope_released"]:
+        actions = ["verify", "merge", "release"]
+    card["actions"] = actions
+    return card
+
+
+def _queue_page(
+    ledger: Ledger, cursor: str | None, limit: int, state_filter: str | None, project_root: str | None, budget: int,
+) -> dict[str, Any]:
+    from oh_bros.queue.ag_bridge import get_binding
+    from oh_bros.queue.conflict import WorkspaceConditions, _Recheck
+    from oh_bros.queue.dispatcher import resolve_queue_workspace
+
+    if type(limit) is not int or not 1 <= limit <= 100:
+        return _queue_error("invalid_limit", "limit must be between 1 and 100")
+    if state_filter is not None and state_filter not in _QUEUE_STATES:
+        return _queue_error("invalid_state_filter", "Use a queue state or omit state_filter")
+    root = resolve_queue_workspace(ledger, project_root).norm_project_root if project_root else None
+    filters = (state_filter, state_filter, root, root)
+    where = "(? IS NULL OR state=?) AND (? IS NULL OR norm_project_root=?)"
+    stale = _queue_error("cursor_stale", "Refresh from the first page", refresh=True)
+    after = None
+    if cursor is not None:
+        try:
+            after = json.loads(cursor)
+        except (TypeError, ValueError, RecursionError):
+            return stale
+        if not (isinstance(after, list) and len(after) == 3 and type(after[1]) is int and isinstance(after[2], str)):
+            return stale
+
+    # Hash only membership and order, never prompts. The anchor and page share one SQLite snapshot.
+    with ledger._tx() as conn:
+        digest = hashlib.sha256(json.dumps([state_filter, root]).encode())
+        anchor_found = after is None
+        for key in conn.execute(
+            f"SELECT sort_key,item_id,state FROM queue_items WHERE {where} ORDER BY sort_key,item_id", filters,
+        ):
+            digest.update(json.dumps(tuple(key)).encode())
+            if after and key[0] == after[1] and key[1] == after[2]:
+                anchor_found = True
+        version = digest.hexdigest()
+        if after and (not anchor_found or after[0] != version):
+            return stale
+        config = _queue_policy(dict(conn.execute("SELECT * FROM queue_global_config").fetchone()))
+        config["cooldown_reason"] = _truncate_utf8(config["cooldown_reason"], min(1024, budget // 16))
+        policies: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []
+        page = {"ok": True, "global_config": config, "workspaces": policies, "workspaces_truncated": False,
+                "items": items, "list_version": version, "next_cursor": None}
+        policy_bytes = 0
+        for policy in conn.execute(
+            """SELECT * FROM queue_workspace_policies WHERE (? IS NULL OR norm_project_root=?)
+               ORDER BY norm_project_root""", (root, root),
+        ):
+            entry = _queue_policy(dict(policy))
+            entry["binding_ready"] = get_binding(ledger.db_path.parent, entry["norm_project_root"]) is not None
+            policy_bytes += _size(entry) + 2
+            if policy_bytes > budget // 3:
+                page["workspaces_truncated"] = True
+                break
+            policies.append(entry)
+
+        preview = min(8192, budget // 8)
+        params: tuple[Any, ...] = filters
+        if after:
+            where += " AND (sort_key,item_id) > (?,?)"
+            params += tuple(after[1:])
+        fields = ",".join(_CARD_FIELDS)
+        rows = conn.execute(
+            f"""SELECT {fields},ignored_blockers_json,base_fingerprint,substr(prompt,1,?) AS prompt
+                FROM queue_items WHERE {where} ORDER BY sort_key,item_id LIMIT ?""",
+            (preview + 1, *params, limit + 1),
+        ).fetchall()
+        checks: dict[str, _Recheck] = {}
+        # Replace the serialized null cursor with the exact cursor after each accepted key.
+        used = _size(page) - len("null")
+        for i, raw in enumerate(rows[:limit]):
+            row = dict(raw)
+            norm = row["norm_project_root"]
+            blockers = []
+            if row["state"] in ("queued", "deferred"):
+                if norm not in checks:
+                    checks[norm] = _Recheck(conn, norm, WorkspaceConditions())
+                blockers = checks[norm].blockers(row)
+            nxt = json.dumps([version, row["sort_key"], row["item_id"]]) if i + 1 < len(rows) else None
+            size = preview
+            while True:
+                card = _queue_card(row, blockers, preview_bytes=size)
+                added = _size(card) + (2 if items else 0)
+                if used + added + _size(nxt) <= budget:
+                    break
+                if items:
+                    return page
+                if not size:
+                    return _queue_error("item_too_large", "Queue item metadata exceeds page budget")
+                size //= 2
+            items.append(card)
+            used += added
+            page["next_cursor"] = nxt
+        return page
+
+
+def queue_snapshot(
+    cursor: str | None = None, limit: int = 25, state_filter: str | None = None, project_root: str | None = None,
+    *, paths: OhBrosPaths | None = None, mcp: bool = False,
+) -> dict[str, Any]:
+    from oh_bros.storage.artifacts import MCP_MAX_BYTES
+
+    try:
+        ledger = _queue_entry(paths, project_root, mcp=mcp)
+        # Leave room for the app's compact text and CallToolResult envelope.
+        return _queue_page(ledger, cursor, limit, state_filter, project_root,
+                           MCP_MAX_BYTES if mcp else QUEUE_PAGE_MAX_BYTES - 512)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+        return _queue_error("queue_unavailable", "Could not read the queue")
+
+
+def queue_mutate(
+    action: str, *, item_id: str | None = None, expected_revision: int | str | None = None,
+    project_root: str | None = None, prompt: str = "", owner: str = "", ttl: int = 120,
+    before_id: str | None = None, blocker: str | None = None, max_concurrent: int | None = None,
+    p4_staging_client: str | None = None, changelist: str | None = None,
+    confirm_release: bool = False, confirm_destroy: bool = False,
+    paths: OhBrosPaths | None = None, source: str = "ui",
+) -> dict[str, Any]:
+    """Shared mutation boundary. UI writes must refer to the version displayed in the app."""
+    from oh_bros.queue import conflict, delivery, dispatcher
+
+    try:
+        ledger = _queue_entry(paths, project_root, mcp=source == "mcp")
+        action = {"add": "enqueue", "edit": "acquire", "edit_start": "acquire", "edit_renew": "renew",
+                  "edit_cancel": "cancel", "edit_save": "save", "reorder": "move"}.get(action, action)
+        if action == "watch" and source == "cli":
+            dispatcher.Watcher(ledger).run()
+            return {"ok": True}
+        if action == "release" and confirm_release is not True:
+            return _queue_error("confirm_release_required", "Release ends cleanup protection without merging.")
+        if action == "requeue" and confirm_destroy is not True:
+            return _queue_error("confirm_destroy_required", "Requeue destroys the conversation and isolated work.")
+        if project_root is not None and not project_root.strip():
+            return _queue_error("invalid_project_root", "Provide a workspace path")
+        if action in ("config", "pause", "resume"):
+            if action == "config":
+                if not ((type(max_concurrent) is int and max_concurrent in (1, 2) and project_root is None
+                         and p4_staging_client is None) or
+                        (project_root and p4_staging_client and p4_staging_client.strip() and max_concurrent is None)):
+                    return _queue_error("invalid_config", "Set global max_concurrent (1 or 2) or workspace p4_staging_client")
+            elif max_concurrent is not None or p4_staging_client is not None:
+                return _queue_error("invalid_config", "Use config to change settings")
+            norm = dispatcher.resolve_queue_workspace(ledger, project_root).norm_project_root if project_root else None
+            policy = ledger.get_queue_workspace_policy(norm) if norm else ledger.get_queue_global_config()
+            if not policy:
+                return _queue_error("unknown_workspace", "No queue policy for this workspace")
+            if expected_revision is None and source != "ui":
+                expected_revision = policy["updated_at"]
+            if not isinstance(expected_revision, str) or expected_revision != policy["updated_at"]:
+                return _queue_error("stale_revision", "Refresh the queue policy and retry", refresh=True)
+            updated = dispatcher.configure_queue(
+                ledger, expected_revision=expected_revision, paused=None if action == "config" else action == "pause",
+                max_concurrent=max_concurrent, norm_project_root=norm, p4_staging_client=p4_staging_client,
+            )
+            dispatcher.quick_check_and_wake(ledger)
+            return {"ok": True, "config": _queue_policy(updated)}
+
+        result: dict[str, Any] = {"ok": True}
+        if action == "enqueue":
+            if not project_root or not Path(project_root).expanduser().is_dir() or not prompt.strip():
+                return _queue_error("invalid_enqueue", "An existing workspace and non-empty prompt are required")
+            row = dispatcher.enqueue_item(ledger, project_root, prompt)
+        else:
+            if action not in ("acquire", "renew", "cancel", "save", "move", "top", "hold", "unhold", "unlock",
+                              "delete", "verify", "merge", "release", "requeue"):
+                return _queue_error("unknown_action", "Unknown queue operation")
+            if not item_id or not (current := ledger.get_queue_item(item_id)):
+                return _queue_error("unknown_item", "Refresh the queue and select a card", refresh=True)
+            if expected_revision is None and source != "ui" and action not in ("save", "renew", "cancel"):
+                expected_revision = current["revision"]
+            if type(expected_revision) is not int:
+                return _queue_error("revision_required", "Refresh and pass the card revision", refresh=True)
+            if current["revision"] != expected_revision and not (action == "requeue" and current["state"] == "deleted"):
+                return _queue_error("stale_revision", "Refresh the card and retry", refresh=True)
+            if action == "verify":
+                row = delivery.verify_queue_item_isolation(ledger, item_id, expected_revision=expected_revision)
+            elif action == "merge":
+                result["receipt"] = delivery.merge_handed_off_item(
+                    ledger, item_id, expected_revision=expected_revision, pending_cl=changelist,
+                )
+                row = dispatcher._card(ledger, item_id)
+            elif action == "release":
+                conflict.release_scope(ledger, item_id, expected_revision=expected_revision)
+                dispatcher._wake(ledger)
+                row = dispatcher._card(ledger, item_id)
+                result["message"] = "Scope released. Cleanup protection has ended. No merge was performed."
+            elif action == "requeue":
+                row = dispatcher.delete_and_requeue_running_item(
+                    ledger, item_id, expected_revision=expected_revision, owner=owner or uuid.uuid4().hex,
+                )
+                if row["state"] == "running":
+                    result = _queue_error("requeue_pending", "Destruction unconfirmed. Refresh and retry.", refresh=True)
+                elif source == "ui" and row["edit_owner"] and current["state"] == "running":
+                    # The replacement opens in the editor. Never save a truncated preview as its prompt.
+                    result["prompt"] = row["prompt"]
+            elif action == "unlock":
+                if not blocker:
+                    return _queue_error("blocker_required", "Select one blocking card")
+                row = conflict.unlock_blocker(ledger, item_id, blocker, expected_revision=expected_revision)
+                dispatcher._wake(ledger)
+            else:
+                if action == "acquire" and not owner:
+                    owner = uuid.uuid4().hex
+                row = dispatcher.mutate_candidate(
+                    ledger, item_id, "release" if action == "cancel" else action, expected_revision=expected_revision,
+                    owner=owner, ttl=ttl, prompt=prompt, before_id=before_id,
+                )
+                if action == "acquire" and source != "mcp":
+                    result["prompt"] = row["prompt"]
+        # An entry probe can finish before the first card is committed.
+        dispatcher.quick_check_and_wake(ledger)
+        blockers = conflict.find_blockers(ledger, row["item_id"]) if row["state"] in ("queued", "deferred") else []
+        result["item"] = _queue_card(row, blockers, preview_bytes=256 if source == "mcp" else 8192)
+        return result
+    except ConflictError as exc:
+        code = "stale_revision" if "stale" in str(exc) else "queue_conflict"
+        return _queue_error(code, f"{str(exc)[:1024]}. Refresh and retry.", refresh=True)
+    except (TypeError, ValueError, OverflowError):
+        return _queue_error("invalid_argument", "Check the queue operation arguments")
+    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+        return _queue_error("queue_unavailable", "Queue operation failed. Refresh before retrying.", refresh=True)
+
+
 def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> dict[str, Any]:
     """Degrade deterministically until the snapshot fits the MCP App structured-content budget."""
     selected = payload.get("selected_run")
@@ -1480,6 +1783,7 @@ def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> d
             "policy": {},
             "concurrency": {},
             "summary_counts": safe_counts,
+            "queue_counts": payload.get("queue_counts", dict.fromkeys(_QUEUE_STATES, 0)),
             "overview_summary": _shrink_strings(safe_overview, 256, max_list=20),
             "active_workers": [],
             "selected_run": None,
@@ -1657,6 +1961,7 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
         "server_time": utc_now_iso(),
         "initial_tab": "monitor",
         "overview_summary": overview_summary,
+        "queue_counts": _queue_counts(ledger),
         "paths": {"data_dir": str(paths.data_dir), "config_dir": str(paths.config_dir),
                   "worktree_root": str(roots[0])},
         "policy": {"compact": {} if policy_err else policy.compact_dict(), "full": policy.model_dump(mode="json"),

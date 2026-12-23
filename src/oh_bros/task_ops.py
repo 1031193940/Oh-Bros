@@ -68,6 +68,7 @@ from oh_bros.workspace.isolation import (
 )
 from oh_bros.workspace.perforce import detect_p4_repo
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.project_root import resolve_logical_workspace_root
 from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
 
 try:  # Track 1 frozen interface
@@ -1557,9 +1558,10 @@ def prepare_task_operation(
         return _err(f"Invalid project_root: {exc}")
     is_git, git_toplevel, base_commit = (False, None, None) if existing else services.detect_git(proj)
     is_p4 = False
+    client_root = None
     if existing is None and not is_git:
         try:
-            is_p4, _, _ = services.detect_p4(proj)
+            is_p4, client_root, _ = services.detect_p4(proj)
         except Exception:
             is_p4 = False
 
@@ -1726,12 +1728,15 @@ def prepare_task_operation(
                 expected_item_schema=EXPECTED_AC_ITEM_SCHEMA,
             )
 
+    # Reuse the entry's cached probes. The ledger resolves isolation bindings inside the write transaction.
+    detected_root = (git_toplevel if is_git else client_root if is_p4 else None) or proj
     review_info: dict[str, Any] = {}
     if role_enum == TaskRole.VERIFY_REVIEW and review_target:
         if services.review is None:
             return _err("Targeted review preparation requires a review pack provider.")
         reviewed = services.review(run_id, review_target, brief, contract_root, contract, ledger, paths,
-                                   existing_run, base_commit, proj, review_mode, allow_deferred_integration)
+                                   existing_run, base_commit, proj, review_mode, allow_deferred_integration,
+                                   detected_root=detected_root)
         if isinstance(reviewed, str):
             return reviewed
         brief, review_info = reviewed
@@ -1887,6 +1892,7 @@ def prepare_task_operation(
             base_commit=base_commit,
             **_supported_kwargs(
                 ledger.prepare_task,
+                logical_workspace_root=resolve_logical_workspace_root(proj, detected_root=detected_root),
                 objective=desired_run_objective,
                 provider=meta["provider"],
                 provider_channel=meta["channel"],

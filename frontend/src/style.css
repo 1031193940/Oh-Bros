@@ -114,6 +114,25 @@ nav button[aria-current]{color:var(--accent);border-color:var(--accent);font-wei
 }
 
 /* Containers & Cards */
+.queue-counts{font-variant-numeric:tabular-nums}
+.queue.plain-fieldset{background:transparent}
+.queue-workspace,.queue-filters,.queue-add{
+  display:flex;flex-wrap:wrap;gap:.7rem;align-items:end;overflow-wrap:anywhere
+}
+.queue-workspace{align-items:center;border-top:1px solid var(--edge);padding-top:.65rem;margin-top:.65rem}
+.queue-workspace code,.queue-filters label:nth-child(2),.queue-add label{flex:1 1 14rem}
+.queue-add label:nth-child(2){flex:2 1 20rem}
+.queue-add textarea{display:block;resize:vertical;font:inherit}
+.queue .row-actions label{display:flex;align-items:center;gap:.5rem}
+.queue .row-actions select{width:auto;margin:0}
+.queue article{border-inline-start:4px solid var(--edge)}
+.queue article[data-state=running]{border-inline-start-color:var(--accent)}
+.queue article[data-state=deferred]{border-inline-start-color:var(--amber)}
+.queue article[draggable=true]>header{cursor:grab}
+.queue-note{background:var(--info-bg);color:var(--info);border-radius:6px;padding:.55rem .7rem}
+.queue .row-head{min-width:0}
+.queue pre{white-space:pre-wrap;overflow-wrap:anywhere}
+
 article,section,fieldset,details,.empty,dl{
   min-width:0;background:var(--surface);border:1px solid var(--edge);
   padding:.95rem 1rem;border-radius:10px;margin:.75rem 0
@@ -366,6 +385,9 @@ dialog::backdrop{background:#101d19aa}
 /* Responsive breakpoints for aux_pane (~360px-480px) & narrow layouts */
 @media(max-width:700px){
   .preset-grid{grid-template-columns:1fr}
+  nav button:has(.queue-counts){flex-direction:column;align-items:flex-start;gap:.15rem}
+  .queue-counts{font-size:.7rem}
+  .queue-add button{width:100%}
 }
 @media(max-width:480px){
   main{padding:10px}

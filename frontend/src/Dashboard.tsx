@@ -8,11 +8,13 @@ import {
 import type { OhBrosTransport } from "./transport";
 import type { DecisionReceipt, LoginJobState, Snapshot, Tab } from "./types";
 import { Monitor } from "./Monitor";
+import { Queue } from "./Queue";
 import { Agents, Ops } from "./Operations";
 import { Config } from "./Config";
 
 const tabs: Record<Tab, string> = {
   monitor: "实时监控",
+  queue: "任务队列",
   agents: "智能体",
   config: "策略配置",
   ops: "运维",
@@ -192,6 +194,7 @@ export function Dashboard({ transport }: { transport: OhBrosTransport }) {
   }, []);
 
   const overview = snapshot ? deriveOverview(snapshot) : null;
+  const counts = snapshot?.queue_counts;
   const issueAgents = overview?.issue_agents ?? [];
   const issueSignature = [...issueAgents]
     .map((item) => `${item.agent_id}:${item.status}`)
@@ -549,6 +552,11 @@ export function Dashboard({ transport }: { transport: OhBrosTransport }) {
                 onClick={() => setTab(key)}
               >
                 {label}
+                {key === "queue" && counts && (
+                  <span className="badge queue-counts" title="运行中 / 排队 / 缓发 / 已移交">
+                    运行中 {counts.running} · 排队 {counts.queued} · 缓发 {counts.deferred} · 已移交 {counts.handed_off}
+                  </span>
+                )}
                 {key === "agents" && overview.agents_issue_count > 0 && (
                   <span className="nav-badge" aria-label={`${overview.agents_issue_count} 个智能体异常`}>
                     {overview.agents_issue_count}
@@ -568,6 +576,8 @@ export function Dashboard({ transport }: { transport: OhBrosTransport }) {
                 onDecided={recordDecision}
               />
             )
+          ) : tab === "queue" ? (
+            <Queue refresh={refresh} />
           ) : tab === "agents" ? (
             <Agents />
           ) : tab === "config" ? (

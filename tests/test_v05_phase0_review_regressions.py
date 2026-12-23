@@ -797,14 +797,14 @@ def test_r2_f03_first_ratchet_write_enforces_initial_brief_risk(tmp_path: Path) 
     assert db.get_effective_risk(low_tid) == "medium"
 
 
-def test_r2_f04_future_schema_v7_not_downgraded(tmp_path: Path) -> None:
+def test_r2_f04_future_schema_v8_not_downgraded(tmp_path: Path) -> None:
     db_path = tmp_path / "future.sqlite"
     Ledger(db_path)
     with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute("UPDATE schema_meta SET value = '7' WHERE key = 'version'")
+        conn.execute("UPDATE schema_meta SET value = '8' WHERE key = 'version'")
     Ledger(db_path)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("7",)
+        assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("8",)
 
 
 def test_r2_f05_bench_telemetry_rejects_all_zero_timings() -> None:

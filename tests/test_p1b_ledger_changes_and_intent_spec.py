@@ -67,7 +67,7 @@ def _complete(ledger, task_id, state):
 
 
 def test_existing_v6_database_upgrades_in_place(ledger):
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     task_id = _prepare(ledger)["task_id"]
     with ledger._tx(immediate=True) as conn:
         conn.execute("DROP TABLE context_changes")
