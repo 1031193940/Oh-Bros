@@ -1035,6 +1035,11 @@ def record_stop_evidence(
     ):
         raise ConflictError("stale Stop evidence")
     fp = isolation_fingerprint(row)
+    if normal_allow:
+        try:
+            _workspace_review(ledger, row, related_runs(ledger, row), fp)
+        except (*_ERRORS, KeyError, TypeError):
+            pass  # Stop history is still required even if no review can be pinned.
     log = _runtime(ledger, row, "stops")
     with runtime_lock(ledger.db_path.parent, "stops-" + row["dispatch_token"]):
         history = json.loads(log.read_bytes()) if log.exists() else []
@@ -1106,7 +1111,9 @@ def compute_reviewed_isolation_baseline(
     files = _originals(row) if row["base_fingerprint"].startswith("p4:") else None
     if runs is None:
         runs = related_runs(ledger, row)
-    baseline = _workspace_review(ledger, row, runs)
+    # Prefer a newer matching review, retaining the last verified pin as the
+    # starting point for subsequent edits and integration proofs.
+    baseline = _workspace_review(ledger, row, runs, isolation_fingerprint(row), allow_previous=True) if runs else None
     if baseline:
         # A complete O -> reviewed proof supersedes earlier materializations.
         index = next(i for i, run in enumerate(runs) if run["run_id"] == baseline.run_id)
@@ -1166,14 +1173,14 @@ def compute_reviewed_isolation_baseline(
     return baseline
 
 
-def _workspace_review(ledger: Ledger, row: Row, runs: list[Row], fp: str | None = None) -> ReviewedBaseline | None:
+def _workspace_review(
+    ledger: Ledger, row: Row, runs: list[Row], fp: str, *, allow_previous: bool = False,
+) -> ReviewedBaseline | None:
     # Pin the reviewed tree, since committing a previously untracked file changes the Git patch
     # presentation even when its contents are identical. Always revalidate the actual review task.
     root = Path(row["isolation_path"])
     receipt = _runtime(ledger, row, "workspace-review")
     saved = json.loads(receipt.read_bytes()) if receipt.exists() else {}
-    if fp is None and not saved:
-        return None
     snapshot = _runtime(ledger, row, "workspace-review-snapshot") if row["base_fingerprint"].startswith("p4:") else None
     excluded = {"", "unknown", resolve_host_native_family(_paths(ledger))[0].casefold()}
     for run in runs:
@@ -1202,7 +1209,7 @@ def _workspace_review(ledger: Ledger, row: Row, runs: list[Row], fp: str | None 
             ):
                 continue
             proof = [task["task_id"], task["revision"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
-            if saved.get("proof") == proof and (fp is None or fp == saved["fp"]):
+            if saved.get("proof") == proof and (allow_previous or fp == saved["fp"]):
                 if snapshot is None or (
                     snapshot.is_dir()
                     and not is_reparse_or_symlink(snapshot)
@@ -1210,7 +1217,7 @@ def _workspace_review(ledger: Ledger, row: Row, runs: list[Row], fp: str | None 
                     and _digest(saved["files"]) == saved["fp"]
                 ):
                     return ReviewedBaseline(saved["fp"], run_id=run["run_id"], files=saved["files"], snapshot=snapshot)
-            if fp is None or obs["diff_sha256"] != compute_live_workspace_diff_sha256(root, ledger=ledger):
+            if obs["diff_sha256"] != compute_live_workspace_diff_sha256(root, ledger=ledger):
                 continue
             files = _snapshot_files(root) if snapshot else None
             if files is None:

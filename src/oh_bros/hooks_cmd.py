@@ -1982,7 +1982,7 @@ def _activate_explicit_session(
         snapshot: dict[str, Any] | None = None
         scan_ok = True
         if ws_root and (_scope.get().dual or _root_supports_dirty_scan(Path(ws_root), allow_p4=True)):
-            snapshot, scan_ok = _dirty_snapshot(ws_root)
+            snapshot, scan_ok = _dirty_snapshot(ws_root, dispatch_root=expected_task_workspace)
 
         for attempt in range(2):
             retry = False
@@ -2181,7 +2181,7 @@ def _activate_explicit_session(
             if not retry:
                 break
             if ws_root and (_scope.get().dual or _root_supports_dirty_scan(Path(ws_root), allow_p4=True)):
-                snapshot, scan_ok = _dirty_snapshot(ws_root)
+                snapshot, scan_ok = _dirty_snapshot(ws_root, dispatch_root=expected_task_workspace)
 
 
 def _current_turn_is_explicit(payload: dict[str, Any]) -> bool:
@@ -4250,8 +4250,15 @@ def _active_native_review_tasks(
         where, params = _run_filter(conn, workspace_root, purpose="bind")
         conditions.append(where)
         parameters.extend(params)
+        extra = ""
+        if _scope.get().card:
+            # A review can only name a target task from its own Run.
+            extra = """, runs.integration_worktree,
+                (SELECT target.worktree_path FROM tasks target
+                 WHERE target.run_id = tasks.run_id
+                   AND target.task_id = json_extract(tasks.brief_json, '$.review_target')) AS target_worktree"""
         query = (
-            "SELECT tasks.task_id, tasks.run_id, tasks.attempt, tasks.state, runs.project_root "
+            f"SELECT tasks.task_id, tasks.run_id, tasks.attempt, tasks.state, runs.project_root{extra} "
             "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
             f"WHERE {' AND '.join(conditions)} "
             "ORDER BY tasks.created_at, tasks.task_id"
@@ -4287,27 +4294,6 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
     paths = resolve_paths()
     workspace_root = _workspace_root(payload)
     rows = _active_native_review_tasks(paths.db_path, _payload_task_id(payload), workspace_root)
-    if not rows:
-        return
-    if _scope.get().card:
-        workspace_root = rows[0]["project_root"]
-        if not _inside(workspace_root, Path(workspace_root), raw_path):
-            return
-    recorded_path = raw_path
-    if workspace_root:
-        # Receipts are version-bound to the reviewed tree: store an absolute path resolved against
-        # the declared workspace so a relative receipt can never be reinterpreted later.
-        candidate = Path(os.path.expanduser(raw_path))
-        if not candidate.is_absolute():
-            candidate = Path(workspace_root) / candidate
-        recorded_path = os.path.abspath(str(candidate))
-    elif not Path(os.path.expanduser(raw_path)).is_absolute():
-        # No declared workspace => a bare relative receipt has no verifiable source tree (it could
-        # be the reviewer's own base worktree). Fail closed instead of logging an unbound path.
-        return
-    line = json.dumps(
-        {"ts": _utc_now_iso(), "tool": tool_name, "path": recorded_path}, ensure_ascii=False
-    ) + "\n"
     for row in rows:
         run_id = str(row.get("run_id") or "")
         task_id = str(row.get("task_id") or "")
@@ -4322,6 +4308,23 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
             or _TASK_ID_RE.fullmatch(task_id) is None
         ):
             continue
+        if _scope.get().card:
+            cwd = Path(row["project_root"])
+            roots = (row["project_root"], row["integration_worktree"], row["target_worktree"],
+                     str(paths.runs_dir / run_id / "reviews"))
+            if not any(root and _inside(root, cwd, raw_path) for root in roots):
+                continue
+            recorded_path = os.path.abspath(cwd / raw_path.replace("\\", "/"))
+        elif workspace_root:
+            recorded_path = os.path.abspath(Path(workspace_root) / os.path.expanduser(raw_path))
+        elif Path(os.path.expanduser(raw_path)).is_absolute():
+            recorded_path = raw_path
+        else:
+            # A relative read without a declared workspace cannot prove which tree was read.
+            continue
+        line = json.dumps(
+            {"ts": _utc_now_iso(), "tool": tool_name, "path": recorded_path}, ensure_ascii=False
+        ) + "\n"
         attempt_num = attempt if state == "running" else attempt + 1
         log_dir = paths.runs_dir / run_id / "tasks" / task_id / f"a{attempt_num}"
         log_path = log_dir / HOST_READ_FILES_NAME
@@ -5616,11 +5619,16 @@ def _isolation_delta(root: Path, card: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
-def _dirty_snapshot(workspace: str) -> tuple[dict[str, Any], bool]:
+def _dirty_snapshot(workspace: str, *, dispatch_root: str | None = None) -> tuple[dict[str, Any], bool]:
     scope = _scope.get()
     snapshot: dict[str, Any] = {}
     valid = True
     for root in scope.roots if scope.dual else (workspace,):
+        # PreInvocation only needs the main root. Preserve the exec-first task snapshot
+        # for existing sessions, but never use it as an isolation exemption at Stop.
+        if scope.dual and scope.card and root == scope.card["isolation_path"] and root != dispatch_root:
+            snapshot[root] = {}
+            continue
         dirty, ok = _discover_dirty_core_files_compat(root, confirmed_p4=True)
         valid &= ok
         values = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty} if ok else {}
@@ -5660,7 +5668,7 @@ def _queue_gate(
             dirty, ok = _discover_dirty_core_files_compat(root, tops)
         except _HOOK_ERRORS:
             pass
-        prior = state.get("preexisting_dirty", {}).get(root, {}) if scope.dual else {}
+        prior = state.get("preexisting_dirty", {}).get(root, {}) if scope.dual and not isolation else {}
         current: dict[str, str] = {}
         for path in dirty:
             key, digest = _normalize_root(path), _content_fingerprint(path)
