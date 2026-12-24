@@ -264,6 +264,7 @@ def _review(db, path, run, family="openai"):
 
 @pytest.mark.parametrize("case,legacy,pinned", [
     ("apply", False, False),
+    ("apply", True, False),
     ("apply", False, True),
     ("direct-review", False, True),
     ("direct-review", True, False),
@@ -302,11 +303,11 @@ def test_workspace_review_cannot_rewind_on_revert(env, root, monkeypatch, case, 
         decided = db.record_decision(run_id="audit1", task_id=task["task_id"], expected_revision=task["revision"],
                                      decision=DecisionKind.ACKNOWLEDGE_FINDINGS)
         assert decided["updated_at"] > db.list_tasks("audit2")[0]["updated_at"]
-        if legacy:
-            with db._tx(immediate=True) as conn:
-                conn.execute("DELETE FROM context_changes")
-                if case == "apply-review":  # Same timestamp, so rowid decides.
-                    conn.execute("UPDATE tasks SET created_at=? WHERE run_id='audit2'", (task["created_at"],))
+    if legacy:
+        with db._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM context_changes")
+            if case == "apply-review":  # Same timestamp, so rowid decides.
+                conn.execute("UPDATE tasks SET created_at=? WHERE run_id='audit2'", (task["created_at"],))
 
     assert receipt.exists() == pinned
     saved = receipt.read_bytes() if pinned else None
@@ -327,6 +328,37 @@ def test_workspace_review_cannot_rewind_on_revert(env, root, monkeypatch, case, 
     assert d.compute_reviewed_isolation_baseline(db, key).run_id == "audit3"
     assert e2e.act("merge", key)["ok"]
     assert (main / "a.py").read_bytes() == first
+
+
+def test_isolation_stop_rejects_ineligible_reviews(env, root, monkeypatch):
+    monkeypatch.setenv("OH_BROS_HOST_MODEL", "gemini")
+    # Exercise each rejection on the same turn without hitting either Stop cap.
+    monkeypatch.setattr(h, "_STOP_MAX_BLOCKS", 6)
+    monkeypatch.setenv("OH_BROS_MAX_STOP_BLOCKS", "6")
+    db, _, _, _ = env
+    _, path = engine.start(env)
+    _integrate(db, path, "build", "anthropic", "openai", b"x=0\n" * 60)
+    v1 = b"x=1\n" * 60
+    (path / "a.py").write_bytes(v1)
+    assert h.handle_stop(root)["decision"] == "continue"
+    seen = hooks.session()["seen_dirty_fingerprints"]
+
+    # Diff-less reviews exercise the fallback eligibility checks independently of pinning.
+    for run, family, paths in (("shard", "openai", ["README.md"]), ("partial", "openai", []),
+                               ("self", "anthropic", [])):
+        tid = _task(db, path, run, family, "review", role="verify_review",
+                    review_target="workspace_diff", review_paths=paths)
+        e2e.task_result(db, tid, "succeeded", family=family, review_target="workspace_diff",
+                        review_verdict="pass", review_coverage_ok=run != "partial")
+        assert h.handle_stop(root)["decision"] == "continue", run
+
+    (path / "a.py").write_bytes(b"x=2\n" * 60)
+    _review(db, path, "v2")
+    (path / "a.py").write_bytes(v1)  # Shell revert without an edit receipt.
+    assert h.handle_stop(root)["decision"] == "continue"
+    assert hooks.session()["seen_dirty_fingerprints"] == seen
+    _review(db, path, "v1")
+    assert h.handle_stop(root) == {"decision": "allow"}
 
 
 def test_live_review_uses_only_effective_authors_and_latest_task(env, root, monkeypatch):

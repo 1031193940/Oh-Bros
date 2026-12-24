@@ -6155,6 +6155,10 @@ def _has_fresh_passing_external_review(
     if cutoff_dt is None:
         return False
     host_fam_cf = host_family.strip().casefold()
+    scope = _scope.get()
+    is_isolation = bool(scope.card and _normalize_root(workspace_root) == scope.card["isolation_path"])
+    applied_authors: set[str] = set()
+    prior_run_authors: dict[str, list[tuple[int, set[str]]]] = {}
 
     try:
         with closing(_connect_readonly(db_path)) as conn:
@@ -6168,13 +6172,44 @@ def _has_fresh_passing_external_review(
                 external += " AND tasks.executor IS NOT 'native'"
             where, params = _run_filter(conn, workspace_root, exact=True, purpose="proof")
             owner_column = "runs.owner_conversation_id" if "owner_conversation_id" in run_cols else "''"
+            has_cc = bool(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_changes'"
+            ).fetchone())
+            # A retry advances the review attempt without changing its task rowid.
+            task_seq = (
+                "COALESCE((SELECT max(seq) FROM context_changes WHERE entity_kind='task' "
+                "AND entity_id=tasks.task_id AND (change_kind LIKE 'attempt_%' "
+                "OR change_kind IN ('task_claimed', 'task_prepared'))), 0)"
+                if has_cc else "0"
+            )
             query = (
-                f"SELECT tasks.family, tasks.created_at, tasks.result_json, tasks.brief_json, {owner_column} AS owner "
+                "SELECT tasks.rowid AS task_rowid, tasks.run_id, tasks.family, tasks.created_at, "
+                f"tasks.result_json, tasks.brief_json, {owner_column} AS owner, {task_seq} AS task_seq "
                 "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
                 f"WHERE {external} AND tasks.role = 'verify_review' "
-                f"AND tasks.state IN ('succeeded', 'accepted', 'findings_logged') AND {where}"
+                f"AND tasks.state IN ('succeeded', 'accepted', 'findings_logged') AND {where} "
+                "ORDER BY task_seq DESC, tasks.created_at DESC, tasks.rowid DESC"
             )
             rows = conn.execute(query, params).fetchall()
+            if rows and {"integrated", "brief_json", "state"} <= task_cols and "applied_state" in run_cols:
+                from oh_bros.storage.sqlite_ledger import extract_task_author_families
+
+                authors = "tasks.author_families_json" if "author_families_json" in task_cols else "NULL"
+                for writer in conn.execute(
+                    "SELECT tasks.rowid AS task_rowid, tasks.run_id, tasks.family, tasks.brief_json, "
+                    f"tasks.result_json, {authors} AS author_families_json, runs.applied_state "
+                    "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
+                    f"WHERE tasks.integrated = 1 AND tasks.state NOT IN ('cancelled', 'superseded') AND {where}",
+                    params,
+                ):
+                    brief = json.loads(writer["brief_json"] or "{}")
+                    if not isinstance(brief, dict) or brief.get("access") != "write":
+                        continue
+                    fams = set(extract_task_author_families(dict(writer)))
+                    if writer["applied_state"] == "applied":
+                        applied_authors.update(fams)
+                    elif writer["applied_state"] != "rolled_back":
+                        prior_run_authors.setdefault(str(writer["run_id"]), []).append((writer["task_rowid"], fams))
     except (OSError, ValueError, sqlite3.Error):
         return False
 
@@ -6198,25 +6233,51 @@ def _has_fresh_passing_external_review(
         observed = result.get("observed")
         if not isinstance(observed, dict):
             continue
+        obs_fam = str(observed.get("family") or fam).strip().casefold()
+        if not obs_fam or obs_fam in (host_fam_cf, "unknown") or observed.get("review_coverage_ok") is False:
+            continue
 
         verdict = observed.get("review_verdict")
         if not isinstance(verdict, str) or verdict.strip().casefold() != "pass":
             continue
 
+        try:
+            brief = json.loads(row["brief_json"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(brief, dict) or brief.get("review_paths"):
+            continue
+        excluded = set(applied_authors)
+        for w_rowid, fams in prior_run_authors.get(str(row["run_id"]), ()):
+            if w_rowid < int(row["task_rowid"]):
+                excluded.update(fams)
+        if {fam, obs_fam} & excluded:
+            continue
+
         review_target = observed.get("review_target")
-        if review_target is None and isinstance(row["brief_json"], str) and row["brief_json"].strip():
-            with suppress(ValueError):
-                brief = json.loads(row["brief_json"])
-                if isinstance(brief, dict):
-                    review_target = brief.get("review_target")
+        if review_target is None:
+            review_target = brief.get("review_target")
         # Targetless design interrogations also use verify_review, but cannot cover workspace edits.
-        scope = _scope.get()
         if not row["owner"] and scope.owner and not scope.running and _ambiguous_frontend(db_path, workspace_root, scope.owner):
             continue
         if scope.card and review_target != "workspace_diff":
             continue
-        if isinstance(review_target, str) and review_target.strip() in _VALID_STOP_REVIEW_TARGETS:
-            return True
+        if not isinstance(review_target, str) or review_target.strip() not in _VALID_STOP_REVIEW_TARGETS:
+            continue
+        if review_target.strip() == "workspace_diff" and observed.get("diff_sha256"):
+            # The queue already pinned valid isolation reviews. Never revive a rejected proof here.
+            if is_isolation:
+                continue
+            from oh_bros.quality.blind_review import compute_live_workspace_diff_sha256
+
+            try:
+                live_ws_diff = compute_live_workspace_diff_sha256(Path(workspace_root))
+            except _HOOK_ERRORS:
+                return False
+            # A stale newest review must not fall back to an older match after a revert.
+            if observed["diff_sha256"] != live_ws_diff:
+                return False
+        return True
 
     return False
 

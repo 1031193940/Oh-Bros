@@ -1261,6 +1261,17 @@ def _integrated_authors(tasks: list[Row]) -> set[str]:
     }
 
 
+def _after_applied(task: Row, run: Row) -> bool:
+    seq = run.get("applied_seq") or 0
+    if seq:
+        return (task.get("task_seq") or 0) > seq
+    # Legacy runs lack an apply sequence. Require a tracked review and independent ordering evidence.
+    if not (task.get("task_seq") or 0):
+        return False
+    writers = [w.get("row_seq") or 0 for w in run["tasks"] if w["integrated"] and _access(w) == "write"]
+    return (task["created_at"], task.get("row_seq") or 0) > (run["updated_at"], max(writers, default=0))
+
+
 def _workspace_review(
     ledger: Ledger, row: Row, runs: list[Row], fp: str, *, allow_previous: bool = False,
 ) -> ReviewedBaseline | None:
@@ -1274,7 +1285,6 @@ def _workspace_review(
     applied_runs = [r for r in runs if _writer(r) and r["applied_state"] == "applied"]
     applied = [r["run_id"] for r in applied_runs]
     applied_set = frozenset(applied)
-    max_applied_seq = max((r.get("applied_seq") or 0 for r in applied_runs), default=0)
     pinned = frozenset(saved.get("applied_runs") or ())
     live_excluded, pinned_excluded = host.copy(), host.copy()
     candidates = []
@@ -1332,7 +1342,7 @@ def _workspace_review(
             and families & _integrated_authors(run["tasks"][:index])
         ):
             continue
-        if max_applied_seq and (task.get("task_seq") or 0) < max_applied_seq:
+        if not all(_after_applied(task, r) for r in applied_runs):
             return None
         if live_diff is None:
             live_diff = compute_live_workspace_diff_sha256(root, ledger=ledger)
