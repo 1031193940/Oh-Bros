@@ -262,6 +262,70 @@ def _review(db, path, run, family="openai"):
                     diff_sha256=d.compute_live_workspace_diff_sha256(path, ledger=db))
 
 
+@pytest.mark.parametrize("pinned", [False, True], ids=["live", "pinned"])
+@pytest.mark.parametrize("case,legacy", [
+    ("apply", False), ("direct-review", False), ("apply-review", False),
+    ("direct-review", True), ("apply-review", True),
+])
+def test_workspace_review_cannot_rewind_on_revert(env, root, monkeypatch, case, legacy, pinned):
+    db, main, _, _ = env
+    row, path = engine.start(env)
+    key = row["item_id"]
+    receipt = d._runtime(db, row, "workspace-review")
+    assert h.handle_stop(root) == {"decision": "allow"}
+    h.handle_pre_invocation(dict(root, lastUserInput="review first edit"))
+    first = engine.CODE.encode() + b"x=1\n" * 80
+    second = first + b"y=2\n" * 80
+    (path / "a.py").write_bytes(first)
+    fp1 = d.isolation_fingerprint(row)
+    e2e.review(db, path, "audit1")
+    if case == "apply" and pinned:
+        assert d.compute_reviewed_isolation_baseline(db, key).fingerprint == fp1
+        assert json.loads(receipt.read_bytes())["applied_runs"] == []
+
+    h.handle_pre_invocation(dict(root, lastUserInput="advance tree"))
+    if case == "direct-review":
+        (path / "a.py").write_bytes(second)
+    else:
+        before = engine.pin(path, row["base_fingerprint"])
+        _apply(db, path, "r1", before, second, monkeypatch)
+        if case == "apply-review":
+            (path / "b.py").write_bytes(b"z=3\n" * 80)
+    if case != "apply":
+        e2e.review(db, path, "audit2")
+        if pinned:
+            assert d.compute_reviewed_isolation_baseline(db, key).run_id == "audit2"
+        task, = db.list_tasks("audit1")
+        decided = db.record_decision(run_id="audit1", task_id=task["task_id"], expected_revision=task["revision"],
+                                     decision=DecisionKind.ACKNOWLEDGE_FINDINGS)
+        assert decided["updated_at"] > db.list_tasks("audit2")[0]["updated_at"]
+        if legacy:
+            with db._tx(immediate=True) as conn:
+                conn.execute("DELETE FROM context_changes")
+                if case == "apply-review":  # Same timestamp, so rowid decides.
+                    conn.execute("UPDATE tasks SET created_at=? WHERE run_id='audit2'", (task["created_at"],))
+
+    assert receipt.exists() == pinned
+    saved = receipt.read_bytes() if pinned else None
+    turn = dict(root, lastUserInput="shell revert")
+    h.handle_pre_invocation(turn)
+    (path / "a.py").write_bytes(first)
+    if case == "apply-review":
+        (path / "b.py").unlink()
+    assert d.isolation_fingerprint(row) == fp1
+    assert e2e.act("verify", key)["ok"]
+    stop = h.handle_stop(turn)
+    result = e2e.act("merge", key)
+    assert stop["decision"] == "continue", stop
+    assert not result["ok"] and "independent review" in result["message"], result
+    assert (receipt.read_bytes() if receipt.exists() else None) == saved
+    e2e.review(db, path, "audit3")
+    assert h.handle_stop(turn) == {"decision": "allow"}
+    assert d.compute_reviewed_isolation_baseline(db, key).run_id == "audit3"
+    assert e2e.act("merge", key)["ok"]
+    assert (main / "a.py").read_bytes() == first
+
+
 def test_live_review_uses_only_effective_authors_and_latest_task(env, root, monkeypatch):
     monkeypatch.setenv("OH_BROS_HOST_MODEL", "gemini")
     db, _, _, _ = env

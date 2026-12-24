@@ -877,7 +877,14 @@ def _runs(conn: sqlite3.Connection, row: Row, interactive: bool) -> list[Row]:
     runs = []
     for record in records:
         run = dict(record)
-        for table in ("tasks", "integration_verifications", "finding_adjudications"):
+        # Decisions bump updated_at without executing another review.
+        run["tasks"] = [dict(t) for t in conn.execute(
+            """SELECT rowid AS row_seq, *, COALESCE((SELECT max(seq) FROM context_changes
+                   WHERE entity_kind='task' AND entity_id=tasks.task_id
+                   AND (change_kind LIKE 'attempt_%' OR change_kind IN ('task_claimed', 'task_prepared'))), 0) AS task_seq
+               FROM tasks WHERE run_id=? ORDER BY rowid""", (run["run_id"],),
+        )]
+        for table in ("integration_verifications", "finding_adjudications"):
             run[table] = [
                 dict(t) for t in conn.execute(f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid", (run["run_id"],))
             ]
@@ -1264,7 +1271,10 @@ def _workspace_review(
     saved = json.loads(receipt.read_bytes()) if receipt.exists() else {}
     snapshot = _runtime(ledger, row, "workspace-review-snapshot") if row["base_fingerprint"].startswith("p4:") else None
     host = {"", "unknown", resolve_host_native_family(_paths(ledger))[0].casefold()}
-    applied = [r["run_id"] for r in runs if _writer(r) and r["applied_state"] == "applied"]
+    applied_runs = [r for r in runs if _writer(r) and r["applied_state"] == "applied"]
+    applied = [r["run_id"] for r in applied_runs]
+    applied_set = frozenset(applied)
+    max_applied_seq = max((r.get("applied_seq") or 0 for r in applied_runs), default=0)
     pinned = frozenset(saved.get("applied_runs") or ())
     live_excluded, pinned_excluded = host.copy(), host.copy()
     candidates = []
@@ -1293,36 +1303,41 @@ def _workspace_review(
                 continue
             candidates.append((task, obs, run, index))
 
-    previous = None
     live_diff = None
-    for task, obs, run, index in sorted(candidates, key=lambda c: (c[0]["updated_at"], c[0]["created_at"]), reverse=True):
+    # Only the latest eligible review can cover the tree, even on an exact revert.
+    for task, obs, run, index in sorted(
+        candidates, key=lambda c: (c[0].get("task_seq") or 0, c[0]["created_at"], c[0].get("row_seq") or 0), reverse=True,
+    ):
         proof = [task["task_id"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
         families = {task["family"].casefold(), str(obs.get("family", task["family"])).casefold()}
         if saved.get("proof") == proof:
-            if families & pinned_excluded or not (allow_previous or fp == saved["fp"]):
-                continue
+            if families & pinned_excluded or not pinned <= applied_set:
+                return None
+            exact_current = fp == saved["fp"] and pinned == applied_set
+            if not (allow_previous or exact_current):
+                return None
             if snapshot is None or (
                 snapshot.is_dir()
                 and not is_reparse_or_symlink(snapshot)
                 and _snapshot_files(snapshot) == saved["files"]
                 and _digest(saved["files"]) == saved["fp"]
             ):
-                previous = ReviewedBaseline(
+                return ReviewedBaseline(
                     saved["fp"], run_id=run["run_id"], files=saved["files"], snapshot=snapshot,
                     superseded_runs=pinned, applied_runs=pinned, stop_index=int(saved.get("stop_index", 0)),
                 )
-                if fp == previous.fingerprint:
-                    return previous
-            continue
+            return None
         if families & live_excluded or (
             run["applied_state"] not in {"applied", "rolled_back"}
             and families & _integrated_authors(run["tasks"][:index])
         ):
             continue
+        if max_applied_seq and (task.get("task_seq") or 0) < max_applied_seq:
+            return None
         if live_diff is None:
             live_diff = compute_live_workspace_diff_sha256(root, ledger=ledger)
         if obs["diff_sha256"] != live_diff:
-            continue
+            return None
         files = _snapshot_files(root) if snapshot else None
         if files is None:
             names = _git(root, "diff", "--name-only", "--no-renames", "-z", row["base_fingerprint"], fp, "--")
@@ -1348,10 +1363,9 @@ def _workspace_review(
         write_text_atomic(receipt, json.dumps(dict(
             proof=proof, fp=fp, files=files, applied_runs=applied, stop_index=stop_index,
         )))
-        pinned = frozenset(applied)
         return ReviewedBaseline(fp, run_id=run["run_id"], files=files, snapshot=snapshot,
-                                superseded_runs=pinned, applied_runs=pinned, stop_index=stop_index)
-    return previous
+                                superseded_runs=applied_set, applied_runs=applied_set, stop_index=stop_index)
+    return None
 
 
 def delivery_proofs(ledger: Ledger, row: Row, runs: list[Row], fp: str) -> tuple[bool, bool]:
