@@ -28,13 +28,16 @@ from oh_bros.contracts import (
     ModelOption,
     ModelTier,
     ObservedReport,
+    ParsedFinding,
     RiskLevel,
 )
 from oh_bros.quality.review_pack_meta import (
     build_delta_rereview_pack as build_delta_rereview_pack,
     is_safe_criterion_id,
 )
-from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict, parse_claimed_report
+from oh_bros.quality.report_parser import (
+    _SECTION_RE, _extract_sections, _finding_criterion, _mask_fenced_blocks, extract_review_verdict, parse_claimed_report,
+)
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.workspace.isolation import _run_git
 from oh_bros.workspace.scope_lock import path_matches_any
@@ -73,7 +76,7 @@ _PATH_RE = re.compile(
 _VERDICT_RE = re.compile(r"(?im)\bverdict\b\s*[:=]\s*[*_`\"']*\s*([A-Za-z][A-Za-z _-]*)")
 _CRITERION_TOKEN = r"[^\s\[\]`\"'<>]+"
 _CRITERION_MARKER_RE = re.compile(
-    rf"(?i)(?:criterion_id|criterion)\s*[:=]\s*[`\"']?({_CRITERION_TOKEN})"
+    rf"(?i)(?<![\w./\\-])(?:criterion_id|criterion)\s*[:=]\s*[`\"']?({_CRITERION_TOKEN})"
     rf"|\[ac:\s*[`\"']?({_CRITERION_TOKEN})[`\"']?\]"
 )
 _SEVERITY_RE = re.compile(r"\[\s*(?:blocker|high)\s*\]", re.IGNORECASE)
@@ -665,10 +668,7 @@ def evaluate_review_evidence(
     trusted_reads = _trusted_read_paths(read_files, expected_root)
 
     if spec_truncated:
-        cited_criteria = {
-            criterion for line in _mask_fenced_blocks(review_text).splitlines() if _cited_paths(line)
-            for criterion in extract_cited_criterion_ids(line)
-        }
+        cited_criteria = set(extract_coverage_criterion_ids(review_text, require_path=True))
         required = {str(entry.get("id") or "") for entry in ac_catalog}
         if not ac_delivery_verified or not required <= cited_criteria:
             coverage_ok = False
@@ -734,6 +734,78 @@ def evaluate_review_evidence(
     )
 
 
+def _coverage_text(text: str) -> str:
+    if text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(text)
+            return "\n".join(_mask_fenced_blocks(v) for k, value in obj.items() if k != "findings"
+                             for v in (value if isinstance(value, list) else [value]) if isinstance(v, str))
+        except (ValueError, AttributeError, RecursionError):
+            return ""
+    masked = _mask_fenced_blocks(text)
+    first = _SECTION_RE.search(masked)
+    return "\n".join([masked[:first.start()] if first else masked,
+                      *(body for name, _, body in _extract_sections(text) if name != "findings")])
+
+
+def extract_coverage_criterion_ids(review_text: str, *, require_path: bool = False) -> list[str]:
+    text = _coverage_text(review_text)
+    if require_path:
+        return list(dict.fromkeys(cid for line in text.splitlines() if _cited_paths(line)
+                                  for cid in extract_cited_criterion_ids(line)))
+    return extract_cited_criterion_ids(text)
+
+
+def extract_failing_finding_criterion_ids(findings: Sequence[Any]) -> tuple[list[str], bool]:
+    """Sort stably within each severity. A partial mapping cannot narrow replay."""
+    levels = {level: i for i, level in enumerate(("blocker", "high", "medium", "low", "info"))}
+    ranked = []
+    complete = bool(findings)
+    for item in findings:
+        try:
+            finding = ParsedFinding.model_validate(item)
+        except ValueError:
+            complete = False
+            continue
+        cid = _finding_criterion(finding.criterion_id, 0, [])
+        level = finding.severity.lower()
+        detail = _CRITERION_MARKER_RE.sub("", _mask_fenced_blocks(finding.detail)).strip(" \t\n\x60")
+        if (not cid or level not in levels or not finding.kind.strip() or not finding.location.strip() or not detail
+                or re.search(r"(?i)\bunmapped\b", detail) or any(other != cid for other in extract_cited_criterion_ids(finding.detail))):
+            complete = False
+        if cid:
+            ranked.append((levels.get(level, len(levels)), cid))
+    return list(dict.fromkeys(cid for _, cid in sorted(ranked, key=lambda pair: pair[0]))), complete
+
+
+def _complete_finding_parse(text: str, findings: Sequence[ParsedFinding]) -> bool:
+    """Account for dropped entries, duplicate fields/sections and mixed legacy syntax."""
+    parsed = parse_claimed_report(text)
+    if parsed.findings != list(findings) or parsed.criterion_parse_anomalies:
+        return False
+    if parsed.parse_mode == "json":
+        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("duplicate field")
+            return dict(pairs)
+        try:
+            items = json.loads(text, object_pairs_hook=unique)["findings"]
+        except (ValueError, RecursionError):
+            return False
+        return len(items) == len(findings) and all(
+            all(isinstance(item.get(k), str) for k in ("kind", "severity", "detail", "location"))
+            and not extract_cited_criterion_ids(item["detail"]) for item in items
+        )
+    sections = [body for name, _, body in _extract_sections(text) if name == "findings"]
+    if len(sections) != 1:
+        return False
+    lines = [line for line in sections[0].splitlines() if line.strip()]
+    bullet = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\[\w+\]\s*\[[\w-]+\]")
+    return (sum(bool(bullet.match(line)) for line in lines) == len(findings)
+            and all(line[0].isspace() or bullet.match(line) for line in lines)
+            and len(list(_CRITERION_MARKER_RE.finditer(sections[0]))) == len(findings))
+
+
 def extract_cited_criterion_ids(review_text: str, findings: Sequence[Any] = ()) -> list[str]:
     """Collect acceptance-criterion IDs from parsed findings and explicit review-text markers."""
     ids: list[str] = []
@@ -751,13 +823,27 @@ def extract_cited_criterion_ids(review_text: str, findings: Sequence[Any] = ()) 
         else:
             add(getattr(finding, "criterion_id", None))
     masked = _mask_fenced_blocks(review_text or "")
+    if masked.lstrip().startswith("{"):
+        # Decode escaped newlines before masking fences. Preserve duplicate JSON fields for fallback.
+        parts = []
+
+        def collect_fields(pairs: list[tuple[str, Any]]) -> None:
+            for name, value in pairs:
+                for v in value if isinstance(value, list) else [value]:
+                    if isinstance(v, str):
+                        parts.append(f"criterion_id={v}" if name == "criterion_id" else _mask_fenced_blocks(v))
+        try:
+            json.loads(masked, object_pairs_hook=collect_fields)
+            masked = "\n".join(parts)
+        except (ValueError, RecursionError):
+            masked = re.sub(r'"criterion_id"\s*:\s*"', ' criterion_id="', masked)
     for match in _CRITERION_MARKER_RE.finditer(masked):
         raw_token = match.group(1) or match.group(2) or ""
         token = raw_token.strip()
         if len(token) >= 2 and token[0] == token[-1] and token[0] in "`\"'":
             token = token[1:-1].strip()
         token = token.rstrip(".,;):")
-        if not token or not is_safe_criterion_id(token):
+        if not token or not is_safe_criterion_id(token) or not _finding_criterion(token, 0, []):
             continue
         line_ref = re.search(r":\d+$", raw_token) is not None or re.search(r":\d+$", token) is not None
         base = re.sub(r":\d+$", "", token) if line_ref else token
@@ -1230,6 +1316,8 @@ __all__ = [
     "evaluate_review_convergence",
     "evaluate_review_evidence",
     "extract_cited_criterion_ids",
+    "extract_coverage_criterion_ids",
+    "extract_failing_finding_criterion_ids",
     "plan_review_dispatch",
     "resolve_expected_read_roots",
     "should_dispatch_blind_review",

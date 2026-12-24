@@ -3387,6 +3387,8 @@ def oh_bros_report_submit(
                 receipts = runner._bounded_review_replay(
                     replay_cited_frozen_checks, deadline=deadline, cancel=cancel,
                     diagnostics=observed.liveness_diagnostics, report=staged_report,
+                    task_id=task_id, attempt=attempt_num,
+                    review_observation_reuse=runner.load_perf_rollout_config(paths).review_observation_reuse,
                     run_id=run_id, review_target=brief.review_target, review_text=raw_report,
                     findings=claimed.findings, review_verdict=observed.review_verdict, review_meta=review_meta,
                     ledger=ledger, paths=paths, project_root=Path(str(run_row["project_root"])),
@@ -3398,7 +3400,7 @@ def oh_bros_report_submit(
             replay_s = round(time.monotonic() - replay_start, 4)
             observed.duration_s = round(duration + replay_s, 4)
             observed.phase_timings.update(agent_exec_s=duration, replay_s=replay_s, total_s=observed.duration_s)
-            if "verification_pending" in observed.liveness_diagnostics:
+            if "verification_pending" in observed.liveness_diagnostics or observed.liveness_diagnostics.get("review_replay_status") == "unlocated":
                 if state == TaskState.SUCCEEDED:
                     state = TaskState.NEEDS_DECISION
                 if observed.review_verdict == "pass":

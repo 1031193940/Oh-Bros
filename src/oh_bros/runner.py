@@ -1925,11 +1925,13 @@ def _bounded_review_replay(
 ) -> list[ReviewReplayReceipt]:
     receipts: list[ReviewReplayReceipt] = []
     try:
-        if not cancel.is_set() and time.monotonic() < deadline:
+        while not cancel.is_set() and time.monotonic() < deadline:
             receipts = replay(**kwargs, **_supported_kwargs(
-                replay, deadline=deadline, cancel=cancel, review_declarative_ids=review_declarative_ids,
+                replay, deadline=deadline, cancel=cancel, review_declarative_ids=review_declarative_ids, diagnostics=diagnostics,
             ))
-        pending = [r.criterion_id for r in receipts if r.exit_code == TIMEOUT_EXIT_CODE]
+            if not diagnostics.get("review_replay_pending") or any(r.exit_code == TIMEOUT_EXIT_CODE for r in receipts):
+                break
+        pending = diagnostics.get("review_replay_pending") or [r.criterion_id for r in receipts if r.exit_code == TIMEOUT_EXIT_CODE]
         if not pending and not cancel.is_set() and time.monotonic() < deadline:
             return receipts
     except (TimeoutError, subprocess.TimeoutExpired):
@@ -8207,6 +8209,7 @@ def _run_claimed_attempt(
                     replay_receipts = _bounded_review_replay(
                         replay_cited_frozen_checks, deadline=deadline, cancel=lease_lost,
                         diagnostics=liveness_diag, report=report_file,
+                        task_id=task_id, attempt=attempt, review_observation_reuse=perf_rollout.review_observation_reuse,
                         run_id=run_id, review_target=brief.review_target, review_text=final_text,
                         findings=claimed.findings, review_verdict=review_verdict, review_meta=review_meta,
                         ledger=ledger, paths=paths, project_root=project_root, review_paths=brief.review_paths or None,
@@ -8218,7 +8221,7 @@ def _run_claimed_attempt(
                     phase_state["replay_s"] = _non_neg_s(replay_end - replay_start)
                     _span_finish(ledger, replay_span, replay_end, outcome=outcome)
                     _untrack_span(phase_state, replay_span)
-                if "verification_pending" in liveness_diag:
+                if "verification_pending" in liveness_diag or liveness_diag.get("review_replay_status") == "unlocated":
                     if final_state == TaskState.SUCCEEDED:
                         final_state = TaskState.NEEDS_DECISION
                     if review_verdict == "pass":

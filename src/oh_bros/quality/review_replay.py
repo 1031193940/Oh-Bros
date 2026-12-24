@@ -9,11 +9,13 @@ acceptance criteria) and runs ONLY those commands, bound to the exact reviewed s
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,9 +30,11 @@ from oh_bros.contracts import (
     AccessMode,
     CheckKind,
     CheckMode,
+    LogicalCheck,
     ParsedFinding,
     ReviewReplayReceipt,
     TaskBrief,
+    VerificationBinding,
     normalize_task_profile,
 )
 from oh_bros.paths import OhBrosPaths
@@ -66,7 +70,9 @@ from oh_bros.quality.review_pack_meta import (
     parse_approved_check_specs_state,
     parse_approved_checks_state,
 )
-from oh_bros.quality.review_orchestrator import extract_cited_criterion_ids
+from oh_bros.quality.review_orchestrator import (
+    _complete_finding_parse, extract_cited_criterion_ids, extract_failing_finding_criterion_ids,
+)
 from oh_bros.quality.verifier import (
     _replay_env,
     classify_check_kind,
@@ -1266,10 +1272,10 @@ def _requested_criteria_with_source(
     """
     verdict = review_verdict.strip().lower()
     if verdict == "fail":
-        return [
-            (criterion_id, False)
-            for criterion_id in extract_cited_criterion_ids(review_text, findings)
-        ]
+        ids, complete = extract_failing_finding_criterion_ids(findings)
+        if not complete or not _complete_finding_parse(review_text, findings):
+            ids = list(dict.fromkeys([*ids, *extract_cited_criterion_ids(review_text, findings)]))
+        return [(cid, False) for cid in ids]
     if review_target == "workspace_diff" and verdict == "pass":
         requested: list[tuple[str, bool]] = []
         seen_frozen: set[str] = set()
@@ -1834,6 +1840,94 @@ def _receipt(
     )
 
 
+_INDEPENDENT = re.compile(
+    r"timing|timeout|latency|race|racy|flak|intermittent|non.?determin|re[- ]?run|independent|retry|"
+    r"concurren|parallel|random|时序|计时|超时|竞态|竞争|偶发|不稳定|重跑|复跑|独立验证|并发", re.I,
+)
+
+
+def _integration_observations(
+    ledger: Ledger, run: dict[str, Any], directory: Path, tree: Path, frozen: Path | None,
+    state: str, spec: str, contract: ProjectContract, catalog: Mapping[str, Mapping[str, Any]],
+    requested: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Reconstruct the FULL verifier's inputs independently. Unprovable inputs are misses."""
+    from oh_bros.quality.verifier import _execution_plan, _resource_bucket
+    from oh_bros.workspace import integrator as hub
+
+    rid, gen, base = run["run_id"], run["integration_verify_gen"], run.get("base_commit")
+    root = Path(run["project_root"])
+    proof_path = directory / "integration" / "proof.json"
+    iv = ledger.get_integration_verification(rid, integration_state_id=state, spec_digest=spec)
+    latest = max(ledger.list_integration_verifications(rid), key=lambda r: (r["created_at"], r["id"]), default=None)
+    if (not iv or iv != latest or not iv["passed"] or iv["verification_level"] != "full" or hub._integration_dir_reparse_error(directory)
+            or is_reparse_or_symlink(proof_path) or hub._verification_deferred(directory)
+            or (proof_path.parent / "verification-failure.txt").exists()):
+        return {}
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    merged = {r["task_id"] for r in ledger.list_integrations(rid) if r["status"] == "merged"}
+    writers = hub._integrated_write_tasks(ledger.list_tasks(rid), merged)
+    changed = hub._integrated_changed_files(directory, tree, base_commit=base, strict=True)
+    logical: list[LogicalCheck] = []
+    checks, patterns = hub._collect_integration_checks(writers, contract, changed_files=changed, logical_out=logical)
+    updates = hub._integration_frozen_updates(writers, changed)
+    rows = json.loads(iv["checks_json"])
+    expected = dict(run_id=rid, integration_state_id=state, spec_digest=spec, verification_level="full",
+                    verify_gen=gen, checks=rows, frozen_paths=patterns,
+                    effective_spec_digest=hub.compute_effective_spec_digest(checks, patterns, allowed_updates=updates))
+    if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
+            or hub.integration_checks_error(iv, checks, writers, contract) or updates):
+        return {}
+    fingerprint = hub._binding_tree(tree, workspace=True)
+    if base:
+        diff = hashlib.sha256(hub._git(tree, "diff", *hub._DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
+        full_state = state
+    else:
+        diff = hub._read_non_git_manifest_pinned(directory)[0] or ""
+        full_state = f"manifest-sha256:{diff}:tree-sha256:{fingerprint}"
+    env = hub.build_isolated_env(work_dir=tree, project_root=root)
+    env.update(hub.effective_allowlist_env(root, contract.verification.env_allowlist, None))
+    plugins = sorted((p.name, p.value, p.dist.version if p.dist else "") for p in importlib.metadata.entry_points(group="pytest11"))
+    digest = hub._full_digest
+    original = digest([(t["task_id"], b.model_dump(mode="json")) for t, b in writers])
+    binding = VerificationBinding(
+        run_id=rid, state_id=full_state, verify_gen=gen, verification_version=hub.VERIFICATION_VERSION,
+        intent_revision=run["intent_revision"], spec_digest=original, diff_sha256=diff,
+        effective_spec_digest=digest(original, [c.model_dump() for c in logical], patterns, updates,
+                                     contract.verification.model_dump(mode="json")),
+        tree_fingerprint=fingerprint, frozen_dir_digest=hub._binding_tree(frozen),
+        contract_sha256=compute_contract_sha256(root) or digest(contract.model_dump(mode="json")),
+        review_policy_digest=digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(rid)),
+        environment_digest=digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
+                                  {name: hub._sha256(tree / name) for name in hub.BASELINE_LOCKFILES}),
+    )
+    _, safe = _execution_plan(logical, tree, env, binding.binding_sha256, False, {}, directory)
+    hits = {}
+    for cid in requested:
+        candidates = [c for c in logical if cid in (c.original_id, f"{c.task_id}:{c.original_id}")]
+        if len(candidates) != 1:
+            continue
+        c, pinned = candidates[0], catalog[cid]
+        if (c.logical_id not in safe or _resource_bucket(c.cmd) not in ("static", "heavy_pytest")
+                or c.cmd != pinned["cmd"] or c.original_mode != "must_pass" or pinned["mode"] != c.original_mode
+                or c.kind != classify_check_kind(c.cmd, explicit_kind=pinned.get("kind") or None)
+                or c.required_case_ids or _INDEPENDENT.search(c.cmd + " " + cid)):
+            continue
+        obs = ledger.get_integration_observation(rid, state_id=state, spec_digest=spec, verify_gen=gen, logical_id=c.logical_id)
+        if not obs or VerificationBinding.model_validate_json(obs["binding_json"]) != binding:
+            continue
+        row = json.loads(obs["result_json"])
+        evidence = hashlib.sha256(obs["result_json"].encode()).hexdigest()
+        if (row["kind"] == c.kind and row["execution_id"] == obs["execution_id"] and row["logical_id"] == c.logical_id
+                and row["original_id"] == c.original_id and row["task_id"] == c.task_id and row["ordinal"] == c.ordinal
+                and isinstance(row.get("excerpt"), str) and not row.get("red_case_ids") and row.get("baseline_exit_code") is None
+                and row["verification_version"] == binding.verification_version and obs["evidence_digest"] == evidence
+                and dict(row, evidence_digest=evidence, evidence_ref=[rid, state, spec, gen, c.logical_id]) in rows):
+            hits[cid] = dict(row, binding_sha256=binding.binding_sha256, evidence_digest=evidence)
+    current = ledger.get_run(rid) or {}
+    return hits if current.get("integration_verify_gen") == gen and current.get("intent_revision") == run["intent_revision"] else {}
+
+
 def replay_cited_frozen_checks(
     *,
     run_id: str,
@@ -1848,6 +1942,10 @@ def replay_cited_frozen_checks(
     work_dir: Path | None = None,
     review_paths: Sequence[str] | None = None,
     review_declarative_ids: Sequence[str] = (),
+    task_id: str = "",
+    attempt: int = 1,
+    diagnostics: dict[str, Any] | None = None,
+    review_observation_reuse: bool = False,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> list[ReviewReplayReceipt]:
@@ -1938,6 +2036,13 @@ def replay_cited_frozen_checks(
 
     verdict_text = review_verdict.strip().lower()
     failing_review = verdict_text == "fail"
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics.pop("review_replay_pending", None)
+    if failing_review and not raw_requested:
+        diagnostics["review_replay_status"] = "unlocated"
+        return [_receipt("review:unlocated", cmd="", verdict="inconclusive", meta_state=meta_state,
+                         meta_spec=meta_spec, meta_diff=meta_diff, excerpt="unlocated failing review")]
 
     def _stale_receipts(criterion_ids: Sequence[str], reason: str) -> list[ReviewReplayReceipt]:
         return [
@@ -2068,14 +2173,21 @@ def replay_cited_frozen_checks(
     ordered_items: list[tuple[str, _ReplayItemKind]] = []
     seen_items: set[tuple[str, _ReplayItemKind]] = set()
     seen_cited_inputs: set[str] = set()
+    exempt: list[str] = []
+    pass_slots = _MAX_APPROVED_PASS_CHECKS
 
     def _catalog_has_cmd(cid: str) -> bool:
         spec = catalog.get(cid)
         return spec is not None and bool(str(spec.get("cmd") or "").strip())
 
     def _append_item(cid: str, kind: _ReplayItemKind) -> None:
+        nonlocal pass_slots
         key = (cid, kind)
         if cid and key not in seen_items:
+            if not failing_review and kind == "executable":
+                if not pass_slots:
+                    return
+                pass_slots -= 1
             seen_items.add(key)
             ordered_items.append((cid, kind))
 
@@ -2100,24 +2212,63 @@ def replay_cited_frozen_checks(
                     mapped_id = str(mapped_id_raw).strip()
                     if mapped_id:
                         _append_item(mapped_id, "executable")
-            # A verified blind ID mapped to `[]` is declarative: emit NO receipt (and no run).
+            else:
+                exempt.append(cid)
             continue
         if _catalog_has_cmd(cid):
             _append_item(cid, "executable")
             continue
         if cid in allowed_declarative:
-            # Host-authorized declarative criterion (workspace_diff with verified empty catalog).
+            exempt.append(cid)
             continue
         _append_item(cid, "unknown")
+
+    # A frozen pass check and an ambiguous blind citation can have the same spelling.
+    all_items = ordered_items
+    all_ids = [cid for cid, _ in all_items]
+    completed: dict[tuple[str, _ReplayItemKind], ReviewReplayReceipt] = {}
+    generation = run_row.get("integration_verify_gen") if review_target == "integration" else None
+    checkpoint = failing_review and bool(task_id or len(all_ids) > _MAX_APPROVED_PASS_CHECKS)
+    checkpoint |= sum(kind != "executable" for _, kind in ordered_items) > _MAX_UNKNOWN_CRITERIA
+    if checkpoint:
+        inputs = [run_id, review_target, review_text, dict(review_meta), review_paths, ordered_items, catalog,
+                  run_row.get("intent_revision"), generation, compute_contract_sha256(project_root)]
+        digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        task_id = task_id or f"replay-{digest}"
+        prior = ledger.get_review_replay_cursor(task_id, attempt)
+        if prior:
+            if prior["binding_sha256"] != digest:
+                diagnostics["review_replay_status"] = "stale"
+                return _stale_receipts(all_ids or raw_requested, "replay cursor binding changed")
+            for entry in prior["completed"]:
+                receipt = ReviewReplayReceipt.model_validate(entry)
+                completed[receipt.criterion_id, entry["item_kind"]] = receipt
+            ordered_items = [item for item in all_items if item not in completed]
+
+    def save_cursor() -> list[str]:
+        remaining = [key[0] for key in all_items if key not in completed]
+        ledger.save_review_replay_cursor(task_id, attempt, digest, remaining,
+                                         [dict(completed[k].model_dump(), item_kind=k[1]) for k in all_items if k in completed])
+        return remaining
+
+    def finish(batch: list[ReviewReplayReceipt]) -> list[ReviewReplayReceipt]:
+        if not checkpoint:
+            return batch
+        results = dict(zip(ordered_items, batch, strict=True))
+        completed.update((k, r) for k, r in results.items() if r.exit_code != TIMEOUT_EXIT_CODE)
+        pending = save_cursor()
+        if pending and diagnostics is not None:
+            diagnostics["review_replay_pending"] = pending
+        current = completed | results
+        return [current[k] for k in all_items if k in current]
 
     if ordered_items:
         capped_items: list[tuple[str, _ReplayItemKind]] = []
         executable_used = 0
         unknown_used = 0
-        pass_executable_cap = review_target == "workspace_diff" and verdict_text == "pass"
         for cid, kind in ordered_items:
             if kind == "executable":
-                if pass_executable_cap and executable_used >= _MAX_APPROVED_PASS_CHECKS:
+                if executable_used >= _MAX_APPROVED_PASS_CHECKS:
                     continue
                 executable_used += 1
                 capped_items.append((cid, kind))
@@ -2130,8 +2281,8 @@ def replay_cited_frozen_checks(
 
     stale_reason = _binding_staleness()
     if stale_reason is not None:
-        if ordered_items:
-            return _stale_receipts([cid for cid, _kind in ordered_items], stale_reason)
+        if failing_review or ordered_items:
+            return _stale_receipts(raw_requested if failing_review else [cid for cid, _kind in ordered_items], stale_reason)
         # A passing `workspace_diff` review with an EMPTY execution set still must be bound to the
         # reviewed state: otherwise a stale/unbound `pass` would silently approve the workspace.
         if review_target == "workspace_diff" and verdict_text == "pass":
@@ -2147,6 +2298,11 @@ def replay_cited_frozen_checks(
                 )
             ]
         return []
+
+    if exempt:
+        diagnostics["review_replay_exempt"] = dict.fromkeys(exempt, "verified declarative criterion")
+    if checkpoint:
+        save_cursor()
 
     def _nonexec_receipt(cid: str, kind: _ReplayItemKind) -> ReviewReplayReceipt:
         return _receipt(
@@ -2165,11 +2321,11 @@ def replay_cited_frozen_checks(
 
     executable_ids = [cid for cid, kind in ordered_items if kind == "executable"]
     if not executable_ids:
-        return [
+        return finish([
             _nonexec_receipt(cid, kind)
             for cid, kind in ordered_items
             if kind != "executable"
-        ]
+        ])
 
     def _check_receipt(
         criterion_id: str,
@@ -2243,7 +2399,7 @@ def replay_cited_frozen_checks(
                         meta_diff=meta_diff,
                         excerpt="replay working directory is missing or not a directory",
                     )
-            return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
+            return finish([receipts_by_key[(cid, kind)] for cid, kind in ordered_items])
         pairs, pairs_ok = _select_binding_pairs(tasks, review_target, target_row)
         groups: dict[tuple[str, ...] | None, list[str]] = {}
         group_required: dict[tuple[str, ...] | None, set[str]] = {}
@@ -2406,7 +2562,7 @@ def replay_cited_frozen_checks(
                     _remove_readonly_copy(workspace)
                 except FileNotFoundError:
                     pass
-        return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
+        return finish([receipts_by_key[(cid, kind)] for cid, kind in ordered_items])
 
     first_deadline = replay_deadline(deadline)
     if check_remaining(first_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
@@ -2459,7 +2615,23 @@ def replay_cited_frozen_checks(
                     meta_diff=meta_diff,
                     excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
                 )
-        return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
+        return finish([receipts_by_key[(cid, kind)] for cid, kind in ordered_items])
+    if (review_target == "integration" and review_observation_reuse and exec_cwd is not None
+            and not _INDEPENDENT.search(review_text)):
+        try:
+            hits = _integration_observations(ledger, run_row, paths.runs_dir / run_id, exec_cwd, freeze_dir,
+                                             meta_state, meta_spec, contract, catalog, executable_ids)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+            hits = {}
+        if hits and (reason := _binding_staleness()):
+            return _stale_receipts(all_ids, reason)
+        for cid, result in hits.items():
+            receipt = _check_receipt(cid, result["cmd"], catalog[cid], result["exit_code"], result["excerpt"], [])
+            receipts_by_key[cid, "executable"] = receipt.model_copy(update={
+                "source": "integration_observation", "passed": result["passed"], "logical_id": result["logical_id"],
+                "execution_id": result["execution_id"], "binding_sha256": result["binding_sha256"],
+                "evidence_digest": result["evidence_digest"],
+            })
     # One verified tree and frozen overlay per replay. Share the observation, never the verdict.
     command_ids: dict[str, list[str]] = {}
     if review_target == "integration" or (
@@ -2467,7 +2639,8 @@ def replay_cited_frozen_checks(
         and normalize_task_profile(target_brief.task_profile) == "bugfix"
     ):
         for criterion_id in executable_ids:
-            command_ids.setdefault(catalog[criterion_id]["cmd"], []).append(criterion_id)
+            if (criterion_id, "executable") not in receipts_by_key:
+                command_ids.setdefault(catalog[criterion_id]["cmd"], []).append(criterion_id)
     for cid, kind in ordered_items:
         if kind != "executable" or (cid, kind) in receipts_by_key:
             continue
@@ -2489,21 +2662,26 @@ def replay_cited_frozen_checks(
         if check_remaining(item_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
             receipts_by_key[(cid, kind)] = interrupted(cid)
             continue
+        copy = None
         try:
+            if review_target == "integration" or task_id:
+                copy = _materialize_isolated_workspace(exec_cwd)
+                if reason := _binding_staleness():
+                    return _stale_receipts(all_ids, reason)
             rc, output, tampered_files = _run_replay_check(
                 criterion_id=cid,
                 cmd=cmd,
-                exec_cwd=exec_cwd,
+                exec_cwd=copy or exec_cwd,
                 project_root=project_root,
                 contract=contract,
                 freeze_dir=freeze_dir,
-                isolated_workspace=False,
+                isolated_workspace=copy is not None and freeze_dir is None,
                 deadline=item_deadline, cancel=cancel,
             )
         except (TimeoutError, subprocess.TimeoutExpired):
             receipts_by_key[(cid, kind)] = interrupted(cid)
             continue
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, WorkspaceSnapshotError, subprocess.SubprocessError) as exc:
             receipts_by_key[(cid, kind)] = _receipt(
                 cid,
                 cmd=cmd,
@@ -2514,6 +2692,9 @@ def replay_cited_frozen_checks(
                 excerpt=f"replay could not run: {exc}"[:400],
             )
             continue
+        finally:
+            if copy is not None:
+                _remove_readonly_copy(copy)
         if check_remaining(item_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0 and rc != TIMEOUT_EXIT_CODE:
             receipts_by_key[(cid, kind)] = interrupted(cid)
             continue
@@ -2523,7 +2704,7 @@ def replay_cited_frozen_checks(
             receipts_by_key[(criterion_id, kind)] = _check_receipt(
                 criterion_id, cmd, catalog[criterion_id], rc, output, tampered_files
             )
-    return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
+    return finish([receipts_by_key[(cid, kind)] for cid, kind in ordered_items])
 
 
 __all__ = [
