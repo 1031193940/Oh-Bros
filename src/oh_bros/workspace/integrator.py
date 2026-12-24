@@ -6014,7 +6014,8 @@ def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
             if str(t.get("state")) in completed:
                 latest_self_write = max(latest_self_write, done_at)
         elif (str(t.get("state")) in review_completed and str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
-              and brief.review_target in ("workspace_diff", "integration")):
+              and brief.review_target in ("workspace_diff", "integration")
+              and not brief.review_paths and not has_delta_pack(brief.upstream_refs)):
             reviews_done.append((fam, done_at))
     if not latest_self_write:
         return None
@@ -6263,6 +6264,14 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
     author_families = sorted(author_family_set)
     writer_families = set(author_families) | {"", "unknown"}
     latest_by_family: dict[str, tuple[str, str]] = {}
+    findings = ledger.list_review_findings(run_id)
+    blocking = [f for f in findings if f["severity"] in ("high", "blocker")]
+    fresh_after = max((f["updated_at"] for f in blocking), default="")
+    plan_v2 = bool(findings) or load_perf_rollout_config().review_plan_v2
+    if scoped_writers and plan_v2:
+        strict = True
+        if proof_row:
+            fresh_after = max(fresh_after, proof_row["created_at"])
 
     def _review_order_key(row: dict[str, Any]) -> tuple[str, int, str]:
         try:
@@ -6283,13 +6292,14 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             if str(t.get("role")) != TaskRole.VERIFY_REVIEW.value or not t.get("result_json"):
                 continue
             raw_brief = t.get("brief_json")
-            if raw_brief:
-                try:
-                    brief_data = json.loads(raw_brief)
-                except (TypeError, ValueError, RecursionError):
-                    continue
-                if not isinstance(brief_data, dict) or brief_data.get("review_paths"):
-                    continue
+            if not raw_brief or str(t.get("created_at") or "") < fresh_after:
+                continue
+            try:
+                brief_data = TaskBrief.model_validate_json(raw_brief)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if brief_data.review_target != "integration":
+                continue
             try:
                 obs = json.loads(t["result_json"]).get("observed")
             except (TypeError, ValueError, AttributeError):
@@ -6305,17 +6315,22 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                 or (obs_contract_sha and obs_contract_sha != current_contract_sha)
             ):
                 continue
+            refs = brief_data.upstream_refs
+            if (brief_data.review_paths or has_delta_pack(refs)
+                    or any(Path(ref).name.startswith("blind-integration-focused-") for ref in refs)):
+                # Older passes on this same tree predate the diagnostic round.
+                break
+            if plan_v2 and (not proof_ok or not any(Path(ref).name.startswith("blind-integration-") for ref in refs)):
+                continue
             task_fam = str(t.get("family") or "").strip().casefold()
             obs_fam = str(obs.get("family") or "").strip().casefold()
-            if task_fam in writer_families or obs_fam in writer_families:
+            if task_fam in writer_families or obs_fam != task_fam:
                 continue
             eff_fam = task_fam
             if eff_fam in latest_by_family:
                 continue
             verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
-            if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
-                continue
-            if verdict == "pass" and obs.get("review_coverage_ok") is False:
+            if verdict == "pass" and obs.get("review_coverage_ok") is not True:
                 verdict = "unverified"
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)
     delivered_families = list(latest_by_family.keys())
@@ -6329,6 +6344,8 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         None,
     )
     review_pending = _has_pending_native_review(tasks)
+    if any(f["status"] not in ("resolved", "adjudicated") for f in blocking):
+        review_pending = "integration"
     current = _git_revision(project_root) if base and int_wt is not None and detect_git_repo(project_root)[0] else None
     return {
         "state_id": state_id,

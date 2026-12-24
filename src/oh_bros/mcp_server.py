@@ -46,6 +46,7 @@ import yaml
 from pydantic import StrictBool, StrictInt, ValidationError
 
 from oh_bros.check_rules import compute_ready_task_ids as _compute_ready_tasks, dep_is_write, parse_task_dependency_ids
+from oh_bros.check_rules import path_matches_any
 from oh_bros import native_verify, runner, task_ops
 from oh_bros.task_ops import (
     _validated_run_id as _validated_run_id,
@@ -139,6 +140,7 @@ from oh_bros.native_verify import prepare_native_write_workspace, verify_native_
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import (
+    ReviewPlan,
     _arena_rubric,
     _contract_spec_digest,
     _resolve_git_state_ref,
@@ -163,6 +165,7 @@ from oh_bros.quality.review_orchestrator import (
     check_delta_rereview_eligibility,
     evaluate_review_convergence,
     evaluate_review_evidence,
+    review_plan_page,
     resolve_expected_read_roots,
     should_dispatch_blind_review,
 )
@@ -340,6 +343,9 @@ _NATIVE_CREDENTIAL_FIELDS = ("lease_token", "expected_attempt", "expected_revisi
 
 
 def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
+    if response.get("plan_id") and _json_bytes(response) > MCP_MAX_BYTES:
+        response = {k: v for k, v in response.items() if k not in ("suggested_shards", "cursor_idx")}
+        response["next_cursor"] = f"review:{response['plan_id']}:0"
     return task_ops._cap_dispatch_receipt(response, cap=cap_mcp_json)
 
 
@@ -1047,6 +1053,8 @@ def _evaluate_run_review_convergence(
         tasks = ledger.list_tasks(run_id)
     risk_effective = _effective_run_write_risk(ledger, run_id, tasks)
     reviews = _completed_integration_reviews(tasks)
+    if runner.load_perf_rollout_config().review_plan_v2:
+        reviews = [row for row in reviews if not row[1].review_paths]
     rounds = _group_review_rounds(reviews)
 
     wave1: dict[str, int] = {}
@@ -1092,9 +1100,10 @@ def _prior_full_integration_review(
         tasks = ledger.list_tasks(run_id)
     rounds = _group_review_rounds(_completed_integration_reviews(tasks))
     if rounds:
-        round_rows = rounds[-1]
-        if has_delta_pack(round_rows[-1][1].upstream_refs):
+        round_rows = [row for row in rounds[-1] if not row[1].review_paths]
+        if not round_rows or any(has_delta_pack(row[1].upstream_refs) for row in round_rows):
             return None
+        v2 = runner.load_perf_rollout_config(paths).review_plan_v2
         baseline = [task for task in tasks if task["created_at"] <= round_rows[0][0]["created_at"]]
         has_criteria = any(brief.acceptance_criteria for _, brief in _integrated_write_tasks(baseline))
         reviews_dir = (paths.runs_dir / run_id / "reviews").resolve()
@@ -1102,12 +1111,13 @@ def _prior_full_integration_review(
         findings: list[str] = []
         prev_files: list[str] = []
         failed = False
+        count = 0
         for task, brief, claimed, observed in round_rows:
-            if brief.review_paths:
-                continue
+            if v2 and (brief.safety_override_reason or observed.get("review_target") != "integration"):
+                return None
             state_id = str(observed.get("integration_state_id") or "").strip()
             if _GIT_STATE_SHA_RE.fullmatch(state_id) is None:
-                continue
+                return None
             pack_ref: Path | None = None
             fallback_ref: Path | None = None
             for ref in brief.upstream_refs:
@@ -1122,13 +1132,13 @@ def _prior_full_integration_review(
                         fallback_ref = candidate
                 except (OSError, ValueError):
                     continue
-            pack_ref = pack_ref or fallback_ref
+            pack_ref = pack_ref or (None if v2 else fallback_ref)
             if pack_ref is None or not pack_ref.is_file():
-                continue
+                return None
             try:
                 meta = parse_blind_review_pack_metadata(pack_ref)
             except OSError:
-                continue
+                return None
             if meta.get("review_target") != "integration" or meta.get("integration_state_id") != state_id:
                 return None
             if any(observed.get(key) and observed[key] != meta.get(key)
@@ -1143,21 +1153,24 @@ def _prior_full_integration_review(
                     or observed.get("review_coverage_ok") is not True
                     or verified_ac_body(pack_ref, meta, run_id=run_id) is None):
                 return None
-            if str(observed.get("review_verdict") or "").strip().casefold() not in ("pass", "fail"):
-                continue
-            if observed.get("review_coverage_ok") is not True:
-                continue
-            is_truncated = str(meta.get("truncated") or "").strip().casefold() == "true"
-            omitted_p0_p1 = parse_pack_file_list(meta, "p0_p1_omitted_files") or []
-            if is_truncated and omitted_p0_p1:
-                verdict = str(observed.get("review_verdict") or "").strip().casefold()
-                if verdict != "pass" or observed.get("review_coverage_ok") is not True:
+            verdict = str(observed.get("review_verdict") or "").strip().casefold()
+            if verdict not in ("pass", "fail") or observed.get("review_coverage_ok") is not True:
+                if v2 or verdict == "fail":
                     return None
+                continue
+            if meta.get("review_shard") or meta.get("target_diff_files_truncated") == "true":
+                return None
+            if (pack_diff_truncated(meta) or meta.get("truncated") == "true") and verdict == "fail":
+                if meta.get("p0_p1_omitted_truncated") == "true" or meta.get("p0_p1_omitted_files", "").strip() != "[]":
+                    return None
+            if v2 and latest and meta.get("diff_sha256") != latest["meta"].get("diff_sha256"):
+                return None
             if latest and any(meta.get(key) != latest["meta"].get(key)
                               for key in ("spec_digest", "contract_spec_digest")):
                 return None
             latest = {"task": task, "brief": brief, "pack_ref": pack_ref, "meta": meta, "state_id": state_id}
-            failed |= observed.get("review_verdict") == "fail"
+            failed |= verdict == "fail"
+            count += len(_claimed_findings(claimed))
             for finding in _prior_finding_texts(claimed):
                 if finding not in findings:
                     findings.append(finding)
@@ -1165,16 +1178,24 @@ def _prior_full_integration_review(
                 normalized = _normalize_review_path(name)
                 if normalized and normalized not in prev_files:
                     prev_files.append(normalized)
-        if latest:
-            return {**latest, "prev_files": prev_files, "findings": findings, "baseline": baseline, "failed": failed}
+        if latest and prev_files and (failed or not v2):
+            if v2:
+                for item in ledger.list_review_findings(run_id):
+                    evidence = json.loads(item["evidence_json"])
+                    if evidence["paths"] and evidence["state_id"] == latest["state_id"]:
+                        count += 1
+            return {**latest, "prev_files": prev_files, "findings": findings, "baseline": baseline,
+                    "failed": failed, "finding_count": count}
     return None
 
 
 def _delta_loc(delta_diff: str) -> int:
     loc = 0
+    hunk = False
     for line in delta_diff.splitlines():
-        if line.startswith(("+++", "---", "diff --git ", "index ", "new file ", "deleted file ",
-                            "similarity ", "rename ", "Binary files ")):
+        if line.startswith(("diff --git ", "@@ ")):
+            hunk = line.startswith("@@ ")
+        if not hunk and line.startswith(("+++", "---")):
             continue
         if line.startswith(("+", "-")):
             loc += 1
@@ -1216,12 +1237,16 @@ def _build_eligible_delta_pack(
     baseline = prior["baseline"]
     repairs = _integrated_write_tasks(tasks[len(baseline):])
     risk = _effective_run_write_risk(ledger, run_id, tasks)
+    if prior["meta"].get("write_risk", risk) != risk:
+        return None, "Risk changed since the full review."
     if repairs:
         if not prior["failed"] or risk != _effective_run_write_risk(ledger, run_id, baseline):
             return None, "New work or increased risk requires a full review."
         original_criteria = {ac.id: ac for _, b in _integrated_write_tasks(baseline) for ac in b.acceptance_criteria}
-        for _, repair in repairs:
+        for row, repair in repairs:
+            obs = _task_result_parts(row)[1]
             if (not repair.write_scope or repair.allow_frozen_path_updates or repair.allow_dependency_changes
+                    or repair.frozen_paths or repair.non_goals or obs.get("scope_violations") or obs.get("reverted_violations")
                     or not {_normalize_review_path(p) for p in repair.write_scope}.issubset(prior["prev_files"])
                     or any(ac.id in original_criteria and original_criteria[ac.id] != ac
                            for ac in repair.acceptance_criteria)):
@@ -1238,9 +1263,24 @@ def _build_eligible_delta_pack(
                                   f"expected {verified_state_id}, got {live_state_id or 'unknown'}.")
     if prior_ref == head_sha:
         return None, "No changes since the prior full review."
+    if _run_git(root, ["merge-base", "--is-ancestor", prior_ref, head_sha]).returncode:
+        return None, "Review baseline is not an ancestor of HEAD."
 
     delta_diff, delta_file_set = _workspace_diff_git(root, None, prior_ref, head_sha)
     delta_files = sorted({_normalize_review_path(name) for name in delta_file_set if _normalize_review_path(name)})
+    raw = _run_git(root, ["diff", "--no-renames", "--name-only", "-z", prior_ref, head_sha])
+    if raw.returncode or not delta_files or set(raw.stdout.rstrip("\0").split("\0")) != set(delta_files):
+        return None, "Delta contains unreviewable paths."
+    writers = repairs or _integrated_write_tasks(baseline)
+    scope = {_normalize_review_path(p) for _, b in writers for p in b.write_scope}
+    if any(p not in scope and not path_matches_any(p, list(scope)) for p in delta_files):
+        return None, "Delta exceeds the repair write scope."
+    frozen = [p for _, b in _integrated_write_tasks(tasks) for p in b.frozen_paths]
+    frozen.extend(p for check in contract.verification.frozen_checks for p in check.frozen_paths)
+    frozen.extend(p for gate in contract.verification.path_gates for p in gate.frozen_paths)
+    new_high = any(str(f.get("severity", "")).strip().casefold() in _HIGH_SEVERITIES
+                   for t in tasks[len(baseline):] if _task_result_parts(t)[1].get("integration_state_id") != prior["state_id"]
+                   for f in _claimed_findings(_task_result_parts(t)[0]))
     spec_digest, contract_spec_digest = _live_contract_spec_digest(ledger, run_id, contract, contract_root, baseline)
     decision = check_delta_rereview_eligibility(
         round_index=1,  # First delta since the latest complete baseline.
@@ -1249,7 +1289,9 @@ def _build_eligible_delta_pack(
         prev_files=prior["prev_files"],
         delta_files=delta_files,
         delta_loc=_delta_loc(delta_diff),
-        prev_findings_count=len(prior["findings"]),
+        prev_findings_count=prior["finding_count"],
+        protected_paths=[*contract.protected_paths, *frozen],
+        new_high_or_blocker_in_delta=new_high,
         prev_was_full_unsharded=True,
         delta_diff_text=delta_diff,
         prev_risk=risk,
@@ -1541,6 +1583,7 @@ def _prepare_targeted_review(
 
     # Auto-build sanitized blind review pack & auto-exclude implementer families
     review_pack_mode = "full"
+    plan_v2 = review_target == "integration" and runner.load_perf_rollout_config(paths).review_plan_v2
     convergence = None
     arena_meta_path = None
     delta_escalation_reason = ""
@@ -1553,7 +1596,8 @@ def _prepare_targeted_review(
         convergence = _evaluate_run_review_convergence(run_id, ledger, contract, tasks)
         same_open_round = False
         if verified_state_id and convergence.should_halt:
-            rounds = _group_review_rounds(_completed_integration_reviews(tasks))
+            rounds = _group_review_rounds([row for row in _completed_integration_reviews(tasks)
+                                           if not plan_v2 or not row[1].review_paths])
             same_open_round = bool(rounds) and any(
                 str(row[3].get("integration_state_id") or "").strip() == verified_state_id
                 for row in rounds[-1]
@@ -1627,7 +1671,7 @@ def _prepare_targeted_review(
                 if verified_state_id is not None
                 else {}
             )
-            if convergence and convergence.round_count and norm_review_mode == "auto":
+            if not plan_v2 and convergence and convergence.round_count and norm_review_mode == "auto":
                 latest = _group_review_rounds(_completed_integration_reviews(tasks))[-1]
                 findings = [finding for _, previous, claimed, observed in latest
                             if not previous.review_paths and observed.get("review_verdict") == "fail"
@@ -1652,7 +1696,19 @@ def _prepare_targeted_review(
     upstream_refs.append(blind_pack_ref)
     excl.extend(f for f in pack.implementer_families if f not in excl)
     brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
-    if group_name is None and getattr(pack, "truncated", False):
+    info: dict[str, Any] = {"blind_review_pack": blind_pack_ref, "review_pack_mode": review_pack_mode}
+    if plan_v2 and not brief.review_paths and review_pack_mode == "full" and pack.integration_state_id:
+        plan = ReviewPlan.from_pack(pack)
+        plan_id = ledger.save_review_plan(run_id, pack.integration_state_id, pack.spec_digest,
+                                          plan.manifest, plan.shards, plan.cross_domain_shard)
+        # Keep the immutable plan reachable even if a receipt or a single rename unit exceeds 4 KiB.
+        plan_ref = paths.runs_dir / run_id / "reviews" / f"plan-{plan_id}.json"
+        write_text_atomic(plan_ref, json.dumps(dict(plan_id=plan_id, state_id=pack.integration_state_id,
+                          spec_digest=pack.spec_digest, manifest=plan.manifest, shards=plan.shards,
+                          cross_domain_shard=plan.cross_domain_shard), ensure_ascii=False))
+        info["plan_ref"] = str(plan_ref)
+        info.update(review_plan_page(ledger, run_id, plan_id))
+    elif not plan_v2 and group_name is None and getattr(pack, "truncated", False):
         shard_plan = plan_review_shards(
             pack.target_diff_files,
             pack.omitted_files,
@@ -1662,7 +1718,6 @@ def _prepare_targeted_review(
         suggested_shards = shard_plan.shards[:6]
         oversized_single_files = shard_plan.oversized_single_files[:6]
 
-    info: dict[str, Any] = {"blind_review_pack": blind_pack_ref, "review_pack_mode": review_pack_mode}
     if convergence and convergence.trigger in ("checkpoint", "simplify"):
         info["review_convergence"] = convergence.model_dump(exclude={"oscillating_files", "recommended_options"})
     if arena_meta_path is not None:
@@ -2362,7 +2417,7 @@ def oh_bros_status(
     task_id: str | None = None,
     limit: int | None = None,
 ) -> str:
-    """List runs or return a <=4 KiB digest. Poll focus with its cursor, or use recovery for Markdown anchors."""
+    """List runs or return a <=4 KiB digest. Pass a review plan's next_cursor to fetch its next shard page."""
     if view not in ("legacy", "focus", "recovery"):
         return _err("view must be legacy, focus or recovery.")
     if limit is not None and (type(limit) is not int or limit <= 0):
@@ -2395,6 +2450,16 @@ def oh_bros_status(
     except (ValueError, TypeError) as exc:
         return _err(str(exc))
 
+    if page := re.fullmatch(r"review:([0-9a-f]{64}):([0-9]{1,10})", cursor or ""):
+        try:
+            payload_page = {"ok": True, **review_plan_page(ledger, run_id, page[1], int(page[2]))}
+            if _json_bytes(payload_page) > MCP_MAX_BYTES:
+                del payload_page["suggested_shards"]
+                payload_page["shard_index"] = int(page[2])
+                payload_page["plan_ref"] = str(paths.runs_dir / run_id / "reviews" / f"plan-{page[1]}.json")
+            return cap_mcp_json(payload_page)
+        except (KeyError, ValueError):
+            return _err("Invalid review plan cursor")
     if view == "legacy":
         run_row = ledger.get_run(run_id)
         latest_seq = 0

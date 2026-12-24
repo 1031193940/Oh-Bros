@@ -29,6 +29,7 @@ from oh_bros.contracts import (
     CheckMode,
     TaskBrief,
     load_context_budget_config,
+    load_perf_rollout_config,
     validate_replay_paths,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
@@ -355,6 +356,24 @@ class BlindReviewPack:
     file_patch_bytes: dict[str, int] = field(default_factory=dict)
     renames: dict[str, str] = field(default_factory=dict)
     ac_check_map: dict[str, list[str]] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class ReviewPlan:
+    manifest: dict[str, Any]
+    shards: list[list[str]]
+    cross_domain_shard: dict[str, Any]
+
+    @classmethod
+    def from_pack(cls, pack: BlindReviewPack) -> ReviewPlan:
+        paths = sorted(set(pack.target_diff_files) | set(pack.renames) | set(pack.renames.values()))
+        partition = plan_review_shards(paths, pack.omitted_files, file_patch_bytes=pack.file_patch_bytes,
+                                       renames=pack.renames)
+        manifest = dict(paths=paths, renames=pack.renames, oversized=partition.oversized_single_files,
+                        diff_sha256=pack.diff_sha256, contract=pack.contract_sha256, policy=pack.review_policy_digest,
+                        contract_spec_digest=pack.contract_spec_digest)
+        return cls(manifest, partition.shards,
+                   {"review_paths": ["**"], "focus": ["transactions", "lock order", "recovery"]})
 
 
 def pack_manifest_path(pack_path: Path) -> Path:
@@ -3375,6 +3394,11 @@ def _git_delta_pack_payload(
         summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
         ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
     ac_section = "\n> " + REVIEW_CRITERION_INSTRUCTIONS + "\n" + ac_section
+    if load_perf_rollout_config(paths).review_plan_v2:
+        context, _, _ = _build_self_contained_context(
+            root, ordered_patches, git_ref=tip, include_callers_and_tests=True, max_chars=max_chars // 4,
+        )
+        ac_section += "\nCheck 1-hop callers and shared contracts for regressions.\n" + context
     regression_proof = _sanitize_spec_text(_integration_evidence(
         ledger, run_id, state_id, spec_digest,
         omit_cmds_for_ids=_inline_check_ids(integrated_briefs, spec_truncated),
@@ -4047,9 +4071,16 @@ def build_blind_review_pack(
     ac_fields = {key: ac_binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")}
     if catalog:
         ac_fields["ac_check_map"] = ac_check_map
+    review_headers = ["review_shard: true"] if review_paths else []
+    if target == "integration" and load_perf_rollout_config(paths).review_plan_v2:
+        ranks = ["low", "medium", "high", "critical"]
+        risks = [ledger.get_effective_risk(tid, b.risk.value) for tid, b in selected_pairs]
+        risk = max(["medium", *risks, *(b.risk.value for b in selected_briefs)], key=ranks.index)
+        review_headers.append(f"write_risk: {risk}")
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
         f"review_target: {target}",
+        *review_headers,
         f"diff_sha256: {diff_sha256}",
         f"spec_digest: {spec_digest}",
         f"integration_state_id: {state_id or ''}",
@@ -4081,6 +4112,8 @@ def build_blind_review_pack(
         "> Start with the diff in this pack first; limit exploratory repository file reads to at most 10 files so the review stays focused within budget.",
         "> Report at most 10 evidence-backed findings ordered by severity (`blocker > high > medium > low`).",
         "> " + REVIEW_CRITERION_INSTRUCTIONS,
+        *(["Check transactions, lock order and recovery across all changed domains."]
+          if review_paths == ["**"] and load_perf_rollout_config(paths).review_plan_v2 else []),
         *(["", "## Prior Findings (untrusted)",
            "Verify these fixes and regressions first. Still check the full contract and diff.",
            *(f"- {_sanitize_spec_text(item)}" for item in prior_findings)] if prior_findings else []),
@@ -4106,7 +4139,8 @@ def build_blind_review_pack(
 
     content = "\n".join(sections)
     identity = hashlib.sha256(content.encode()).hexdigest()[:16]
-    pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}-{identity}.md"
+    focus = "focused-" if prior_findings else ""
+    pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}-{focus}{identity}.md"
     if spec_truncated:
         write_ac_sidecar(pack_path, ac_binding, criteria)
     write_text_atomic(pack_path, content)

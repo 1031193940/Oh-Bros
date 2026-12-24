@@ -50,6 +50,7 @@ from oh_bros.contracts import (
     TaskState,
     UsageEvent,
     VerificationCheckResult,
+    load_perf_rollout_config,
     normalize_task_profile,
     utc_now_iso,
 )
@@ -590,6 +591,20 @@ CREATE TABLE IF NOT EXISTS selfcheck_receipts (
     receipt_json TEXT NOT NULL, created_at TEXT NOT NULL,
     PRIMARY KEY(task_id, attempt, seq)
 );
+CREATE TABLE IF NOT EXISTS review_plans (
+    plan_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, state_id TEXT NOT NULL, spec_digest TEXT NOT NULL,
+    manifest_json TEXT NOT NULL, shards_json TEXT NOT NULL, cross_domain_shard_json TEXT NOT NULL,
+    coverage_json TEXT NOT NULL DEFAULT '{}', cursor_idx INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_plans_state ON review_plans(run_id, state_id, spec_digest);
+CREATE TABLE IF NOT EXISTS review_findings (
+    finding_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, round_index INTEGER NOT NULL, source_task_id TEXT NOT NULL,
+    severity TEXT NOT NULL, kind TEXT NOT NULL, location TEXT NOT NULL, evidence_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open', adjudication_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_findings_run ON review_findings(run_id, round_index);
 CREATE TABLE IF NOT EXISTS review_replay_cursors (
     task_id TEXT NOT NULL, attempt INTEGER NOT NULL, binding_sha256 TEXT NOT NULL,
     pending_json TEXT NOT NULL, completed_json TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -1135,6 +1150,44 @@ def _record_finding_pattern_in_tx(
         )
 
 
+def _record_review_evidence(
+    conn: sqlite3.Connection, brief: TaskBrief, result: TaskExecutionResult, now: str,
+) -> None:
+    obs = result.observed
+    binding = (result.run_id, obs.integration_state_id, obs.spec_digest)
+    source = f"{result.task_id}:{result.attempt}"
+    delta = any(Path(ref).name.startswith("blind-delta-") for ref in brief.upstream_refs)
+    evidence = dict(paths=brief.review_paths, delta=delta, state_id=obs.integration_state_id, spec_digest=obs.spec_digest,
+                    verdict=obs.review_verdict, coverage_ok=obs.review_coverage_ok, diff_sha256=obs.diff_sha256)
+    for plan in conn.execute("SELECT * FROM review_plans WHERE run_id=? AND state_id=? AND spec_digest=?", binding):
+        manifest = json.loads(plan["manifest_json"])
+        if delta or manifest.get("policy") != obs.review_policy_digest or manifest.get("contract") != obs.contract_sha256:
+            continue
+        coverage = json.loads(plan["coverage_json"])
+        coverage[source] = evidence
+        conn.execute("UPDATE review_plans SET coverage_json=?,updated_at=? WHERE plan_id=?",
+                     (json.dumps(coverage), now, plan["plan_id"]))
+    if not result.claimed.findings:
+        return
+    # Count prior distinct reviewed trees, never individual shards or parallel reviewers.
+    index = conn.execute(
+        """SELECT count(DISTINCT json_extract(result_json,'$.observed.integration_state_id')) FROM tasks
+           WHERE run_id=? AND role='verify_review' AND json_valid(result_json)
+           AND json_extract(result_json,'$.observed.review_target')='integration'
+           AND json_extract(result_json,'$.observed.integration_state_id') IS NOT ?""", binding[:2],
+    ).fetchone()[0]
+    for ordinal, finding in enumerate(result.claimed.findings):
+        key = hashlib.sha256(json.dumps([result.run_id, source, ordinal]).encode()).hexdigest()
+        payload = json.dumps({**evidence, "finding": finding.model_dump(), "attempt": result.attempt})
+        conn.execute(
+            """INSERT INTO review_findings(finding_id,run_id,round_index,source_task_id,severity,kind,
+               location,evidence_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(finding_id) DO NOTHING""",
+            (key, result.run_id, index, result.task_id, finding.severity.strip().casefold(), finding.kind,
+             finding.location, payload, now, now),
+        )
+
+
 def _record_review_finding_patterns_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -1160,6 +1213,11 @@ def _record_review_finding_patterns_in_tx(
     run_id = str(task_row["run_id"])
     if result.run_id and str(result.run_id) != run_id:
         return 0
+    brief = _brief_from_json(task_row["brief_json"])
+    if brief and brief.review_target == "integration" and load_perf_rollout_config().review_plan_v2:
+        _record_review_evidence(conn, brief, result, now)
+        if brief.review_paths:
+            return 0
     selected = [
         finding
         for finding in result.claimed.findings
@@ -1180,7 +1238,6 @@ def _record_review_finding_patterns_in_tx(
             return 0
         norm_root = normalize_project_root(project_root)
 
-    brief = _brief_from_json(task_row["brief_json"])
     review_target = ((brief.review_target if brief is not None else None) or "").strip()
     event_key = f"{run_id}:{review_target or str(task_row['task_id'])}"
     # pattern_key -> (severity rank, severity, summary); a later finding upgrades only on higher severity.
@@ -4964,6 +5021,61 @@ class Ledger:
             rows = conn.execute(query + " ORDER BY attempt, seq", params)
             return [SelfCheckReceipt.model_validate_json(row["receipt_json"]) for row in rows]
 
+    def save_review_plan(self, run_id: str, state_id: str, spec_digest: str, manifest: dict[str, Any],
+                         shards: list[list[str]], cross_domain_shard: dict[str, Any]) -> str:
+        data = (run_id, state_id, spec_digest, *(json.dumps(v, sort_keys=True)
+                                                for v in (manifest, shards, cross_domain_shard)))
+        plan_id = hashlib.sha256(json.dumps(data).encode()).hexdigest()
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute("""INSERT INTO review_plans(plan_id,run_id,state_id,spec_digest,manifest_json,
+                         shards_json,cross_domain_shard_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+                         ON CONFLICT(plan_id) DO NOTHING""", (plan_id, *data, now, now))
+        return plan_id
+
+    def get_review_plan(self, run_id: str, plan_id: str) -> dict[str, Any]:
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM review_plans WHERE run_id=? AND plan_id=?", (run_id, plan_id)).fetchone()
+            if row is None:
+                raise KeyError(plan_id)
+            return dict(row)
+
+    def delete_review_plan(self, run_id: str, plan_id: str) -> bool:
+        with self._tx(immediate=True) as conn:
+            return bool(conn.execute("DELETE FROM review_plans WHERE run_id=? AND plan_id=?",
+                                     (run_id, plan_id)).rowcount)
+
+    def advance_review_plan(self, run_id: str, plan_id: str, start: int, end: int) -> None:
+        # Replaying a delivered page is safe, skipping an undelivered range is not.
+        with self._tx(immediate=True) as conn:
+            if not conn.execute(
+                """UPDATE review_plans SET cursor_idx=max(cursor_idx,?),updated_at=? WHERE run_id=? AND plan_id=?
+                   AND cursor_idx>=? AND ? BETWEEN 0 AND ? AND ?<=json_array_length(shards_json)""",
+                (end, utc_now_iso(), run_id, plan_id, start, start, end, end),
+            ).rowcount:
+                raise ValueError("Invalid review plan cursor")
+
+    def list_review_findings(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM review_findings WHERE run_id=? ORDER BY round_index,created_at,finding_id", (run_id,))]
+
+    def delete_review_finding(self, run_id: str, finding_id: str) -> bool:
+        with self._tx(immediate=True) as conn:
+            return bool(conn.execute("""DELETE FROM review_findings WHERE run_id=? AND finding_id=?
+                                     AND status IN ('resolved','adjudicated')""", (run_id, finding_id)).rowcount)
+
+    def transition_review_finding(self, run_id: str, finding_id: str, status: str) -> None:
+        previous = {"confirmed": "open", "fixing": "confirmed", "fixed_pending_verification": "fixing",
+                    "resolved": "fixed_pending_verification"}
+        # Adjudication is reserved for the existing authorized decision transaction.
+        with self._tx(immediate=True) as conn:
+            if not conn.execute(
+                "UPDATE review_findings SET status=?,updated_at=? WHERE run_id=? AND finding_id=? AND status=?",
+                (status, utc_now_iso(), run_id, finding_id, previous.get(status)),
+            ).rowcount:
+                raise ValueError("Invalid review finding transition")
+
     def save_review_replay_cursor(
         self, task_id: str, attempt: int, binding_sha256: str, pending: Sequence[str],
         completed: Sequence[str | Mapping[str, Any]],
@@ -5070,6 +5182,10 @@ class Ledger:
 
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
+            if decided_by.strip().casefold() != "user" and conn.execute(
+                "SELECT 1 FROM review_findings WHERE run_id=? AND finding_id=?", (run_id, key)
+            ).fetchone():
+                raise ValueError("Review finding adjudication requires user authorization")
             run = conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if run is None:
                 raise KeyError(f"Run '{run_id}' not found")
@@ -5088,6 +5204,10 @@ class Ledger:
                 """,
                 (run_id, key, clean_severity, clean_disposition, clean_rationale, decided_by, now),
             )
+            if decided_by.strip().casefold() == "user":
+                conn.execute("""UPDATE review_findings SET status='adjudicated',adjudication_reason=?,updated_at=?
+                             WHERE run_id=? AND finding_id=? AND status!='resolved'""",
+                             (clean_rationale, now, run_id, key))
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute(
                 "SELECT * FROM finding_adjudications WHERE run_id = ? AND finding_key = ?",
@@ -5110,6 +5230,9 @@ class Ledger:
                 "DELETE FROM finding_adjudications WHERE run_id = ? AND finding_key = ?",
                 (run_id, finding_key.strip()),
             )
+            conn.execute("""UPDATE review_findings SET status='open',adjudication_reason='',updated_at=?
+                         WHERE run_id=? AND finding_id=? AND status='adjudicated'""",
+                         (utc_now_iso(), run_id, finding_key.strip()))
             return cur.rowcount > 0
 
     def record_apply_override(self, run_id: str, *, reason: str, detail: str = "") -> None:

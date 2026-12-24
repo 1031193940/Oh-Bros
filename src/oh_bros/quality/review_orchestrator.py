@@ -39,6 +39,7 @@ from oh_bros.quality.report_parser import (
     _SECTION_RE, _extract_sections, _finding_criterion, _mask_fenced_blocks, extract_review_verdict, parse_claimed_report,
 )
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import _run_git
 from oh_bros.workspace.scope_lock import path_matches_any
 
@@ -172,6 +173,20 @@ class DeltaRereviewDecision(BaseModel):
     escalation_reason: str = ""
     require_different_family: bool = False
     triggered_ast_signals: list[str] = Field(default_factory=list)
+
+
+def review_plan_page(ledger: Ledger, run_id: str, plan_id: str, start: int = 0) -> dict[str, Any]:
+    """Bound delivery independently of coverage. A cursor can replay the same immutable page."""
+    plan = ledger.get_review_plan(run_id, plan_id)
+    shards = json.loads(plan["shards_json"])
+    page = shards[start:start + 6]
+    while len(page) > 1 and len(json.dumps(page)) > 1500:
+        page.pop()
+    end = start + len(page)
+    ledger.advance_review_plan(run_id, plan_id, start, end)
+    return {"plan_id": plan_id, "suggested_shards": page, "cursor_idx": end, "shard_count": len(shards),
+            "cross_domain_shard": json.loads(plan["cross_domain_shard_json"]),
+            "next_cursor": f"review:{plan_id}:{end}" if end < len(shards) else None}
 
 
 def should_dispatch_blind_review(observed: ObservedReport) -> tuple[bool, str]:
@@ -1237,6 +1252,7 @@ def check_delta_rereview_eligibility(
     project_root: Path | None = None,
     prev_contract_spec_digest: str | None = None,
     cur_contract_spec_digest: str | None = None,
+    protected_paths: Sequence[str] = (),
 ) -> DeltaRereviewDecision:
     """Decide whether a narrow delta re-review is safe, or a full cumulative review is required."""
     normalized_delta_files = [_normalize_repo_path(path) for path in delta_files]
@@ -1279,10 +1295,22 @@ def check_delta_rereview_eligibility(
         problems.append("spec digest changed since the prior review")
     if not set(delta_files) <= set(prev_files):
         problems.append("delta touches files outside the previously reviewed set")
+    from oh_bros.runtime import _is_build_or_dependency_path
+
+    sensitive = re.compile(r"(?:^|[^a-z0-9])(?:auth\w*|permissions?|privileges?|acl|tx|transactions?|"
+                           r"commit|rollback|begin|savepoint|contracts?|schema|spec)(?:$|[^a-z0-9])", re.I)
+    if any(_is_build_or_dependency_path(p) or path_matches_any(p, list(protected_paths), basename_fallback=True)
+           or Path(p).name in {".oh-bros.yaml", ".oh-bros.yml", "uv.lock", "poetry.lock", "setup.py"}
+           or sensitive.search(p) for p in normalized_delta_files):
+        problems.append("protected, dependency or shared contract change")
+    if re.search(r"(?m)^(?:Binary files |new file mode |old mode |rename from )", delta_diff_text) or any(
+        sensitive.search(line) for line in delta_diff_text.splitlines() if line.startswith(("+", "-"))
+    ):
+        problems.append("new file, binary, permissions or transaction change")
     if delta_loc > _DELTA_MAX_LOC:
         problems.append(f"delta_loc={delta_loc} exceeds {_DELTA_MAX_LOC}")
     if prev_was_full_unsharded is not True:
-        problems.append("prior review was not a full unsharded pass")
+        problems.append("prior review was not full and unsharded")
     if prev_findings_count > _DELTA_MAX_FINDINGS:
         problems.append(f"prev_findings_count={prev_findings_count} exceeds {_DELTA_MAX_FINDINGS}")
     if RiskLevel(prev_risk) == RiskLevel.CRITICAL:
