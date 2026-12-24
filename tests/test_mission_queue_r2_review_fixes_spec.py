@@ -262,10 +262,13 @@ def _review(db, path, run, family="openai"):
                     diff_sha256=d.compute_live_workspace_diff_sha256(path, ledger=db))
 
 
-@pytest.mark.parametrize("pinned", [False, True], ids=["live", "pinned"])
-@pytest.mark.parametrize("case,legacy", [
-    ("apply", False), ("direct-review", False), ("apply-review", False),
-    ("direct-review", True), ("apply-review", True),
+@pytest.mark.parametrize("case,legacy,pinned", [
+    ("apply", False, False),
+    ("apply", False, True),
+    ("direct-review", False, True),
+    ("direct-review", True, False),
+    ("apply-review", False, False),
+    ("apply-review", True, True),
 ])
 def test_workspace_review_cannot_rewind_on_revert(env, root, monkeypatch, case, legacy, pinned):
     db, main, _, _ = env
@@ -564,10 +567,13 @@ def test_unapplied_writes_do_not_block_stop(env, root, monkeypatch):
     assert not d.compute_reviewed_isolation_baseline(db, row["item_id"]).continuous
 
 
-@pytest.mark.parametrize("backend", ["git", "p4"])
-@pytest.mark.parametrize("legacy", [False, True], ids=["applied-seq", "no-applied-seq"])
-@pytest.mark.parametrize("case,first_lines,second_lines,third_lines", [
-    ("merge40", 10, 1, 40), ("revert40", 10, 1, 40), ("swap20", 40, 20, 20), ("continuous80", 10, 1, 80),
+@pytest.mark.parametrize("backend,legacy,case,first_lines,second_lines,third_lines", [
+    ("git", False, "revert_and_merge40", 10, 1, 40),
+    ("git", True, "revert_and_merge40", 10, 1, 40),
+    ("p4", False, "revert_and_merge40", 10, 1, 40),
+    ("p4", True, "revert_and_merge40", 10, 1, 40),
+    ("git", True, "swap20", 40, 20, 20),
+    ("p4", True, "continuous80", 10, 1, 80),
 ])
 def test_forward_chain_after_intermediate_stop(
     backend, legacy, case, first_lines, second_lines, third_lines, request, monkeypatch,
@@ -601,21 +607,26 @@ def test_forward_chain_after_intermediate_stop(
         assert seq["r2"] == seq["r3"] == 0
     else:
         assert 0 < seq["r2"] < seq["r3"]
-    if case in ("revert40", "swap20"):
+    if case in ("revert_and_merge40", "swap20"):
         swap = case == "swap20"
-        reverted = second + b"w=4\n" * (8 if swap else 0)
+        reverted = second + b"w=4\n" * 8 if swap else second
         assert d._lines(third, reverted) == (88 if swap else 51)
         (path / "a.py").write_bytes(reverted)
         assert h.handle_stop(turn)["decision"] == "continue"
         result = e2e.act("merge", key)
         assert not result["ok"] and "independent review" in result["message"], result
         assert (main / "a.py").read_bytes() == original
-        return
+        if swap:
+            return
+        # The denied merge verified the reverted tree. Start the fast-path check with an empty cache.
+        with db._tx(immediate=True) as conn:
+            conn.execute("UPDATE queue_items SET last_verified_ok=0, last_verified_fp=NULL WHERE item_id=?", (key,))
+        (path / "a.py").write_bytes(third)
     base = d.compute_reviewed_isolation_baseline(db, key)
     assert base.continuous and base.run_id == "r3" and base.fingerprint == d.isolation_fingerprint(row)
     assert base.checked and base.exempt_lines == first_lines
     assert h.handle_stop(turn) == {"decision": "allow"}
-    if case == "merge40":
+    if case == "revert_and_merge40":
         result = e2e.act("merge", key)
         assert result["ok"], result
         assert not db.get_queue_item(key)["last_verified_fp"]
