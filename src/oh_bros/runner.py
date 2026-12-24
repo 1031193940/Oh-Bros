@@ -188,7 +188,7 @@ from oh_bros.quality.review_pack_meta import (
 )
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks, replay_deadline
-from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
+from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, ReceiptSession, SelfCheckPortal, Step9Inputs
 from oh_bros.quality.verifier import (
     find_frozen_scope_conflicts, freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay,
 )
@@ -3550,6 +3550,7 @@ def _finish(
     slot_id: str, claimed: ClaimedReport | None = None, tracker: LiveActivityTracker | None = None,
     cache_hits: dict[str, bool] | None = None,
     synced_intent_revision: int | None = None, expected_intent_revision: int | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> TaskExecutionResult:
     if state == TaskState.FAILED and not getattr(obs, "failure_signature", ""):
         # Early deterministic failures (hydration / carry_diff / env resolution) still feed the root-cause streak.
@@ -3582,6 +3583,8 @@ def _finish(
         synced_intent_revision=synced_intent_revision,
         expected_intent_revision=expected_intent_revision,
     )
+    if before_commit:
+        before_commit()
     if not ledger.commit_attempt_result(result=res, slot_id=slot_id, **commit_extra):
         # The ledger can retain late usage even when a decision has superseded this result.
         raise ConflictError(f"Task '{res.task_id}' attempt {attempt} is no longer current. Result rejected.")
@@ -4114,6 +4117,7 @@ def _run_claimed_attempt(
     ws: PreparedWorkspace | None = None
     selfcheck_lock = threading.Lock()
     selfcheck_thread: threading.Thread | None = None
+    before_commit: Callable[[], None] | None = None
 
     def _selfcheck_is_alive() -> bool:
         with selfcheck_lock:
@@ -4188,6 +4192,7 @@ def _run_claimed_attempt(
             cache_hits=cache_hits,
             synced_intent_revision=synced_intent_revision,
             expected_intent_revision=expected_intent_revision,
+            before_commit=before_commit,
         )
         if not defer_refresh and state in (TaskState.INTERRUPTED, TaskState.NEEDS_DECISION, TaskState.FAILED):
             _refresh_early_exit(ledger, paths, run_row, project_root, contract)
@@ -4831,6 +4836,12 @@ def _run_claimed_attempt(
             include_project_checks=not is_read_only, allow_frozen_path_updates=brief.allow_frozen_path_updates,
         )
         has_executable_checks = any((c.check or "").strip() for c in all_checks)
+        confined = sandbox_mode == SANDBOX_NATIVE and adapter_kind in {"codex", "kimi-code"}
+        receipts_enabled = perf_rollout.selfcheck_receipts and confined and not is_read_only and has_executable_checks
+        renderer = (
+            partial(render_worker_prompt, selfcheck_receipts_enabled=True, attempt_dir=attempt_dir)
+            if receipts_enabled else render_worker_prompt
+        )
         frozen_paths = list(dict.fromkeys([*brief.frozen_paths, *project_frozen]))
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
         hyd_span_start = time.monotonic()
@@ -5428,10 +5439,10 @@ def _run_claimed_attempt(
                         feedback=full_feedback, context_pack_markdown=context_pack_markdown, deliveries=deliveries,
                         budget_guidance=budget_guidance, epoch_card=epoch_card_text, active_amendments=active_amendments,
                         intent_revision=current_intent_rev, pack_has_ac_catalog=pack_has_ac_catalog,
-                        max_utf8_bytes=prompt_budget_bytes, prompt_mode=full_mode, renderer=render_worker_prompt,
+                        max_utf8_bytes=prompt_budget_bytes, prompt_mode=full_mode, renderer=renderer,
                     )
                     return composed_prompt.prompt_text
-                return render_worker_prompt(
+                return renderer(
                     effective_brief,
                     task_id=task_id,
                     attempt=attempt,
@@ -5627,6 +5638,30 @@ def _run_claimed_attempt(
     selfcheck_portal: SelfCheckPortal | None = (
         SelfCheckPortal(attempt_dir=attempt_dir) if (not is_read_only and all_checks) else None
     )
+    receipts = ReceiptSession(ledger, run_id, task_id, attempt, slot_id, brief.model_dump_json()) if receipts_enabled else None
+    if selfcheck_portal:
+        selfcheck_portal.session = receipts
+        selfcheck_portal.isolated = confined
+    accepting = False
+
+    def _step9_inputs(obs: WorkspaceObservation) -> Step9Inputs:
+        excluded = set(hydration.copied_env_files) | ({staged_ac.name} if staged_ac else set())
+        return Step9Inputs(
+            work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
+            freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
+            direct_workspace=ws.mode == "direct", allow_frozen_path_updates=brief.allow_frozen_path_updates,
+            base_commit=ws.base_commit, task_profile=brief.task_profile,
+            changed_files=sorted(set(obs.diff_files) | (set(obs.untracked_files) - excluded)),
+        )
+
+    def _hold_candidate() -> None:
+        if lease_lost.is_set() or not ledger.refresh_lease(slot_id, lease_ttl_s=LEASE_TTL_S):
+            raise ConflictError("Lost verification fence")
+        key = _acquire_runner_selfcheck_guard(ws.work_dir, paths=paths, task_id=task_id, generation=slot_generation)
+        if key is None:
+            raise ConflictError("Lost candidate ownership")
+        attempt_cleanup.callback(_release_runner_selfcheck_guard, ws.work_dir, key, paths=paths)
+
     portal_tampering_detected = False
     portal_tampered_files: set[str] = set()
 
@@ -5634,15 +5669,15 @@ def _run_claimed_attempt(
         nonlocal selfcheck_thread, portal_tampering_detected
         assert selfcheck_portal is not None
         try:
-            res = selfcheck_portal.poll_and_run(
-                work_dir=ws.work_dir,
-                project_root=project_root,
-                checks=all_checks,
-                contract=contract,
-                freeze_dir=freeze_dir,
-                baseline_map=baseline_map,
-                extra_env=hydration.extra_env,
-            )
+            if receipts:
+                receipts.issued = None
+            try:
+                snapshot_obs = _observe_workspace() if selfcheck_portal.isolated else WorkspaceObservation()
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                # Consume and answer the marker even if the candidate cannot be observed safely.
+                selfcheck_portal.isolated = False
+                snapshot_obs = WorkspaceObservation()
+            res = selfcheck_portal.poll_and_run(**vars(_step9_inputs(snapshot_obs)))
             if isinstance(res, dict) and res.get("test_tampering_detected"):
                 with selfcheck_lock:
                     portal_tampering_detected = True
@@ -5664,7 +5699,7 @@ def _run_claimed_attempt(
         if not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
             return
         with selfcheck_lock:
-            if selfcheck_thread is not None and selfcheck_thread.is_alive():
+            if not accepting or (selfcheck_thread is not None and selfcheck_thread.is_alive()):
                 return
             if lease_lost.is_set() or not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
                 return
@@ -5771,6 +5806,7 @@ def _run_claimed_attempt(
             prior_session_usage = {key: prev_observed.get(key) for key in _ROUND_USAGE_FIELDS[:4] if key not in missing}
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
+        accepting = True
         breaker_snapshot.clear()
         budget_tracker.begin_round()
         reset_tool_dedupe = getattr(tracker, "reset_tool_dedupe", None)
@@ -6082,6 +6118,7 @@ def _run_claimed_attempt(
             acp_extra_kwargs = _supported_kwargs(
                 run_acp_turn,
                 dispatched_state=acp_dispatched_state,
+                use_pool=not receipts_enabled,
                 on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
                 budget_tracker=budget_tracker,
             )
@@ -6175,6 +6212,10 @@ def _run_claimed_attempt(
                         f"({pre_turn_fallback_reason}).",
                     )
                 acp_disabled_for_attempt = True
+                if selfcheck_portal:
+                    selfcheck_portal.isolated = False
+                    if receipts:
+                        receipts.issued = None
                 acp_fallback_reason = pre_turn_fallback_reason
                 append_logs = True
 
@@ -6405,6 +6446,9 @@ def _run_claimed_attempt(
                                 terminated_tree = True
                             polled_exit = mp.poll()
                             exit_code = polled_exit if polled_exit is not None else 137
+                            if receipts_enabled and not terminated_tree:
+                                mp.terminate_tree()
+                                terminated_tree = True
                         finally:
                             # Guarantee handles are released even if joining/termination raised.
                             try:
@@ -7433,6 +7477,8 @@ def _run_claimed_attempt(
                     tracker.update_liveness(liveness_diag, force_flush=True)
                 continue
 
+        with selfcheck_lock:
+            accepting = False
         selfcheck_still_running = False
         if not lease_lost.is_set() and not timed_out_reason and not tool_budget_aborted:
             join_timeout_s = _selfcheck_join_timeout_s(brief.timeout_s, time.monotonic() - budget_origin)
@@ -7615,6 +7661,8 @@ def _run_claimed_attempt(
             return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
+        if receipts:
+            _hold_candidate()
         _cleanup_windows_ps_transcripts()
         try:
             pre_obs = _observe_workspace()
@@ -7684,7 +7732,7 @@ def _run_claimed_attempt(
         try:
             if revert_res.reverted_files:
                 _cleanup_windows_ps_transcripts()
-            ws_obs = _observe_workspace() if revert_res.reverted_files or revert_failures else pre_obs
+            ws_obs = _observe_workspace() if receipts or revert_res.reverted_files or revert_failures else pre_obs
         except WorkspaceSnapshotError as exc:
             poisoned_workspace = True
             obs = _observed(
@@ -7753,18 +7801,21 @@ def _run_claimed_attempt(
             phase_state["verify_span_id"] = ver_span
             ver_outcome = "ok"
             try:
-                ver_summary = verify_with_frozen_overlay(
-                    work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
-                    freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
-                    **_supported_kwargs(
-                        verify_with_frozen_overlay,
-                        direct_workspace=(ws.mode == "direct"),
-                        allow_frozen_path_updates=brief.allow_frozen_path_updates,
-                        base_commit=ws.base_commit,
-                        task_profile=brief.task_profile,
-                        changed_files=sorted(set(ws_obs.diff_files) | set(ws_obs.untracked_files)),
-                    ),
-                )
+                inputs = _step9_inputs(ws_obs)
+                if (receipts and selfcheck_portal and selfcheck_portal.isolated and not (
+                        observed_scope_violations or revert_res.reverted_files or ws_obs.scope_violations
+                        or pre_obs.head_moved or ws_obs.head_moved or pre_obs.reparse_violations or ws_obs.reparse_violations
+                        or portal_tampered_now or selfcheck_portal.integrity_errors or lease_lost.is_set())):
+                    ver_summary = receipts.reusable(inputs)
+                if ver_summary is None:
+                    ver_summary = verify_with_frozen_overlay(**_supported_kwargs(verify_with_frozen_overlay, **vars(inputs)))
+                else:
+                    def recheck_receipt() -> None:
+                        _hold_candidate()
+                        if not receipts or receipts.reusable(inputs) is None:
+                            raise ConflictError("Self-check candidate or verification inputs changed before commit")
+
+                    before_commit = recheck_receipt
                 if (not ver_summary.all_passed or ver_summary.test_tampering_detected
                         or ver_summary.overlay_errors or ver_summary.unrestored_artifacts):
                     ver_outcome = "error"
@@ -7782,12 +7833,14 @@ def _run_claimed_attempt(
         with selfcheck_lock:
             portal_tampered_now = portal_tampering_detected
             portal_tampered_files_now = set(portal_tampered_files)
-        effective_tampering = bool((ver_summary and ver_summary.test_tampering_detected) or portal_tampered_now)
+        effective_tampering = bool((ver_summary and ver_summary.test_tampering_detected) or portal_tampered_now
+                                   or (selfcheck_portal and selfcheck_portal.tampered))
+        portal_errors = selfcheck_portal.integrity_errors if selfcheck_portal else []
         effective_tampered_files = sorted(
             set(ver_summary.tampered_files if ver_summary else []) | portal_tampered_files_now
         )
         has_overlay_integrity_error = bool(
-            ver_summary is not None
+            portal_errors or ver_summary is not None
             and (ver_summary.overlay_errors or ver_summary.unrestored_artifacts)
         )
         salvaged_from_timeout = bool(
@@ -7816,6 +7869,7 @@ def _run_claimed_attempt(
             final_state = TaskState.FAILED
             if not failure_detail:
                 detail_parts = [
+                    *portal_errors,
                     *[f"overlay_error={item}" for item in (ver_summary.overlay_errors if ver_summary else [])],
                     *[
                         f"unrestored_artifact={item}"
@@ -8106,7 +8160,7 @@ def _run_claimed_attempt(
                 and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
                 and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
                         or (c.exit_code == 0 and c.mode == "expect_red")) for c in failed_checks)
-                and ver_summary and not (effective_tampering or ver_summary.overlay_errors or ver_summary.unrestored_artifacts
+                and ver_summary and not (effective_tampering or has_overlay_integrity_error
                                          or observed_scope_violations or pre_obs.reparse_violations or ws_obs.reparse_violations
                                          or pre_obs.head_moved or ws_obs.head_moved or revert_failures or budget_violations
                                          or revert_res.reverted_files)
@@ -8299,7 +8353,7 @@ def _run_claimed_attempt(
             newly_failed_cases=ver_summary.newly_failed_cases if ver_summary else [],
             test_tampering_detected=effective_tampering,
             tampered_files=effective_tampered_files,
-            overlay_errors=list(getattr(ver_summary, "overlay_errors", []) or []) if ver_summary else [],
+            overlay_errors=portal_errors + list(getattr(ver_summary, "overlay_errors", []) or []),
             hidden_added_files=list(getattr(ver_summary, "hidden_added_files", []) or []) if ver_summary else [],
             unrestored_artifacts=list(getattr(ver_summary, "unrestored_artifacts", []) or []) if ver_summary else [],
             hydration_manifest_ref=str(hydration.manifest_path) if hydration.manifest_path else None,

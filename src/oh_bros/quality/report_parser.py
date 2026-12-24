@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from oh_bros.contracts import (
@@ -350,6 +351,8 @@ def render_worker_prompt(
     active_amendments: Sequence[Mapping[str, Any]] = (),
     intent_revision: int = 0,
     pack_has_ac_catalog: bool | None = None,
+    selfcheck_receipts_enabled: bool = False,
+    attempt_dir: Path | None = None,
 ) -> str:
     """Render a deterministic, self-contained prompt delivered strictly via UTF-8 stdin."""
     mode_rule = (
@@ -408,6 +411,13 @@ def render_worker_prompt(
         f"Assignment: `task_id={task_id}`, `attempt={attempt}`",
         f"Working directory: `{workspace_dir}`",
     ]
+    if selfcheck_receipts_enabled and brief.access == AccessMode.WRITE and attempt_dir is not None:
+        lines.append(
+            f"Optional host self-check (max 4 requests by default). Only for this handshake, create "
+            f"`{attempt_dir / 'SELFCHECK_REQUEST'}` with a monotonically increasing seq starting at 1. "
+            f"Pause writes and wait for the matching seq in `{attempt_dir / 'selfcheck_result.json'}` "
+            "before continuing. The host assigns seq in request order. Skip if the sandbox denies access."
+        )
     targeted_review = brief.role == TaskRole.VERIFY_REVIEW and bool((brief.review_target or "").strip())
     finding_kind = "bug"
     if brief.role in (TaskRole.EXPLORE, TaskRole.DESIGN):
