@@ -46,6 +46,7 @@ from oh_bros.contracts import (
     TaskProfile,
     TaskRole,
     TaskState,
+    UsageEvent,
     VerificationCheckResult,
     normalize_task_profile,
     utc_now_iso,
@@ -140,7 +141,8 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    integration_verify_gen INTEGER NOT NULL DEFAULT 0
+    integration_verify_gen INTEGER NOT NULL DEFAULT 0,
+    lifecycle_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS run_leases (
@@ -403,6 +405,7 @@ CREATE TABLE IF NOT EXISTS attempt_phases (
     ttft_s REAL NOT NULL DEFAULT 0.0,
     agent_exec_s REAL NOT NULL DEFAULT 0.0,
     checks_s REAL NOT NULL DEFAULT 0.0,
+    replay_s REAL NOT NULL DEFAULT 0.0,
     integration_s REAL NOT NULL DEFAULT 0.0,
     total_s REAL NOT NULL DEFAULT 0.0,
     dead_air_s REAL NOT NULL DEFAULT 0.0,
@@ -528,6 +531,57 @@ CREATE TABLE IF NOT EXISTS queue_item_scopes (
            (start_line IS NOT NULL AND end_line IS NOT NULL AND start_line >= 1 AND end_line >= start_line))
 );
 CREATE INDEX IF NOT EXISTS idx_queue_scope_path ON queue_item_scopes(relpath, scope_kind);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY, lifecycle_id TEXT NOT NULL, phase_id TEXT NOT NULL,
+    run_id TEXT NOT NULL, task_id TEXT, attempt INTEGER,
+    source TEXT NOT NULL, adapter TEXT NOT NULL, session_key TEXT NOT NULL,
+    counter_epoch INTEGER NOT NULL, counter_stream TEXT NOT NULL,
+    event_id TEXT NOT NULL, sequence INTEGER, counter_scope TEXT NOT NULL, completeness TEXT NOT NULL,
+    raw_json TEXT NOT NULL, isolation_reason TEXT, created_at TEXT NOT NULL,
+    input_tokens INTEGER, cached_input_tokens INTEGER, cache_write_tokens INTEGER,
+    output_tokens INTEGER, reasoning_output_tokens INTEGER, cost_usd REAL,
+    total_tokens INTEGER, net_tokens INTEGER,
+    UNIQUE(source, adapter, session_key, counter_epoch, counter_stream, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_run ON usage_events(run_id, task_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_usage_lifecycle ON usage_events(lifecycle_id, phase_id);
+
+CREATE TABLE IF NOT EXISTS usage_watermarks (
+    source TEXT NOT NULL, adapter TEXT NOT NULL, session_key TEXT NOT NULL,
+    counter_epoch INTEGER NOT NULL, counter_stream TEXT NOT NULL,
+    sequence INTEGER NOT NULL, event_id TEXT NOT NULL, raw_json TEXT NOT NULL,
+    PRIMARY KEY(source, adapter, session_key, counter_epoch, counter_stream)
+);
+
+CREATE TABLE IF NOT EXISTS integration_jobs (
+    job_id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+    payload_digest TEXT NOT NULL, receipt_json TEXT NOT NULL, mode TEXT NOT NULL, batch_json TEXT NOT NULL,
+    intent_revision INTEGER NOT NULL, requested_state_id TEXT NOT NULL, spec_digest TEXT NOT NULL,
+    verify_gen INTEGER NOT NULL, state TEXT NOT NULL, owner TEXT, lease_until TEXT,
+    fence INTEGER NOT NULL DEFAULT 0, phase_log_ref TEXT, failure_kind TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, idempotency_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_integration_jobs_active ON integration_jobs(run_id)
+    WHERE state IN ('queued','claimed','merging','verifying');
+CREATE TABLE IF NOT EXISTS decision_idempotency (
+    run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_digest TEXT NOT NULL,
+    job_id TEXT NOT NULL, receipt_json TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS pending_merge (
+    run_id TEXT NOT NULL, task_id TEXT NOT NULL, revision INTEGER NOT NULL, job_id TEXT NOT NULL,
+    pattern TEXT NOT NULL, candidate_digest TEXT NOT NULL, PRIMARY KEY(run_id, task_id, revision, pattern)
+);
+CREATE TABLE IF NOT EXISTS integration_observations (
+    run_id TEXT NOT NULL, state_id TEXT NOT NULL, spec_digest TEXT NOT NULL, verify_gen INTEGER NOT NULL,
+    logical_id TEXT NOT NULL, execution_id TEXT NOT NULL, binding_json TEXT NOT NULL,
+    result_json TEXT NOT NULL, evidence_digest TEXT NOT NULL,
+    PRIMARY KEY(run_id, state_id, spec_digest, verify_gen, logical_id)
+);
+CREATE TABLE IF NOT EXISTS feature_capabilities (
+    feature TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL, capabilities_json TEXT NOT NULL
+);
 """
 
 # (table, column, definition) — applied idempotently inside ONE `BEGIN IMMEDIATE` migration transaction.
@@ -602,6 +656,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("runs", "queue_dispatch_gen", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "logical_workspace_root", "TEXT NOT NULL DEFAULT ''"),
     ("lease_queue", "priority", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "lifecycle_id", "TEXT NOT NULL DEFAULT ''"),
+    ("attempt_phases", "replay_s", "REAL NOT NULL DEFAULT 0"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -618,6 +674,7 @@ _PHASE_SECOND_KEYS: tuple[str, ...] = (
     "ttft_s",
     "agent_exec_s",
     "checks_s",
+    "replay_s",
     "integration_s",
     "total_s",
     "dead_air_s",
@@ -1187,6 +1244,61 @@ def _non_doc_files_modified(observed: dict[str, Any]) -> bool:
     return False
 
 
+_WATERMARK_WHERE = "source=? AND adapter=? AND session_key=? AND counter_epoch=? AND counter_stream=?"
+_COUNTERS = ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens",
+             "reasoning_output_tokens", "cost_usd")
+
+
+def _watermark_key(event: UsageEvent) -> tuple[str, str, str, int, str]:
+    return event.source, event.adapter, event.session_key, event.counter_epoch, event.counter_stream
+
+
+def _usage_delta(event: UsageEvent, previous: UsageEvent | None) -> tuple[dict[str, Any], str | None]:
+    """Difference raw counters before applying inclusion rules. Never publish partial deltas."""
+    semantics = event.semantics
+    if event.source == "unknown" or event.adapter == "unknown" or semantics is None or event.counter_scope == "unknown":
+        return {}, "unknown_source_or_semantics"
+    if event.completeness != "complete" or event.counter_scope == "partial_steps":
+        return {}, "incomplete"
+    if previous is not None:
+        if previous.sequence is None or event.sequence is None or event.sequence <= previous.sequence:
+            return {}, "out_of_order"
+        if previous.counter_scope != event.counter_scope or previous.semantics != semantics:
+            return {}, "changed_semantics"
+    values = event.model_dump(include=set(_COUNTERS), exclude_none=True)
+    if event.counter_scope == "session_cumulative":
+        if event.sequence is None:
+            return {}, "missing_sequence"
+        if previous is None:
+            if not event.new_session:
+                return {}, "missing_previous"
+        else:
+            if event.new_session:
+                return {}, "unconfirmed_reset"
+            prior = previous.model_dump(include=set(_COUNTERS), exclude_none=True)
+            if previous.completeness != "complete" or prior.keys() != values.keys():
+                return {}, "incomplete_counters"
+            values = {key: value - prior[key] for key, value in values.items()}
+            if any(value < 0 for value in values.values()):
+                return {}, "regression"
+    try:
+        if not semantics.input_includes_cache_read:
+            values["input_tokens"] += values["cached_input_tokens"]
+        if not semantics.input_includes_cache_write:
+            values["input_tokens"] += values["cache_write_tokens"]
+        if not semantics.output_includes_reasoning:
+            values["output_tokens"] += values["reasoning_output_tokens"]
+        uncached = values["input_tokens"] - values["cached_input_tokens"]
+        values["total_tokens"] = values["input_tokens"] + values["output_tokens"]
+        values["net_tokens"] = uncached + values["output_tokens"]
+    except KeyError:
+        return {}, "incomplete_counters"
+    if (uncached < values.get("cache_write_tokens", 0) or values["total_tokens"] >= 2**63
+            or values["output_tokens"] < values.get("reasoning_output_tokens", 0)):
+        return {}, "inconsistent_counters"
+    return values, None
+
+
 _USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd",
                  "rounds_total", "rounds_missing_usage")
 
@@ -1390,6 +1502,7 @@ class Ledger:
                     prior_version = None
                 for table, column, col_def in _COLUMN_MIGRATIONS:
                     self._ensure_column(conn, table, column, col_def)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_lifecycle ON runs(lifecycle_id)")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_lease_queue_priority "
                     "ON lease_queue(bucket_key, priority DESC, ticket ASC)"
@@ -1973,6 +2086,17 @@ class Ledger:
             if not overwrite and str(row["objective"] or "").strip():
                 return
             self._update_run_objective(conn, row, objective, utc_now_iso(), run_dir)
+
+    def set_run_lifecycle_id(self, run_id: str, lifecycle_id: str) -> None:
+        if not lifecycle_id.strip():
+            raise ValueError("empty lifecycle_id")
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT lifecycle_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(run_id)
+            if row["lifecycle_id"] and row["lifecycle_id"] != lifecycle_id:
+                raise ConflictError("run already belongs to another lifecycle")
+            conn.execute("UPDATE runs SET lifecycle_id=? WHERE run_id=?", (lifecycle_id, run_id))
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -5143,6 +5267,62 @@ class Ledger:
             )
             return receipt
 
+    # ── Usage snapshots and cross-attempt watermarks ───────────────────────
+
+    def record_usage_event_with_watermark(self, event: UsageEvent) -> bool:
+        """Return False for a duplicate. Isolated events retain only raw evidence."""
+        event = UsageEvent.model_validate(event)
+        key = _watermark_key(event)
+        with self._tx(immediate=True) as conn:
+            mark = conn.execute("SELECT * FROM usage_watermarks WHERE " + _WATERMARK_WHERE, key).fetchone()
+            values: dict[str, Any]
+            reason: str | None
+            try:
+                previous = UsageEvent.model_validate_json(mark["raw_json"]) if mark else None
+                if previous and (_watermark_key(previous) != key or previous.sequence != mark["sequence"]
+                                 or previous.event_id != mark["event_id"]):
+                    raise ValueError("watermark identity mismatch")
+            except ValueError:
+                values, reason = {}, "invalid_watermark"
+            else:
+                values, reason = _usage_delta(event, previous)
+            row = event.model_dump(exclude={*_COUNTERS, "semantics", "new_session"})
+            row.update(values, raw_json=event.model_dump_json(), isolation_reason=reason, created_at=utc_now_iso())
+            inserted = conn.execute(
+                f"INSERT INTO usage_events ({','.join(row)}) VALUES ({','.join('?' for _ in row)}) "
+                "ON CONFLICT(source,adapter,session_key,counter_epoch,counter_stream,event_id) DO NOTHING",
+                tuple(row.values()),
+            )
+            if not inserted.rowcount:
+                return False
+            if reason is None and event.sequence is not None:
+                conn.execute(
+                    """INSERT INTO usage_watermarks
+                       (source,adapter,session_key,counter_epoch,counter_stream,sequence,event_id,raw_json)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(source,adapter,session_key,counter_epoch,counter_stream) DO UPDATE SET
+                       sequence=excluded.sequence,event_id=excluded.event_id,raw_json=excluded.raw_json""",
+                    (*key, event.sequence, event.event_id, row["raw_json"]),
+                )
+            return True
+
+    def list_usage_events(self, run_id: str | None = None, *, lifecycle_id: str | None = None) -> list[dict[str, Any]]:
+        filters = {k: v for k, v in (("run_id", run_id), ("lifecycle_id", lifecycle_id)) if v is not None}
+        where = " WHERE " + " AND ".join(f"{k}=?" for k in filters) if filters else ""
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM usage_events" + where + " ORDER BY id", tuple(filters.values()))
+            return [dict(row) for row in rows]
+
+    def get_usage_watermark(
+        self, source: str, adapter: str, session_key: str, counter_epoch: int = 0, counter_stream: str = "usage",
+    ) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM usage_watermarks WHERE " + _WATERMARK_WHERE,
+                (source, adapter, session_key, counter_epoch, counter_stream),
+            ).fetchone()
+            return dict(row) if row else None
+
     # ── v6: Phase timings, per-check runs & upward-only risk ratchet ────────
 
     def record_attempt_phases(
@@ -5168,9 +5348,9 @@ class Ledger:
                 INSERT INTO attempt_phases(
                     run_id, task_id, attempt, agent_id,
                     prepare_s, worktree_s, hydrate_s, ttft_s, agent_exec_s,
-                    checks_s, integration_s, total_s, dead_air_s,
+                    checks_s, replay_s, integration_s, total_s, dead_air_s,
                     process_warm_hit, session_resume_hit, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, attempt) DO UPDATE SET
                     run_id = excluded.run_id,
                     agent_id = excluded.agent_id,
@@ -5180,6 +5360,7 @@ class Ledger:
                     ttft_s = excluded.ttft_s,
                     agent_exec_s = excluded.agent_exec_s,
                     checks_s = excluded.checks_s,
+                    replay_s = excluded.replay_s,
                     integration_s = excluded.integration_s,
                     total_s = excluded.total_s,
                     dead_air_s = excluded.dead_air_s,

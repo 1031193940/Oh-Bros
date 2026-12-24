@@ -487,6 +487,45 @@ class ClaimedReport(BaseModel):
     parse_mode: str = "markdown"  # markdown | json | raw_fallback
 
 
+_FullDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_Counter = Annotated[int, Field(ge=0, le=2**63 - 1)]
+_Identifier = Annotated[str, Field(pattern=r"^\S+$")]
+
+
+class VerificationBinding(BaseModel):
+    """Trusted proof inputs. Only complete, link-free manifest identities qualify."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", revalidate_instances="always")
+    run_id: _Identifier
+    state_id: str = Field(pattern=(
+        r"^(git:[0-9a-f]{40}([0-9a-f]{24})?|manifest-sha256:[0-9a-f]{64}:tree-sha256:[0-9a-f]{64})$"
+    ))
+    intent_revision: _Counter
+    spec_digest: _FullDigest
+    effective_spec_digest: _FullDigest
+    contract_sha256: _FullDigest
+    review_policy_digest: _FullDigest
+    diff_sha256: _FullDigest
+    tree_fingerprint: _FullDigest
+    frozen_dir_digest: _FullDigest
+    environment_digest: _FullDigest
+    verification_version: int = Field(gt=0)
+    verify_gen: _Counter
+
+    @field_validator("run_id")
+    @classmethod
+    def _check_run_id(cls, value: str) -> str:
+        from oh_bros.storage.sqlite_ledger import validate_run_id
+
+        return validate_run_id(value)
+
+    @property
+    def binding_sha256(self) -> str:
+        # model_copy(update=...) bypasses normal validation. Recheck before issuing a digest.
+        data = type(self).model_validate(self).model_dump()
+        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 class VerificationCheckResult(BaseModel):
     id: str
     cmd: str
@@ -499,6 +538,7 @@ class VerificationCheckResult(BaseModel):
     kind: ObservedCheckKind = ""
     base_patch_replayed: bool = False
     red_case_ids: list[str] = Field(default_factory=list)
+    execution_id: str = ""
 
 
 class ReviewReplayReceipt(BaseModel):
@@ -521,6 +561,7 @@ class AttemptPhaseTimings(BaseModel):
     ttft_s: float = 0.0
     agent_exec_s: float = 0.0
     checks_s: float = 0.0
+    replay_s: float = 0.0
     integration_s: float = 0.0
     total_s: float = 0.0
     dead_air_s: float = 0.0
@@ -735,6 +776,44 @@ class NormalizedEvent:
     reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
     transport_error: bool = False
+    cache_write_tokens: int | None = None
+
+
+class AdapterUsageSemantics(BaseModel):
+    """Inclusion rules for the reported counters, after any adapter-side aggregation."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    input_includes_cache_read: bool
+    input_includes_cache_write: bool
+    output_includes_reasoning: bool
+
+
+class UsageEvent(BaseModel):
+    """One undifferenced provider snapshot. Event identity survives attempt changes."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, revalidate_instances="always")
+    lifecycle_id: _Identifier
+    phase_id: _Identifier
+    run_id: _Identifier
+    task_id: str | None = None
+    attempt: _Counter | None = None
+    source: Literal["host", "worker", "unknown"]
+    adapter: _Identifier
+    session_key: _Identifier
+    counter_epoch: _Counter = 0
+    counter_stream: _Identifier = "usage"
+    sequence: _Counter | None = None
+    event_id: _Identifier
+    counter_scope: Literal["session_cumulative", "turn_delta", "partial_steps", "unknown"]
+    completeness: Literal["complete", "partial", "unknown"] = "complete"
+    new_session: bool = False
+    semantics: AdapterUsageSemantics | None = None
+    input_tokens: _Counter | None = None
+    cached_input_tokens: _Counter | None = None
+    cache_write_tokens: _Counter | None = None
+    output_tokens: _Counter | None = None
+    reasoning_output_tokens: _Counter | None = None
+    cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 ThreatModel = Literal["local_trusted_host", "shared_host", "multi_tenant_untrusted"]
@@ -977,6 +1056,42 @@ class ContextBudgetConfig(BaseModel):
     adapters: dict[str, ContextScopeBudgetOverride] = Field(default_factory=dict)
     agents: dict[str, ContextScopeBudgetOverride] = Field(default_factory=dict)
     rollout: ContextRolloutConfig | None = None
+
+
+class PerfRolloutConfig(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    usage_v2: bool = False
+    async_integration: bool = False
+    resource_scheduler: bool = False
+    exact_check_sharing: bool = False
+    review_observation_reuse: bool = False
+    review_plan_v2: bool = False
+    selfcheck_receipts: bool = False
+    evidence_delivery: bool = False
+    context_epoch_enforce: bool = False
+
+
+def load_perf_rollout_config_with_diagnostics(paths: Any = None) -> tuple[PerfRolloutConfig, str | None]:
+    import yaml
+
+    from oh_bros.paths import resolve_paths
+
+    try:
+        path = (paths or resolve_paths()).config_dir / "preferences.yaml"
+        preferences = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if preferences is None:
+            return PerfRolloutConfig(), None
+        if not isinstance(preferences, dict):
+            raise ValueError("preferences must be a mapping")
+        return PerfRolloutConfig.model_validate(preferences.get("perf_rollout", {})), None
+    except FileNotFoundError:
+        return PerfRolloutConfig(), None
+    except (yaml.YAMLError, OSError, ValueError, RuntimeError) as exc:
+        return PerfRolloutConfig(), f"preferences.yaml perf_rollout: {type(exc).__name__}"
+
+
+def load_perf_rollout_config(paths: Any = None) -> PerfRolloutConfig:
+    return load_perf_rollout_config_with_diagnostics(paths)[0]
 
 
 def _normalize_context_modes(section: Any) -> None:
