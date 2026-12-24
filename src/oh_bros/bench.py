@@ -4656,6 +4656,125 @@ def run_paired_suite() -> dict[str, Any]:
     return _finalize_bench_report(report, cleanup)
 
 
+def _lifecycle_faults(root: Path) -> tuple[dict[str, bool], bool]:
+    from oh_bros.quality import check_plan
+    from oh_bros.quality.review_orchestrator import ReviewEvidenceCheck, evaluate_review_evidence
+
+    faults: dict[str, bool] = {}
+    paths = ["db/migrations/queue.py", "src/worker.py"]
+    plan = blind_review_mod.ReviewPlan.from_pack(blind_review_mod.BlindReviewPack(
+        root / "review.md", target_diff_files=paths,
+    ))
+    verdict = "Verdict: pass\nInspected src/worker.py:12 and db/migrations/queue.py:5."
+
+    def review(reads: list[str], finding: str = "") -> ReviewEvidenceCheck:
+        return evaluate_review_evidence(verdict + finding, diff_truncated=True, target_diff_files=paths,
+                                        omitted_files=paths, read_files=reads)
+
+    def lock_review(orders: dict[str, str]) -> ReviewEvidenceCheck:
+        finding = ""
+        if len(plan.shards) == 2 and "lock order" in plan.cross_domain_shard["focus"]:
+            left, right = (shard[0] for shard in plan.shards)
+            if orders[left] == orders[right][::-1]:
+                finding = (f"\n- [high][bug] {left}:5 acquires {orders[left]} while {right}:12 acquires "
+                           f"{orders[right]}, causing deadlock.")
+        return review(paths, finding)
+
+    clean = lock_review(dict.fromkeys(paths, "AB")).effective_verdict == "pass"
+    omissions = [review([path]) for path in paths]
+    faults["omitted_p0_p1"] = all(not r.coverage_ok and r.effective_verdict == "unverified" for r in omissions)
+    conflict = lock_review({paths[0]: "AB", paths[1]: "BA"})
+    faults["cross_shard_lock_order"] = (
+        plan.cross_domain_shard["review_paths"] == ["**"] and conflict.effective_verdict == "fail"
+    )
+
+    node = "test_queue.py::test_retry"
+    ac = AcceptanceCriterion(id="retry", text="retry", check="pytest test_queue.py", mode="red_to_green")
+    checks = check_plan.build_logical_checks([("writer", ac)], required_case_ids={("writer", 0): [node]})
+    execution, = check_plan.plan_physical_executions(
+        checks, binding_sha256="a" * 64, cwd=root, env_digest="b" * 64, overlay_phase="full", sharing_enabled=False,
+    )
+
+    def witnessed(cases: list[str]) -> bool:
+        raw = dict(exit_code=0, passed_cases=cases, skipped_cases=[] if node in cases else [node])
+        return check_plan.fan_out_physical_result(execution, raw, restore_ok=True)[0].passed
+
+    clean &= witnessed([node])
+    faults["skipped_red_case"] = not witnessed(["test_queue.py::test_other"])
+    work = root / "work"
+    work.mkdir()
+    test = work / "test_queue.py"
+    test.write_text("assert queue.ready\n", encoding="utf-8")
+    frozen = verifier_mod.freeze_test_paths(source_root=work, run_dir=root / "run", frozen_paths=[test.name])
+
+    def verify() -> verifier_mod.VerificationSummary:
+        return verifier_mod.verify_with_frozen_overlay(
+            work_dir=work, project_root=work, checks=[], contract=ProjectContract(), freeze_dir=frozen,
+        )
+
+    clean &= verify().all_passed
+    test.write_text("assert True\n", encoding="utf-8")
+    result = verify()
+    faults["overlay_tamper"] = result.test_tampering_detected and test.name in result.tampered_files and not result.all_passed
+
+    db = Ledger(root / "jobs.db")
+    db.register_feature_capability("async_integration")
+    task, _ = db.prepare_task(run_id="run", request_id="task", project_root=str(work), agent_id="a",
+                              family="b", model=None, effort=None,
+                              brief=TaskBrief(goal="change", access=AccessMode.WRITE, write_scope=["src/**"]))
+
+    def proof(gen: int) -> bool:
+        return db.record_integration_verification("run", integration_state_id="tip", spec_digest="spec",
+                                                  passed=True, checks=[], expected_gen=gen)
+
+    generation = db.bump_integration_verify_gen("run")
+    faults["stale_proof"] = not proof(generation - 1) and not db.list_integration_verifications("run")
+    clean &= proof(generation)
+    with db._tx() as conn:
+        conn.execute("UPDATE tasks SET state='succeeded'")
+    db.record_decision(run_id="run", task_id=task["task_id"], expected_revision=1, decision=DecisionKind.ACCEPT,
+                       override_reason="fixture", async_request=("job", "digest", "full"))
+    job = db.claim_integration_job("run", "owner")
+    if not job:
+        raise RuntimeError("fixture job not claimed")
+    merging = db.transition_integration_job(job, "merging")
+    faults["concurrent_reopen"] = False
+    try:
+        Ledger(db.db_path).record_decision(run_id="run", task_id=task["task_id"], expected_revision=2,
+                                           decision=DecisionKind.CONTINUE)
+    except ConflictError as exc:
+        faults["concurrent_reopen"] = str(exc) == "integration_job_in_flight"
+    clean &= db.renew_integration_job(merging)
+    return faults, clean
+
+
+def run_benchmark_lifecycle_suite(
+    *, ledger: Ledger | Path | sqlite3.Connection | None = None, pairs: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Verify controls and optionally certify ordered baseline/candidate mappings against one v2 ledger.
+
+    Each arm carries measured provenance, a unique lifecycle_id and its nine run_ids. Use Unix seconds
+    for started_at, active minutes for W (foreground plus nonoverlapping background), and independent
+    provider totals for T, N and per-source event_counts. Use stable, nonsecret identifiers for fixed
+    conditions, tasks and outcome lists. ac_coverage maps original criterion IDs to positive proof counts.
+    """
+    from oh_bros.audit import _evaluate_lifecycle_pairs
+
+    cleanup: list[str] = []
+    with _bench_temp_dir("lc-", cleanup) as root, _isolated_bench_env(root):
+        faults, clean = _lifecycle_faults(root)
+    try:
+        report = _evaluate_lifecycle_pairs(ledger, pairs)
+    except (OSError, sqlite3.Error) as exc:
+        report = dict(status="unverified", certified=False, pairs=[], missing=[str(exc)])
+    controls = clean and len(faults) == 6 and all(faults.values()) and not cleanup
+    if not controls:
+        report.update(status="failed", certified=False)
+    report.update(ok=controls and ((ledger is None and not pairs) or report["certified"]), faults=faults, clean_control=clean,
+                  intercepted=sum(faults.values()))
+    return _finalize_bench_report(report, cleanup)
+
+
 def run_bench(
     *,
     suite: str = "all",
@@ -4673,6 +4792,7 @@ def run_bench(
         "benchmark1": lambda: run_benchmark1_suite(live=live, agent=agent),
         "phase3": run_phase3_suite,
         "paired": run_paired_suite,
+        "benchmark_lifecycle": run_benchmark_lifecycle_suite,
     }
     suites_report: dict[str, dict[str, Any]] = {}
     for name in selected:
@@ -4706,6 +4826,7 @@ __all__ = [
     "observe_paired_apply",
     "run_bench",
     "run_benchmark1_suite",
+    "run_benchmark_lifecycle_suite",
     "run_meta_suite",
     "run_paired_experiment",
     "run_paired_suite",

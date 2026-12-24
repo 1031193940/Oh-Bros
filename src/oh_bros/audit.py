@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -529,6 +530,10 @@ def compute_lifecycle_token_kpis(
     where = " WHERE " + " AND ".join(f"{c} = ?" for c, _ in filters) if filters else ""
     with _audit_connection(ledger) as conn:
         rows = _query_rows(conn, "SELECT * FROM usage_events" + where + " ORDER BY id", tuple(v for _, v in filters))
+    return _lifecycle_usage(rows, lifecycle_id, run_id)
+
+
+def _lifecycle_usage(rows: list[dict[str, Any]], lifecycle_id: str | None, run_id: str | None) -> dict[str, Any]:
     cum_max: dict[tuple[Any, ...], int] = {}
     for row in rows:
         if _usage_accountable(row) and row.get("counter_scope") == "session_cumulative":
@@ -570,3 +575,135 @@ def compute_lifecycle_token_kpis(
         "by_source": groups["source"], "by_phase": groups["phase_id"],
         "by_run": groups["run_id"], "by_adapter": groups["adapter"],
     }
+
+
+_LIFECYCLE_LIMITS = {"W": 632.0, "T": 210_000_000, "N": 9_090_000}
+_FIXED_LABELS = ("inputs", "hardware", "dependencies", "model", "family", "budget", "human_boundaries")
+_FIXED_LISTS = ("tasks", "business_outputs", "deliveries", "failures", "cancellations", "reopens")
+
+
+def _label(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _lifecycle_arm(conn: sqlite3.Connection | None, arm: Mapping[str, Any]) -> dict[str, Any]:
+    """Reconcile independent meter totals against the ledger's unique normalized events."""
+    lid = arm["lifecycle_id"]
+    if not _label(lid) or arm["provenance"] != "measured":
+        raise ValueError("missing measured lifecycle")
+    if not all(_label(arm[k]) for k in _FIXED_LABELS) or arm["cache_state"] not in ("cold", "hot"):
+        raise ValueError("invalid conditions")
+    for key in (*_FIXED_LISTS, "run_ids"):
+        items = arm[key]
+        if not isinstance(items, list) or not all(map(_label, items)) or (
+            not items and key not in ("failures", "cancellations", "reopens")
+        ):
+            raise ValueError(f"invalid {key}")
+    coverage = arm["ac_coverage"]
+    if not isinstance(coverage, dict) or not coverage or not all(
+        _label(k) and type(v) is int and v > 0 for k, v in coverage.items()
+    ):
+        raise ValueError("missing AC evidence")
+    if not all(type(arm[k]) in (float, int) and math.isfinite(arm[k]) and arm[k] >= 0
+               for k in ("started_at", "W", "foreground_minutes", "background_minutes")) or not arm["W"]:
+        raise ValueError("invalid wall clock")
+    expected = arm["event_counts"]
+    if (not isinstance(expected, dict) or set(expected) != {"host", "worker"}
+            or not all(type(v) is int and v > 0 for v in (arm["T"], arm["N"], *expected.values()))):
+        raise ValueError("invalid counters")
+    rows = _query_rows(conn, "SELECT * FROM usage_events WHERE lifecycle_id=? ORDER BY id", (lid,))
+    usage = _lifecycle_usage(rows, lid, None)
+    errors = list(usage["blocking_reasons"])
+    if len(usage["run_ids"]) != 9 or sorted(arm["run_ids"]) != usage["run_ids"] or len(usage["by_run"]) != 9:
+        errors.append("run coverage")
+    elif _query_rows(conn, """SELECT 1 FROM usage_events WHERE run_id IN (?,?,?,?,?,?,?,?,?)
+                               AND lifecycle_id != ? LIMIT 1""", (*arm["run_ids"], lid)):
+        errors.append("usage split across lifecycles")
+    if arm["delivery_gate_passed"] is not True:
+        errors.append("delivery gate")
+    identities = set()
+    for row in rows:
+        identity = tuple(row[k] for k in ("source", "adapter", "session_key", "counter_epoch", "counter_stream", "event_id"))
+        if (identity in identities or row["run_id"] not in arm["run_ids"]
+                or not all(_label(row[k]) for k in ("session_key", "counter_stream", "event_id", "adapter", "phase_id"))):
+            errors.append("duplicate or invalid usage identity")
+            break
+        identities.add(identity)
+        if row["counter_scope"] == "partial_steps":
+            continue  # Only later reconciled snapshots qualify in _lifecycle_usage.
+        if (not _usage_accountable(row) or row["counter_scope"] not in ("turn_delta", "session_cumulative")
+                or row["source"] not in ("host", "worker") or row["adapter"] == "unknown"
+                or (row["counter_scope"] == "session_cumulative" and type(row["sequence"]) is not int)
+                or (row.get("reasoning_output_tokens") or 0) > row["output_tokens"]
+                or (row.get("cache_write_tokens") or 0) > row["input_tokens"] - row["cached_input_tokens"]
+                or row["cached_input_tokens"] > row["input_tokens"]
+                or row["total_tokens"] != row["input_tokens"] + row["output_tokens"]
+                or row["net_tokens"] != row["total_tokens"] - row["cached_input_tokens"]):
+            errors.append("invalid usage event")
+            break
+    raw = {k: arm[k] for k in ("lifecycle_id", "started_at", "W", "T", "N", "foreground_minutes",
+                               "background_minutes", "run_ids", "ac_coverage", "event_counts", *_FIXED_LISTS)}
+    for side in ("host", "worker"):
+        b = usage["by_source"].get(side, _new_usage_bucket())
+        raw[side] = dict(U=b["uncached_input_tokens"], R=b["cached_input_tokens"], O=b["output_tokens"],
+                         event_count=b["event_count"])
+        if b["event_count"] != expected[side] or not b["total_tokens"]:
+            errors.append(f"{side} usage incomplete")
+    residual = dict(W=math.fsum((arm["W"], -arm["foreground_minutes"], -arm["background_minutes"])),
+                    T=arm["T"] - usage["total_tokens"], N=arm["N"] - usage["net_tokens"])
+    if abs(residual["W"]) > 1e-9 or residual["T"] or residual["N"]:
+        errors.append("unreconciled totals")
+    return dict(raw, deduplicated_event_count=usage["accounted_event_count"], unattributed_residual=residual,
+                errors=errors)
+
+
+def _evaluate_lifecycle_pairs(ledger: _AuditSource, pairs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Evaluate all ordered pairs in a single audit snapshot. Never average away a failed arm."""
+    reports: list[dict[str, Any]] = []
+    if not isinstance(pairs, (list, tuple)):
+        return dict(status="unverified", certified=False, pairs=[], missing=["ordered pairs required"])
+    missing = ["need at least three measured pairs"] if len(pairs) < 3 else []
+    fixed: dict[str, Any] = {}
+    seen: set[str] = set()
+    previous_first = ""
+    previous_end = 0.0
+    with _audit_connection(ledger) as conn:
+        for index, pair in enumerate(pairs, 1):
+            errors: list[str] = []
+            report: dict[str, Any] = dict(pair=index, errors=errors)
+            reports.append(report)
+            try:
+                for name in ("baseline", "candidate"):
+                    arm = pair[name]
+                    metrics = report[name] = _lifecycle_arm(conn, arm)
+                    errors.extend(f"{name}: {reason}" for reason in metrics["errors"])
+                    if arm["lifecycle_id"] in seen:
+                        errors.append("repeated lifecycle")
+                    seen.add(arm["lifecycle_id"])
+                    for key in (*_FIXED_LABELS, *_FIXED_LISTS, "cache_state"):
+                        if fixed.setdefault(key, arm[key]) != arm[key]:
+                            errors.append(f"non-equivalent {key}")
+                order = sorted(("baseline", "candidate"), key=lambda n: report[n]["started_at"])
+                report["order"] = order
+                if order[0] == previous_first or ("order" in pair and pair["order"] != order):
+                    errors.append("non-alternating order")
+                previous_first = order[0]
+                for name in order:
+                    if report[name]["started_at"] < previous_end:
+                        errors.append("overlapping or reordered runs")
+                    previous_end = report[name]["started_at"] + report[name]["W"] * 60
+                ac = pair["baseline"]["ac_coverage"]
+                candidate = pair["candidate"]["ac_coverage"]
+                if fixed.setdefault("ac", ac) != ac or any(candidate.get(k, 0) < v for k, v in ac.items()):
+                    errors.append("AC coverage reduced or baseline changed")
+                base, cand = report["baseline"], report["candidate"]
+                report["savings"] = {k: base[k] - cand[k] for k in _LIFECYCLE_LIMITS}
+                report["net_reduction"] = {k: v / base[k] for k, v in report["savings"].items()}
+                for k, limit in _LIFECYCLE_LIMITS.items():
+                    if cand[k] > limit or 2 * cand[k] > base[k]:
+                        errors.append(f"{k} gate")
+            except (KeyError, TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+                missing.append(f"pair {index}: {exc}")
+    status = "unverified" if missing else "failed" if any(r["errors"] for r in reports) else "certified"
+    return dict(status=status, certified=status == "certified", pairs=reports, missing=missing,
+                conditions={k: v for k, v in fixed.items() if k in (*_FIXED_LABELS, "cache_state")})

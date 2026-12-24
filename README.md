@@ -87,6 +87,40 @@ routing:
 
 `oh-bros doctor` marks tiers below the global floor with `[blocked]` and identifies unroutable roles. Map misclassified slugs under top-level `model_tiers:` and use `oh-bros doctor --probe` to check unverified credentials. A configuration error blocks prepare and reroute until corrected.
 
+## Performance rollout and rollback
+
+Schema v7 remains compatible through additive tables, indexes and columns with defaults.
+There is no Schema v8 bump. Integration stays synchronous by default (`integration_mode="sync"`).
+Keep sync mode whenever writers have mixed capabilities. Stop old writers before enabling async integration.
+
+All nine `PerfRolloutConfig` switches default to off. Set them individually under `perf_rollout` in
+`preferences.yaml`. Invalid settings disable the group and produce a diagnostic.
+
+```yaml
+perf_rollout:
+  usage_v2: false
+  async_integration: false
+  resource_scheduler: false
+  exact_check_sharing: false
+  review_observation_reuse: false
+  review_plan_v2: false
+  selfcheck_receipts: false
+  evidence_delivery: false
+  context_epoch_enforce: false
+```
+
+These runtime preferences are independent of `contract_sha256`. Changing a switch alone preserves
+existing proofs for unchanged inputs. Repository opt-in `VerificationConfig.shareable_pytest_subsets`
+defaults to `false` and is bound to `contract_sha256` through the project's `verification` section.
+
+For safe rollback, stop new submissions, drain active jobs with `oh-bros integrate <run_id> --drain`,
+then check pending reservations and proofs. Resolve outstanding merges and refresh stale proofs
+before disabling switches or restoring older writers. Resume in sync mode.
+
+`oh-bros bench --suite benchmark_lifecycle --json` checks six injected faults and a clean control offline.
+Performance stays unverified until at least three alternating measured pairs each meet the W/T/N limits
+(632 minutes, 210,000,000 total tokens, 9,090,000 net tokens) and save at least 50% on each metric.
+
 ## Windows Sandbox Configuration (`machine.yaml`)
 
 By default, Oh-Bros **always** runs every worker inside its vendor's `native` OS sandbox and verifies real tool execution with anti-fake-green random nonce probes (`oh-bros doctor --probe`).

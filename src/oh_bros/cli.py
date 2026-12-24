@@ -574,7 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
     # bench
     from oh_bros.bench_suites import VALID_SUITES  # zero-dependency leaf: never pull `bench`/`mcp_server` into `hook`
 
-    p_bench = sub.add_parser("bench", help="Run offline speed, telemetry, quality, and meta regression benchmarks.")
+    p_bench = sub.add_parser("bench", help="Run regression benchmarks including offline lifecycle fault checks.")
     p_bench.add_argument(
         "--suite",
         choices=["all", *VALID_SUITES],
@@ -1221,11 +1221,12 @@ def main(argv: list[str] | None = None) -> int:
 
         from oh_bros.bench import run_bench
 
-        token = ports.bench_entries.set(_bench_entry_ports())
+        token = ports.bench_entries.set(_bench_entry_ports()) if args.suite != "benchmark_lifecycle" else None
         try:
             rc, report = run_bench(suite=args.suite, output=args.output, live=args.live, agent=args.agent)
         finally:
-            ports.bench_entries.reset(token)
+            if token is not None:
+                ports.bench_entries.reset(token)
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -1234,6 +1235,8 @@ def main(argv: list[str] | None = None) -> int:
             for name, section in report.get("suites", {}).items():
                 sec_ok = "PASS" if section.get("ok") else "FAIL"
                 print(f"  {name:<12} {sec_ok}")
+                if name == "benchmark_lifecycle":
+                    print(f"    Performance certification: {section['status']}")
         return rc
 
     if args.command == "uninstall":

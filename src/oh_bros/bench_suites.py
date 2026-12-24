@@ -7,4 +7,6 @@ choices without pulling in `oh_bros.bench` or `oh_bros.mcp_server`.
 
 from __future__ import annotations
 
-VALID_SUITES: tuple[str, ...] = ("speed", "telemetry", "quality", "meta", "benchmark1", "phase3", "paired")
+VALID_SUITES: tuple[str, ...] = (
+    "speed", "telemetry", "quality", "meta", "benchmark1", "phase3", "paired", "benchmark_lifecycle",
+)
