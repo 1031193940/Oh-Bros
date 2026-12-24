@@ -867,7 +867,9 @@ def _initial(row: Row) -> str:
 
 def _runs(conn: sqlite3.Connection, row: Row, interactive: bool) -> list[Row]:
     records = conn.execute(
-        """SELECT * FROM runs WHERE (origin_kind='queue' AND queue_item_id=? AND queue_dispatch_gen=?)
+        """SELECT *, COALESCE((SELECT max(seq) FROM context_changes
+                               WHERE run_id=runs.run_id AND change_kind='run_applied'), 0) AS applied_seq
+           FROM runs WHERE (origin_kind='queue' AND queue_item_id=? AND queue_dispatch_gen=?)
            OR (? AND origin_kind='interactive' AND norm_project_root=?) ORDER BY created_at,rowid""",
         (row["item_id"], row["dispatch_gen"], interactive, row["isolation_path"]),
     ).fetchall()
@@ -1049,19 +1051,30 @@ def record_stop_evidence(
 
 
 def _normal_stop(
-    ledger: Ledger, row: Row, fp: str, baseline: str, *, after_handoff: bool = False, historical: bool = False
+    ledger: Ledger, row: Row, fp: str, baseline: str, *,
+    after_handoff: bool = False, historical: bool = False, initial: bool = False,
 ) -> bool:
     log = _runtime(ledger, row, "stops")
     if not log.exists():
         return False
-    entries = json.loads(log.read_bytes())
+    all_entries = entries = json.loads(log.read_bytes())
     if historical:
-        while entries and entries[-1]["fp"] != fp:
-            entries.pop()
+        target = next((i for i in reversed(range(len(all_entries))) if all_entries[i]["fp"] == fp), None)
+        if target is None:
+            return False
+        entries = all_entries[: target + 1]
+        # A baseline seen only later cannot authorize a jump back to this Stop.
+        if (
+            not initial
+            and any(e["fp"] == baseline for e in all_entries[target + 1 :])
+            and not any(e["fp"] == baseline for e in entries)
+        ):
+            return False
     if not entries or entries[-1]["fp"] != fp or (after_handoff and entries[-1]["phase"] != "handed_off"):
         return False
-    for entry in reversed(entries):
-        if entry["fp"] == baseline:
+    for i in reversed(range(len(entries))):
+        entry = entries[i]
+        if i < len(entries) - 1 and entry["fp"] == baseline:
             break
         if entry["allow"] is not True:
             return False
@@ -1101,6 +1114,13 @@ def _copy_snapshot(
         raise ValueError("snapshot copy mismatch")
 
 
+def _git_strict_ancestor(path: Path, ancestor: str, descendant: str) -> bool:
+    return ancestor != descendant and subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=path, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ).returncode == 0
+
+
 def compute_reviewed_isolation_baseline(
     ledger: Ledger,
     item_id: str,
@@ -1118,24 +1138,52 @@ def compute_reviewed_isolation_baseline(
     if baseline is None:
         baseline = ReviewedBaseline(_digest(files) if files is not None else _initial(row), files=files)
     # A Run can be opened long before it writes, even before its own workspace review.
-    pending: list[tuple[str, Row, dict[str, str] | None, dict[str, str] | None]] = []
-    for run in sorted(runs, key=lambda r: r["updated_at"]):
-        if run["run_id"] in baseline.superseded_runs or not _writer(run) or run["applied_state"] == "rolled_back":
-            continue
+    writers = [
+        r for r in runs
+        if r["run_id"] not in baseline.superseded_runs and _writer(r) and r["applied_state"] != "rolled_back"
+    ]
+    writers.sort(key=lambda r: (r.get("applied_seq") or 0, r["updated_at"], r["created_at"]))
+    for run in writers:
         if run["applied_state"] != "applied" or normalize_project_root(run["project_root"]) != row["isolation_path"]:
             return replace(baseline, continuous=False)
+    pending: list[tuple[str, str, str, Row, Row, dict[str, str] | None, dict[str, str] | None]] = []
+    for run in writers:
+        proof = _evidence(ledger, run)
+        if not proof["review_task_id"]:
+            return replace(baseline, continuous=False)
         if files is None:
-            pending.append((_git_tree(path, run["base_commit"]), run, None, None))
+            tip = proof["state_id"].removeprefix("git:")
+            receipt = _run_dir(ledger, run) / "integration/applied-git.json"
+            if receipt.exists() and json.loads(receipt.read_bytes())["applied_commit"] != tip:
+                return replace(baseline, continuous=False)
+            _git(path, "merge-base", "--is-ancestor", tip, _git_head(path))
+            pending.append((_git_tree(path, run["base_commit"]), _git_tree(path, tip), tip, run, proof, None, None))
         else:
             preimage, current = _snapshot_run(ledger, run)
-            pending.append((_digest(preimage), run, preimage, current))
+            pending.append((_digest(preimage), _digest(current), "", run, proof, preimage, current))
     while pending:
-        # Decisions can reorder applied Runs. Prefer exact continuity, then a proven small edit.
-        index = next((i for i, entry in enumerate(pending) if entry[0] == baseline.fingerprint), None)
+        # Even an exact tree match must not skip an earlier commit with the same contents.
+        eligible = list(range(len(pending)))
+        if files is None and len(pending) > 1:
+            eligible = [
+                i for i, entry in enumerate(pending)
+                if not any(
+                    j != i and _git_strict_ancestor(path, other[2], entry[2]) for j, other in enumerate(pending)
+                )
+            ]
+        index = next((i for i in eligible if pending[i][0] == baseline.fingerprint), None)
         name, used = baseline.exempt_path, baseline.exempt_lines
         if index is None:
-            for i, (before, run, prior, candidate_files) in enumerate(pending):
-                if not _normal_stop(ledger, row, before, baseline.fingerprint, historical=True):
+            # Bridge a small edit only at the start of a remaining chain.
+            sources = [
+                i for i in eligible
+                if not any(j != i and other[1] == pending[i][0] for j, other in enumerate(pending))
+            ]
+            for i in sources or eligible:
+                before, _, _, run, _, prior, candidate_files = pending[i]
+                if not _normal_stop(
+                    ledger, row, before, baseline.fingerprint, historical=True, initial=not baseline.run_id
+                ):
                     continue
                 directory = _run_dir(ledger, run)
                 source = directory / "baseline_snapshot" if prior is not None else path
@@ -1157,20 +1205,7 @@ def compute_reviewed_isolation_baseline(
                     break
             else:
                 return replace(baseline, continuous=False)
-        _, run, _, files = pending.pop(index)
-        proof = _evidence(ledger, run)
-        if not proof["review_task_id"]:
-            return replace(baseline, continuous=False)
-        directory = _run_dir(ledger, run)
-        if files is None:
-            tip = proof["state_id"].removeprefix("git:")
-            after = _git_tree(path, tip)
-            receipt = directory / "integration/applied-git.json"
-            if receipt.exists() and json.loads(receipt.read_bytes())["applied_commit"] != tip:
-                return replace(baseline, continuous=False)
-            _git(path, "merge-base", "--is-ancestor", tip, _git_head(path))
-        else:
-            after = _digest(files)
+        _, after, _, run, proof, _, files = pending.pop(index)
         baseline = ReviewedBaseline(
             after,
             run["run_id"],
@@ -1300,7 +1335,11 @@ def delivery_proofs(ledger: Ledger, row: Row, runs: list[Row], fp: str) -> tuple
     if same or _workspace_review(ledger, row, runs, fp):
         # A full workspace review may repair a break in the review chain. In that case a current
         # verification of the final materialized tree still counts, independently of review.
-        latest = next((r for r in reversed(runs) if _writer(r) and r["applied_state"] == "applied"), None)
+        latest = max(
+            (r for r in runs if _writer(r) and r["applied_state"] == "applied"),
+            key=lambda r: (r.get("applied_seq") or 0, r["updated_at"]),
+            default=None,
+        )
         if not checked and latest:
             try:
                 evidence = _evidence(ledger, latest)

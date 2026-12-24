@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -285,15 +286,26 @@ def test_live_review_uses_only_effective_authors_and_latest_task(env, root, monk
     assert base.run_id == "early" and base.superseded_runs == {"build"}
 
 
-def _integrate(db, path, run, author, reviewer, content):
-    before = engine.git(path, "rev-parse", "HEAD")
+def _integrate(db, path, run, author, reviewer, content, *, backend="git"):
+    before = engine.git(path, "rev-parse", "HEAD") if backend == "git" else ""
     db.ensure_run(run, str(path), base_commit=before)
     writer = _task(db, path, run, author, "write", access="write", write_scope=["a.py"])
-    work = db.db_path.parent / "runs" / run / "integration/worktree"
-    engine.git(path, "worktree", "add", "-b", run, str(work), before)
+    directory = db.db_path.parent / "runs" / run
+    if before:
+        work = directory / "integration/worktree"
+        engine.git(path, "worktree", "add", "-b", run, str(work), before)
+    else:
+        snapshot = shutil.copytree(path, directory / "baseline_snapshot")
+        work = shutil.copytree(snapshot, directory / "integration/snapshot")
     (work / "a.py").write_bytes(content)
-    tip = engine.pin(work, before)
-    db.set_run_integration_info(run, branch=run, worktree=str(work))
+    if before:
+        tip = engine.pin(work, before)
+        db.set_run_integration_info(run, branch=run, worktree=str(work))
+    else:
+        tip = ""
+        change = dict(op="M", baseline_sha256=d._snapshot_files(path)["a.py"], new_sha256=d._snapshot_files(work)["a.py"])
+        (work.parent / "manifest.json").write_text(json.dumps({"files": {"a.py": change}}), encoding="utf-8")
+        db.set_run_integration_info(run, worktree=str(work))
     db.mark_task_integrated(run_id=run, task_id=writer, status="merged", commit_sha=tip)
     e2e.task_result(db, writer, "accepted", family=author)
     proof = d._evidence(db, db.get_run(run))
@@ -312,6 +324,13 @@ def _integrate(db, path, run, author, reviewer, content):
     return tip
 
 
+def _reorder_runs(db):
+    audit = next(t for t in db.list_tasks("r2") if t["role"] == "verify_review")
+    db.record_decision(run_id="r2", task_id=audit["task_id"], expected_revision=audit["revision"],
+                       decision=DecisionKind.ACKNOWLEDGE_FINDINGS)
+    assert db.get_run("r2")["updated_at"] > db.get_run("r3")["updated_at"]
+
+
 def test_fast_path_survives_reordered_runs(env, root):
     db, _, _, _ = env
     row, path = engine.start(env)
@@ -320,13 +339,86 @@ def test_fast_path_survives_reordered_runs(env, root):
     engine.pin(path, row["base_fingerprint"])
     _integrate(db, path, "r2", "anthropic", "openai", b"y=2\n" * 60)
     tip = _integrate(db, path, "r3", "anthropic", "openai", b"z=3\n" * 80)
-    audit = next(t for t in db.list_tasks("r2") if t["role"] == "verify_review")
-    db.record_decision(run_id="r2", task_id=audit["task_id"], expected_revision=audit["revision"],
-                       decision=DecisionKind.ACKNOWLEDGE_FINDINGS)
-    assert db.get_run("r2")["updated_at"] > db.get_run("r3")["updated_at"]
+    _reorder_runs(db)
     base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
     assert base.continuous and base.run_id == "r3" and base.fingerprint == d._git_tree(path, tip)
     assert (base.exempt_path, base.exempt_lines) == ("a.py", 1)
+
+
+def test_historical_stop_cannot_rewind_or_skip_a_denied_target(env):
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    identity = row["item_id"], row["dispatch_gen"], row["conversation_id"]
+    initial = d.isolation_fingerprint(row)
+    (path / "a.py").write_bytes(b"x=1\n")
+    edited = d.isolation_fingerprint(row)
+    d.record_stop_evidence(db, *identity, normal_allow=True, turn="edit")
+    (path / "a.py").write_bytes(engine.CODE.encode())
+    d.record_stop_evidence(db, *identity, normal_allow=True, turn="restore")
+    assert not d._normal_stop(db, row, edited, initial, historical=True)
+    assert d._normal_stop(db, row, edited, initial, historical=True, initial=True)
+    assert d._normal_stop(db, row, initial, edited, historical=True)
+    d.record_stop_evidence(db, *identity, normal_allow=False, turn="denied")
+    assert not d._normal_stop(db, row, initial, initial, historical=True)
+    assert not d._normal_stop(db, row, initial, initial)
+
+
+@pytest.mark.parametrize("backend", ["git", "p4"])
+@pytest.mark.parametrize("legacy", [False, True], ids=["applied-seq", "no-applied-seq"])
+@pytest.mark.parametrize("case,first_lines,second_lines,third_lines", [
+    ("merge40", 10, 1, 40), ("revert40", 10, 1, 40), ("swap20", 40, 20, 20), ("continuous80", 10, 1, 80),
+])
+def test_forward_chain_after_intermediate_stop(
+    backend, legacy, case, first_lines, second_lines, third_lines, request, monkeypatch,
+):
+    host = request.getfixturevalue("env") if backend == "git" else request.getfixturevalue("p4env")[0]
+    db, main, _, _ = host
+    root = e2e.connect(host, monkeypatch)
+    row, path = engine.start(host)
+    key = row["item_id"]
+    original = engine.CODE.encode()
+    first = original + b"x=1\n" * first_lines
+    second = original + b"y=2\n" * second_lines
+    third = first + b"z=3\n" * third_lines
+    (path / "a.py").write_bytes(first)
+    assert h.handle_stop(root) == {"decision": "allow"}
+    if backend == "git":
+        engine.pin(path, row["base_fingerprint"])
+    turn = dict(root, lastUserInput="apply r2")
+    h.handle_pre_invocation(turn)
+    _integrate(db, path, "r2", "anthropic", "openai", second, backend=backend)
+    assert h.handle_stop(turn) == {"decision": "allow"}
+    turn = dict(root, lastUserInput="apply r3")
+    h.handle_pre_invocation(turn)
+    _integrate(db, path, "r3", "anthropic", "openai", third, backend=backend)
+    _reorder_runs(db)
+    if legacy:
+        with db._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM context_changes WHERE change_kind='run_applied'")
+    seq = {r["run_id"]: r["applied_seq"] for r in d.related_runs(db, db.get_queue_item(key))}
+    if legacy:
+        assert seq["r2"] == seq["r3"] == 0
+    else:
+        assert 0 < seq["r2"] < seq["r3"]
+    if case in ("revert40", "swap20"):
+        swap = case == "swap20"
+        reverted = second + b"w=4\n" * (8 if swap else 0)
+        assert d._lines(third, reverted) == (88 if swap else 51)
+        (path / "a.py").write_bytes(reverted)
+        assert h.handle_stop(turn)["decision"] == "continue"
+        result = e2e.act("merge", key)
+        assert not result["ok"] and "independent review" in result["message"], result
+        assert (main / "a.py").read_bytes() == original
+        return
+    base = d.compute_reviewed_isolation_baseline(db, key)
+    assert base.continuous and base.run_id == "r3" and base.fingerprint == d.isolation_fingerprint(row)
+    assert base.checked and base.exempt_lines == first_lines
+    assert h.handle_stop(turn) == {"decision": "allow"}
+    if case == "merge40":
+        result = e2e.act("merge", key)
+        assert result["ok"], result
+        assert not db.get_queue_item(key)["last_verified_fp"]
+        assert (main / "a.py").read_bytes() == third
 
 
 @pytest.mark.parametrize("same_run", [False, True])
