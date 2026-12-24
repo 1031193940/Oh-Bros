@@ -42,6 +42,7 @@ from oh_bros.contracts import (
     FailureKind,
     IntegrationObservationRecord,
     RiskLevel,
+    SelfCheckReceipt,
     TaskBrief,
     TaskExecutionResult,
     TaskProfile,
@@ -582,6 +583,17 @@ CREATE TABLE IF NOT EXISTS integration_observations (
     logical_id TEXT NOT NULL, execution_id TEXT NOT NULL, binding_json TEXT NOT NULL,
     result_json TEXT NOT NULL, evidence_digest TEXT NOT NULL,
     PRIMARY KEY(run_id, state_id, spec_digest, verify_gen, logical_id)
+);
+CREATE TABLE IF NOT EXISTS selfcheck_receipts (
+    task_id TEXT NOT NULL, attempt INTEGER NOT NULL, seq INTEGER NOT NULL, fence TEXT NOT NULL,
+    input_digest TEXT NOT NULL, binding_sha256 TEXT NOT NULL, candidate_fingerprint TEXT NOT NULL,
+    receipt_json TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY(task_id, attempt, seq)
+);
+CREATE TABLE IF NOT EXISTS review_replay_cursors (
+    task_id TEXT NOT NULL, attempt INTEGER NOT NULL, binding_sha256 TEXT NOT NULL,
+    pending_json TEXT NOT NULL, completed_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(task_id, attempt)
 );
 CREATE TABLE IF NOT EXISTS feature_capabilities (
     feature TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL, capabilities_json TEXT NOT NULL
@@ -4921,6 +4933,61 @@ class Ledger:
                    AND verify_gen=? AND logical_id=?""", (run_id, state_id, spec_digest, verify_gen, logical_id),
             ).fetchone()
             return dict(row) if row else None
+
+    def record_selfcheck_receipt(self, receipt: SelfCheckReceipt) -> None:
+        """Append a host receipt. A sequence number cannot replace earlier evidence."""
+        receipt = SelfCheckReceipt.model_validate(receipt)
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """INSERT INTO selfcheck_receipts
+                   (task_id, attempt, seq, fence, input_digest, binding_sha256, candidate_fingerprint,
+                    receipt_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (receipt.task_id, receipt.attempt, receipt.seq, receipt.fence, receipt.input_digest,
+                 receipt.binding_sha256, receipt.candidate_fingerprint, receipt.model_dump_json(), utc_now_iso()),
+            )
+
+    def get_latest_selfcheck_receipt(self, task_id: str, attempt: int) -> SelfCheckReceipt | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                """SELECT receipt_json FROM selfcheck_receipts
+                   WHERE task_id=? AND attempt=? ORDER BY seq DESC LIMIT 1""", (task_id, attempt),
+            ).fetchone()
+            return SelfCheckReceipt.model_validate_json(row["receipt_json"]) if row else None
+
+    def list_selfcheck_receipts(self, task_id: str, attempt: int | None = None) -> list[SelfCheckReceipt]:
+        query = "SELECT receipt_json FROM selfcheck_receipts WHERE task_id=?"
+        params: list[str | int] = [task_id]
+        if attempt is not None:
+            query += " AND attempt=?"
+            params.append(attempt)
+        with self._tx() as conn:
+            rows = conn.execute(query + " ORDER BY attempt, seq", params)
+            return [SelfCheckReceipt.model_validate_json(row["receipt_json"]) for row in rows]
+
+    def save_review_replay_cursor(
+        self, task_id: str, attempt: int, binding_sha256: str, pending: Sequence[str],
+        completed: Sequence[str | Mapping[str, Any]],
+    ) -> None:
+        """Replace the entire checkpoint atomically, including all remaining batches."""
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """INSERT INTO review_replay_cursors
+                   (task_id, attempt, binding_sha256, pending_json, completed_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(task_id, attempt) DO UPDATE SET
+                   binding_sha256=excluded.binding_sha256, pending_json=excluded.pending_json,
+                   completed_json=excluded.completed_json, updated_at=excluded.updated_at""",
+                (task_id, attempt, binding_sha256, json.dumps(list(pending)), json.dumps(list(completed)), utc_now_iso()),
+            )
+
+    def get_review_replay_cursor(self, task_id: str, attempt: int) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM review_replay_cursors WHERE task_id=? AND attempt=?", (task_id, attempt),
+            ).fetchone()
+            if row is None:
+                return None
+            return {**row, "pending": json.loads(row["pending_json"]), "completed": json.loads(row["completed_json"])}
 
     def get_integration_verification(
         self, run_id: str, *, integration_state_id: str, spec_digest: str,

@@ -32,7 +32,7 @@ from oh_bros.contracts import (
     validate_replay_paths,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
-from oh_bros.quality.report_parser import _escape_upstream_close
+from oh_bros.quality.report_parser import REVIEW_CRITERION_INSTRUCTIONS, _escape_upstream_close
 from oh_bros.quality.review_pack_meta import (
     AC_INLINE_BYTES, ApprovedCheckSpec, _reject_duplicate_json_keys, _sanitize_spec_text,
     _sanitize_text, ac_metadata, blinded_criteria_with_source, build_delta_rereview_pack,
@@ -686,7 +686,9 @@ def render_blind_pack_for_prompt(
             instruction = "## Full Acceptance Criteria\n" + full_ac
         else:
             instruction = "Full acceptance criteria exceed inline transport budget. Full coverage cannot pass."
-        rendered.append("\n" + instruction + "\nCite criterion: AC-NNNN with inspected path evidence for every item.\n")
+        rendered.append("\n" + instruction + "\n")
+        if REVIEW_CRITERION_INSTRUCTIONS not in body:
+            rendered.append(REVIEW_CRITERION_INSTRUCTIONS + "\n")
     return "".join(rendered) + body
 
 
@@ -3372,6 +3374,7 @@ def _git_delta_pack_payload(
         spec_truncated = len(full) > _MAX_SPEC_CHARS
         summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
         ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
+    ac_section = "\n> " + REVIEW_CRITERION_INSTRUCTIONS + "\n" + ac_section
     regression_proof = _sanitize_spec_text(_integration_evidence(
         ledger, run_id, state_id, spec_digest,
         omit_cmds_for_ids=_inline_check_ids(integrated_briefs, spec_truncated),
@@ -3434,7 +3437,10 @@ def _git_delta_pack_payload(
         truncated=bool(worst_case_omitted),
         max_chars_override=1_000_000_000,
     )
-    overhead = len(probe) - len("(empty delta)") + len(policy_line) + len(ac_section) + len("diff_truncated: false\n")
+    overhead = (
+        len(probe) - len("(empty delta)") + len(policy_line)
+        + len(ac_section.encode("utf-8")) + len("diff_truncated: false\n")
+    )
     if overhead > max_chars:
         raise ValueError("delta review pack overhead exceeds max_chars budget")
     remaining = max(0, max_chars - overhead)
@@ -4074,6 +4080,7 @@ def build_blind_review_pack(
         "> Evaluate strictly against the specification, observed diff, and observed verification evidence.",
         "> Start with the diff in this pack first; limit exploratory repository file reads to at most 10 files so the review stays focused within budget.",
         "> Report at most 10 evidence-backed findings ordered by severity (`blocker > high > medium > low`).",
+        "> " + REVIEW_CRITERION_INSTRUCTIONS,
         *(["", "## Prior Findings (untrusted)",
            "Verify these fixes and regressions first. Still check the full contract and diff.",
            *(f"- {_sanitize_spec_text(item)}" for item in prior_findings)] if prior_findings else []),

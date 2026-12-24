@@ -482,6 +482,7 @@ class ClaimedReport(BaseModel):
     status: str = "unknown"  # done | partial | blocked | needs_decision | failed | unknown
     summary: str = ""
     findings: list[ParsedFinding] = Field(default_factory=list)
+    criterion_parse_anomalies: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
     raw_excerpt: str = ""
     parse_mode: str = "markdown"  # markdown | json | raw_fallback
@@ -579,16 +580,48 @@ class VerificationCheckResult(BaseModel):
 
 
 class ReviewReplayReceipt(BaseModel):
-    """Host-observed evidence that a review criterion was independently replayed."""
+    """Host evidence from a replay or an equivalent integration observation."""
 
+    source: str = "replay"
     criterion_id: str
-    cmd: str
+    logical_id: str = ""
+    execution_id: str = ""
+    binding_sha256: str = ""
     verdict: Literal["reproduced", "contradicted", "inconclusive"]
+    passed: bool | None = None
     exit_code: int | None = None
+    evidence_digest: str = ""
+    detail: str = ""
+    cmd: str = ""
     excerpt: str = ""
     state_id: str = ""
     spec_digest: str = ""
     diff_sha256: str = ""
+
+
+class SelfCheckReceipt(BaseModel):
+    """Host snapshot of one self-check, including evidence needed for re-evaluation."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", revalidate_instances="always")
+    task_id: _Identifier
+    attempt: _Counter
+    seq: _Counter
+    fence: _Identifier | _Counter
+    input_digest: _Identifier
+    binding_sha256: _Identifier
+    candidate_fingerprint: _Identifier
+    summary_json: str
+    checks_json: str
+    preexisting_failures: list[str] = Field(default_factory=list)
+    newly_failed_cases: list[str] = Field(default_factory=list)
+    overlay_errors: list[str] = Field(default_factory=list)
+    hidden_added_files: list[str] = Field(default_factory=list)
+    unrestored_artifacts: list[str] = Field(default_factory=list)
+    tamper: bool = False
+    red_case_ids: list[str] = Field(default_factory=list)
+    base_patch_replayed: bool = False
+    kind: str = ""
+    log_ref: str = ""
 
 
 class AttemptPhaseTimings(BaseModel):

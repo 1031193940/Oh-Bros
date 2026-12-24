@@ -16,8 +16,18 @@ from oh_bros.contracts import (
     TaskRole,
     normalize_task_profile,
 )
-from oh_bros.quality.review_pack_meta import _sanitize_spec_text, review_declarative_criteria
+from oh_bros.quality.review_pack_meta import _sanitize_spec_text, is_safe_criterion_id, review_declarative_criteria
 from oh_bros.storage.live_state import redact_sensitive_text
+
+REVIEW_CRITERION_INSTRUCTIONS = (
+    "Keep coverage outside Findings and code fences. In Summary put each criterion: AC-NNNN "
+    "and its inspected path on the same line (e.g. criterion: AC-0001 inspected src/x.py:42). "
+    "In Findings give one ID per finding. Split multiple IDs into separate findings. "
+    "Markdown example: `- [high][bug] src/x.py:42 — criterion_id=AC-0001 evidence`. "
+    'JSON example: `{"severity":"high","kind":"bug","location":"src/x.py:42",'
+    '"criterion_id":"AC-0001","detail":"evidence"}`. '
+    "If unmapped, omit criterion_id and explicitly write 'unmapped' in the evidence."
+)
 
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
 # Minimal evidence expectations for canonical profiles; custom/unknown profiles emit NO extra hint.
@@ -407,7 +417,7 @@ def render_worker_prompt(
         )
     elif brief.role == TaskRole.VERIFY_REVIEW:
         lines.append(
-            f"Review risk: {brief.risk.value}. Use finding kinds [counterexample], [gate], or [missing_evidence] "
+            f"Review risk: {brief.risk.value}. Use finding kinds [bug], [counterexample], [gate], or [missing_evidence] "
             "with path:line and repro/evidence (omit style nits). If reporting zero findings on medium/high risk, "
             "list inspected coverage and unverified gaps. Use [blocker] or [high] for genuine correctness bugs, "
             "security or data-loss risks, broken contracts, or clear maintainability defects. Mark speculative "
@@ -421,11 +431,10 @@ def render_worker_prompt(
                 "Read all omitted_p0_p1_files from the reviewed tree within your cwd. If that version is "
                 "unavailable, list the gaps and report unverified. Never substitute another checkout. "
                 "Cite only supplied criterion IDs. Declarative checklist items require evidence and run no commands. "
-                "For a truncated spec, read the full inline criteria or designated file and cite every actual ID with an "
-                "inspected path on the same line outside code fences "
-                "(e.g. criterion: AC-0001 inspected src/app.py:4). "
+                "For a truncated spec, read the full inline criteria or designated file and cite every actual ID. "
                 "Use fail for a blocking finding and unverified for insufficient evidence."
             )
+            lines.append(REVIEW_CRITERION_INSTRUCTIONS)
 
     profile_hint = _TASK_PROFILE_HINTS.get(normalize_task_profile(brief.task_profile) or "")
     if profile_hint:
@@ -511,7 +520,7 @@ def render_worker_prompt(
 
     if targeted_review:
         summary_template = "<Inspected changed path:line, invariants and gaps>\nVerdict: <pass|fail|unverified>"
-        finding_template = "<One - [severity][kind] path:line — evidence per finding, or just '- none' for zero findings>"
+        finding_template = "<One - [severity][kind] path:line — criterion_id=AC-NNNN evidence per finding, or '- none'>"
     else:
         summary_template = "<Concise summary of what you found or changed>"
         finding_template = f"- [high][{finding_kind}] path/to/file.py:42 — <evidence-backed finding, or 'none'>"
@@ -613,6 +622,56 @@ def is_valid_structured_report(raw_text: str) -> bool:
     return False
 
 
+_FINDING_ID_MARKER = re.compile(r"(?<!\S)`?criterion_id\b\s*([=:])\s*(\S*)", re.IGNORECASE)
+_DUPLICATE_ID = object()
+
+
+def _report_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Avoid silently choosing the last of several JSON criterion_id fields."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        result[key] = _DUPLICATE_ID if key == "criterion_id" and key in result else value
+    return result
+
+
+def _is_finding_path(value: str) -> bool:
+    # The shared ID grammar allows DOC/1 and task:gate, but also accepts file:line.
+    if re.search(r":\d+$", value):
+        return True
+    if "/" in value and re.search(r"(?:^|/)AC-\d+(?:/|$)", value, re.IGNORECASE):
+        return True
+    return bool(re.search(r"/[^/]*\.[a-zA-Z]\w*$", value))
+
+
+def _finding_criterion(value: object, index: int, anomalies: list[str]) -> str | None:
+    if value is _DUPLICATE_ID or (isinstance(value, str) and re.fullmatch(r"AC-\d+[:/]AC-\d+", value, re.I)):
+        anomalies.append(f"finding {index}: ambiguous criterion_id")
+    elif isinstance(value, str) and is_safe_criterion_id(value) and not _is_finding_path(value):
+        if value.casefold() == "unmapped":
+            return None
+        return value
+    else:
+        anomalies.append(f"finding {index}: malformed criterion_id")
+    return None
+
+
+def _markdown_criterion(detail: str, index: int, anomalies: list[str]) -> str | None:
+    markers = _FINDING_ID_MARKER.finditer(detail)
+    first = next(markers, None)
+    if first is None:
+        return None  # Legacy or explicitly unmapped finding.
+    if next(markers, None) is not None:
+        return _finding_criterion(_DUPLICATE_ID, index, anomalies)
+    separator, token = first.groups()
+    if separator != "=":
+        return _finding_criterion(None, index, anomalies)
+    if first.group().startswith("`") and token.endswith("`"):
+        token = token[:-1]
+    elif len(token) >= 2 and token[0] == token[-1] and token[0] in "`\"'":
+        token = token[1:-1]
+    return _finding_criterion(token, index, anomalies)
+
+
 def parse_claimed_report(raw_text: str) -> ClaimedReport:
     """Leniently parse fixed-heading Markdown (or JSON fallback) without failing on imperfect format."""
     raw = raw_text or ""
@@ -620,16 +679,21 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
     if not text:
         return ClaimedReport(status="unknown", summary="", raw_excerpt="", parse_mode="raw_fallback")
 
+    anomalies: list[str] = []
     # Try JSON first if the agent emitted a clean JSON object
     if text.startswith("{") and text.endswith("}"):
         try:
-            obj = json.loads(text)
+            obj = json.loads(text, object_pairs_hook=_report_object)
             if isinstance(obj, dict) and ("status" in obj or "summary" in obj or ("verdict" in obj and "findings" in obj)):
                 findings: list[ParsedFinding] = []
                 for item in obj.get("findings", []) if isinstance(obj.get("findings"), list) else []:
                     if isinstance(item, dict):
+                        criterion_id = None
+                        if "criterion_id" in item:
+                            criterion_id = _finding_criterion(item["criterion_id"], len(findings) + 1, anomalies)
                         findings.append(
                             ParsedFinding(
+                                criterion_id=criterion_id,
                                 severity=str(item.get("severity", "info")),
                                 kind=str(item.get("kind", "note")),
                                 location=str(item.get("location", "")),
@@ -652,6 +716,7 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
                     status=json_status,
                     summary=str(obj.get("summary", ""))[:600],
                     findings=findings,
+                    criterion_parse_anomalies=anomalies,
                     open_questions=oqs,
                     raw_excerpt=text[:600],
                     parse_mode="json",
@@ -710,6 +775,7 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
                     kind=(fm.group("kind") or "note").lower(),
                     location=loc,
                     detail=detail,
+                    criterion_id=_markdown_criterion(detail, len(findings_list) + 1, anomalies),
                 )
             )
 
@@ -725,6 +791,7 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
         status=status,
         summary=summary[:600],
         findings=findings_list,
+        criterion_parse_anomalies=anomalies,
         open_questions=open_qs,
         raw_excerpt=text[:600],
         parse_mode="markdown",
