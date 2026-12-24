@@ -55,7 +55,7 @@ from oh_bros.contracts import VerificationConfig
 from oh_bros.check_rules import (
     parse_task_dependency_ids, unmet_transitive_dependencies,
     classify_check_kind, evaluate_refactor_behavioral_pin, normalize_pattern,
-    path_matches_any, resolve_check_mode, scopes_overlap,
+    path_matches_any, resolve_check_mode, scopes_overlap, compute_spec_digest,
 )
 
 from oh_bros.storage.host_context import (
@@ -1456,7 +1456,15 @@ def _migrate_telemetry(conn: sqlite3.Connection) -> None:
     conn.execute(index_sql)
 
 
+_PENDING = """SELECT p.*, r.norm_project_root FROM pending_merge p
+    JOIN tasks t USING(run_id,task_id) JOIN runs r USING(run_id)
+    WHERE t.state='accepted' AND t.integrated=0"""
+_ACTIVE_JOB = "SELECT * FROM integration_jobs WHERE run_id=? AND state IN ('queued','claimed','merging','verifying')"
+
+
 class Ledger:
+    _integration_job: dict[str, Any] | None = None  # Bound only on a drain's private ledger.
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2283,14 +2291,17 @@ class Ledger:
         placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
         rows = conn.execute(
             f"""
-            SELECT sl.task_id, sl.pattern, t.depends_on_json, t.competing_group, t.state
+            SELECT sl.task_id, sl.pattern, t.depends_on_json, t.competing_group, t.state, sl.id, sl.run_id
             FROM scope_leases sl
             JOIN tasks t ON t.task_id = sl.task_id
             WHERE sl.run_id = ?
               AND t.state IN ({placeholders})
-            ORDER BY sl.id ASC
+            UNION ALL
+            SELECT task_id, pattern, '[]', NULL, 'accepted', NULL, run_id FROM ({_PENDING})
+            WHERE norm_project_root=(SELECT norm_project_root FROM runs WHERE run_id=?)
+            ORDER BY 6
             """,
-            (run_id, *ACTIVE_SCOPE_STATES),
+            (run_id, *ACTIVE_SCOPE_STATES, run_id),
         ).fetchall()
         holders: dict[str, dict[str, Any]] = {}
         for r in rows:
@@ -2302,6 +2313,7 @@ class Ledger:
                 {
                     "patterns": [],
                     "depends_on": [],
+                    "run_id": r["run_id"],
                     "competing_group": r["competing_group"],
                     "state": str(r["state"]),
                 },
@@ -2413,8 +2425,8 @@ class Ledger:
                 conn, holder_id, info
             )
             if (
-                holder_id in dep_set
-                or exempt_descendant
+                (holder_id in dep_set and info["run_id"] == run_id)
+                or (exempt_descendant and info["state"] != "accepted")
                 or (competing_group and competing_group == info["competing_group"])
             ):
                 continue
@@ -2550,6 +2562,19 @@ class Ledger:
                 receipt.update(self._issue_native_grant(conn, row, "prepare", max(brief.timeout_s * 2, 3600)))
             return receipt, True
 
+    def list_pending_merges(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            return [dict(row) for row in conn.execute(_PENDING + " AND p.run_id=?", (run_id,))]
+
+    @staticmethod
+    def _check_pending_writes(conn: sqlite3.Connection, task: sqlite3.Row | dict[str, Any]) -> None:
+        if task["access"] == AccessMode.WRITE.value:
+            scope = _write_patterns(TaskBrief.model_validate_json(task["brief_json"]))
+            rows = conn.execute(_PENDING + """ AND p.task_id<>? AND r.norm_project_root=
+                (SELECT norm_project_root FROM runs WHERE run_id=?)""", (task["task_id"], task["run_id"]))
+            if any(scopes_overlap(scope, [r["pattern"]]) for r in rows):
+                raise ConflictError("pending_merge_scope_conflict")
+
     def find_cross_run_scope_overlaps(
         self,
         *,
@@ -2557,14 +2582,14 @@ class Ledger:
         project_root: str | Path,
         write_scope: list[str],
     ) -> list[dict[str, Any]]:
-        """Warn (never block) about active write tasks of OTHER runs on the same normalized project root."""
+        """Ordinary cross-run overlaps warn. Pending merges also block at registration."""
         norm_root = normalize_project_root(project_root)
         placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
         conn = self._connect()
         try:
             rows = conn.execute(
                 f"""
-                SELECT sl.run_id, sl.task_id, sl.pattern, t.state
+                SELECT sl.run_id, sl.task_id, sl.pattern, t.state, sl.id
                 FROM scope_leases sl
                 JOIN tasks t ON t.task_id = sl.task_id
                 JOIN runs r ON r.run_id = sl.run_id
@@ -2572,9 +2597,12 @@ class Ledger:
                   AND r.norm_project_root = ?
                   AND r.status != 'cancelled' AND r.applied_state != 'applied'
                   AND t.state IN ({placeholders})
-                ORDER BY sl.id ASC
+                UNION ALL
+                SELECT run_id, task_id, pattern, 'accepted', NULL FROM ({_PENDING})
+                WHERE run_id != ? AND norm_project_root = ?
+                ORDER BY 5
                 """,
-                (run_id, norm_root, *ACTIVE_SCOPE_STATES),
+                (run_id, norm_root, *ACTIVE_SCOPE_STATES, run_id, norm_root),
             ).fetchall()
         finally:
             conn.close()
@@ -2874,6 +2902,9 @@ class Ledger:
         slot_prefix: str = "lease",
     ) -> tuple[int, str]:
         task_id = str(task["task_id"])
+        Ledger._check_pending_writes(conn, task)
+        if task["depends_on_json"] != "[]" and Ledger._unmet_dependencies_in_tx(conn, task_id):
+            raise ConflictError("unmet_dependencies")
         next_attempt = int(task["attempt"]) + 1
         slot_id = f"{slot_prefix}-{task_id}-{next_attempt}"
         now_iso = _iso(now_dt)
@@ -3471,6 +3502,96 @@ class Ledger:
 
     # ── Decisions (Revision CAS) ────────────────────────────────────────────
 
+    def decision_receipt(self, run_id: str, key: str, digest: str, *, conn: sqlite3.Connection | None = None) -> str | None:
+        with (nullcontext(conn) if conn else self._tx()) as db:
+            row = db.execute("SELECT * FROM decision_idempotency WHERE run_id=? AND idempotency_key=?", (run_id, key)).fetchone()
+            if row and row["payload_digest"] != digest:
+                raise ConflictError("idempotency_payload_mismatch")
+            return row["receipt_json"] if row else None
+
+    def _enqueue_integration(self, conn: sqlite3.Connection, task: sqlite3.Row, key: str, digest: str, scope: str) -> str:
+        rid, tid, rev = task["run_id"], task["task_id"], task["revision"]
+        run = conn.execute("SELECT * FROM runs WHERE run_id=?", (rid,)).fetchone()
+        if run["status"] == "cancelled" or run["applied_state"] == "applied" or self._unmet_dependencies_in_tx(conn, tid):
+            raise ConflictError("integration_not_ready")
+        brief = TaskBrief.model_validate_json(task["brief_json"])
+        if not key.strip() or task["integrated"] or brief.access != AccessMode.WRITE or task["state"] != "accepted":
+            raise ConflictError("invalid_async_accept")
+        jid, now = uuid.uuid4().hex, utc_now_iso()
+        candidate = compute_task_logged_state_digest(task)
+        batch = json.dumps(dict(task_id=tid, revision=rev, attempt=task["attempt"], candidate_digest=candidate, verify_scope=scope))
+        seq = self._record_context_change(conn, run_id=rid, entity_kind="integration_job", entity_id=jid, change_kind="queued")
+        receipt = json.dumps(dict(ok=True, run_id=rid, task_id=tid, decision="accept", state="accepted", revision=rev,
+                                  job_id=jid, verification_passed=None, after_seq=seq, integration={"state": "queued", "verification_passed": None}))
+        tip = conn.execute("SELECT commit_sha FROM integration_log WHERE run_id=? AND status='merged' ORDER BY seq DESC LIMIT 1", (rid,)).fetchone()
+        conn.execute("""INSERT INTO integration_jobs(job_id,run_id,idempotency_key,payload_digest,receipt_json,mode,
+            batch_json,intent_revision,requested_state_id,spec_digest,verify_gen,state,phase_log_ref,created_at,updated_at)
+            VALUES (?,?,?,?,?,'merge_verify',?,?,?,?,?,'queued',?,?,?)""",
+            (jid, rid, key, digest, receipt, batch, run["intent_revision"], (tip and tip[0]) or run["base_commit"] or "",
+             compute_spec_digest([brief]), run["integration_verify_gen"], f"logs/integrate-{jid}.log", now, now))
+        conn.executemany("INSERT INTO pending_merge VALUES (?,?,?,?,?,?)",
+                         [(rid, tid, rev, jid, pat, candidate) for pat in _write_patterns(brief)])
+        conn.execute("INSERT INTO decision_idempotency VALUES (?,?,?,?,?,?)", (rid, key, digest, jid, receipt, now))
+        return receipt
+
+    def get_integration_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM integration_jobs WHERE job_id=?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def claim_integration_job(self, run_id: str, owner: str) -> dict[str, Any] | None:
+        with self._tx(immediate=True) as conn:
+            now = _now()
+            row = conn.execute(_ACTIVE_JOB, (run_id,)).fetchone()
+            if not row or (row["state"] != "queued" and (row["lease_until"] or "") > _iso(now)):
+                return None
+            job = conn.execute("""UPDATE integration_jobs SET state='claimed',owner=?,fence=fence+1,
+                lease_until=?,updated_at=? WHERE job_id=? RETURNING *""",
+                (owner, _iso(now + timedelta(seconds=30)), _iso(now), row["job_id"])).fetchone()
+            self._record_context_change(conn, run_id=run_id, entity_kind="integration_job", entity_id=row["job_id"], change_kind="claimed")
+            return dict(job)
+
+    def renew_integration_job(self, job: dict[str, Any]) -> bool:
+        with self._tx(immediate=True) as conn:
+            now = _now()
+            return bool(conn.execute("""UPDATE integration_jobs SET lease_until=?,updated_at=?
+                WHERE job_id=? AND owner=? AND fence=? AND lease_until>?""",
+                (_iso(now + timedelta(seconds=30)), _iso(now), job["job_id"], job["owner"], job["fence"], _iso(now))).rowcount)
+
+    @staticmethod
+    def _check_job(conn: sqlite3.Connection, job: dict[str, Any], *, check_run: bool = True) -> None:
+        row = conn.execute(_ACTIVE_JOB, (job["run_id"],)).fetchone()
+        if not row or any(row[k] != job[k] for k in ("job_id", "state", "owner", "fence")) or (row["lease_until"] or "") <= _iso(_now()):
+            raise ConflictError("integration_lease_lost")
+        if not check_run:
+            return
+        batch = json.loads(row["batch_json"])
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (batch["task_id"],)).fetchone()
+        if not task or compute_task_logged_state_digest(dict(task, integrated=0)) != batch["candidate_digest"]:
+            raise ConflictError("integration_batch_changed")
+        if Ledger._unmet_dependencies_in_tx(conn, task["task_id"]):
+            raise ConflictError("integration_dependencies_changed")
+        if not conn.execute("""SELECT 1 FROM runs WHERE run_id=? AND status!='cancelled' AND applied_state!='applied'
+                AND intent_revision=? AND integration_verify_gen=?""", (row["run_id"], row["intent_revision"], row["verify_gen"])).fetchone():
+            raise ConflictError("integration_state_changed")
+
+    def transition_integration_job(self, job: dict[str, Any], state: str, *, failure_kind: str | None = None,
+                                   batch: dict[str, Any] | None = None) -> dict[str, Any]:
+        edges = {"claimed": "merging", "merging": "verifying", "verifying": "passed"}
+        if state != edges.get(job["state"]) and state not in ("failed", "stale", "cancelled"):
+            raise ConflictError("invalid_integration_transition")
+        with self._tx(immediate=True) as conn:
+            self._check_job(conn, job, check_run=state not in ("failed", "stale", "cancelled"))
+            if state == "passed" and not conn.execute("""SELECT 1 FROM integration_jobs
+                    WHERE job_id=? AND json_extract(batch_json,'$.verified_fence')=fence""", (job["job_id"],)).fetchone():
+                raise ConflictError("integration_proof_missing")
+            row = conn.execute("""UPDATE integration_jobs SET state=?,failure_kind=?,updated_at=?,batch_json=?,
+                lease_until=CASE WHEN ? THEN lease_until END WHERE job_id=? RETURNING *""",
+                (state, failure_kind, utc_now_iso(), json.dumps(batch) if batch else job["batch_json"],
+                 state in edges, job["job_id"])).fetchone()
+            self._record_context_change(conn, run_id=job["run_id"], entity_kind="integration_job", entity_id=job["job_id"], change_kind=state)
+            return dict(row)
+
     def record_decision(
         self,
         *,
@@ -3494,6 +3615,7 @@ class Ledger:
         regression_test_paths: list[str] | None = None,
         expected_check_ids: list[str] | None = None,
         expanded_write_scope: Sequence[str] | None = None,
+        async_request: tuple[str, str, str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         override = (override_reason or "").strip()
@@ -3504,11 +3626,27 @@ class Ledger:
             ).fetchone()
             if task is None:
                 raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
+            if async_request and decision != DecisionKind.ACCEPT:
+                raise ConflictError("invalid_async_accept")
+            if async_request and (prior := self.decision_receipt(run_id, *async_request[:2], conn=conn)):
+                return {"async_receipt": prior}
             if int(task["revision"]) != expected_revision:
                 raise ConflictError(
                     f"Revision mismatch for task '{task_id}': expected {expected_revision}, actual {task['revision']}."
                 )
             state = str(task["state"])
+            active = conn.execute(_ACTIVE_JOB, (run_id,)).fetchone()
+            if decision == DecisionKind.ACCEPT:
+                self._check_pending_writes(conn, task)
+                if active or conn.execute("SELECT 1 FROM pending_merge WHERE task_id=?", (task_id,)).fetchone():
+                    raise ConflictError("integration_job_in_flight")
+            elif state == "accepted":
+                if active and active["state"] != "queued":
+                    raise ConflictError("integration_job_in_flight")
+                if active and json.loads(active["batch_json"])["task_id"] == task_id:
+                    conn.execute("UPDATE integration_jobs SET state='cancelled',fence=fence+1,updated_at=? WHERE job_id=?", (now, active["job_id"]))
+                    self._record_context_change(conn, run_id=run_id, entity_kind="integration_job", entity_id=active["job_id"], change_kind="cancelled")
+                conn.execute("DELETE FROM pending_merge WHERE task_id=?", (task_id,))
             group = (new_brief.competing_group or "").strip() if new_brief is not None else task["competing_group"]
             depends_on_json = json.dumps(new_brief.depends_on) if new_brief is not None else task["depends_on_json"]
             if state in DECISION_IMMUTABLE_STATES:
@@ -3625,8 +3763,8 @@ class Ledger:
                     )
                 author_families_json_update = json.dumps(families)
 
-            if new_brief is not None and is_retry:
-                self._refresh_scope_leases(conn, run_id=run_id, task_id=task_id, brief=new_brief, now=now)
+            if is_retry and (new_brief is not None or state == "accepted"):
+                self._refresh_scope_leases(conn, run_id=run_id, task_id=task_id, brief=new_brief or TaskBrief.model_validate_json(updated_brief_json), now=now)
 
             conn.execute(
                 """
@@ -3724,6 +3862,8 @@ class Ledger:
                 (now, task_id),
             )
             receipt = dict(row)
+            if async_request:
+                receipt["async_receipt"] = self._enqueue_integration(conn, row, *async_request)
             if next_state == TaskState.PREPARED.value and row["agent_id"].startswith("native:"):
                 brief = new_brief or TaskBrief.model_validate_json(row["brief_json"])
                 receipt.update(self._issue_native_grant(conn, row, "prepare", max(brief.timeout_s * 2, 3600)))
@@ -4392,6 +4532,12 @@ class Ledger:
                WHERE run_id = (SELECT run_id FROM tasks WHERE task_id = ?)""", (task_id,),
         )
         by_id = {row["task_id"]: dict(row) for row in rows}
+        for job in conn.execute("""SELECT json_extract(batch_json,'$.task_id') AS tid FROM integration_jobs
+                WHERE run_id=(SELECT run_id FROM tasks WHERE task_id=?) AND state NOT IN ('passed','cancelled')
+                AND json_extract(batch_json,'$.revision')=(SELECT revision FROM tasks
+                    WHERE task_id=json_extract(batch_json,'$.task_id'))""", (task_id,)):
+            if job["tid"] in by_id:
+                by_id[job["tid"]]["integrated"] = 0
         unmet = unmet_transitive_dependencies(by_id, task_id)
         # For an unresolved parent distinguish a foreign task from a missing one
         # using the primary key, without loading other runs' task graphs.
@@ -4544,6 +4690,10 @@ class Ledger:
     ) -> None:
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
+            if job := self._integration_job:
+                self._check_job(conn, job)
+                if job["state"] != "merging" or json.loads(job["batch_json"])["task_id"] != task_id:
+                    raise ConflictError("integration_batch_changed")
             seq = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM integration_log WHERE run_id = ?", (run_id,)
             ).fetchone()[0]
@@ -4555,13 +4705,14 @@ class Ledger:
                 (run_id, task_id, seq, status, commit_sha, conflict_pack_ref, detail, now),
             )
             if status == "merged":
+                conn.execute("DELETE FROM pending_merge WHERE run_id=? AND task_id=?", (run_id, task_id))
                 conn.execute(
                     """
                     UPDATE tasks
                     SET integrated = 1, integration_commit = ?, integrated_attempt = attempt, updated_at = ?
-                    WHERE task_id = ?
+                    WHERE task_id = ? AND run_id = ?
                     """,
-                    (commit_sha, now, task_id),
+                    (commit_sha, now, task_id, run_id),
                 )
                 task = conn.execute("SELECT revision, attempt FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
                 if task is not None:
@@ -4601,6 +4752,9 @@ class Ledger:
     def bump_integration_verify_gen(self, run_id: str) -> int:
         """Atomically increment and return the run's integration-verification generation."""
         with self._tx(immediate=True) as conn:
+            if job := self._integration_job:
+                self._check_job(conn, job)
+                conn.execute("UPDATE integration_jobs SET verify_gen=verify_gen+1 WHERE job_id=?", (job["job_id"],))
             cur = conn.execute(
                 """
                 UPDATE runs
@@ -4650,6 +4804,10 @@ class Ledger:
         """
         level = self._validate_verification_level(verification_level)
         with self._tx(immediate=True) as conn:
+            if job := self._integration_job:
+                self._check_job(conn, job)
+                if job["state"] != "verifying" or integration_state_id != json.loads(job["batch_json"])["post_tip"]:
+                    raise ConflictError("integration_state_changed")
             if expected_gen is not None:
                 run_row = conn.execute(
                     "SELECT integration_verify_gen FROM runs WHERE run_id = ?", (run_id,)
@@ -4667,6 +4825,8 @@ class Ledger:
                 (run_id, integration_state_id, spec_digest, passed, json.dumps(checks), detail,
                  utc_now_iso(), level),
             )
+            if job and passed:
+                conn.execute("UPDATE integration_jobs SET batch_json=json_set(batch_json,'$.verified_fence',fence) WHERE job_id=?", (job["job_id"],))
             return True
 
     def get_integration_verification(
@@ -4675,6 +4835,10 @@ class Ledger:
     ) -> dict[str, Any] | None:
         level = self._validate_verification_level(verification_level)
         with self._tx() as conn:
+            if conn.execute("""SELECT 1 FROM integration_jobs j JOIN tasks t ON t.task_id=json_extract(j.batch_json,'$.task_id')
+                    WHERE j.run_id=? AND j.state NOT IN ('passed','cancelled')
+                    AND t.revision=json_extract(j.batch_json,'$.revision')""", (run_id,)).fetchone():
+                return None
             row = conn.execute(
                 "SELECT * FROM integration_verifications WHERE run_id = ? AND integration_state_id = ? "
                 "AND spec_digest = ? AND verification_level = ?",
@@ -5096,6 +5260,7 @@ class Ledger:
             ).fetchone()
             if run is not None and run["status"] == "cancelled":
                 raise ConflictError(f"Run '{task['run_id']}' was cancelled")
+            self._check_pending_writes(conn, task)
             unmet = self._unmet_dependencies_in_tx(conn, result.task_id)
             if unmet:
                 raise ConflictError(

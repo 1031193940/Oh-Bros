@@ -497,23 +497,25 @@ def _same_run_scope_conflicts(
     ledger: Ledger, run_id: str, brief: TaskBrief, *, exclude_task_id: str | None = None
 ) -> list[dict[str, Any]]:
     tasks = ledger.list_tasks(run_id)
+    pending = ledger.list_pending_merges(run_id) if hasattr(ledger, "list_pending_merges") else []
+    reserved = {row["task_id"] for row in pending}
     active = {
         str(t["task_id"]): t
         for t in tasks
-        if str(t.get("state")) in ACTIVE_SCOPE_STATES
+        if (str(t.get("state")) in ACTIVE_SCOPE_STATES or t["task_id"] in reserved)
         and (exclude_task_id is None or str(t["task_id"]) != exclude_task_id)
     }
     if not active:
         return []
     leases: dict[str, list[str]] = {}
-    for row in ledger.list_scope_leases(run_id):
+    for row in [*ledger.list_scope_leases(run_id), *pending]:
         if str(row["task_id"]) in active:
             leases.setdefault(str(row["task_id"]), []).append(str(row["pattern"]))
     dep_set = _transitive_dependency_ancestors(tasks, brief.depends_on)
     group = (brief.competing_group or "").strip()
     conflicts: list[dict[str, Any]] = []
     for hid, pats in leases.items():
-        if hid in dep_set or (group and group == str(active[hid].get("competing_group") or "").strip()):
+        if hid in dep_set or (hid not in reserved and group and group == str(active[hid].get("competing_group") or "").strip()):
             continue
         if overlaps := scopes_overlap(brief.write_scope, pats):
             conflicts.append({"task_id": hid, "overlaps": overlaps})
@@ -2904,6 +2906,8 @@ def decide_task_operation(
     reasoning_timeout_s: StrictInt | None = None,
     tool_budget_mode: str | None = None,
     *,
+    integration_mode: Literal["sync", "async"] = "sync",
+    idempotency_key: str | None = None,
     paths: OhBrosPaths | None = None,
     services: DecideServices = DecideServices(),
     _resolve_paths: Callable[[], OhBrosPaths] = resolve_paths,
@@ -2974,6 +2978,24 @@ def decide_task_operation(
     task_row = ledger.get_task(task_id)
     if task_row is None or task_row["run_id"] != run_id:
         return _err(f"Task '{task_id}' not found in run '{run_id}'.")
+    async_request = None
+    if integration_mode not in ("sync", "async"):
+        return _err("invalid_integration_mode")
+    if integration_mode == "async" or idempotency_key is not None:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            return _err("idempotency_key_required")
+        request_fields = [run_id, task_id, expected_revision, dec_kind.value, feedback, reroute_agent, handoff_mode,
+                   rework_reason, escalate_tier, override_reason, defer_integration_verify, failure_attribution,
+                   norm_verify_scope, normalized_adjudications, integration_mode]
+        digest = hashlib.sha256(json.dumps(request_fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        try:
+            if prior := ledger.decision_receipt(run_id, idempotency_key, digest):
+                return prior
+        except ConflictError as exc:
+            return _err(str(exc))
+        if integration_mode != "async" or dec_kind != DecisionKind.ACCEPT or defer_integration_verify or task_row["access"] != "write":
+            return _err("invalid_async_accept")
+        async_request = (idempotency_key, digest, norm_verify_scope)
     if int(task_row["revision"]) != expected_revision:
         # Cheap pre-CAS check: stale requests never build (or overwrite) handoff artifacts.
         return _err(
@@ -3489,6 +3511,8 @@ def decide_task_operation(
         )
     if explicit_override:
         extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
+    if async_request:
+        extra_kwargs["async_request"] = async_request
 
     # Resolve the liveness breaker key BEFORE committing the decision: a post-commit agent-record
     # read/deserialization error must never leave a committed cancel without its liveness strike.
@@ -3610,6 +3634,13 @@ def decide_task_operation(
         _refresh_decision_recovery(ledger, paths, run_id)
 
     integration_info: dict[str, Any] | None = None
+    if async_request:
+        from oh_bros.execution.integration_jobs import spawn_integration_drain
+
+        receipt = str(updated["async_receipt"])
+        if "task_id" in updated:
+            spawn_integration_drain(run_id, json.loads(receipt)["job_id"], paths=paths)
+        return receipt
     if dec_kind == DecisionKind.ACCEPT:
         try:
             int_res = _integrate(
