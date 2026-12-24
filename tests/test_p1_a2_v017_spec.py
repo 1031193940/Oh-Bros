@@ -55,6 +55,40 @@ def test_modes_observer_union_and_restore(tmp_path, monkeypatch):
     assert not any(r.passed for r in verify(tmp_path / "tree", logical, **options).checks)
 
 
+@pytest.mark.parametrize(("frozen_rc", "witness", "expected"), [(0, True, True), (1, True, False), (0, False, False)])
+def test_shared_promoted_red_with_hidden_regression(tmp_path, monkeypatch, frozen_rc, witness, expected):
+    tree = tmp_path / "tree"
+    (tree / "tests").mkdir(parents=True)
+    (tree / "tests/test_old.py").write_text("def test_old(): pass")
+    freeze = verifier.freeze_test_paths(source_root=tree, run_dir=tmp_path / "run", frozen_paths=["tests/**"])
+    added = tree / "tests/test_bugfix.py"
+    added.write_text("def test_fix(): pass")
+    case = "tests/test_bugfix.py::test_fix"
+    check = _check("fix", "python -m pytest -q tests", "red_to_green")
+    logical = build_logical_checks([("a", check), ("b", check)],
+        required_case_ids={(author, 0): [case] for author in "ab"},
+        baseline_refs={(author, 0): "base" for author in "ab"})
+    assert all(c.original_mode == "red_to_green" and c.resolved_mode == "must_pass"
+               and c.required_case_ids == (case,) for c in logical)
+    visible = []
+
+    def run(cmd, pytest_passed_cases, **kwargs):
+        visible.append(added.exists())
+        old = "tests/test_old.py::test_old"
+        if not added.exists() and frozen_rc:
+            return frozen_rc, f"FAILED {old}", [old]
+        pytest_passed_cases.add(old)
+        if added.exists() and witness:
+            pytest_passed_cases.add(case)
+        return 0, "passed", []
+
+    monkeypatch.setattr(verifier, "run_trusted_check_command", run)
+    summary = verify(tree, logical, freeze_dir=freeze)
+    assert summary.hidden_added_files == ["tests/test_bugfix.py"] and visible == [False, True]
+    assert summary.all_passed is expected and [r.passed for r in summary.checks] == [expected, expected]
+    assert all(r.red_case_ids == ([case] if witness else []) for r in summary.checks)
+
+
 def test_concurrent_windows_slots(tmp_path, monkeypatch):
     barrier = threading.Barrier(2, timeout=5)
     seen = set()

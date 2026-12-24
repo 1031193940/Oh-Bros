@@ -2237,8 +2237,10 @@ def verify_with_frozen_overlay(
 
             if summary.hidden_added_files and result.mode != "expect_red":
                 if physical and not hidden_rerun:
+                    # The frozen suite cannot witness cases in hidden additions. Require them on the restored tree.
                     frozen_results.update((r.id, r.passed) for r in fan_out_physical_result(
-                        physical[ac.id], execution.raw, baseline=base_map, required_passed_cases=required, restore_ok=True,
+                        physical[ac.id], execution.raw, baseline=base_map, required_passed_cases=None,
+                        restore_ok=True, check_required_cases=False,
                     ))
                 if check_remaining(deadline, cancel, 1.0) <= 0:
                     result.passed, result.exit_code, result.excerpt = False, TIMEOUT_EXIT_CODE, "Candidate replay expired"
@@ -2297,7 +2299,9 @@ def verify_with_frozen_overlay(
         results = {}
         for group, item in zip(physical.values(), ordered, strict=True):
             raw = dict(item.raw, duration_s=item.result.duration_s, exit_code=item.result.exit_code)
-            for result in fan_out_physical_result(group, raw, baseline=base_map, required_passed_cases=required, restore_ok=restored):
+            for result in fan_out_physical_result(
+                group, raw, baseline=base_map, required_passed_cases=required, restore_ok=restored, check_required_cases=True,
+            ):
                 result.passed &= frozen_results.get(result.id, True)
                 prior = base_map.get(result.id, {}).get("failed_cases")
                 if isinstance(prior, (list, tuple, set)):

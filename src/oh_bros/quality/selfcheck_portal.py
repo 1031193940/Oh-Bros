@@ -27,13 +27,13 @@ from typing import Any
 from pydantic import BaseModel, TypeAdapter
 
 from oh_bros.contracts import AcceptanceCriterion, SelfCheckReceipt, VerificationBinding, normalize_task_profile
-from oh_bros.quality.baseline import effective_allowlist_env
+from oh_bros.quality.baseline import _env_get, _set_env_ci, effective_allowlist_env
 from oh_bros.quality.blind_review import compute_contract_sha256
 from oh_bros.quality.check_plan import build_logical_checks
 from oh_bros.quality.verifier import VerificationSummary, _execution_plan, _resource_bucket, verify_with_frozen_overlay
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import _is_reparse_stat, build_isolated_env
+from oh_bros.workspace.hydrate import _create_readonly_link, _is_reparse_stat, build_isolated_env
 from oh_bros.workspace.isolation import _link_identity_matches, compute_workspace_diff_sha256, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.snapshot_evidence import _read_regular_file_bytes_bounded
@@ -70,7 +70,7 @@ def _watch_source(root: Path) -> Iterator[None]:
         kernel.FindCloseChangeNotification(handle)
 
 
-def _runtime_witness(path: Path, links: dict[str, dict[str, Any]]) -> str:
+def _runtime_witness(work_dir: Path, path: Path, links: dict[str, dict[str, Any]]) -> str:
     linked = is_reparse_or_symlink(path)
     if linked and not _link_identity_matches(path, links.get(path.name, {})):
         raise ValueError("Unapproved hydration link")
@@ -79,14 +79,21 @@ def _runtime_witness(path: Path, links: dict[str, dict[str, Any]]) -> str:
     if not stat.S_ISDIR(st.st_mode) or _is_reparse_stat(st):
         raise ValueError("Invalid hydration directory")
     # Real directories remain part of the worktree. Inspect metadata without copying dependencies.
-    pending = [] if linked else [runtime]
+    pending = [] if linked else [path]
     witness = hashlib.sha256()
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in sorted(entries, key=lambda e: e.name):
                 info = entry.stat(follow_symlinks=False)
-                if _is_reparse_stat(info) or entry.name.casefold() == ".git":
+                if entry.name.casefold() == ".git":
                     raise ValueError("Cannot isolate redirected paths")
+                if _is_reparse_stat(info):
+                    inner = Path(entry.path)
+                    rel = inner.relative_to(work_dir).as_posix()
+                    if rel not in links or not _link_identity_matches(inner, links[rel]):
+                        raise ValueError("Cannot isolate redirected paths")
+                    witness.update(_digest(rel, os.readlink(entry.path), info.st_ino, info.st_mtime_ns).encode())
+                    continue
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(Path(entry.path))
                 witness.update(_digest(entry.path, info.st_ino, info.st_mode, info.st_size,
@@ -114,8 +121,8 @@ def _manifest(
         rel = path.relative_to(root).as_posix()
         st = path.lstat()
         if worktree and rel in (".venv", "node_modules"):
-            # Bind the runtime to the source receipt only. The private copy must not contain it.
-            digest = _runtime_witness(path, hydration_links or {})
+            # Bind the runtime to the source receipt without copying dependencies.
+            digest = _runtime_witness(root, path, hydration_links or {})
             stamps.append((rel, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_mode, digest))
             continue
         if is_reparse_or_symlink(path) or (path.name.casefold() == ".git" and (rel != ".git" or stat.S_ISDIR(st.st_mode))):
@@ -146,6 +153,33 @@ def _manifest(
     return _digest(entries), _digest(stamps)
 
 
+@contextmanager
+def _mounted_node_modules(work_dir: Path, copy: Path) -> Iterator[None]:
+    source, mount = work_dir / "node_modules", copy / "node_modules"
+    if not source.is_dir():
+        yield
+        return
+    target = source.resolve(strict=True)
+    if os.path.lexists(mount):
+        raise ValueError("Unexpected node_modules in copy")
+    if not _create_readonly_link(mount, target):
+        yield  # NODE_PATH and PATH remain available when link creation is denied.
+        return
+    try:
+        original = mount.lstat()
+        if not _is_reparse_stat(original) or mount.resolve(strict=True) != target:
+            raise ValueError("Invalid node_modules mount")
+        yield
+        if not os.path.samestat(original, mount.lstat()) or mount.resolve(strict=True) != target:
+            raise ValueError("Changed node_modules mount")
+    finally:
+        # Detach only the host link before the full replica manifest and temporary directory cleanup.
+        if mount.is_symlink():
+            mount.unlink()
+        elif is_reparse_or_symlink(mount):
+            mount.rmdir()
+
+
 class Step9Inputs(BaseModel):
     work_dir: Path
     project_root: Path
@@ -162,10 +196,17 @@ class Step9Inputs(BaseModel):
 
     def environment(self) -> dict[str, str]:
         env = build_isolated_env(work_dir=self.work_dir, project_root=self.project_root)
-        env.update(effective_allowlist_env(self.project_root, self.contract.verification.env_allowlist, self.extra_env))
-        env.update(self.extra_env)
+        _set_env_ci(env, effective_allowlist_env(self.project_root, self.contract.verification.env_allowlist, self.extra_env))
+        _set_env_ci(env, self.extra_env)
         if env.get("VIRTUAL_ENV"):
             env.update(UV_NO_SYNC="1", UV_PROJECT_ENVIRONMENT=env["VIRTUAL_ENV"])
+        modules = self.work_dir / "node_modules"
+        if modules.is_dir():
+            modules = modules.resolve()
+            for key, path in (("NODE_PATH", modules), ("PATH", modules / ".bin")):
+                if path.is_dir():
+                    previous = _env_get(env, key)
+                    _set_env_ci(env, {key: str(path) + (os.pathsep + previous if previous else "")})
         return env
 
 
@@ -363,12 +404,13 @@ class SelfCheckPortal:
                     before = source_manifest()
                     identity = session.identity(inputs, before[1]) if session else {}
                     runtime = {k: v for k, v in inputs.environment().items()
-                               if k.upper() in {"VIRTUAL_ENV", "UV_NO_SYNC", "UV_PROJECT_ENVIRONMENT", "PATH"}}
+                               if k.upper() in {"VIRTUAL_ENV", "UV_NO_SYNC", "UV_PROJECT_ENVIRONMENT", "PATH", "NODE_PATH"}}
                     replica = inputs.model_copy(update={"work_dir": copy, "extra_env": inputs.extra_env | runtime})
                     if (source_manifest(copy) != before or _manifest(copy, worktree=False)[0] != before[0]
                             or source_manifest() != before or replica.environment() != inputs.environment()):
                         raise ValueError("Copy mismatch")
-                    summary = verify_with_frozen_overlay(**vars(replica))
+                    with _mounted_node_modules(work_dir, copy):
+                        summary = verify_with_frozen_overlay(**vars(replica))
                     self.tampered |= summary.test_tampering_detected
                     self.integrity_errors.extend(summary.overlay_errors + summary.unrestored_artifacts)
                     write_text_atomic(log, _SUMMARY.dump_json(summary).decode())

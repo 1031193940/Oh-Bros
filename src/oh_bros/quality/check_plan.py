@@ -111,6 +111,7 @@ def fan_out_physical_result(
     physical: PhysicalExecution, raw_result: Mapping[str, Any], *,
     required_passed_cases: Mapping[str, Collection[str]] | None = None,
     baseline: Mapping[str, Mapping[str, Any]] | None = None, restore_ok: bool,
+    check_required_cases: bool = True,
 ) -> list[VerificationCheckResult]:
     """Judge read-only observations by logical ID. Never inherit a representative's verdict."""
     from oh_bros.quality.verifier import is_clean_red_exit
@@ -127,9 +128,6 @@ def fan_out_physical_result(
         base_rc = info.get("exit_code")
         base_rc = base_rc if type(base_rc) is int else None
         prior = _case_ids(info.get("failed_cases"))
-        targets = set(check.required_case_ids)
-        extra = _case_ids((required_passed_cases or {}).get(key))
-        targets.update(extra)
         mode = check.resolved_mode
         passed = rc == 0 and not failed
         if mode == "no_regression" and rc != 0:
@@ -137,13 +135,17 @@ def fan_out_physical_result(
                       and TIMEOUT_CASE not in prior and bool(failed) and failed <= prior)
         elif mode == "red_to_green":
             passed = passed and base_rc is not None and base_rc > 0 and is_clean_red_exit(base_rc, str(info.get("excerpt", "")))
-            if is_pytest_command(check.cmd):
-                targets.update(prior)
         elif mode == "expect_red":
             passed = rc > 0 and is_clean_red_exit(rc, output)
-        red = check.original_mode == "red_to_green" and is_pytest_command(check.cmd)
-        if (red and not targets) or (key in (required_passed_cases or {}) and not extra) or not targets <= witnessed:
-            passed = False
+        targets: set[str] = set()
+        if check_required_cases:
+            extra = _case_ids((required_passed_cases or {}).get(key))
+            targets.update(check.required_case_ids, extra)
+            if mode == "red_to_green" and is_pytest_command(check.cmd):
+                targets.update(prior)
+            red = check.original_mode == "red_to_green" and is_pytest_command(check.cmd)
+            if (red and not targets) or (key in (required_passed_cases or {}) and not extra) or not targets <= witnessed:
+                passed = False
         kind = classify_check_kind(check.cmd, explicit_kind=check.kind if check.kind in ("behavioral", "static") else None,
                                    excerpt=output)
         results.append(VerificationCheckResult(
