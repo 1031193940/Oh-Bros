@@ -67,7 +67,10 @@ from oh_bros.workspace.snapshot_evidence import (
 )
 from oh_bros.ports import read_chunk as _read_chunk
 from oh_bros.adapters.antigravity import AntigravityModelPolicyError, resolve_gemini_model
-from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides, is_offline_network_policy
+from oh_bros.adapters.base import (
+    NormalizedEvent, adapter_usage_semantics, apply_safe_env_overrides, is_offline_network_policy,
+)
+from oh_bros.adapters.claude_code import _claude_usage
 from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.cursor_agent import CursorModelPolicyError, resolve_grok_model
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
@@ -100,7 +103,8 @@ from oh_bros.contracts import (
     TaskState,
     ToolBudgetObservation,
     VerificationCheckResult,
-    load_context_budget_config_with_diagnostics,
+    AdapterUsageSemantics, PerfRolloutConfig, UsageEvent,
+    load_context_budget_config_with_diagnostics, load_perf_rollout_config_with_diagnostics,
     resolve_effective_context_policy,
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
@@ -2350,6 +2354,13 @@ def load_context_budget_config(paths: OhBrosPaths | None = None) -> ContextBudge
     return cfg
 
 
+def load_perf_rollout_config(paths: OhBrosPaths | None = None) -> PerfRolloutConfig:
+    cfg, diagnostic = load_perf_rollout_config_with_diagnostics(paths)
+    if diagnostic:
+        logger.warning("Using default perf_rollout: %s", diagnostic)
+    return cfg
+
+
 def _round_context(
     events: Sequence[NormalizedEvent], *, cfg: ContextBudgetConfig, brief: TaskBrief,
     adapter_kind: str, agent_transport: str, prompt_bytes: int, use_resume_delta: bool,
@@ -2737,6 +2748,183 @@ def _extract_round_usage(
             if isinstance(rc, (int, float)) and not isinstance(rc, bool):
                 cost_usd = (cost_usd or 0.0) + float(rc)
     return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
+
+
+_V2_COUNTERS = ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd")
+_V2Scope = Literal["session_cumulative", "turn_delta", "partial_steps", "unknown"]
+_V2Complete = Literal["complete", "partial", "unknown"]
+
+
+def _clean_uid(value: Any, fallback: str) -> str:
+    return re.sub(r"\s+", "_", str(value).strip() if value is not None else "") or fallback
+
+
+def _ucount(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def _ucost(value: Any) -> float | None:
+    val = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return val if val is not None and math.isfinite(val) and val >= 0 else None
+
+
+def _ev_counters(ev: NormalizedEvent) -> dict[str, Any]:
+    return {
+        "input_tokens": _ucount(ev.input_tokens), "cached_input_tokens": _ucount(ev.cached_input_tokens),
+        "cache_write_tokens": _ucount(ev.cache_write_tokens), "output_tokens": _ucount(ev.output_tokens),
+        "reasoning_output_tokens": _ucount(ev.reasoning_output_tokens), "cost_usd": _ucost(ev.cost_usd),
+    }
+
+
+def _sum_v2_frames(frames: Sequence[Mapping[str, Any]], sem: AdapterUsageSemantics | None) -> dict[str, Any]:
+    req = {"input_tokens", "cached_input_tokens", "output_tokens"}
+    if sem is not None and not sem.input_includes_cache_write:
+        req.add("cache_write_tokens")
+    if sem is not None and not sem.output_includes_reasoning:
+        req.add("reasoning_output_tokens")
+    return {
+        k: ((sum(vals) if vals and all(v is not None for v in vals) else None) if k in req
+            else (sum(p) if (p := [v for v in vals if v is not None]) else None))
+        for k in _V2_COUNTERS for vals in ([f.get(k) for f in frames],)
+    }
+
+
+def _antigravity_step_usage_v2(events: Sequence[NormalizedEvent]) -> tuple[dict[str, Any], bool]:
+    steps: dict[str | int, tuple[int | None, ...] | None] = {}
+    for pos, event in enumerate(events):
+        if (step := _antigravity_step(event.raw or {})) is not None:
+            vals = tuple(_antigravity_token(step[1].get(k)) for k in _ANTIGRAVITY_FIELDS)
+            if any(v is not None for v in vals):
+                ident: str | int = step[0] if step[0] is not None else pos
+                if steps.setdefault(ident, vals) != vals:
+                    steps[ident] = None
+    incomplete, valid = any(v is None for v in steps.values()), [v for v in steps.values() if v is not None]
+    totals: dict[str, Any] = {}
+    for idx, name in enumerate(_ROUND_USAGE_FIELDS[:4]):
+        if present := [row[idx] for row in valid if row[idx] is not None]:
+            totals[name] = sum(present)
+            if name in ("input_tokens", "cached_input_tokens", "output_tokens") and len(present) != len(valid):
+                incomplete = True
+    return totals, incomplete
+
+
+def _extract_v2_snapshot(
+    events: Sequence[NormalizedEvent], *, adapter_kind: str, semantics: AdapterUsageSemantics | None,
+    is_resume: bool, has_cum_wm: bool, has_step_wm: bool,
+) -> tuple[dict[str, Any], _V2Scope, _V2Complete, str] | None:
+    if adapter_kind == "antigravity":
+        snap, (steps, step_inc) = _antigravity_snapshot(events), _antigravity_step_usage_v2(events)
+        has_res = any(v is not None for v in snap.values())
+        if not is_resume:
+            return ((dict(snap), "session_cumulative", "complete", "usage") if has_res
+                    else (steps, "partial_steps", "partial", "usage") if steps
+                    else (({}, "session_cumulative", "partial", "usage") if snap else None))
+        if has_res and has_cum_wm and not has_step_wm:
+            return dict(snap), "session_cumulative", "complete", "usage"
+        if steps:
+            return steps, "turn_delta", ("partial" if step_inc else "complete"), "step_delta"
+        return (dict(snap), "session_cumulative", ("partial" if has_step_wm else "complete"), "usage") if has_res else None
+
+    if adapter_kind in ("codex", "cursor-agent"):
+        last, saw_term = None, False
+        scope: _V2Scope = "session_cumulative" if adapter_kind == "codex" else "turn_delta"
+        for ev in events:
+            raw = ev.raw or {}
+            if adapter_kind == "cursor-agent":
+                if raw.get("type") != "result" and ev.kind not in ("final", "error"):
+                    continue
+                saw_term, c = True, _ev_counters(ev)
+            else:
+                c = _ev_counters(ev)
+                if not any(v is not None for v in c.values()):
+                    if raw.get("type") not in ("turn.completed", "result", "turn_end"):
+                        continue
+                    saw_term = True
+                    if isinstance(u := raw.get("usage"), dict):
+                        c = {"input_tokens": _ucount(u.get("input_tokens")), "cached_input_tokens": _ucount(u.get("cached_input_tokens")),
+                             "cache_write_tokens": None, "output_tokens": _ucount(u.get("output_tokens")),
+                             "reasoning_output_tokens": _ucount(u.get("reasoning_output_tokens")),
+                             "cost_usd": _ucost(raw.get("total_cost_usd", u.get("cost_usd")))}
+            if any(v is not None for v in c.values()):
+                last = c
+        return (last, scope, "complete", "usage") if last else (({}, scope, "partial", "usage") if saw_term else None)
+
+    if adapter_kind in ("claude-code", "deepseek-harness", "omp"):
+        frames: list[dict[str, Any]] = []
+        seen: dict[str, int] = {}
+        last_agg: dict[str, Any] | None = None
+        for ev in events:
+            raw, c = ev.raw or {}, _ev_counters(ev)
+            if adapter_kind == "claude-code" and not any(v is not None for v in c.values()) and isinstance(raw.get("usage"), dict):
+                ti, ci, cw, to, ro = _claude_usage(raw["usage"])
+                c = {"input_tokens": _ucount(ti), "cached_input_tokens": _ucount(ci), "cache_write_tokens": _ucount(cw),
+                     "output_tokens": _ucount(to), "reasoning_output_tokens": _ucount(ro), "cost_usd": None}
+            if not any(v is not None for v in c.values()):
+                continue
+            rt = str(raw.get("type") or raw.get("event") or "").lower()
+            if ((rt == "result" or ev.kind in ("final", "error")) if adapter_kind == "claude-code"
+                    else (adapter_kind == "deepseek-harness" and (ev.kind == "final" or rt == "final"))):
+                last_agg = c
+            else:
+                msg = raw.get("message")
+                dk = (msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), str) else None) if adapter_kind != "deepseek-harness" else (
+                    str(sid) if isinstance(sid := raw.get("stepId", raw.get("step_id", raw.get("stepIndex", raw.get("step_index")))), (str, int)) and not isinstance(sid, bool) else None)
+                if dk and dk in seen:
+                    frames[seen[dk]] = c
+                else:
+                    if dk:
+                        seen[dk] = len(frames)
+                    frames.append(c)
+        if adapter_kind == "deepseek-harness" and last_agg:
+            return last_agg, "turn_delta", "complete", "usage"
+        return (_sum_v2_frames(frames, semantics), "turn_delta", "complete", "usage") if frames else (
+            (last_agg, "turn_delta", "complete", "usage") if last_agg else None)
+
+    generic = [c for ev in events for c in (_ev_counters(ev),) if any(v is not None for v in c.values())]
+    return None if not generic else (
+        _sum_v2_frames(generic, semantics), "unknown" if semantics is None else "turn_delta",
+        "unknown" if semantics is None else "complete", "usage")
+
+
+def record_round_usage_v2(
+    ledger: Ledger, events: Sequence[NormalizedEvent], *, adapter_kind: str, run_id: str,
+    task_id: str | None = None, attempt: int | None = None, lifecycle_id: str | None = None,
+    phase_id: str | None = None, session_id: str | None = None, is_resume: bool = False,
+    counter_epoch: int = 0, round_label: str = "main", event_id: str | None = None,
+    adapter: Any = None, semantics: AdapterUsageSemantics | None = None,
+    source: Literal["host", "worker", "unknown"] = "worker",
+) -> list[UsageEvent]:
+    """Normalize raw round events and persist v2 snapshots with cross-attempt watermarks."""
+    sem = semantics or (adapter_usage_semantics(adapter) if adapter is not None else None)
+    if sem is None and adapter is None:
+        with suppress(KeyError):
+            sem = adapter_usage_semantics(get_adapter(adapter_kind))
+    c_run, c_adapter = _clean_uid(run_id, "unknown"), _clean_uid(adapter_kind, "unknown")
+    ev_sid = next((e.session_id for e in events if isinstance(e.session_id, str) and e.session_id.strip()), None)
+    att = attempt if attempt is not None else 0
+    c_sid = _clean_uid(session_id or ev_sid, f"{c_run}:{task_id or 'task'}:a{att}:e{counter_epoch}")
+    cum_wm = ledger.get_usage_watermark(source, c_adapter, c_sid, counter_epoch, "usage")
+    step_wm = ledger.get_usage_watermark(source, c_adapter, c_sid, counter_epoch, "step_delta") if adapter_kind == "antigravity" else None
+    extracted = _extract_v2_snapshot(
+        events, adapter_kind=adapter_kind, semantics=sem, is_resume=is_resume,
+        has_cum_wm=cum_wm is not None, has_step_wm=step_wm is not None,
+    )
+    if extracted is None:
+        return []
+    counters, scope, comp, stream = extracted
+    mark = step_wm if stream == "step_delta" else cum_wm
+    seq = None if scope == "partial_steps" else ((int(mark["sequence"]) + 1) if mark is not None else 1)
+    eid = _clean_uid(event_id, f"{c_run}:{task_id or 'task'}:a{att}:e{counter_epoch}:{_clean_uid(round_label, 'main')}:{scope}")
+    usage_ev = UsageEvent(
+        lifecycle_id=_clean_uid(lifecycle_id, c_run), phase_id=_clean_uid(phase_id, "execute"),
+        run_id=c_run, task_id=task_id, attempt=attempt, source=source, adapter=c_adapter,
+        session_key=c_sid, counter_epoch=counter_epoch, counter_stream=stream, sequence=seq,
+        event_id=eid, counter_scope=scope, completeness=comp,
+        new_session=(scope == "session_cumulative" and not is_resume), semantics=sem,
+        **{k: counters.get(k) for k in _V2_COUNTERS},
+    )
+    ledger.record_usage_event_with_watermark(usage_ev)
+    return [usage_ev]
 
 
 _ROLE_TOOL_CALL_DEFAULTS: dict[str, int] = {
@@ -4011,6 +4199,7 @@ def _run_claimed_attempt(
     checks_s = 0.0
     is_read_only = brief.access == AccessMode.READ_ONLY
     base_ctx_cfg = load_context_budget_config(paths)
+    perf_rollout = load_perf_rollout_config(paths)
     prev_observed, prev_claimed, prev_pressure_state, prev_confidence, prev_epoch_id = _previous_attempt_context(task_row)
     (
         current_intent_rev, last_intent_rev, intent_changed, intent_substantial,
@@ -6396,6 +6585,13 @@ def _run_claimed_attempt(
                 # Wrap-up and inner retries resume this round's session, even after a fresh start.
                 prior_session_usage = _antigravity_snapshot(events)
         _accumulate_round_usage(common_obs, round_usage)
+        if perf_rollout.usage_v2 and acp_result is None:
+            record_round_usage_v2(
+                ledger, events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id, task_id=task_id,
+                attempt=attempt, lifecycle_id=str(run_row.get("lifecycle_id") or "").strip() or run_id,
+                phase_id=str(brief.role.value), session_id=session_id or resume_sid, is_resume=bool(resume_sid),
+                counter_epoch=active_epoch_id, round_label=f"round:{_spawn_round}",
+            )
         # A crash after this point must still persist the tokens already observed for this attempt.
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:
@@ -6943,6 +7139,13 @@ def _run_claimed_attempt(
                     agent_start=wrapup_start_ts, agent_end=wrap_agent_end, exit_ts=wrap_exit_ts,
                 )
                 _accumulate_round_usage(common_obs, wrapup_usage)
+                if perf_rollout.usage_v2 and wrap_io is not None:
+                    record_round_usage_v2(
+                        ledger, wrapup_events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id,
+                        task_id=task_id, attempt=attempt, lifecycle_id=str(run_row.get("lifecycle_id") or "").strip() or run_id,
+                        phase_id=str(brief.role.value), session_id=session_id, is_resume=bool(session_id),
+                        counter_epoch=active_epoch_id, round_label=f"wrapup:{budget_wrapup_count}",
+                    )
                 for token_key in _ROUND_USAGE_FIELDS:
                     if common_obs.get(token_key) is not None:
                         crash_context[token_key] = common_obs[token_key]

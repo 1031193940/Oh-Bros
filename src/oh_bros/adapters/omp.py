@@ -12,6 +12,7 @@ from typing import Any
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter,
     AdapterCapabilities,
+    AdapterUsageSemantics,
     InvocationSpec,
     NormalizedEvent,
     apply_safe_env_overrides,
@@ -88,10 +89,15 @@ def build_omp_env(
 class OmpAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "omp"
     buffers_tool_start = False
+    usage_semantics = AdapterUsageSemantics(
+        input_includes_cache_read=True,
+        input_includes_cache_write=True,
+        output_includes_reasoning=True,
+    )
     capabilities = AdapterCapabilities(
         read_only_offline_enforced=True,
         direct_read_only=True, resume=False, retained_access_label="An omp",
-        context_signal="per_step_total",
+        context_signal="per_step_total", usage_semantics=usage_semantics,
     )
 
     def build_env(
@@ -179,6 +185,9 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
                 else None
             )
             tokens_out, cost = _int_or_none(usage.get("output")), usage.get("cost")
+            reasoning_out = _int_or_none(usage.get("reasoning"))
+            if reasoning_out is None:
+                reasoning_out = _int_or_none(usage.get("reasoningTokens"))
             total = cost.get("total") if isinstance(cost, dict) else None
             cost_usd: float | None = None
             if isinstance(total, (int, float)) and not isinstance(total, bool):
@@ -192,7 +201,9 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
                 kind="message" if text else "other", text=text or None, raw=obj,
                 input_tokens=total_in,
                 cached_input_tokens=cached_in,
+                cache_write_tokens=cache_write,
                 output_tokens=tokens_out,
+                reasoning_output_tokens=reasoning_out,
                 cost_usd=cost_usd,
             )
         if kind == "message_update":

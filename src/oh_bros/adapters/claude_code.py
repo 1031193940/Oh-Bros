@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import (
+    AdapterCapabilities, AdapterUsageSemantics, InvocationSpec, NormalizedEvent, apply_safe_env_overrides,
+)
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 
 
@@ -29,10 +31,10 @@ def _int_or_none(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _claude_usage(raw: Any) -> tuple[int | None, int | None, int | None, int | None]:
-    """Return ``(input_total, cached_input, output_total, reasoning_output)`` from Claude usage."""
+def _claude_usage(raw: Any) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Return ``(input_total, cached_input, cache_write, output_total, reasoning_output)`` from Claude usage."""
     if not isinstance(raw, dict):
-        return None, None, None, None
+        return None, None, None, None, None
     uncached = _int_or_none(raw.get("input_tokens"))
     cache_read = _int_or_none(raw.get("cache_read_input_tokens"))
     cache_write = _int_or_none(raw.get("cache_creation_input_tokens"))
@@ -44,14 +46,19 @@ def _claude_usage(raw: Any) -> tuple[int | None, int | None, int | None, int | N
         if uncached is not None or cache_read is not None or cache_write is not None
         else None
     )
-    return total_in, cache_read, output, reasoning
+    return total_in, cache_read, cache_write, output, reasoning
 
 
 class ClaudeCodeAdapter:
     agent_id = "claude-code"
+    usage_semantics = AdapterUsageSemantics(
+        input_includes_cache_read=True,
+        input_includes_cache_write=True,
+        output_includes_reasoning=True,
+    )
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=True, context_signal="per_step_total",
-        read_only_offline_enforced=True,
+        read_only_offline_enforced=True, usage_semantics=usage_semantics,
     )
 
     def __init__(self) -> None:
@@ -158,7 +165,7 @@ class ClaudeCodeAdapter:
                 usage_raw = msg.get("usage") if isinstance(msg, dict) else None
             # Emit normalized usage unconditionally; the runner deduplicates it against assistant
             # usage within the same round, so no state is needed here.
-            total_in, cached_in, total_out, reasoning_out = _claude_usage(usage_raw)
+            total_in, cached_in, cache_write, total_out, reasoning_out = _claude_usage(usage_raw)
             return NormalizedEvent(
                 kind="error" if is_err else "final",
                 session_id=str(sid) if sid else None,
@@ -166,6 +173,7 @@ class ClaudeCodeAdapter:
                 raw=obj,
                 input_tokens=total_in,
                 cached_input_tokens=cached_in,
+                cache_write_tokens=cache_write,
                 output_tokens=total_out,
                 reasoning_output_tokens=reasoning_out,
             )
@@ -174,7 +182,7 @@ class ClaudeCodeAdapter:
             msg = obj.get("message", {})
             content = msg.get("content", []) if isinstance(msg, dict) else []
             usage_raw = msg.get("usage") if isinstance(msg, dict) else None
-            total_in, cached_in, total_out, reasoning_out = _claude_usage(usage_raw)
+            total_in, cached_in, cache_write, total_out, reasoning_out = _claude_usage(usage_raw)
             if isinstance(content, list):
                 tool_blocks = [
                     block for block in content
@@ -191,6 +199,7 @@ class ClaudeCodeAdapter:
                             # Attach usage once per assistant message, never once per tool block.
                             input_tokens=total_in if index == 0 else None,
                             cached_input_tokens=cached_in if index == 0 else None,
+                            cache_write_tokens=cache_write if index == 0 else None,
                             output_tokens=total_out if index == 0 else None,
                             reasoning_output_tokens=reasoning_out if index == 0 else None,
                         )
@@ -210,6 +219,7 @@ class ClaudeCodeAdapter:
                         raw=obj,
                         input_tokens=total_in,
                         cached_input_tokens=cached_in,
+                        cache_write_tokens=cache_write,
                         output_tokens=total_out,
                         reasoning_output_tokens=reasoning_out,
                     )
@@ -220,6 +230,7 @@ class ClaudeCodeAdapter:
                 raw=obj,
                 input_tokens=total_in,
                 cached_input_tokens=cached_in,
+                cache_write_tokens=cache_write,
                 output_tokens=total_out,
                 reasoning_output_tokens=reasoning_out,
             )

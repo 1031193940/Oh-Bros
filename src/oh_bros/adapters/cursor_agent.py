@@ -15,6 +15,7 @@ from oh_bros.sandbox_rules import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, a
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter,
     AdapterCapabilities,
+    AdapterUsageSemantics,
     InvocationSpec,
     NormalizedEvent,
     apply_safe_env_overrides,
@@ -114,6 +115,13 @@ def _oneof(obj: dict[str, Any], group: str, cases: tuple[str, ...]) -> tuple[str
 
 def _int_value(value: object) -> int | None:
     return value if type(value) is int and -(2**63) <= value < 2**63 else None
+
+
+def _usage_int(usage: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        if (value := _int_value(usage.get(key))) is not None:
+            return value
+    return None
 
 
 def _cost_value(value: object) -> float | None:
@@ -298,10 +306,15 @@ def resolve_grok_model(model: str | None, default_model: str | None) -> str:
 class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
+    usage_semantics = AdapterUsageSemantics(
+        input_includes_cache_read=False,
+        input_includes_cache_write=False,
+        output_includes_reasoning=True,
+    )
     capabilities = AdapterCapabilities(
         read_only_offline_enforced=True,
         direct_read_only=True, resume=True, retained_access_label="A cursor-agent",
-        context_signal="cumulative_only",
+        context_signal="cumulative_only", usage_semantics=usage_semantics,
     )
 
     def build_invocation(
@@ -429,8 +442,13 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
                 event.text = _result_text(obj) or event.text
             usage = obj.get("usage")
             usage = usage if isinstance(usage, dict) else {}
-            event.input_tokens = _int_value(usage.get("inputTokens", usage.get("input_tokens")))
-            event.output_tokens = _int_value(usage.get("outputTokens", usage.get("output_tokens")))
+            event.input_tokens = _usage_int(usage, "inputTokens", "input_tokens")
+            event.cached_input_tokens = _usage_int(usage, "cacheReadTokens", "cache_read_tokens")
+            event.cache_write_tokens = _usage_int(usage, "cacheWriteTokens", "cache_write_tokens")
+            event.output_tokens = _usage_int(usage, "outputTokens", "output_tokens")
+            event.reasoning_output_tokens = _usage_int(
+                usage, "reasoningTokens", "reasoningOutputTokens", "reasoning_tokens", "reasoning_output_tokens",
+            )
             cost = obj.get("total_cost_usd", obj.get("totalCostUsd", obj.get("cost_usd")))
             event.cost_usd = _cost_value(cost if cost is not None else usage.get("costUsd", usage.get("cost_usd")))
         elif kind == "error":

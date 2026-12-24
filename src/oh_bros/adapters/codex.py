@@ -13,7 +13,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from oh_bros.adapters.base import (
-    AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides, is_offline_network_policy,
+    AdapterCapabilities, AdapterUsageSemantics, InvocationSpec, NormalizedEvent,
+    apply_safe_env_overrides, is_offline_network_policy,
 )
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
@@ -288,9 +289,14 @@ def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) ->
 
 class CodexAdapter:
     agent_id = "codex"
+    usage_semantics = AdapterUsageSemantics(
+        input_includes_cache_read=True,
+        input_includes_cache_write=True,
+        output_includes_reasoning=True,
+    )
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=True, context_signal="cumulative_only",
-        read_only_offline_enforced=True,
+        read_only_offline_enforced=True, usage_semantics=usage_semantics,
     )
 
     def build_invocation(

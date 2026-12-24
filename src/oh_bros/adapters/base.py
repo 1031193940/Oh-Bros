@@ -8,7 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, Unpack
 
-from oh_bros.contracts import AccessMode, AgentRecord, NormalizedEvent as NormalizedEvent, TaskBrief
+from oh_bros.contracts import (
+    AccessMode, AdapterUsageSemantics as AdapterUsageSemantics, AgentRecord,
+    NormalizedEvent as NormalizedEvent, TaskBrief,
+)
 
 _HOST_ENV_PREFIXES = ("OH_BROS_", "ANTIGRAVITY_")
 _CSRF_ENV_SUFFIX = "_CSRF_TOKEN"
@@ -133,6 +136,17 @@ class AdapterCapabilities:
     fresh_session_supported: bool = True
     supports_history_proxy: bool = False
     read_only_offline_enforced: bool = False
+    usage_semantics: AdapterUsageSemantics | None = None
+
+
+def adapter_usage_semantics(adapter: Any) -> AdapterUsageSemantics | None:
+    """Return declared usage semantics from an adapter or its capabilities, or None if unknown."""
+    semantics = getattr(adapter, "usage_semantics", None)
+    if isinstance(semantics, AdapterUsageSemantics):
+        return semantics
+    caps = getattr(adapter, "capabilities", None)
+    cap_semantics = getattr(caps, "usage_semantics", None) if isinstance(caps, AdapterCapabilities) else None
+    return cap_semantics if isinstance(cap_semantics, AdapterUsageSemantics) else None
 
 
 @dataclass

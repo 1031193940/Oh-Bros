@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from oh_bros.adapters.base import (
-    AccessAwareSessionStreamAdapter, AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides,
-    is_offline_network_policy,
+    AccessAwareSessionStreamAdapter, AdapterCapabilities, AdapterUsageSemantics, InvocationSpec,
+    NormalizedEvent, apply_safe_env_overrides, is_offline_network_policy,
 )
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.host_family import infer_model_family
@@ -165,10 +165,16 @@ def _tool_event(payload: dict[str, Any], sid: str | None, raw: dict[str, Any]) -
 class AntigravityAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "antigravity"
     buffers_tool_start = False
+    usage_semantics = AdapterUsageSemantics(
+        input_includes_cache_read=False,
+        input_includes_cache_write=True,
+        output_includes_reasoning=True,
+    )
     capabilities = AdapterCapabilities(
         read_only_offline_enforced=True,
         direct_read_only=True, resume=True, retained_access_label="An Antigravity",
         context_signal="per_step_total", supports_history_proxy=True,
+        usage_semantics=usage_semantics,
     )
 
     def build_invocation(

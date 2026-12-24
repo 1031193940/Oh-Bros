@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -233,17 +233,21 @@ def _audit_connection(source: _AuditSource) -> Iterator[sqlite3.Connection | Non
         yield conn
 
 
-def _run_rows(conn: sqlite3.Connection | None, query: str, run_id: str) -> list[dict[str, Any]]:
+def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
     if conn is None:
         return []
     with closing(conn.cursor()) as cursor:
         cursor.row_factory = sqlite3.Row
         try:
-            return [dict(row) for row in cursor.execute(query, (run_id,))]
+            return [dict(row) for row in cursor.execute(query, params)]
         except sqlite3.OperationalError as exc:
             if str(exc).startswith(("no such table:", "no such column:")):
                 return []
             raise
+
+
+def _run_rows(conn: sqlite3.Connection | None, query: str, run_id: str) -> list[dict[str, Any]]:
+    return _query_rows(conn, query, (run_id,))
 
 
 def _telemetry_rows(ledger: _AuditSource, run_id: str) -> list[dict[str, Any]]:
@@ -348,4 +352,89 @@ def compute_run_token_kpis(
         "rounds_total": rounds_total,
         "rounds_missing_usage": rounds_missing,
         "known_lower_bound_tokens": lower_bound,
+    }
+
+
+_USAGE_INT_KEYS = ("event_count", "input_tokens", "cached_input_tokens", "uncached_input_tokens",
+                    "cache_write_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens", "net_tokens")
+
+
+def _new_usage_bucket() -> dict[str, Any]:
+    return {**dict.fromkeys(_USAGE_INT_KEYS, 0), "cost_usd": 0.0}
+
+
+def _add_usage_row(bucket: dict[str, Any], row: Mapping[str, Any]) -> None:
+    in_tok, cached_tok = _nonneg_int(row.get("input_tokens")), _nonneg_int(row.get("cached_input_tokens"))
+    bucket["event_count"] += 1
+    bucket["input_tokens"] += in_tok
+    bucket["cached_input_tokens"] += cached_tok
+    bucket["uncached_input_tokens"] += in_tok - cached_tok
+    for k in _USAGE_INT_KEYS[4:]:
+        bucket[k] += _nonneg_int(row.get(k))
+    if isinstance(cost := row.get("cost_usd"), (int, float)) and not isinstance(cost, bool) and cost >= 0:
+        bucket["cost_usd"] = round(bucket["cost_usd"] + float(cost), 8)
+
+
+def _usage_accountable(row: Mapping[str, Any]) -> bool:
+    return (row.get("isolation_reason") is None and row.get("completeness") == "complete"
+            and row.get("counter_scope") != "partial_steps"
+            and all(isinstance(row.get(k), int) and not isinstance(row.get(k), bool) and row[k] >= 0
+                    for k in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "net_tokens")))
+
+
+def _reconcile_tags(row: Mapping[str, Any]) -> tuple[tuple[Any, ...], ...]:
+    s = ("s", row.get("source"), row.get("adapter"), row.get("session_key"), row.get("counter_epoch"))
+    if row.get("task_id") is not None and row.get("attempt") is not None:
+        return (s, ("a", row.get("source"), row.get("adapter"), row.get("run_id"), row.get("task_id"), row.get("attempt")))
+    return (s,)
+
+
+def compute_lifecycle_token_kpis(
+    ledger: _AuditSource, lifecycle_id: str | None = None, *, run_id: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate normalized v2 `usage_events` by lifecycle_id and/or run_id without mutating the DB."""
+    filters = [(c, v) for c, v in (("lifecycle_id", lifecycle_id), ("run_id", run_id)) if v is not None]
+    where = " WHERE " + " AND ".join(f"{c} = ?" for c, _ in filters) if filters else ""
+    with _audit_connection(ledger) as conn:
+        rows = _query_rows(conn, "SELECT * FROM usage_events" + where + " ORDER BY id", tuple(v for _, v in filters))
+    cum_max: dict[tuple[Any, ...], int] = {}
+    for row in rows:
+        if _usage_accountable(row) and row.get("counter_scope") == "session_cumulative":
+            for tag in _reconcile_tags(row):
+                cum_max[tag] = max(cum_max.get(tag, -1), int(row.get("id") or 0))
+    totals = _new_usage_bucket()
+    groups: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in ("source", "phase_id", "run_id", "adapter")}
+    reasons: dict[str, int] = {}
+    accounted = isolated = reconciled_partial = unreconciled_partial = 0
+    for row in rows:
+        if _usage_accountable(row):
+            accounted += 1
+            _add_usage_row(totals, row)
+            for col, mapping in groups.items():
+                _add_usage_row(mapping.setdefault(str(row.get(col) or "unknown"), _new_usage_bucket()), row)
+        elif row.get("counter_scope") == "partial_steps":
+            if any(cum_max.get(tag, -1) > int(row.get("id") or 0) for tag in _reconcile_tags(row)):
+                reconciled_partial += 1
+            else:
+                unreconciled_partial += 1
+                isolated += 1
+                reasons["partial_steps_unreconciled"] = reasons.get("partial_steps_unreconciled", 0) + 1
+        else:
+            isolated += 1
+            r = str(row.get("isolation_reason") or "incomplete")
+            reasons[r] = reasons.get(r, 0) + 1
+    complete = accounted > 0 and isolated == 0
+    host_b, worker_b = groups["source"].get("host", _new_usage_bucket()), groups["source"].get("worker", _new_usage_bucket())
+    return {
+        "lifecycle_id": lifecycle_id, "run_id": run_id,
+        "run_ids": sorted({str(r["run_id"]) for r in rows if r.get("run_id")}),
+        **{k: v for k, v in totals.items() if k != "event_count"},
+        "event_count": len(rows), "accounted_event_count": accounted, "isolated_event_count": isolated,
+        "reconciled_partial_steps_count": reconciled_partial, "unreconciled_partial_steps_count": unreconciled_partial,
+        "isolation_reasons": dict(sorted(reasons.items())), "complete": complete, "certifiable": complete,
+        "blocking_reasons": (["no_usage_events"] if accounted == 0 and isolated == 0 else []) + sorted(reasons),
+        "host_total_tokens": host_b["total_tokens"], "host_net_tokens": host_b["net_tokens"],
+        "worker_total_tokens": worker_b["total_tokens"], "worker_net_tokens": worker_b["net_tokens"],
+        "by_source": groups["source"], "by_phase": groups["phase_id"],
+        "by_run": groups["run_id"], "by_adapter": groups["adapter"],
     }

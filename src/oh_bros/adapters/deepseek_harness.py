@@ -25,7 +25,9 @@ import yaml
 
 from oh_bros.runtime_primitives import IS_WINDOWS, parse_dsh_cmd_direct_launch, build_shell_invocation
 from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
-from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import (
+    AdapterCapabilities, AdapterUsageSemantics, InvocationSpec, NormalizedEvent, apply_safe_env_overrides,
+)
 from oh_bros.contracts import AccessMode, AgentRecord, CredentialStatus, ModelOption, TaskBrief
 from oh_bros.host_family import infer_model_family
 
@@ -315,10 +317,10 @@ def _float_or_none(value: Any) -> float | None:
 
 def _extract_usage(
     obj: dict[str, Any],
-) -> tuple[int | None, int | None, float | None, int | None, int | None]:
+) -> tuple[int | None, int | None, float | None, int | None, int | None, int | None]:
     usage = obj.get("usage")
     if not isinstance(usage, dict):
-        return None, None, None, None, None
+        return None, None, None, None, None, None
     raw_in = _int_or_none(usage.get("inputTokens"))
     if raw_in is None:
         raw_in = _int_or_none(usage.get("input_tokens"))
@@ -340,6 +342,10 @@ def _extract_usage(
     reasoning_tok = _int_or_none(usage.get("reasoningOutputTokens"))
     if reasoning_tok is None:
         reasoning_tok = _int_or_none(usage.get("reasoning_output_tokens"))
+    if reasoning_tok is None:
+        reasoning_tok = _int_or_none(usage.get("reasoningTokens"))
+    if reasoning_tok is None:
+        reasoning_tok = _int_or_none(usage.get("reasoning_tokens"))
     cost_usd = _float_or_none(obj.get("totalCostUsd"))
     if cost_usd is None:
         cost_usd = _float_or_none(obj.get("total_cost_usd"))
@@ -347,7 +353,7 @@ def _extract_usage(
         cost_usd = _float_or_none(usage.get("costUsd"))
     if cost_usd is None:
         cost_usd = _float_or_none(usage.get("cost_usd"))
-    return in_tok, out_tok, cost_usd, cache_read, reasoning_tok
+    return in_tok, out_tok, cost_usd, cache_read, reasoning_tok, cache_write
 
 
 def _tool_name(obj: dict[str, Any]) -> str:
@@ -371,9 +377,15 @@ def _error_info(event: dict[str, Any]) -> tuple[str, bool]:
 
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
+    usage_semantics = AdapterUsageSemantics(
+        input_includes_cache_read=True,
+        input_includes_cache_write=True,
+        output_includes_reasoning=True,
+    )
     capabilities = AdapterCapabilities(
         direct_read_only=True, resume=True, context_signal="per_step_total",
         read_only_offline_enforced=False,  # No verified Cordis web-tool plugin ID yet.
+        usage_semantics=usage_semantics,
     )
 
     def build_invocation(
@@ -474,8 +486,8 @@ class DeepSeekHarnessAdapter:
 
         if ev_type == "status":
             phase = str(obj.get("phase") or "").lower()
-            in_tok, out_tok, cost_usd, cached_tok, reasoning_tok = (
-                _extract_usage(obj) if phase == "step_end" else (None, None, None, None, None)
+            in_tok, out_tok, cost_usd, cached_tok, reasoning_tok, cache_write = (
+                _extract_usage(obj) if phase == "step_end" else (None, None, None, None, None, None)
             )
             reason = obj.get("reason")
             if isinstance(reason, dict) and reason.get("kind") == "error":
@@ -488,6 +500,7 @@ class DeepSeekHarnessAdapter:
                     raw=obj,
                     input_tokens=in_tok,
                     cached_input_tokens=cached_tok,
+                    cache_write_tokens=cache_write,
                     output_tokens=out_tok,
                     reasoning_output_tokens=reasoning_tok,
                     cost_usd=cost_usd,
@@ -498,6 +511,7 @@ class DeepSeekHarnessAdapter:
                 raw=obj,
                 input_tokens=in_tok,
                 cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write,
                 output_tokens=out_tok,
                 reasoning_output_tokens=reasoning_tok,
                 cost_usd=cost_usd,
@@ -539,7 +553,7 @@ class DeepSeekHarnessAdapter:
 
         if ev_type == "final":
             text = obj.get("text") or obj.get("result")
-            in_tok, out_tok, cost_usd, cached_tok, reasoning_tok = _extract_usage(obj)
+            in_tok, out_tok, cost_usd, cached_tok, reasoning_tok, cache_write = _extract_usage(obj)
             return NormalizedEvent(
                 kind="final",
                 session_id=str(sid) if sid else None,
@@ -547,6 +561,7 @@ class DeepSeekHarnessAdapter:
                 raw=obj,
                 input_tokens=in_tok,
                 cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write,
                 output_tokens=out_tok,
                 reasoning_output_tokens=reasoning_tok,
                 cost_usd=cost_usd,
