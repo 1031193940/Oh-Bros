@@ -141,6 +141,7 @@ from oh_bros.execution.sandbox_policy import (
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import (
+    TIMEOUT_EXIT_CODE,
     compute_frozen_dir_digest,
     ensure_baseline,
     filter_prespawn_baseline_checks,
@@ -186,7 +187,7 @@ from oh_bros.quality.review_pack_meta import (
     remove_staged_ac, review_declarative_criteria, stage_ac_sidecar, verified_ac_body,
 )
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
-from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
+from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks, replay_deadline
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
 from oh_bros.quality.verifier import (
     find_frozen_scope_conflicts, freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay,
@@ -1918,6 +1919,35 @@ def _timeout_salvage_eligible(
     )
 
 
+def _bounded_review_replay(
+    replay: Callable[..., list[ReviewReplayReceipt]], *, deadline: float, cancel: threading.Event,
+    diagnostics: dict[str, Any], report: Path, review_declarative_ids: list[str], **kwargs: Any,
+) -> list[ReviewReplayReceipt]:
+    receipts: list[ReviewReplayReceipt] = []
+    try:
+        if not cancel.is_set() and time.monotonic() < deadline:
+            receipts = replay(**kwargs, **_supported_kwargs(
+                replay, deadline=deadline, cancel=cancel, review_declarative_ids=review_declarative_ids,
+            ))
+        pending = [r.criterion_id for r in receipts if r.exit_code == TIMEOUT_EXIT_CODE]
+        if not pending and not cancel.is_set() and time.monotonic() < deadline:
+            return receipts
+    except (TimeoutError, subprocess.TimeoutExpired):
+        pending = []
+    diagnostics["verification_pending"] = {
+        "reason": "cancelled" if cancel.is_set() else "timeout", "criterion_ids": pending,
+    }
+    # Lease fencing can reject the final ledger write. Keep the binding next to the saved report.
+    try:
+        write_text_atomic(report.with_suffix(".pending.json"), json.dumps({
+            "verification_pending": diagnostics["verification_pending"], "review_target": kwargs["review_target"],
+            "binding": kwargs["review_meta"], "receipts": [r.model_dump() for r in receipts],
+        }))
+    except OSError:
+        logger.warning("Cannot save pending verification metadata for %s", report, exc_info=True)
+    return receipts
+
+
 def _build_phase_timings(
     *,
     start_ts: float,
@@ -1927,6 +1957,7 @@ def _build_phase_timings(
     ttft_s: float = 0.0,
     agent_exec_s: float = 0.0,
     checks_s: float = 0.0,
+    replay_s: float = 0.0,
     integration_s: float = 0.0,
     baseline_s: float = 0.0,
     spawn_s: float = 0.0,
@@ -1943,15 +1974,16 @@ def _build_phase_timings(
     p_ttft = _non_neg_s(ttft_s)
     p_exec = _non_neg_s(agent_exec_s)
     p_checks = _non_neg_s(checks_s)
+    p_replay = _non_neg_s(replay_s)
     p_integration = _non_neg_s(integration_s)
     # Pre-spawn baseline work is real work: account for it explicitly instead of dropping it into dead air.
     p_baseline = _non_neg_s(baseline_s)
     p_spawn = _non_neg_s(spawn_s)
-    active_sum = p_prepare + p_worktree + p_hydrate + p_baseline + p_exec + p_checks + p_integration
+    active_sum = p_prepare + p_worktree + p_hydrate + p_baseline + p_exec + p_checks + p_replay + p_integration
     p_dead_air = _non_neg_s(raw_total - active_sum)
     p_total = max(
         raw_total, p_prepare, p_worktree, p_hydrate, p_ttft, p_baseline, p_spawn,
-        p_exec, p_checks, p_integration, p_dead_air,
+        p_exec, p_checks, p_replay, p_integration, p_dead_air,
     )
     return AttemptPhaseTimings(
         prepare_s=p_prepare,
@@ -1960,6 +1992,7 @@ def _build_phase_timings(
         ttft_s=p_ttft,
         agent_exec_s=p_exec,
         checks_s=p_checks,
+        replay_s=p_replay,
         integration_s=p_integration,
         total_s=p_total,
         dead_air_s=p_dead_air,
@@ -3887,6 +3920,7 @@ def execute_task(
                     ttft_s=float(phase_state.get("ttft_s", 0.0)),
                     agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
                     checks_s=float(phase_state.get("checks_s", 0.0)),
+                    replay_s=float(phase_state.get("replay_s", 0.0)),
                     baseline_s=float(phase_state.get("baseline_s", 0.0)),
                     spawn_s=float(phase_state.get("spawn_s", 0.0)),
                     output_buffered=bool(phase_state.get("output_buffered", False)),
@@ -4113,6 +4147,7 @@ def _run_claimed_attempt(
             ttft_s=float(phase_state.get("ttft_s", 0.0)),
             agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
             checks_s=float(phase_state.get("checks_s", 0.0)),
+            replay_s=float(phase_state.get("replay_s", 0.0)),
             baseline_s=float(phase_state.get("baseline_s", 0.0)),
             spawn_s=float(phase_state.get("spawn_s", 0.0)),
             output_buffered=bool(phase_state.get("output_buffered", False)),
@@ -5675,6 +5710,7 @@ def _run_claimed_attempt(
     # Anchored after pre-spawn prep + channel wait at the first execution round; inner-heal and
     # auto-resume rounds then spend from this single wall budget instead of multiplying it.
     exec_budget_start: float | None = None
+    timeout_triggered_ts: float | None = None
 
     def _remaining_exec_budget_s() -> float | None:
         return None if exec_budget_start is None else float(brief.timeout_s) - (time.monotonic() - exec_budget_start)
@@ -5971,6 +6007,8 @@ def _run_claimed_attempt(
         )
         fresh_fallback_round = False
         timed_out_reason = "timeout" if budget_exhausted_before_spawn else ""
+        if timed_out_reason and timeout_triggered_ts is None:
+            timeout_triggered_ts = time.monotonic()
         exit_code = -1
         sandbox_fast_fail = False
         rc0_sandbox_degraded = False
@@ -6323,6 +6361,8 @@ def _run_claimed_attempt(
                                     last_sample_at = None
                             hit, reason = watchdog.check()
                             if hit:
+                                if timeout_triggered_ts is None:
+                                    timeout_triggered_ts = time.monotonic()
                                 timed_out_reason = reason
                                 mp.terminate_tree()
                                 terminated_tree = True
@@ -6456,6 +6496,8 @@ def _run_claimed_attempt(
             tool_use_count += acp_result.tool_use_count
             exit_code = acp_result.exit_code
             timed_out_reason = acp_result.timed_out_reason
+            if timed_out_reason and timeout_triggered_ts is None:
+                timeout_triggered_ts = time.monotonic()
             process_warm_hit = process_warm_hit or bool(acp_result.process_warm_hit)
             session_resume_hit = session_resume_hit or bool(acp_result.session_resume_hit)
             phase_state["process_warm_hit"] = process_warm_hit
@@ -7419,13 +7461,8 @@ def _run_claimed_attempt(
                 and bool(brief.salvage_on_timeout)
                 and _selfcheck_is_alive()
             ):
-                salvage_join_s = min(
-                    15.0,
-                    max(5.0, float(brief.timeout_s) * 0.1),
-                    # Preserve the fast-abort invariant: a timed-out attempt must still return
-                    # promptly even when the portal is stuck (Phase-1 f5 regression).
-                    max(0.0, 4.0 - (time.monotonic() - start_ts)),
-                )
+                assert timeout_triggered_ts is not None
+                salvage_join_s = max(0.0, 4.0 - (time.monotonic() - timeout_triggered_ts))
                 if not _join_in_flight_selfcheck(salvage_join_s) or lease_lost.is_set():
                     selfcheck_still_running = True
             elif _selfcheck_is_alive():
@@ -8091,21 +8128,6 @@ def _run_claimed_attempt(
         final_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=current_risk.value))
         persisted_ratchet_events = ledger.get_risk_ratchet(task_id)
 
-        phase_timings = _build_phase_timings(
-            start_ts=start_ts,
-            worktree_s=worktree_s,
-            hydrate_s=hydrate_s,
-            ttft_s=ttft_s,
-            agent_exec_s=agent_exec_s,
-            checks_s=checks_s,
-            baseline_s=baseline_s,
-            spawn_s=spawn_s,
-            output_buffered=output_buffered,
-            agent_transport=agent_transport,
-            pool_miss_reason=pool_miss_reason,
-            process_warm_hit=process_warm_hit,
-            session_resume_hit=session_resume_hit,
-        )
         review_verdict = ""
         ac_delivery_digest = ""
         review_coverage_ok: bool | None = None
@@ -8177,27 +8199,36 @@ def _run_claimed_attempt(
                     ac.id.strip()
                     for ac in review_declarative_criteria(brief, pack_has_ac_catalog=pack_has_ac_catalog)
                 ]
-                replay_receipts = replay_cited_frozen_checks(
-                    run_id=str(task_row["run_id"]),
-                    review_target=brief.review_target,
-                    review_text=final_text,
-                    findings=claimed.findings,
-                    review_verdict=review_verdict,
-                    review_meta=review_meta,
-                    ledger=ledger,
-                    paths=paths,
-                    project_root=project_root,
-                    review_paths=brief.review_paths or None,
-                    **_supported_kwargs(
-                        replay_cited_frozen_checks,
+                replay_start = time.monotonic()
+                deadline = replay_deadline(budget_origin + brief.timeout_s)
+                replay_span = phase_span("review_replay", replay_start, None, ("verify", "agent_exec"))
+                outcome = "error"
+                try:
+                    replay_receipts = _bounded_review_replay(
+                        replay_cited_frozen_checks, deadline=deadline, cancel=lease_lost,
+                        diagnostics=liveness_diag, report=report_file,
+                        run_id=run_id, review_target=brief.review_target, review_text=final_text,
+                        findings=claimed.findings, review_verdict=review_verdict, review_meta=review_meta,
+                        ledger=ledger, paths=paths, project_root=project_root, review_paths=brief.review_paths or None,
                         review_declarative_ids=review_declarative_ids,
-                    ),
-                )
+                    )
+                    outcome = "timeout" if "verification_pending" in liveness_diag else "ok"
+                finally:
+                    replay_end = time.monotonic()
+                    phase_state["replay_s"] = _non_neg_s(replay_end - replay_start)
+                    _span_finish(ledger, replay_span, replay_end, outcome=outcome)
+                    _untrack_span(phase_state, replay_span)
+                if "verification_pending" in liveness_diag:
+                    if final_state == TaskState.SUCCEEDED:
+                        final_state = TaskState.NEEDS_DECISION
+                    if review_verdict == "pass":
+                        review_verdict = "unverified"
                 if brief.review_target == "workspace_diff" and review_verdict == "pass":
                     if any(receipt.verdict == "contradicted" for receipt in replay_receipts):
                         review_verdict = "fail"
                     elif any(receipt.verdict == "inconclusive" for receipt in replay_receipts):
                         review_verdict = "unverified"
+        phase_timings = _current_phase_timings()
         synced_intent_rev: int | None = None
         if prompt_dispatched and current_intent_rev > 0 and current_intent_rev > last_intent_rev:
             dispatched_session_id = session_id.strip() if isinstance(session_id, str) else ""

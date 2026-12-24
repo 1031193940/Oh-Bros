@@ -15,6 +15,8 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +37,7 @@ from oh_bros.paths import OhBrosPaths
 from oh_bros.quality.baseline import (
     TIMEOUT_EXIT_CODE,
     capture_tree_state,
+    check_remaining,
     is_launch_failure,
     restore_tree_state,
     run_trusted_check_command,
@@ -1677,6 +1680,11 @@ def _resolve_replay_freeze_dir(
     return candidate, True
 
 
+def replay_deadline(deadline: float | None) -> float:
+    cap = time.monotonic() + _REPLAY_TIMEOUT_S
+    return cap if deadline is None else min(deadline, cap)
+
+
 def _run_replay_check(
     *,
     criterion_id: str,
@@ -1686,6 +1694,8 @@ def _run_replay_check(
     contract: ProjectContract,
     freeze_dir: Path | None,
     isolated_workspace: bool = False,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[int, str, list[str]]:
     """Execute one approved check in `exec_cwd` with tree-state hygiene and frozen-test overlay.
 
@@ -1701,6 +1711,9 @@ def _run_replay_check(
     `verify_with_frozen_overlay` swaps the frozen test bytes back in for the run, so a tampered test
     in the tree can never produce a false green.
     """
+    deadline = replay_deadline(deadline)
+    if check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
+        return TIMEOUT_EXIT_CODE, "Replay cancelled or deadline expired", []
     if isolated_workspace:
         bypass = command_bypasses_import_guard(cmd)
         if bypass is not None:
@@ -1736,7 +1749,8 @@ def _run_replay_check(
                 project_root=project_root,
                 env_allowlist=list(contract.verification.env_allowlist),
                 extra_env=replay_env,
-                timeout_s=_REPLAY_TIMEOUT_S,
+                timeout_s=check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S),
+                deadline=deadline, cancel=cancel,
             )
             violation = guard.read_violation()
             if violation is not None:
@@ -1767,6 +1781,7 @@ def _run_replay_check(
                 ],
                 contract=contract,
                 freeze_dir=freeze_dir,
+                deadline=deadline, cancel=cancel,
             )
             result = next((check for check in summary.checks if check.id == criterion_id), None)
             if result is None:
@@ -1788,7 +1803,8 @@ def _run_replay_check(
             cwd=exec_cwd,
             project_root=project_root,
             env_allowlist=list(contract.verification.env_allowlist),
-            timeout_s=_REPLAY_TIMEOUT_S,
+            timeout_s=check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S),
+            deadline=deadline, cancel=cancel,
         )
         return rc, output, []
     finally:
@@ -1832,6 +1848,8 @@ def replay_cited_frozen_checks(
     work_dir: Path | None = None,
     review_paths: Sequence[str] | None = None,
     review_declarative_ids: Sequence[str] = (),
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> list[ReviewReplayReceipt]:
     """Replay ONLY host-approved frozen checks cited by a review verdict.
 
@@ -1935,6 +1953,14 @@ def replay_cited_frozen_checks(
             for criterion_id in criterion_ids
         ]
 
+    def interrupted(cid: str) -> ReviewReplayReceipt:
+        return _receipt(
+            cid, cmd="", verdict="inconclusive", meta_state=meta_state, meta_spec=meta_spec,
+            meta_diff=meta_diff, exit_code=TIMEOUT_EXIT_CODE, excerpt="Replay cancelled or deadline expired",
+        )
+
+    if check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
+        return [interrupted(cid) for cid in raw_requested]
     if exec_invalid:
         stale_reason = _binding_staleness()
         if raw_requested:
@@ -2286,6 +2312,11 @@ def replay_cited_frozen_checks(
 
         for scope_key, group_cids in groups.items():
             item_kind: _ReplayItemKind = "executable"
+            first_deadline = replay_deadline(deadline)
+            if check_remaining(first_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
+                for cid in group_cids:
+                    receipts_by_key[(cid, item_kind)] = interrupted(cid)
+                continue
             required_frozen = tuple(sorted(group_required.get(scope_key, set())))
             try:
                 if scope_key is None and not required_frozen:
@@ -2310,12 +2341,16 @@ def replay_cited_frozen_checks(
                     )
                 continue
             try:
-                post_stale = _binding_staleness()
+                post_stale = _binding_staleness() if check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S) > 0 else None
                 if post_stale is not None:
                     return _stale_receipts(
                         [cid for cid, _kind in ordered_items], post_stale
                     )
                 for cid in group_cids:
+                    item_deadline = first_deadline if cid == group_cids[0] else replay_deadline(deadline)
+                    if check_remaining(item_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
+                        receipts_by_key[(cid, item_kind)] = interrupted(cid)
+                        continue
                     spec = catalog.get(cid, {})
                     cmd = str(spec.get("cmd") or "")
                     bypass = command_bypasses_import_guard(cmd)
@@ -2339,7 +2374,11 @@ def replay_cited_frozen_checks(
                             contract=contract,
                             freeze_dir=None,
                             isolated_workspace=True,
+                            deadline=item_deadline, cancel=cancel,
                         )
+                    except (TimeoutError, subprocess.TimeoutExpired):
+                        receipts_by_key[(cid, item_kind)] = interrupted(cid)
+                        continue
                     except (
                         OSError,
                         ValueError,
@@ -2356,6 +2395,9 @@ def replay_cited_frozen_checks(
                             excerpt=f"replay could not run: {exc}"[:400],
                         )
                         continue
+                    if check_remaining(item_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0 and rc != TIMEOUT_EXIT_CODE:
+                        receipts_by_key[(cid, item_kind)] = interrupted(cid)
+                        continue
                     receipts_by_key[(cid, item_kind)] = _check_receipt(
                         cid, cmd, spec, rc, output, tampered_files
                     )
@@ -2366,6 +2408,9 @@ def replay_cited_frozen_checks(
                     pass
         return [receipts_by_key[(cid, kind)] for cid, kind in ordered_items]
 
+    first_deadline = replay_deadline(deadline)
+    if check_remaining(first_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
+        return [interrupted(cid) for cid, _ in ordered_items]
     exec_cwd = _resolve_exec_cwd(
             review_target=review_target,
             run_row=run_row,
@@ -2440,6 +2485,10 @@ def replay_cited_frozen_checks(
             )
             continue
         matching_ids = command_ids.pop(cmd, [])
+        item_deadline = first_deadline if cid == executable_ids[0] else replay_deadline(deadline)
+        if check_remaining(item_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
+            receipts_by_key[(cid, kind)] = interrupted(cid)
+            continue
         try:
             rc, output, tampered_files = _run_replay_check(
                 criterion_id=cid,
@@ -2449,7 +2498,11 @@ def replay_cited_frozen_checks(
                 contract=contract,
                 freeze_dir=freeze_dir,
                 isolated_workspace=False,
+                deadline=item_deadline, cancel=cancel,
             )
+        except (TimeoutError, subprocess.TimeoutExpired):
+            receipts_by_key[(cid, kind)] = interrupted(cid)
+            continue
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             receipts_by_key[(cid, kind)] = _receipt(
                 cid,
@@ -2460,6 +2513,9 @@ def replay_cited_frozen_checks(
                 meta_diff=meta_diff,
                 excerpt=f"replay could not run: {exc}"[:400],
             )
+            continue
+        if check_remaining(item_deadline, cancel, _REPLAY_TIMEOUT_S) <= 0 and rc != TIMEOUT_EXIT_CODE:
+            receipts_by_key[(cid, kind)] = interrupted(cid)
             continue
         if tampered_files or rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
             matching_ids = []

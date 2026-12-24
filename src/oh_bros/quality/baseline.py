@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -206,13 +207,24 @@ def _kill_lingering(mp: ManagedProcess) -> None:
         pass
 
 
+def check_remaining(deadline: float | None, cancel: threading.Event | None, limit: float) -> float:
+    if cancel is not None and cancel.is_set():
+        return 0.0
+    return limit if deadline is None else min(limit, max(0.0, deadline - time.monotonic()))
+
+
 def _run_shell_with_tree_timeout(
-    cmd: str, *, cwd: Path, env: dict[str, str], timeout_s: float
+    cmd: str, *, cwd: Path, env: dict[str, str], timeout_s: float,
+    deadline: float | None = None, cancel: threading.Event | None = None,
 ) -> tuple[int, str, bool]:
     # stderr is merged into stdout at the pipe: the output keeps real chronological order, so the
     # excerpt tail is the runner's summary whether it reports on stdout (pytest) or stderr (jest).
+    argv = build_shell_invocation(cmd)
+    deadline = min(time.monotonic() + timeout_s, deadline if deadline is not None else float("inf"))
+    if check_remaining(deadline, cancel, timeout_s) <= 0:
+        return TIMEOUT_EXIT_CODE, "", True
     mp = spawn_managed_process(
-        build_shell_invocation(cmd),
+        argv,
         cwd=cwd,
         env=env,
         stdout_target=subprocess.PIPE,
@@ -221,16 +233,24 @@ def _run_shell_with_tree_timeout(
     chunks: list[bytes] = []
     reader = threading.Thread(target=_drain, args=(mp.popen.stdout, chunks), daemon=True)
     reader.start()
-    timed_out = False
-    try:
-        mp.popen.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        mp.terminate_tree()
-    reader.join(timeout=5.0)
-    if reader.is_alive():  # a descendant outlived the shell and still holds the pipe
+    while (remaining := check_remaining(deadline, cancel, timeout_s)) > 0:
+        try:
+            mp.popen.wait(timeout=min(remaining, 0.1) if cancel is not None else remaining)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel is None or remaining <= 0.1:
+                deadline = time.monotonic()
+                break
+    # A shell may exit before a child holding stdout. Keep cancellation live during drain.
+    drain_end = min(deadline, time.monotonic() + 5.0)
+    while reader.is_alive() and (remaining := check_remaining(drain_end, cancel, 5.0)) > 0:
+        reader.join(timeout=min(remaining, 0.1) if cancel is not None else remaining)
+    timed_out = check_remaining(deadline, cancel, timeout_s) <= 0
+    if timed_out:
+        mp.terminate_tree(grace_s=0.1)
+    elif reader.is_alive():  # a descendant outlived the shell and still holds the pipe
         _kill_lingering(mp)
-        reader.join(timeout=5.0)
+    reader.join(timeout=0.5 if timed_out else 5.0)
     mp.close()
     rc = mp.popen.returncode if mp.popen.returncode is not None else -1
     return rc, b"".join(chunks).decode("utf-8", errors="replace").strip(), timed_out
@@ -356,6 +376,8 @@ def run_trusted_check_command(
     env_allowlist: list[str],
     extra_env: dict[str, str] | None = None,
     timeout_s: float | None = None,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
     pytest_passed_cases: set[str] | None = None,
     pytest_differential: bool = False,
 ) -> tuple[int, str, list[str]]:
@@ -365,7 +387,9 @@ def run_trusted_check_command(
     and `(124, output + notice, ["<timeout>"])` is returned. `timeout_s=None` -> `OH_BROS_CHECK_TIMEOUT_S`
     or 600s.
     """
-    timeout = _resolve_timeout(timeout_s)
+    timeout = check_remaining(deadline, cancel, _resolve_timeout(timeout_s))
+    if timeout <= 0:
+        return TIMEOUT_EXIT_CODE, "Verification cancelled or deadline expired before launch.", [TIMEOUT_CASE]
     injected = load_allowed_verification_env(project_root, env_allowlist)
     allowed = set(env_allowlist)
     allowed_folded = {name.casefold() for name in allowed} if os.name == "nt" else set()
@@ -414,7 +438,9 @@ def run_trusted_check_command(
             _set_env_ci(env, extra_env)
         report = _install_pytest_observer(env, pyc_dir) if pytest_passed_cases is not None or pytest_differential else None
         try:
-            rc, raw, timed_out = _run_shell_with_tree_timeout(cmd, cwd=cwd, env=env, timeout_s=timeout)
+            rc, raw, timed_out = _run_shell_with_tree_timeout(
+                cmd, cwd=cwd, env=env, timeout_s=timeout, deadline=deadline, cancel=cancel,
+            )
             cases = _read_pytest_cases(report) if report is not None else {}
         except OSError as exc:
             return 127, _redact(f"Failed to launch verification check: {exc}"), []
@@ -424,6 +450,8 @@ def run_trusted_check_command(
     safe_out = _redact(raw)
     if timed_out:
         notice = f"Verification check timed out after {timeout:.0f}s (process tree killed)."
+        if cancel is not None and cancel.is_set():
+            notice = "Verification check cancelled (process tree killed)."
         return TIMEOUT_EXIT_CODE, f"{safe_out}\n{notice}".strip(), [TIMEOUT_CASE]
     if report is not None:
         # Differential checks must also catch fixture errors. Only real call failures can

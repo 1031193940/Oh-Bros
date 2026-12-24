@@ -110,6 +110,7 @@ from oh_bros.quality.baseline import (
     TIMEOUT_EXIT_CODE,
     _set_env_ci,
     capture_tree_state,
+    check_remaining,
     is_launch_failure,
     is_pytest_command,
     restore_tree_state,
@@ -1101,6 +1102,8 @@ def replay_test_patch_on_base(
     changed_files: Sequence[str],
     extra_env: dict[str, str] | None = None,
     failed_case_ids: list[str] | None = None,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[bool, int | None, str]:
     """Replay ONLY the changed regression tests on a clean tree extracted at `base_commit`.
 
@@ -1120,9 +1123,14 @@ def replay_test_patch_on_base(
         tree = tmp_root / "tree"
         tree.mkdir()
         try:
+            remaining = check_remaining(deadline, cancel, 120.0)
+            if remaining <= 0:
+                return False, TIMEOUT_EXIT_CODE, "Base replay cancelled or deadline expired"
             archived = _run_git(
-                project_root, ["archive", "--format=tar", "-o", str(archive), base_commit], timeout=120.0
+                project_root, ["archive", "--format=tar", "-o", str(archive), base_commit], timeout=remaining
             )
+        except subprocess.TimeoutExpired as exc:
+            return False, TIMEOUT_EXIT_CODE, str(exc)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, None, f"git archive failed for base commit: {exc}"
         if archived.returncode != 0 or not archive.is_file():
@@ -1149,6 +1157,7 @@ def replay_test_patch_on_base(
         rc, out, failed_cases = run_trusted_check_command(
             command,
             cwd=tree,
+            deadline=deadline, cancel=cancel,
             project_root=project_root,
             env_allowlist=contract.verification.env_allowlist,
             pytest_passed_cases=set() if is_pytest_command(command) else None,
@@ -1670,6 +1679,8 @@ def _execute_check(
     base_info: dict[str, object] | None,
     extra_env: dict[str, str] | None,
     require_cases: bool = False,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> _CheckExecution:
     assert ac.check is not None
     eff_mode = resolve_check_mode(ac.id, ac.mode)
@@ -1680,6 +1691,8 @@ def _execute_check(
     check_start = time.monotonic()
     rc, out, failed_cases = run_trusted_check_command(
         ac.check,
+        deadline=deadline, cancel=cancel,
+        timeout_s=None if deadline is None else max(0.0, deadline - check_start),
         cwd=work_dir,
         project_root=project_root,
         env_allowlist=contract.verification.env_allowlist,
@@ -1808,6 +1821,8 @@ def _rerun_candidate_check(
     extra_env: dict[str, str] | None,
     require_cases: bool,
     summary: VerificationSummary,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> _CheckExecution:
     """Run the original check with additions visible and restore all artifacts it creates."""
     state = capture_tree_state(work_dir)
@@ -1815,6 +1830,7 @@ def _rerun_candidate_check(
         execution = _execute_check(
             ac, work_dir=work_dir, project_root=project_root, contract=contract, base_info=base_info,
             extra_env=extra_env, require_cases=require_cases,
+            deadline=deadline, cancel=cancel,
         )
     finally:
         cleaned, unrestorable = restore_tree_state(state)
@@ -1853,6 +1869,8 @@ def verify_with_frozen_overlay(
     task_profile: str | None = None,
     changed_files: Sequence[str] | None = None,
     required_passed_cases: Mapping[str, Sequence[str]] | None = None,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> VerificationSummary:
     """Run acceptance checks with frozen tests overlaid on top of candidate code (anti-test-tampering).
 
@@ -1968,6 +1986,15 @@ def verify_with_frozen_overlay(
     summary.hidden_added_files = list(insp.added)
 
     runnable = [ac for ac in checks if ac.check and ac.check.strip()]
+    if runnable and check_remaining(deadline, cancel, 1.0) <= 0:
+        summary.all_passed = False
+        summary.checks = [
+            VerificationCheckResult(
+                id=ac.id, cmd=ac.check or "", exit_code=TIMEOUT_EXIT_CODE, passed=False,
+                excerpt="Cancelled or deadline expired before overlay.", mode=resolve_check_mode(ac.id, ac.mode),
+            ) for ac in runnable
+        ]
+        return summary
     tree_state = capture_tree_state(work_dir) if runnable else None
     overlay: _FrozenOverlay | None = None
     if freeze_dir is not None and insp.manifest is not None and (insp.changed or insp.deleted or insp.added):
@@ -2041,6 +2068,7 @@ def verify_with_frozen_overlay(
                         contract=contract,
                         base_info=base_map.get(ac.id),
                         extra_env=slot_env,
+                        deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
                     )
 
@@ -2061,6 +2089,7 @@ def verify_with_frozen_overlay(
                         contract=contract,
                         base_info=base_map.get(ac.id),
                         extra_env=extra_env,
+                        deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
                     )
                     for ac in runnable
@@ -2119,11 +2148,14 @@ def verify_with_frozen_overlay(
                     continue
 
             if summary.hidden_added_files and result.mode != "expect_red":
+                if check_remaining(deadline, cancel, 1.0) <= 0:
+                    result.passed, result.exit_code, result.excerpt = False, TIMEOUT_EXIT_CODE, "Candidate replay expired"
+                    continue
                 frozen_duration = result.duration_s
                 execution = _rerun_candidate_check(
                     ac, work_dir=work_dir, project_root=project_root, contract=contract,
                     base_info=base_map.get(ac.id), extra_env=extra_env, require_cases=ac.id in required,
-                    summary=summary,
+                    summary=summary, deadline=deadline, cancel=cancel,
                 )
                 result = summary.checks[index] = execution.result
                 summary.wall_clock_s += result.duration_s
@@ -2154,6 +2186,7 @@ def verify_with_frozen_overlay(
                 replayed_red, replay_rc, _ = replay_test_patch_on_base(
                     ac=ac, work_dir=work_dir, project_root=project_root, base_commit=replay_base,
                     contract=contract, changed_files=replay_files, extra_env=extra_env, failed_case_ids=targets,
+                    deadline=deadline, cancel=cancel,
                 )
                 result.base_patch_replayed = True
                 result.baseline_exit_code = replay_rc

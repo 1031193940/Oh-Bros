@@ -34,6 +34,7 @@ import shutil as shutil
 import sqlite3
 import stat
 import sys as sys
+import threading
 import time as time
 from collections import Counter
 from contextlib import suppress
@@ -3076,6 +3077,9 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
     return info
 
 
+_MCP_REPLAY_TIMEOUT_S = 45.0
+
+
 def _native_replay_receipt(row: dict[str, Any]) -> str:
     receipt = row.get("report_receipt") or {
         "ok": True, "task_id": row["task_id"], "state": row["state"],
@@ -3102,6 +3106,8 @@ def oh_bros_report_submit(
     """Submit results from a native Antigravity subagent (`native:research|browser|self`) into the
     unified SQLite ledger, telemetry scorecards, and MISSION.md view. Accepts PREPARED or RUNNING native tasks.
     """
+    submit_start = time.monotonic()
+    staged_report: Path | None = None
     guard_err = _check_recursion_guard()
     if guard_err:
         return _err(guard_err)
@@ -3346,19 +3352,52 @@ def oh_bros_report_submit(
                     brief, pack_has_ac_catalog=pack_ac_catalog_flag(review_meta),
                 )
             ]
-            receipts = replay_cited_frozen_checks(
-                run_id=run_id,
-                review_target=brief.review_target,
-                review_text=raw_report,
-                findings=claimed.findings,
-                review_verdict=observed.review_verdict,
-                review_meta=review_meta,
-                ledger=ledger,
-                paths=paths,
-                project_root=Path(str(run_row["project_root"])),
-                review_paths=brief.review_paths or None,
-                **_supported_kwargs(replay_cited_frozen_checks, review_declarative_ids=decl_ids),
-            )
+            # Keep uncommitted text separate from the winning submission until the CAS succeeds.
+            staged_report = report_file.with_name(f"review-{request_sha256}.md")
+            try:
+                write_text_atomic(staged_report, raw_report)
+            except OSError as exc:
+                return _err(f"Could not stage review: {exc}", task_id=task_id)
+            deadline = submit_start + min(_MCP_REPLAY_TIMEOUT_S, brief.timeout_s - duration)
+            cancel, stop = threading.Event(), threading.Event()
+
+            def watch_dispatch() -> None:
+                while not stop.wait(0.25):
+                    try:
+                        consumed = ledger.check_native_dispatch(
+                            run_id, task_id, lease_token=lease_token, expected_attempt=expected_attempt,
+                            expected_revision=expected_revision, payload_sha256=request_sha256,
+                        )
+                        if consumed is None and (ledger.get_run(run_id) or {}).get("status") != "cancelled":
+                            continue
+                    except (ConflictError, KeyError, sqlite3.Error):
+                        pass
+                    cancel.set()
+                    return
+
+            replay_start = time.monotonic()
+            watcher = threading.Thread(target=watch_dispatch, daemon=True)
+            watcher.start()
+            try:
+                receipts = runner._bounded_review_replay(
+                    replay_cited_frozen_checks, deadline=deadline, cancel=cancel,
+                    diagnostics=observed.liveness_diagnostics, report=staged_report,
+                    run_id=run_id, review_target=brief.review_target, review_text=raw_report,
+                    findings=claimed.findings, review_verdict=observed.review_verdict, review_meta=review_meta,
+                    ledger=ledger, paths=paths, project_root=Path(str(run_row["project_root"])),
+                    review_paths=brief.review_paths or None, review_declarative_ids=decl_ids,
+                )
+            finally:
+                stop.set()
+                watcher.join(timeout=0.25)
+            replay_s = round(time.monotonic() - replay_start, 4)
+            observed.duration_s = round(duration + replay_s, 4)
+            observed.phase_timings.update(agent_exec_s=duration, replay_s=replay_s, total_s=observed.duration_s)
+            if "verification_pending" in observed.liveness_diagnostics:
+                if state == TaskState.SUCCEEDED:
+                    state = TaskState.NEEDS_DECISION
+                if observed.review_verdict == "pass":
+                    observed.review_verdict = "unverified"
             observed.replay_receipts = receipts
             if brief.review_target == "workspace_diff" and observed.review_verdict == "pass":
                 if any(receipt.verdict == "contradicted" for receipt in receipts):
@@ -3503,7 +3542,10 @@ def oh_bros_report_submit(
             ledger.enqueue_cleanup(read_binding["worktree_path"], "dir_snapshot", str(exc))
     report_error: str | None = None
     try:
-        write_text_atomic(report_file, raw_report)
+        if staged_report is not None:
+            staged_report.replace(report_file)
+        else:
+            write_text_atomic(report_file, raw_report)
     except OSError as exc:
         report_error = str(exc)[:200]
     try:
