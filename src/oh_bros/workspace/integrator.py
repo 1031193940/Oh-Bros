@@ -6264,7 +6264,8 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
     author_families = sorted(author_family_set)
     writer_families = set(author_families) | {"", "unknown"}
     latest_by_family: dict[str, tuple[str, str]] = {}
-    findings = ledger.list_review_findings(run_id)
+    list_findings = getattr(ledger, "list_review_findings", None)
+    findings = list_findings(run_id) if callable(list_findings) else []
     blocking = [f for f in findings if f["severity"] in ("high", "blocker")]
     fresh_after = max((f["updated_at"] for f in blocking), default="")
     plan_v2 = bool(findings) or load_perf_rollout_config().review_plan_v2
@@ -6292,13 +6293,17 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             if str(t.get("role")) != TaskRole.VERIFY_REVIEW.value or not t.get("result_json"):
                 continue
             raw_brief = t.get("brief_json")
-            if not raw_brief or str(t.get("created_at") or "") < fresh_after:
+            if str(t.get("created_at") or "") < fresh_after:
                 continue
-            try:
-                brief_data = TaskBrief.model_validate_json(raw_brief)
-            except (TypeError, ValueError, RecursionError):
-                continue
-            if brief_data.review_target != "integration":
+            brief_data = None
+            if raw_brief not in (None, ""):
+                try:
+                    brief_data = TaskBrief.model_validate_json(raw_brief)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if brief_data.review_target != "integration":
+                    continue
+            elif plan_v2:
                 continue
             try:
                 obs = json.loads(t["result_json"]).get("observed")
@@ -6315,23 +6320,29 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                 or (obs_contract_sha and obs_contract_sha != current_contract_sha)
             ):
                 continue
-            refs = brief_data.upstream_refs
-            if (brief_data.review_paths or has_delta_pack(refs)
+            refs = brief_data.upstream_refs if brief_data is not None else []
+            if ((brief_data is not None and brief_data.review_paths) or has_delta_pack(refs)
                     or any(Path(ref).name.startswith("blind-integration-focused-") for ref in refs)):
-                # Older passes on this same tree predate the diagnostic round.
-                break
+                if plan_v2:
+                    # Older passes on this same tree predate the diagnostic round.
+                    break
+                continue
             if plan_v2 and (not proof_ok or not any(Path(ref).name.startswith("blind-integration-") for ref in refs)):
                 continue
             task_fam = str(t.get("family") or "").strip().casefold()
             obs_fam = str(obs.get("family") or "").strip().casefold()
-            if task_fam in writer_families or obs_fam != task_fam:
+            if task_fam in writer_families:
+                continue
+            if (plan_v2 or obs_fam) and (obs_fam in writer_families or obs_fam != task_fam):
                 continue
             eff_fam = task_fam
             if eff_fam in latest_by_family:
                 continue
             verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
-            if verdict == "pass" and obs.get("review_coverage_ok") is not True:
-                verdict = "unverified"
+            if verdict == "pass":
+                coverage = obs.get("review_coverage_ok")
+                if coverage is False or (plan_v2 and coverage is not True):
+                    verdict = "unverified"
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)
     delivered_families = list(latest_by_family.keys())
     review_verdicts = [verdict for _, verdict in latest_by_family.values()]

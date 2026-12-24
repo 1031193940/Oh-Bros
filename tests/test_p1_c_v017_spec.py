@@ -12,6 +12,7 @@ from oh_bros.quality import blind_review as blind
 from oh_bros.quality.review_orchestrator import check_delta_rereview_eligibility
 from oh_bros.routing.ratchet import check_delivery_gate
 from oh_bros.storage.sqlite_ledger import SCHEMA_VERSION
+from oh_bros.workspace import integrator
 
 paths, project, _clean_caches = m3.paths, m3.project, m3._clean_caches
 
@@ -19,6 +20,73 @@ paths, project, _clean_caches = m3.paths, m3.project, m3._clean_caches
 def enable(paths):
     (paths.config_dir / "preferences.yaml").write_text("perf_rollout:\n  review_plan_v2: true\n", encoding="utf8")
     assert load_perf_rollout_config(paths).review_plan_v2
+
+
+@pytest.fixture
+def release_review(project, paths):
+    ledger = m3._db()
+    m3._seed_integration(ledger, project, "release")
+    run = ledger.get_run("release")
+    run_dir = paths.runs_dir / "release"
+
+    def gate():
+        return integrator._evaluate_release_gate(run, run_dir, ledger)
+
+    initial = gate()
+    ledger.record_integration_verification("release", integration_state_id=initial["state_id"],
+                                           spec_digest=initial["spec_digest"], passed=True, checks=[])
+    assert gate()["proof_ok"]
+
+    def review(key, *, coverage=True, family="google", refs=("blind-integration-full.md",), review_paths=()):
+        brief = TaskBrief(goal="review", role="verify_review", review_target="integration",
+                          upstream_refs=list(refs), review_paths=list(review_paths))
+        row = m3._prepare_row(ledger, "release", project, key, brief, agent_id="reviewer-c", family="google")
+        observed = dict(family=family, review_target="integration", integration_state_id=initial["state_id"],
+                        review_verdict="pass", review_coverage_ok=coverage, spec_digest=initial["spec_digest"],
+                        review_policy_digest=initial["review_policy_digest"])
+        m3._sql(ledger.db_path, "UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?",
+                (json.dumps({"observed": observed}), row["task_id"]))
+        return row["task_id"]
+
+    return ledger, gate, review
+
+
+@pytest.mark.parametrize("coverage,family,v1_ok,v2_ok", [
+    (None, "google", True, False), (False, "google", False, False), (True, "google", True, True),
+    (True, None, True, False), (True, "openai", False, False), (True, "deepseek", False, False),
+])
+def test_release_review_coverage_and_family(release_review, paths, coverage, family, v1_ok, v2_ok):
+    _, gate, review = release_review
+    review("full", coverage=coverage, family=family)
+    assert not load_perf_rollout_config(paths).review_plan_v2
+    assert gate()["review_ok"] is v1_ok
+    enable(paths)
+    assert gate()["review_ok"] is v2_ok
+
+
+@pytest.mark.parametrize("raw_brief,v1_ok", [("", True), ("{", False)])
+def test_release_review_brief(release_review, paths, raw_brief, v1_ok):
+    ledger, gate, review = release_review
+    tid = review("full")
+    m3._sql(ledger.db_path, "UPDATE tasks SET brief_json=? WHERE task_id=?", (raw_brief, tid))
+    assert gate()["review_ok"] is v1_ok
+    enable(paths)
+    assert not gate()["review_ok"]
+
+
+@pytest.mark.parametrize("diagnostic", [
+    {"review_paths": ["value.py"]}, {"refs": ["blind-delta-round.md"]},
+    {"refs": ["blind-integration-focused-round.md"]},
+])
+def test_release_review_requires_full_signoff(release_review, paths, diagnostic):
+    ledger, gate, review = release_review
+    full = review("full")
+    latest = review("diagnostic", **diagnostic)
+    # Break ties when both tasks are created in the same clock tick.
+    m3._sql(ledger.db_path, "UPDATE tasks SET attempt=2 WHERE task_id=?", (latest,))
+    assert gate()["review_task_id"] == full
+    enable(paths)
+    assert not gate()["review_ok"]
 
 
 def test_complete_review_plan(project, paths, monkeypatch):
