@@ -1130,9 +1130,34 @@ def compute_reviewed_isolation_baseline(
             preimage, current = _snapshot_run(ledger, run)
             pending.append((_digest(preimage), run, preimage, current))
     while pending:
-        # Prefer exact tree continuity over timestamps, which can change after apply.
-        index = next((i for i, entry in enumerate(pending) if entry[0] == baseline.fingerprint), 0)
-        before, run, prior, files = pending.pop(index)
+        # Decisions can reorder applied Runs. Prefer exact continuity, then a proven small edit.
+        index = next((i for i, entry in enumerate(pending) if entry[0] == baseline.fingerprint), None)
+        name, used = baseline.exempt_path, baseline.exempt_lines
+        if index is None:
+            for i, (before, run, prior, candidate_files) in enumerate(pending):
+                if not _normal_stop(ledger, row, before, baseline.fingerprint, historical=True):
+                    continue
+                directory = _run_dir(ledger, run)
+                source = directory / "baseline_snapshot" if prior is not None else path
+                if prior is not None and not source.is_dir():
+                    try:
+                        with TemporaryDirectory() as tmp:
+                            _copy_snapshot(
+                                Path(tmp), Path(run["integration_worktree"]), prior,
+                                after=candidate_files, backup=directory / "rollback_backup",
+                            )
+                            delta = _small_delta(row, baseline, before, Path(tmp))
+                    except (OSError, ValueError):
+                        return replace(baseline, continuous=False)
+                else:
+                    delta = _small_delta(row, baseline, before, source)
+                if delta:
+                    index = i
+                    name, used = delta
+                    break
+            else:
+                return replace(baseline, continuous=False)
+        _, run, _, files = pending.pop(index)
         proof = _evidence(ledger, run)
         if not proof["review_task_id"]:
             return replace(baseline, continuous=False)
@@ -1144,27 +1169,8 @@ def compute_reviewed_isolation_baseline(
             if receipt.exists() and json.loads(receipt.read_bytes())["applied_commit"] != tip:
                 return replace(baseline, continuous=False)
             _git(path, "merge-base", "--is-ancestor", tip, _git_head(path))
-            source = path
         else:
             after = _digest(files)
-            source = directory / "baseline_snapshot"
-        name, used = baseline.exempt_path, baseline.exempt_lines
-        if before != baseline.fingerprint:
-            if prior is not None and not source.is_dir():
-                try:
-                    with TemporaryDirectory() as tmp:
-                        _copy_snapshot(
-                            Path(tmp), Path(run["integration_worktree"]), prior,
-                            after=files, backup=directory / "rollback_backup",
-                        )
-                        delta = _small_delta(row, baseline, before, Path(tmp))
-                except (OSError, ValueError):
-                    return replace(baseline, continuous=False)
-            else:
-                delta = _small_delta(row, baseline, before, source)
-            if not delta or not _normal_stop(ledger, row, before, baseline.fingerprint, historical=True):
-                return replace(baseline, continuous=False)
-            name, used = delta
         baseline = ReviewedBaseline(
             after,
             run["run_id"],
@@ -1230,7 +1236,7 @@ def _workspace_review(
     previous = None
     live_diff = None
     for task, obs, run, index in sorted(candidates, key=lambda c: (c[0]["updated_at"], c[0]["created_at"]), reverse=True):
-        proof = [task["task_id"], task["revision"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
+        proof = [task["task_id"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
         families = {task["family"].casefold(), str(obs.get("family", task["family"])).casefold()}
         if saved.get("proof") == proof:
             if families & pinned_excluded or not (allow_previous or fp == saved["fp"]):

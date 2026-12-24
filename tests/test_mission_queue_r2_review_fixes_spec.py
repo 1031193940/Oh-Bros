@@ -11,7 +11,7 @@ import test_mission_queue_e2e_acceptance_spec as e2e
 import test_mission_queue_wave2a_engine_spec as engine
 import test_mission_queue_wave2b_hooks_spec as hooks
 from oh_bros import hooks_cmd as h
-from oh_bros.contracts import TaskBrief
+from oh_bros.contracts import DecisionKind, TaskBrief
 from oh_bros.queue import dispatcher as d
 
 env = engine.env
@@ -227,6 +227,25 @@ def test_current_workspace_review_can_be_pinned_independently(env, root, pin_by)
     assert receipt.is_file() and json.loads(receipt.read_bytes())["fp"] == fp
 
 
+@pytest.mark.parametrize("decision", [DecisionKind.ACKNOWLEDGE_FINDINGS, DecisionKind.ACCEPT])
+def test_pinned_review_survives_decision(env, root, decision):
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    assert h.handle_stop(root) == {"decision": "allow"}
+    reviewed = b"x=1\n" * 60
+    (path / "a.py").write_bytes(reviewed)
+    fp2 = d.isolation_fingerprint(row)
+    e2e.review(db, path)
+    assert d.compute_reviewed_isolation_baseline(db, row["item_id"]).fingerprint == fp2
+    task, = db.list_tasks("audit")
+    decided = db.record_decision(run_id="audit", task_id=task["task_id"], expected_revision=task["revision"],
+                                 decision=decision)
+    assert decided["revision"] > task["revision"] and decided["attempt"] == task["attempt"]
+    (path / "a.py").write_bytes(reviewed + b"y=2\n")
+    base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
+    assert base.continuous and base.run_id == "audit" and base.fingerprint == fp2
+
+
 def _task(db, path, run, family, request, **brief):
     task, _ = db.prepare_task(
         run_id=run, project_root=str(path), request_id=request, agent_id=family, family=family,
@@ -291,6 +310,23 @@ def _integrate(db, path, run, author, reviewer, content):
                                             expected_state_id=proof["state_id"], expected_spec_digest=proof["spec_digest"])
     assert result["ok"], result
     return tip
+
+
+def test_fast_path_survives_reordered_runs(env, root):
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    (path / "a.py").write_bytes(engine.CODE.encode() + b"x=1\n")
+    assert h.handle_stop(root) == {"decision": "allow"}
+    engine.pin(path, row["base_fingerprint"])
+    _integrate(db, path, "r2", "anthropic", "openai", b"y=2\n" * 60)
+    tip = _integrate(db, path, "r3", "anthropic", "openai", b"z=3\n" * 80)
+    audit = next(t for t in db.list_tasks("r2") if t["role"] == "verify_review")
+    db.record_decision(run_id="r2", task_id=audit["task_id"], expected_revision=audit["revision"],
+                       decision=DecisionKind.ACKNOWLEDGE_FINDINGS)
+    assert db.get_run("r2")["updated_at"] > db.get_run("r3")["updated_at"]
+    base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
+    assert base.continuous and base.run_id == "r3" and base.fingerprint == d._git_tree(path, tip)
+    assert (base.exempt_path, base.exempt_lines) == ("a.py", 1)
 
 
 @pytest.mark.parametrize("same_run", [False, True])
