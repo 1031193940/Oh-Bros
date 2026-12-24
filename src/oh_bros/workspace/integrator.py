@@ -16,12 +16,16 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextvars import ContextVar
+from copy import copy
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from threading import TIMEOUT_MAX, Thread
+from threading import TIMEOUT_MAX, Event, Thread
 from typing import Any, Literal
 
 from oh_bros.ports import share_legacy_bindings
@@ -44,9 +48,12 @@ from oh_bros.contracts import (
     TaskRole,
     TaskState,
     VerificationCheckResult,
+    utc_now_iso,
 )
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import (
+    TIMEOUT_CASE,
+    TIMEOUT_EXIT_CODE,
     baseline_cache_key,
     baseline_identity,
     compute_frozen_dir_digest,
@@ -68,7 +75,9 @@ from oh_bros.quality.verifier import (
 )
 from oh_bros.routing.ratchet import evaluate_release_gate_policy
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families
+from oh_bros.storage.sqlite_ledger import (
+    _ACTIVE_JOB, ConflictError, Ledger, compute_task_logged_state_digest, extract_task_author_families,
+)
 from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.isolation import (
     _matches_scope,
@@ -175,6 +184,7 @@ class IntegrationOutcome:
     verification_runs_count: int = 0
     verification_level: str = "full"
     batch_mode: bool = False
+    infrastructure_timeout: bool = False
 
 
 def _lock_root(run: dict[str, Any]) -> Path:
@@ -189,6 +199,9 @@ def _lock_root(run: dict[str, Any]) -> Path:
         if is_git and toplevel is not None:
             return toplevel
     return project
+
+
+_wait_deadline: ContextVar[float | None] = ContextVar("integration_wait_deadline", default=None)
 
 
 class _RunLockHandle:
@@ -206,7 +219,11 @@ class _RunLockHandle:
     def acquire(self) -> None:
         if self._conn is not None:
             return
-        conn = sqlite3.connect(self._path, timeout=300)
+        deadline = _wait_deadline.get()
+        remaining = 300.0 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("integration wait expired")
+        conn = sqlite3.connect(self._path, timeout=min(remaining, 300.0))
         try:
             conn.execute("BEGIN IMMEDIATE")
         except BaseException:
@@ -241,6 +258,9 @@ def _locked_run_handle(
     handle = _RunLockHandle(lock_dir / f"{lock_name}.sqlite")
     handle.acquire()
     try:
+        deadline = _wait_deadline.get()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("integration wait expired")
         yield ledger.get_run(run_id) or run, handle
     finally:
         handle.release()
@@ -3108,6 +3128,106 @@ def integrate_accepted_tasks(
         return outcome
 
 
+def reverify_integration(
+    run_id: str, expected_state_id: str, expected_spec_digest: str, expected_verify_gen: int,
+    idempotency_key: str, *, ledger: Ledger, paths: OhBrosPaths | None = None,
+    max_parallel_checks: int = 4, expected_intent_revision: int | None = None,
+) -> IntegrationOutcome:
+    """Fence a full verification of the recorded tip. Never enroll new candidates."""
+    from oh_bros.execution.integration_jobs import _renew, _wake
+
+    if not idempotency_key or not idempotency_key.strip() or type(expected_verify_gen) is not int:
+        raise ValueError("idempotency_key and expected_verify_gen required")
+    payload = ["verify_only", run_id, expected_state_id, expected_spec_digest, expected_verify_gen,
+               expected_intent_revision, max_parallel_checks]
+    digest = hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+    paths, ledger = paths or resolve_paths(), copy(ledger)
+    with _locked_run_handle(run_id, ledger, paths) as locked:
+        run, _ = locked
+        if prior := ledger.decision_receipt(run_id, idempotency_key, digest):
+            return IntegrationOutcome(**json.loads(prior))
+        directory = paths.runs_dir / run_id
+        tree = Path(run["integration_worktree"] or ".")
+        if (not run["integration_worktree"] or not tree.is_dir() or _integration_dir_reparse_error(directory)
+                or (not run["base_commit"] and _non_git_worktree_error(Path(run["project_root"]), directory, tree))
+                or is_reparse_or_symlink(tree) or expected_state_id in ("", "unknown")
+                or _integration_state_id(directory, tree, git=bool(run["base_commit"])) != expected_state_id):
+            raise ConflictError("integration_state_changed")
+        logs = [r for r in ledger.list_integrations(run_id) if r["status"] == "merged"]
+        now, jid = utc_now_iso(), uuid.uuid4().hex
+        lease = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+        with ledger._tx(immediate=True) as conn:
+            tasks = ledger.list_tasks(run_id, _conn=conn)
+            writers = _integrated_write_tasks(tasks, {r["task_id"] for r in logs})
+            if (not logs or conn.execute(_ACTIVE_JOB, (run_id,)).fetchone()
+                    or conn.execute("SELECT 1 FROM pending_merge WHERE run_id=?", (run_id,)).fetchone()
+                    or any(t["access"] == "write" and t["state"] == "accepted" and not t["integrated"] for t in tasks)):
+                raise ConflictError("integration_not_ready")
+            if (any(not t["integrated"] or t["state"] != "accepted" or t["intent_stale"]
+                    or t["last_intent_revision"] < run["last_stopping_intent_revision"] for t, _ in writers)
+                    or expected_intent_revision not in (None, run["intent_revision"])
+                    or expected_verify_gen != run["integration_verify_gen"]
+                    or compute_spec_digest([b for _, b in writers]) != expected_spec_digest):
+                raise ConflictError("integration_state_changed")
+            tip = next((t for t, _ in writers if t["task_id"] == logs[-1]["task_id"]), None)
+            if not tip or {t["task_id"] for t, _ in writers} != {r["task_id"] for r in logs}:
+                raise ConflictError("integration_log_changed")
+            batch = dict(task_id=tip["task_id"], revision=tip["revision"], attempt=tip["attempt"],
+                         candidate_digest=compute_task_logged_state_digest(dict(tip, integrated=0)),
+                         post_tip=expected_state_id, verify_scope="full")
+            job = dict(conn.execute("""INSERT INTO integration_jobs(job_id,run_id,idempotency_key,payload_digest,
+                receipt_json,mode,batch_json,intent_revision,requested_state_id,spec_digest,verify_gen,state,
+                owner,lease_until,fence,created_at,updated_at)
+                VALUES (?,?,?,?,'{}','verify_only',?,?,?,?,?,'verifying',?,?,1,?,?) RETURNING *""",
+                (jid, run_id, idempotency_key, digest, json.dumps(batch), run["intent_revision"], expected_state_id,
+                 expected_spec_digest, expected_verify_gen, uuid.uuid4().hex, lease, now, now)).fetchone())
+            ledger._check_job(conn, job)
+            ledger._record_context_change(conn, run_id=run_id, entity_kind="integration_job", entity_id=jid, change_kind="verifying")
+        ledger._integration_job = job
+        stop = Event()
+        heartbeat = Thread(target=_renew, args=(ledger, job, stop), daemon=True)
+        heartbeat.start()
+        _wake(paths)
+        try:
+            for workers in (max_parallel_checks, 1):
+                try:
+                    result = integrate_batch(run_id, ledger=ledger, paths=paths, verify_without_new_merges=True,
+                                             max_parallel_checks=workers, _locked=locked)
+                except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                    result = IntegrationOutcome(verification_passed=False, verification_detail=str(exc),
+                                                infrastructure_timeout=True)
+                if not result.infrastructure_timeout or workers <= 1 or result.conflicts or result.verification_passed:
+                    break
+            receipt = json.dumps(asdict(result))
+            state = "passed" if result.verification_passed else "failed"
+            with ledger._tx(immediate=True) as conn:
+                ledger._check_job(conn, job)
+                if not conn.execute("""UPDATE integration_jobs SET state=?,receipt_json=?,updated_at=?,lease_until=NULL,
+                        failure_kind=? WHERE job_id=? AND (?='failed' OR json_extract(batch_json,'$.verified_fence')=fence)""",
+                        (state, receipt, utc_now_iso(), None if result.verification_passed else "verification_failed", jid, state)).rowcount:
+                    raise ConflictError("integration_proof_missing")
+                conn.execute("INSERT INTO decision_idempotency VALUES (?,?,?,?,?,?)", (run_id, idempotency_key, digest, jid, receipt, now))
+                # Retire only failed checks superseded by a fenced full proof of this same merged revision.
+                if result.verification_passed:
+                    for old in conn.execute("""UPDATE integration_jobs SET state='cancelled',updated_at=?
+                            WHERE run_id=? AND state='failed' AND failure_kind='verification_failed'
+                            AND intent_revision=? AND json_extract(batch_json,'$.post_tip')=?
+                            AND json_extract(batch_json,'$.task_id')=? AND json_extract(batch_json,'$.revision')=?
+                            RETURNING job_id""", (utc_now_iso(), run_id, run["intent_revision"], expected_state_id,
+                                                 tip["task_id"], tip["revision"])):
+                        ledger._record_context_change(conn, run_id=run_id, entity_kind="integration_job",
+                                                      entity_id=old[0], change_kind="cancelled")
+                ledger._record_context_change(conn, run_id=run_id, entity_kind="integration_job", entity_id=jid, change_kind=state)
+            return result
+        except Exception as exc:
+            ledger.transition_integration_job(job, "stale", failure_kind=str(exc)[:200])
+            raise
+        finally:
+            stop.set()
+            heartbeat.join()
+            _wake(paths)
+
+
 def integrate_batch(
     run_id: str,
     *,
@@ -3116,6 +3236,8 @@ def integrate_batch(
     max_parallel_checks: int = 4,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
     release_lock_during_verify: bool = False,
+    verify_without_new_merges: bool = False,
+    _locked: tuple[dict[str, Any], _RunLockHandle] | None = None,
 ) -> IntegrationOutcome:
     """Merge the ready frontier in one pass, then verify the final tree exactly once.
 
@@ -3128,12 +3250,13 @@ def integrate_batch(
     started = time.monotonic()
     waits = _integration_predecessors(ledger, run_id, started)
     with _run_phase_span(ledger, run_id, "integrate", started, waits_on=waits) as span:
-        with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
+        with (nullcontext(_locked) if _locked else _locked_run_handle(run_id, ledger, paths)) as (run, lock_handle):
             outcome = _drain(
                 run,
                 ledger,
                 paths,
                 max_parallel_checks=max_parallel_checks,
+                forbid_new_merges=verify_without_new_merges,
                 verify_without_new_merges=True,
                 parallel_hook=parallel_hook,
                 batch_mode=True,
@@ -3156,6 +3279,7 @@ def _drain(
     defer_verification: bool = False,
     max_parallel_checks: int = 4,
     verify_without_new_merges: bool = False,
+    forbid_new_merges: bool = False,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
     batch_mode: bool = False,
     verify_scope: Literal["auto", "full", "incremental"] = "full",
@@ -3171,6 +3295,18 @@ def _drain(
     attempted: set[str] = set()
     skipped = {row["task_id"] for row in ledger.list_integrations(run_id) if row["status"] == "skipped"}
     int_wt: Path | None = None
+    if isinstance(ledger, Ledger):
+        with ledger._tx() as conn:
+            active = conn.execute(_ACTIVE_JOB, (run_id,)).fetchone()
+            if conn.execute("SELECT 1 FROM pending_merge WHERE run_id=?", (run_id,)).fetchone():
+                raise ConflictError("integration_job_in_flight")
+            if active:
+                if not forbid_new_merges or not ledger._integration_job:
+                    raise ConflictError("integration_job_in_flight")
+                ledger._check_job(conn, ledger._integration_job)
+    if forbid_new_merges and (not outcome.integration_worktree or (run_dir / "integration" / _PENDING_GIT_MERGE_JOURNAL).exists()
+            or any(t["state"] == "accepted" and t["access"] == "write" and not t["integrated"] for t in ledger.list_tasks(run_id))):
+        raise ConflictError("integration_not_ready")
     if base:
         integration_log = ledger.list_integrations(run_id)
         prior_integration = bool(
@@ -3194,7 +3330,7 @@ def _drain(
             for recovered_id in recovered_tasks:
                 if recovered_id not in outcome.merged_tasks:
                     outcome.merged_tasks.append(recovered_id)
-    while True:
+    while not forbid_new_merges:
         tasks = ledger.list_tasks(run_id)
         candidates = []
         satisfied = set()
@@ -4575,6 +4711,10 @@ def _verify_integration(
         if brief_corrupt_error is None
         else "corrupt-brief"
     )
+    if (job := getattr(ledger, "_integration_job", None)) and job["mode"] == "verify_only":
+        batch_mode = True
+        if state_id != job["requested_state_id"] or spec_digest != job["spec_digest"]:
+            raise ConflictError("integration_state_changed")
 
     # Reject a redirected or non-isolated integration directory BEFORE touching ANY file inside
     # `run_dir / "integration"`: a symlink/junction target must never receive deferred/failure
@@ -4977,6 +5117,12 @@ def _verify_integration(
             if ver.unrestored_artifacts:
                 details.append(f"unrestored_artifacts={ver.unrestored_artifacts}")
             outcome.verification_detail = "Integration verification failed (" + ", ".join(details) + ")"
+            failed = [c for c in ver.checks if not c.passed]
+            outcome.infrastructure_timeout = bool(
+                failed and all(c.exit_code == TIMEOUT_EXIT_CODE for c in failed)
+                and set(ver.newly_failed_cases) == {TIMEOUT_CASE}
+                and not (ver.test_tampering_detected or ver.unrestored_artifacts or ver.overlay_errors)
+            )
         if outcome.verification_passed and base:
             expected_head = state_id.removeprefix("git:")
             try:

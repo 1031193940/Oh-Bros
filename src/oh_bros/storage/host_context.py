@@ -285,3 +285,63 @@ def record_host_projection_bytes(paths: OhBrosPaths, run_id: str, *, channel: st
 
 def get_host_projection_bytes(paths: OhBrosPaths, run_id: str) -> dict[str, int]:
     return _projection_bytes(_read(_run_path(paths, run_id))) if run_id.strip() else {}
+
+
+def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    """Make a JSON handoff. Large fields remain addressable through the full run status."""
+    from oh_bros.contracts import TaskBrief
+    from oh_bros.paths import resolve_paths
+    from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
+    from oh_bros.workspace.integrator import _integration_dir_reparse_error, collect_release_gate_evidence
+
+    def digest(value: Any) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    paths = paths or resolve_paths()
+    directory = paths.runs_dir / validate_run_id(run_id)
+    ledger = ledger or Ledger(paths.db_path)
+    run, seq, tasks, _ = ledger._status_snapshot(run_id)
+    if not run:
+        raise ValueError("Unknown run")
+    amendments = json.loads(run["active_amendments_json"])
+    objective_hash = compute_effective_objective_sha256(run["objective"], amendments)
+    if run["effective_objective_sha256"] and objective_hash != run["effective_objective_sha256"]:
+        raise ValueError("Intent digest mismatch")
+    briefs = [TaskBrief.model_validate_json(task["brief_json"]) for task in tasks]
+    frozen = {p for b in briefs for p in b.frozen_paths}
+    pending = [{k: t[k] for k in ("task_id", "revision", "state")} for t in tasks
+               if t["state"] not in ("accepted", "cancelled", "superseded", "findings_logged")
+               or (t["state"] == "accepted" and t["access"] == "write" and not t["integrated"])]
+    with ledger._tx() as conn:
+        pending.extend(dict(j) for j in conn.execute("""SELECT job_id,state FROM integration_jobs
+            WHERE run_id=? AND state NOT IN ('passed','cancelled') ORDER BY rowid""", (run_id,)))
+    proof = directory / "integration/proof.json"
+    if _integration_dir_reparse_error(directory) or _is_link(proof):
+        raise ValueError("Unsafe integration proof path")
+    gate = collect_release_gate_evidence(run, directory, ledger)
+    capsule: dict[str, Any] = dict(run_id=run_id, objective=run["objective"], intent_revision=run["intent_revision"],
+        amendments=amendments, effective_objective_sha256=objective_hash, state_id=gate["state_id"],
+        spec_digest=gate["spec_digest"], verify_gen=run["integration_verify_gen"], proof_ref=None,
+        write_scope=sorted({p for b in briefs if b.access == "write" for p in b.write_scope or ["*"]}),
+        open_items=pending, after_seq=seq)
+    if gate["proof_ok"] and proof.is_file():
+        doc = json.loads(proof.read_text(encoding="utf-8"))
+        if (doc.get("run_id") == run_id and doc.get("integration_state_id") == gate["state_id"]
+                and all(doc.get(k) == capsule[k] for k in ("verify_gen", "spec_digest")) and doc.get("passed") is True):
+            capsule.update(proof_ref=f"{run_id}/integration/proof.json", proof_sha256=digest(doc))
+            frozen.update(doc.get("frozen_paths", []))
+    capsule["frozen_paths"] = sorted(frozen)
+    if ledger.latest_context_change_seq(run_id) != seq or ledger.get_integration_verify_gen(run_id) != capsule["verify_gen"]:
+        raise ValueError("Run changed while building capsule")
+    for key in sorted(("objective", "amendments", "open_items", "write_scope", "frozen_paths"),
+                      key=lambda k: -len(json.dumps(capsule[k]))):
+        if len(json.dumps(capsule)) <= 6000:
+            break
+        capsule[key] = dict(ref=f"status/{run_id}/{key}", sha256=digest(capsule[key]), count=len(capsule[key]))
+    capsule["sha256"] = digest(capsule)
+    return capsule
+
+
+def verify_host_capsule(capsule: Mapping[str, Any], **kwargs: Any) -> bool:
+    """Rebind to authoritative state on resume, including fields omitted from the preview."""
+    return capsule == build_host_capsule(str(capsule["run_id"]), **kwargs)

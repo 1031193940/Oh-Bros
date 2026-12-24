@@ -476,10 +476,29 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     p_st = sub.add_parser("status", help="Show runs or task ledger for a run.")
     p_st.add_argument("--run-id", default=None)
+    p_st.add_argument("--emit-capsule", action="store_true", help="Emit a bounded JSON handoff for --run-id.")
     p_st.add_argument("--json", action="store_true", dest="as_json")
     p_st.add_argument("--save-state", metavar="FILE", help="Save a UTF-8 JSON host snapshot, or - for stdin.")
     p_st.add_argument("--project-root", help="Project root required by --save-state.")
     p_st.add_argument("--objective", help="Run objective for --save-state (defaults to snapshot direction).")
+
+    integrate = sub.add_parser("integrate", help="Drain integration jobs or reverify an exact tip.")
+    integrate.add_argument("run_id")
+    mode = integrate.add_mutually_exclusive_group()
+    mode.add_argument("--drain", action="store_true")
+    mode.add_argument("--reverify", action="store_true")
+    integrate.add_argument("--expected-state-id")
+    integrate.add_argument("--expected-spec-digest")
+    integrate.add_argument("--expected-verify-gen", type=int)
+    integrate.add_argument("--expected-intent-revision", type=int)
+    integrate.add_argument("--idempotency-key")
+    wait = sub.add_parser("wait", help="Take over runnable integration work and await ledger changes.")
+    wait.add_argument("run_id")
+    wait.add_argument("--after-seq", type=int, required=True)
+    wait.add_argument("--job-id")
+    wait.add_argument("--until", help="Comma-separated decision_required,verification_done,failed,completed")
+    wait.add_argument("--timeout", type=float, default=1800)
+    wait.add_argument("--json", action="store_true", dest="as_json")
 
     # autonomous DAG runtime (never applies to the main workspace)
     p_run = sub.add_parser("run", help="Execute a validated partition plan without applying it.")
@@ -658,6 +677,86 @@ def _human_run_summary(
     )
 
 
+def _wait_for_integration(args: argparse.Namespace, ledger: Any, paths: Any) -> int:
+    import math
+    import sqlite3
+    import time
+    from contextlib import closing
+    from datetime import datetime
+
+    from oh_bros.execution.integration_jobs import drain_integration_jobs
+    from oh_bros.workspace.integrator import _wait_deadline
+
+    conditions = {"decision_required", "verification_done", "failed", "completed"}
+    until = set(args.until.split(",")) if args.until is not None else conditions
+    if (until - conditions or not 0 <= args.after_seq < 2**63 or not math.isfinite(args.timeout) or args.timeout < 0):
+        raise ValueError("Invalid wait condition, cursor or timeout")
+    rid, deadline, delay = args.run_id, time.monotonic() + args.timeout, 0.05
+    marker = paths.data_dir / "runtime/integration.wake"
+    with closing(ledger._connect()) as conn:
+        def hint() -> tuple[int, int]:
+            try:
+                stamp = marker.stat().st_mtime_ns
+            except OSError:
+                stamp = 0
+            return stamp, conn.execute("PRAGMA data_version").fetchone()[0]
+
+        while True:
+            before = hint()
+            conn.execute("BEGIN")
+            run = conn.execute("SELECT status,applied_state FROM runs WHERE run_id=?", (rid,)).fetchone()
+            job = conn.execute("""SELECT job_id,state,lease_until FROM integration_jobs WHERE run_id=?
+                AND (? IS NULL OR job_id=?) ORDER BY rowid DESC LIMIT 1""", (rid, args.job_id, args.job_id)).fetchone()
+            if not run or (args.job_id is not None and not job):
+                raise ValueError("Unknown run or job")
+            states = {r[0] for r in conn.execute("SELECT DISTINCT state FROM tasks WHERE run_id=?", (rid,))}
+            events = conn.execute("""SELECT seq,entity_kind,entity_id,change_kind,revision,attempt FROM context_changes
+                WHERE run_id=? AND seq>? ORDER BY seq LIMIT 32""", (rid, args.after_seq)).fetchall()
+            conn.commit()
+            state = job["state"] if job else run["status"]
+            terminal = job and state in ("passed", "failed", "stale", "cancelled")
+            remaining = deadline - time.monotonic()
+            lease = datetime.fromisoformat(job["lease_until"]).timestamp() - time.time() if job and job["lease_until"] else 0
+            if job and not terminal and lease <= 0 and remaining > 0:
+                token = _wait_deadline.set(deadline)
+                try:
+                    drain_integration_jobs(rid, ledger=ledger, paths=paths)
+                except (TimeoutError, sqlite3.OperationalError) as exc:
+                    if not isinstance(exc, TimeoutError) and exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                        raise
+                finally:
+                    _wait_deadline.reset(token)
+                continue
+            reason = ""
+            if terminal and (args.job_id or "verification_done" in until or (state != "passed" and "failed" in until)):
+                reason = "verification_done" if state == "passed" else "failed"
+            elif not args.job_id:
+                if "failed" in until and (run["status"] in ("cancelled", "failed") or states & {"failed", "interrupted"}):
+                    reason = "failed"
+                elif "decision_required" in until and states & {"succeeded", "needs_decision"}:
+                    reason = "decision_required"
+                elif "completed" in until and (run["status"] in ("completed", "completed_ready_for_apply")
+                                               or run["applied_state"] == "applied"):
+                    reason = "completed"
+            if reason or remaining <= 0 or (events and not args.job_id and args.until is None):
+                page: dict[str, Any] = dict(run_id=rid, job_id=job["job_id"] if job else None, state=state,
+                    reason=reason or ("timeout" if remaining <= 0 else "events"), verification_passed=state == "passed" if terminal else None,
+                    after_seq=args.after_seq, events=[])
+                for event in events:
+                    item = dict(event)
+                    if len(json.dumps(item)) > 1024:
+                        item = dict(seq=event["seq"], truncated=True)
+                    candidate = dict(page, after_seq=event["seq"], events=[*page["events"], item])
+                    if len(json.dumps(candidate)) > 2046:
+                        break
+                    page = candidate
+                print(json.dumps(page))
+                return int(page["reason"] in ("failed", "timeout"))
+            if hint() == before:
+                time.sleep(min(delay, max(0, deadline - time.monotonic()), lease if lease > 0 else delay))
+            delay = min(1.0, delay * 2) if hint() == before else 0.05
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -705,11 +804,46 @@ def main(argv: list[str] | None = None) -> int:
             _print_doctor_table(res)
         return 0
 
-    if args.command in ("exec", "apply", "rollback", "run", "resume"):
+    if args.command in ("exec", "apply", "rollback", "run", "resume", "integrate", "wait"):
         # Worker processes must never dispatch / apply / roll back Oh-Bros runs (checked BEFORE any side effect).
         blocked = _guard_or_none(task_id=getattr(args, "task_id", None))
         if blocked is not None:
             return blocked
+
+    if args.command in ("integrate", "wait") or (args.command == "status" and args.emit_capsule):
+        import sqlite3
+        from dataclasses import asdict
+
+        from oh_bros.storage.sqlite_ledger import Ledger
+
+        try:
+            rid = _validate_cli_run_id(args.run_id)
+            paths = resolve_paths()
+            ledger = Ledger(paths.db_path)
+            if args.command == "status":
+                from oh_bros.storage.host_context import build_host_capsule
+
+                print(json.dumps(build_host_capsule(rid, ledger=ledger, paths=paths)))
+                return 0
+            if args.command == "wait":
+                return _wait_for_integration(args, ledger, paths)
+            from oh_bros.execution.integration_jobs import drain_integration_jobs
+            from oh_bros.workspace.integrator import reverify_integration
+
+            if not ledger.get_run(rid):
+                raise ValueError("Unknown run")
+            if not args.reverify:
+                return drain_integration_jobs(rid, ledger=ledger, paths=paths)
+            if not (args.expected_state_id and args.expected_spec_digest and args.idempotency_key and args.expected_verify_gen is not None):
+                raise ValueError("--reverify requires --expected-state-id --expected-spec-digest --expected-verify-gen --idempotency-key")
+            outcome = reverify_integration(rid, args.expected_state_id, args.expected_spec_digest,
+                                          args.expected_verify_gen, args.idempotency_key, ledger=ledger, paths=paths,
+                                          expected_intent_revision=args.expected_intent_revision)
+            print(json.dumps(asdict(outcome)))
+            return int(not outcome.verification_passed)
+        except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+            _cli_error(args.command, exc)
+            return 1
 
     if args.command in ("run", "resume"):
         from oh_bros.runtime import AutonomousDagRuntime

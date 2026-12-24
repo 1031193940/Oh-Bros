@@ -2761,10 +2761,14 @@ def oh_bros_decide(
     tool_idle_timeout_s: StrictInt | None = None,
     reasoning_timeout_s: StrictInt | None = None,
     tool_budget_mode: str | None = None,
+    integration_mode: Literal["sync", "async"] = "sync",
+    idempotency_key: str | None = None,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel` |
     `acknowledge_findings` | `supersede`) with revision CAS.
-    - `accept`: releases write-scope lease and automatically drains topological integration merges!
+    - `accept` integrates synchronously by default. For a non-deferred write, use
+      `integration_mode="async"` with a unique idempotency_key and follow the job_id and
+      after_seq with `oh-bros wait`. A null verification_passed means verification is pending.
     - `continue`: resumes same `(session_id, cwd)` on next `oh-bros exec <task_id>`; pass
       `expand_write_scope=[...]` to extend a write task's scope through the same path/glob, parallel
       lease, and S1-S7 triage gates as `prepare` (upward-only risk ratchet; CRITICAL requires reroute).
@@ -2793,6 +2797,7 @@ def oh_bros_decide(
     """
     return task_ops.decide_task_operation(
         run_id, task_id, revision, decision, feedback=feedback, reroute_agent=reroute_agent,
+        integration_mode=integration_mode, idempotency_key=idempotency_key,
         handoff_mode=handoff_mode, rework_reason=rework_reason, escalate_tier=escalate_tier,
         override_reason=override_reason, defer_integration_verify=defer_integration_verify,
         failure_attribution=failure_attribution, verify_scope=verify_scope,
