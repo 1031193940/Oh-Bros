@@ -11,7 +11,9 @@ from oh_bros import runner
 from oh_bros.contracts import TaskBrief, TaskState
 from oh_bros.quality import verifier
 from oh_bros.quality.blind_review import compute_contract_sha256
-from oh_bros.quality.selfcheck_portal import ReceiptSession
+from oh_bros.quality.selfcheck_portal import ReceiptSession, SelfCheckPortal, _manifest
+from oh_bros.workspace.hydrate import _capture_reparse_target_identity, _create_readonly_link, worktree_venv_bin
+from oh_bros.workspace.project_contract import ProjectContract
 
 
 def test_prompt_and_contract(lab):
@@ -26,10 +28,22 @@ def test_prompt_and_contract(lab):
 
 @pytest.mark.parametrize("case", [
     "pure", "aba", "scope", "forged", "hidden", "replay", "red", "env", "restore", "late",
-    "bugfix", "allowed", "differential", "lock",
+    "bugfix", "allowed", "differential", "lock", "hydrated", "venv_changed", "diagnostic",
 ])
 def test_step8_then_step9(lab, stub_worker, monkeypatch, case):
-    salvage._put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  selfcheck_receipts: true\n")
+    if case == "diagnostic":
+        monkeypatch.setattr(type(runner.get_adapter("codex", paths=lab.paths)), "agent_id", "claude-code")
+        monkeypatch.setattr(runner, "resolve_sandbox_mode", lambda **kw: (runner.SANDBOX_WORKTREE_UNCONFINED, "test"))
+    else:
+        salvage._put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  selfcheck_receipts: true\n")
+    if case in ("hydrated", "venv_changed"):
+        def hydrate(*, work_dir, **kwargs):
+            worktree_venv_bin(work_dir).mkdir(parents=True)
+            (work_dir / ".venv" / ".gitignore").write_text("*\n")
+            (work_dir / ".venv" / "pyvenv.cfg").write_text("version = 3.12\n")
+            return runner.HydrationResult(ok=True)
+
+        monkeypatch.setattr(runner, "hydrate_workspace", hydrate)
     mode = "red_to_green" if case in ("red", "replay") else "must_pass"
     if case == "differential":
         mode = "no_regression"
@@ -61,11 +75,19 @@ def test_step8_then_step9(lab, stub_worker, monkeypatch, case):
         events.append("scope")
         if case == "env":
             monkeypatch.setenv("P1D_ENV", "changed")
+        if case == "venv_changed":
+            (Path((attempt / "cwd").read_text()) / ".venv" / "pyvenv.cfg").write_text("version = 3.13\n")
         return enforce(*args, **kwargs)
 
     def check(cmd, *, cwd, pytest_passed_cases, **kwargs):
         live = Path((attempt / "cwd").read_text())
         events.append("live" if cwd == live else "copy")
+        if case in ("hydrated", "venv_changed") and cwd != live:
+            env = kwargs["extra_env"]
+            assert not (cwd / ".venv").exists()
+            assert env["UV_NO_SYNC"] == "1"
+            assert env["VIRTUAL_ENV"] == env["UV_PROJECT_ENVIRONMENT"] == str(live / ".venv")
+            assert Path(env["PATH"].split(os.pathsep)[0]) == worktree_venv_bin(live)
         if case == "aba" and cwd != live:
             old = (live / "core.py").stat()
             (live / "core.py").write_text("answer = 0")
@@ -102,12 +124,14 @@ def test_step8_then_step9(lab, stub_worker, monkeypatch, case):
             runner.execute_task(tid, paths=lab.paths)
         return
     result = runner.execute_task(tid, paths=lab.paths)
-    assert str(attempt / "SELFCHECK_REQUEST") in stub_worker.turns[0][1]
+    assert (str(attempt / "SELFCHECK_REQUEST") in stub_worker.turns[0][1]) == (case != "diagnostic")
     receipt = lab.db.get_latest_selfcheck_receipt(tid, 1)
     published = json.loads((attempt / "selfcheck_result.json").read_text())
-    assert bool(receipt) == (case not in ("aba", "restore")), published
+    assert bool(receipt) == (case not in ("aba", "restore", "diagnostic")), published
+    if case in ("hydrated", "venv_changed", "diagnostic"):
+        assert published["all_passed"], published
     copies = 2 if added else 1
-    assert events == ["copy"] * copies + ["scope"] + (["live"] * copies if case != "pure" else [])
+    assert events == ["copy"] * copies + ["scope"] + (["live"] * copies if case not in ("pure", "hydrated") else [])
     if case == "scope":
         assert "outside.txt" in result.observed.reverted_violations
     if added:
@@ -117,5 +141,46 @@ def test_step8_then_step9(lab, stub_worker, monkeypatch, case):
         assert replays == [["core.py", "tests/test_new.py"]] * 2
     if case == "forged":
         assert published["all_passed"] and result.state == TaskState.FAILED
-    if case == "pure":
+    if case in ("pure", "hydrated", "diagnostic", "venv_changed"):
         assert result.state == TaskState.SUCCEEDED and result.observed.checks[0].passed
+
+
+def test_node_runtime_is_bound_only_to_source(tmp_path):
+    source, copy = tmp_path / "source", tmp_path / "copy"
+    lock = source / "node_modules" / ".package-lock.json"
+    lock.parent.mkdir(parents=True)
+    lock.write_text('{"version":1}')
+    copy.mkdir()
+    content, witness = _manifest(source, copy)
+    assert not (copy / "node_modules").exists() and _manifest(copy)[0] == content
+    old = lock.stat()
+    lock.write_text('{"version":2}')
+    os.utime(lock, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert _manifest(source)[1] != witness
+
+
+@pytest.mark.parametrize("rel", [".venv", "node_modules", "src/node_modules", "src/link", ".git", ".venv/nested"])
+def test_hydration_link_scope(tmp_path, monkeypatch, rel):
+    tree, attempt, target = (tmp_path / name for name in ("tree", "attempt", "runtime"))
+    attempt.mkdir()
+    target.mkdir()
+    link = tree / rel
+    link.parent.mkdir(parents=True)
+    assert _create_readonly_link(link, target)
+    portal = SelfCheckPortal(attempt)
+    calls = []
+
+    def verify(**kwargs):
+        calls.append(kwargs["work_dir"])
+        assert not (kwargs["work_dir"] / rel).exists()
+        return verifier.VerificationSummary(all_passed=True)
+
+    monkeypatch.setattr("oh_bros.quality.selfcheck_portal.verify_with_frozen_overlay", verify)
+    for approved in (False, True):
+        if approved:
+            portal.hydration_links = {rel: _capture_reparse_target_identity(target)}
+        (attempt / "SELFCHECK_REQUEST").touch()
+        result = portal.poll_and_run(work_dir=tree, project_root=tree, checks=[], contract=ProjectContract(),
+                                     freeze_dir=None, baseline_map={}, extra_env={})
+        expected = approved and rel in (".venv", "node_modules")
+        assert result["all_passed"] == expected and bool(calls) == expected

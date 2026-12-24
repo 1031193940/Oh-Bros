@@ -12,13 +12,15 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import os
 import stat
 import sys
 import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +33,8 @@ from oh_bros.quality.check_plan import build_logical_checks
 from oh_bros.quality.verifier import VerificationSummary, _execution_plan, _resource_bucket, verify_with_frozen_overlay
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import build_isolated_env
-from oh_bros.workspace.isolation import compute_workspace_diff_sha256, is_reparse_or_symlink
+from oh_bros.workspace.hydrate import _is_reparse_stat, build_isolated_env
+from oh_bros.workspace.isolation import _link_identity_matches, compute_workspace_diff_sha256, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.snapshot_evidence import _read_regular_file_bytes_bounded
 
@@ -68,7 +70,41 @@ def _watch_source(root: Path) -> Iterator[None]:
         kernel.FindCloseChangeNotification(handle)
 
 
-def _manifest(root: Path, destination: Path | None = None) -> tuple[str, str]:
+def _runtime_witness(path: Path, links: dict[str, dict[str, Any]]) -> str:
+    linked = is_reparse_or_symlink(path)
+    if linked and not _link_identity_matches(path, links.get(path.name, {})):
+        raise ValueError("Unapproved hydration link")
+    runtime = path.resolve(strict=True)
+    st = runtime.lstat()
+    if not stat.S_ISDIR(st.st_mode) or _is_reparse_stat(st):
+        raise ValueError("Invalid hydration directory")
+    # Real directories remain part of the worktree. Inspect metadata without copying dependencies.
+    pending = [] if linked else [runtime]
+    witness = hashlib.sha256()
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in sorted(entries, key=lambda e: e.name):
+                info = entry.stat(follow_symlinks=False)
+                if _is_reparse_stat(info) or entry.name.casefold() == ".git":
+                    raise ValueError("Cannot isolate redirected paths")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(entry.path))
+                witness.update(_digest(entry.path, info.st_ino, info.st_mode, info.st_size,
+                                       info.st_mtime_ns, info.st_ctime_ns).encode())
+    name = "pyvenv.cfg" if path.name == ".venv" else ".package-lock.json"
+    metadata = ""
+    if os.path.lexists(runtime / name):
+        data, _ = _read_regular_file_bytes_bounded(runtime, name, max_remaining_bytes=64 << 20, eff_max_bytes=64 << 20)
+        if data is None:
+            raise ValueError("Unreadable hydration metadata")
+        metadata = hashlib.sha256(data).hexdigest()
+    return _digest(str(runtime), st.st_dev, st.st_ino, st.st_mtime_ns, witness.hexdigest(), metadata)
+
+
+def _manifest(
+    root: Path, destination: Path | None = None, *, worktree: bool = True,
+    hydration_links: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, str]:
     """Content/mode digest plus source change witnesses, including directory churn and untracked files."""
     entries: list[tuple[str, int, str]] = []
     stamps = []
@@ -77,6 +113,11 @@ def _manifest(root: Path, destination: Path | None = None) -> tuple[str, str]:
         path = pending.pop()
         rel = path.relative_to(root).as_posix()
         st = path.lstat()
+        if worktree and rel in (".venv", "node_modules"):
+            # Bind the runtime to the source receipt only. The private copy must not contain it.
+            digest = _runtime_witness(path, hydration_links or {})
+            stamps.append((rel, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_mode, digest))
+            continue
         if is_reparse_or_symlink(path) or (path.name.casefold() == ".git" and (rel != ".git" or stat.S_ISDIR(st.st_mode))):
             raise ValueError("Cannot isolate redirected paths")
         target = destination / rel if destination else None
@@ -90,6 +131,8 @@ def _manifest(root: Path, destination: Path | None = None) -> tuple[str, str]:
             data, _ = _read_regular_file_bytes_bounded(root, rel, max_remaining_bytes=64 << 20, eff_max_bytes=64 << 20)
             if data is None or len(data) != st.st_size:
                 raise ValueError("Incomplete snapshot")
+            if rel == ".git" and not data.startswith(b"gitdir: "):
+                raise ValueError("Invalid worktree control file")
             digest = hashlib.sha256(data).hexdigest()
             # A linked worktree's control file points back to the live index. Bind it only on the source.
             if target and rel != ".git":
@@ -121,6 +164,8 @@ class Step9Inputs(BaseModel):
         env = build_isolated_env(work_dir=self.work_dir, project_root=self.project_root)
         env.update(effective_allowlist_env(self.project_root, self.contract.verification.env_allowlist, self.extra_env))
         env.update(self.extra_env)
+        if env.get("VIRTUAL_ENV"):
+            env.update(UV_NO_SYNC="1", UV_PROJECT_ENVIRONMENT=env["VIRTUAL_ENV"])
         return env
 
 
@@ -133,6 +178,7 @@ class ReceiptSession:
     fence: str
     spec: str
     issued: SelfCheckReceipt | None = None
+    hydration_links: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def identity(self, inputs: Step9Inputs, tree: str) -> dict[str, str]:
         from oh_bros.workspace.integrator import VERIFICATION_VERSION
@@ -144,7 +190,7 @@ class ReceiptSession:
         plugins = sorted((p.name, p.value, p.dist.version if p.dist else "")
                          for p in importlib.metadata.entry_points(group="pytest11"))
         diff = compute_workspace_diff_sha256(inputs.work_dir, inputs.changed_files)
-        frozen = _manifest(inputs.freeze_dir)[1] if inputs.freeze_dir else _digest(None)
+        frozen = _manifest(inputs.freeze_dir, worktree=False)[1] if inputs.freeze_dir else _digest(None)
         env = _digest(inputs.environment(), sys.executable, sys.version, sys.platform, plugins)
         digest = _digest(inputs.model_dump(mode="json"), env, frozen)
         binding = VerificationBinding(
@@ -197,7 +243,7 @@ class ReceiptSession:
                         or (result.id, result.cmd, result.kind) != (c.original_id, c.cmd, c.kind)
                         or result.kind not in {"behavioral", "static"}):
                     return None
-            identity = self.identity(inputs, _manifest(inputs.work_dir)[1])
+            identity = self.identity(inputs, _manifest(inputs.work_dir, hydration_links=self.hydration_links)[1])
             if all(getattr(r, k) == v for k, v in identity.items()):
                 return summary
         except Exception:
@@ -218,6 +264,7 @@ class SelfCheckPortal:
         self._seq = max(state_seq or 0, result_seq or 0)
         self._last_published_seq = result_seq or 0
         self.session: ReceiptSession | None = None
+        self.hydration_links: dict[str, dict[str, Any]] = {}
         self.isolated = True
         self.integrity_errors: list[str] = []
         self.tampered = False
@@ -312,17 +359,20 @@ class SelfCheckPortal:
                     raise ValueError("No private copy location")
                 with _watch_source(work_dir), tempfile.TemporaryDirectory(dir=parent, prefix=".selfcheck-") as tmp:
                     copy = Path(tmp)
-                    before = _manifest(work_dir)
+                    source_manifest = partial(_manifest, work_dir, hydration_links=self.hydration_links)
+                    before = source_manifest()
                     identity = session.identity(inputs, before[1]) if session else {}
-                    replica = inputs.model_copy(update={"work_dir": copy})
-                    if (_manifest(work_dir, copy) != before or _manifest(copy)[0] != before[0]
-                            or _manifest(work_dir) != before or replica.environment() != inputs.environment()):
+                    runtime = {k: v for k, v in inputs.environment().items()
+                               if k.upper() in {"VIRTUAL_ENV", "UV_NO_SYNC", "UV_PROJECT_ENVIRONMENT", "PATH"}}
+                    replica = inputs.model_copy(update={"work_dir": copy, "extra_env": inputs.extra_env | runtime})
+                    if (source_manifest(copy) != before or _manifest(copy, worktree=False)[0] != before[0]
+                            or source_manifest() != before or replica.environment() != inputs.environment()):
                         raise ValueError("Copy mismatch")
                     summary = verify_with_frozen_overlay(**vars(replica))
                     self.tampered |= summary.test_tampering_detected
                     self.integrity_errors.extend(summary.overlay_errors + summary.unrestored_artifacts)
                     write_text_atomic(log, _SUMMARY.dump_json(summary).decode())
-                    if (_manifest(copy)[0] != before[0] or (copy / ".git").exists() or _manifest(work_dir) != before
+                    if (_manifest(copy, worktree=False)[0] != before[0] or (copy / ".git").exists() or source_manifest() != before
                             or (session and identity != session.identity(inputs, before[1]))):
                         raise ValueError("Candidate changed")
                 if session and seq == self._seq:

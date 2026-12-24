@@ -5745,7 +5745,12 @@ def _run_claimed_attempt(
     receipts = ReceiptSession(ledger, run_id, task_id, attempt, slot_id, brief.model_dump_json()) if receipts_enabled else None
     if selfcheck_portal:
         selfcheck_portal.session = receipts
-        selfcheck_portal.isolated = confined
+        selfcheck_portal.isolated = not (
+            ws.mode == "direct" or attempt_dir.parent.resolve().is_relative_to(ws.work_dir.resolve())
+        )
+        selfcheck_portal.hydration_links = hydration.allowed_reparse_target_identities
+        if receipts:
+            receipts.hydration_links = selfcheck_portal.hydration_links
     accepting = False
 
     def _step9_inputs(obs: WorkspaceObservation) -> Step9Inputs:

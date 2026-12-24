@@ -47,6 +47,15 @@ def test_before_name_dedup():
         assert len(plan(checks, **{checks[0].logical_id: replace(LAUNCH, **field)})) == 10
 
 
+def test_no_regression_without_baseline():
+    physical, = plan(build_logical_checks([("task", ac("no_regression"))]))
+    for rc, failed, expected in [(0, [], True), (0, ["case"], False), (1, ["case"], False)]:
+        result, = fan_out_physical_result(
+            physical, dict(exit_code=rc, failed_cases=failed), baseline={}, restore_ok=True,
+        )
+        assert result.passed is expected and result.baseline_exit_code is None
+
+
 def test_witnesses():
     modes = ["must_pass", "red_to_green", "red_to_green", "no_regression", "no_regression", "expect_red"]
     items = [(str(i), ac(mode)) for i, mode in enumerate(modes)]

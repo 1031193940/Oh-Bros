@@ -1,5 +1,8 @@
 """Exercise real review delivery, FULL proof production and replay checkpoints."""
 import json
+import os
+import sys
+from pathlib import Path
 
 import pytest
 import test_p0_review_replay_spec as spec
@@ -10,6 +13,7 @@ from oh_bros import runner
 from oh_bros.contracts import TaskBrief
 from oh_bros.paths import resolve_paths
 from oh_bros.quality import blind_review, review_replay as replay, verifier
+from oh_bros.quality.replay_import_guard import ReplayImportGuard
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.quality.review_orchestrator import extract_coverage_criterion_ids, extract_failing_finding_criterion_ids
 from oh_bros.workspace import integrator as hub
@@ -105,6 +109,53 @@ def test_submit(db, tmp_path, monkeypatch, native, as_json, scenario):
         assert not calls and receipt["source"] == "integration_observation" and receipt["binding_sha256"]
     else:
         assert len(calls) == 1 and calls[0]["exec_cwd"] != tree and receipt["source"] == "replay"
+
+
+@pytest.mark.parametrize("guard_error", [None, "did not load", "violation"])
+def test_frozen_task_replay_uses_source_venv_and_guard(db, tmp_path, monkeypatch, guard_error):
+    paths = resolve_paths()
+    root = spec._plain_project(tmp_path)
+    tree = tmp_path / "candidate"
+    (tree / "tests").mkdir(parents=True)
+    (tree / "tests" / "test_gate.py").write_text("print('passed')\n")
+    (tree / ".venv").mkdir()
+    (root / ".venv").mkdir()
+    base = "c" * 40
+    frozen = verifier.freeze_test_paths(source_root=tree, run_dir=paths.runs_dir / spec.RUN,
+                                        frozen_paths=["tests/**"], base_commit=base)
+    assert frozen is not None
+    tid, brief = spec._target_task(db, root, request_id="frozen-env", check=f'"{sys.executable}" tests/test_gate.py',
+                                   frozen_paths=["tests/**"])
+    db.set_task_base_commit_used(tid, base)
+    db.set_task_paths(tid, worktree_path=str(tree))
+    guards = []
+
+    def verify(**kwargs):
+        copy, env = kwargs["work_dir"], kwargs["extra_env"]
+        assert copy != tree and not (copy / ".venv").exists() and kwargs["freeze_dir"] == frozen
+        assert env["UV_NO_SYNC"] == "1"
+        assert env["VIRTUAL_ENV"] == env["UV_PROJECT_ENVIRONMENT"] == str(tree / ".venv")
+        guard, imports = map(Path, env["PYTHONPATH"].split(os.pathsep))
+        assert imports == copy and (guard / "sitecustomize.py").is_file()
+        guards.append(guard)
+        return verifier.verify_with_frozen_overlay(**kwargs)
+
+    monkeypatch.setattr(replay, "verify_with_frozen_overlay", verify)
+    if guard_error == "did not load":
+        monkeypatch.setattr(ReplayImportGuard, "was_loaded", lambda self: False)
+    elif guard_error == "violation":
+        monkeypatch.setattr(ReplayImportGuard, "read_violation", lambda self: "blocked import")
+    receipt, = replay.replay_cited_frozen_checks(
+        run_id=spec.RUN, task_id="review", review_target=tid, review_text="Verdict: fail\nAC-1 regressed.",
+        review_verdict="fail", findings=[spec.ParsedFinding(severity="high", criterion_id="AC-1")],
+        review_meta={"spec_digest": blind_review.compute_spec_digest([brief]), "diff_sha256": spec.DIFF_SHA},
+        ledger=db, paths=paths, project_root=root,
+    )
+    if guard_error:
+        assert receipt.verdict == "inconclusive" and guard_error in receipt.excerpt, receipt.excerpt
+    else:
+        assert receipt.verdict == "contradicted", receipt.excerpt
+    assert len(guards) == 1 and not guards[0].exists()
 
 
 def test_checkpoint(db, tmp_path, monkeypatch):

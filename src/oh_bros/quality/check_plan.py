@@ -132,9 +132,7 @@ def fan_out_physical_result(
         targets.update(extra)
         mode = check.resolved_mode
         passed = rc == 0 and not failed
-        if mode == "no_regression" and rc == 0:
-            passed = passed and base_rc is not None
-        elif mode == "no_regression":
+        if mode == "no_regression" and rc != 0:
             passed = (0 < rc == base_rc and rc != TIMEOUT_EXIT_CODE and not is_launch_failure(rc, output)
                       and TIMEOUT_CASE not in prior and bool(failed) and failed <= prior)
         elif mode == "red_to_green":

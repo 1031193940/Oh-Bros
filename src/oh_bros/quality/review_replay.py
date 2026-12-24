@@ -1700,12 +1700,13 @@ def _run_replay_check(
     contract: ProjectContract,
     freeze_dir: Path | None,
     isolated_workspace: bool = False,
+    source_work_dir: Path | None = None,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> tuple[int, str, list[str]]:
     """Execute one approved check in `exec_cwd` with tree-state hygiene and frozen-test overlay.
 
-    Returns `(exit_code, output, tampered_files)`. When `isolated_workspace` is true (`workspace_diff`)
+    Returns `(exit_code, output, tampered_files)`. When `isolated_workspace` is true
     the tree is a throw-away copy: it is deleted by the caller, the live project root is never a
     capture/restore target, and the replay env is built by `verifier._replay_env` so `UV_NO_SYNC=1`
     is forced and the repo `.venv` is reused read-only. `PYTHONPATH` is replaced by the isolated
@@ -1720,12 +1721,15 @@ def _run_replay_check(
     deadline = replay_deadline(deadline)
     if check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S) <= 0:
         return TIMEOUT_EXIT_CODE, "Replay cancelled or deadline expired", []
+    guard = None
+    replay_env = None
+    state = None
     if isolated_workspace:
         bypass = command_bypasses_import_guard(cmd)
         if bypass is not None:
             raise ValueError(bypass)
         replay_env = _replay_env(
-            work_dir=exec_cwd,
+            work_dir=source_work_dir or exec_cwd,
             project_root=project_root,
             tree=exec_cwd,
             extra_env=None,
@@ -1742,40 +1746,17 @@ def _run_replay_check(
             venv_root=venv_root,
             base_dir=_resolve_replay_tmp_dir(project_root),
         )
-        try:
+    else:
+        state = capture_tree_state(exec_cwd)
+    try:
+        if guard is not None and replay_env is not None:
             for key in [key for key in replay_env if key.casefold() == "pythonpath"]:
                 replay_env.pop(key, None)
             replay_env["PYTHONPATH"] = build_isolated_pythonpath(
                 guard_dir=guard.guard_dir,
                 exec_cwd=exec_cwd,
             )
-            rc, output, _failed_cases = run_trusted_check_command(
-                cmd,
-                cwd=exec_cwd,
-                project_root=project_root,
-                env_allowlist=list(contract.verification.env_allowlist),
-                extra_env=replay_env,
-                timeout_s=check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S),
-                deadline=deadline, cancel=cancel,
-            )
-            violation = guard.read_violation()
-            if violation is not None:
-                raise ValueError(
-                    f"replay import guard violation: {violation or 'blocked import'}"
-                )
-            if (
-                run_trusted_check_command is _DEFAULT_RUN_TRUSTED_CHECK
-                and command_invokes_python(cmd)
-                and rc != TIMEOUT_EXIT_CODE
-                and not is_launch_failure(rc, output)
-                and not guard.was_loaded()
-            ):
-                raise ValueError("replay import guard did not load for python check")
-            return rc, output, []
-        finally:
-            guard.cleanup()
-    state = capture_tree_state(exec_cwd)
-    try:
+        tampered = []
         if freeze_dir is not None:
             summary = verify_with_frozen_overlay(
                 work_dir=exec_cwd,
@@ -1787,6 +1768,7 @@ def _run_replay_check(
                 ],
                 contract=contract,
                 freeze_dir=freeze_dir,
+                extra_env=replay_env,
                 deadline=deadline, cancel=cancel,
             )
             result = next((check for check in summary.checks if check.id == criterion_id), None)
@@ -1803,18 +1785,37 @@ def _run_replay_check(
                     + ", ".join(summary.unrestored_artifacts)[:200]
                 )
             tampered = list(summary.tampered_files) if summary.test_tampering_detected else []
-            return result.exit_code, result.excerpt, tampered
-        rc, output, _failed_cases = run_trusted_check_command(
-            cmd,
-            cwd=exec_cwd,
-            project_root=project_root,
-            env_allowlist=list(contract.verification.env_allowlist),
-            timeout_s=check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S),
-            deadline=deadline, cancel=cancel,
-        )
-        return rc, output, []
+            rc, output = result.exit_code, result.excerpt
+        else:
+            rc, output, _failed_cases = run_trusted_check_command(
+                cmd,
+                cwd=exec_cwd,
+                project_root=project_root,
+                env_allowlist=list(contract.verification.env_allowlist),
+                extra_env=replay_env,
+                timeout_s=check_remaining(deadline, cancel, _REPLAY_TIMEOUT_S),
+                deadline=deadline, cancel=cancel,
+            )
+        if guard is not None:
+            violation = guard.read_violation()
+            if violation is not None:
+                raise ValueError(
+                    f"replay import guard violation: {violation or 'blocked import'}"
+                )
+            if (
+                run_trusted_check_command is _DEFAULT_RUN_TRUSTED_CHECK
+                and command_invokes_python(cmd)
+                and rc != TIMEOUT_EXIT_CODE
+                and not is_launch_failure(rc, output)
+                and not guard.was_loaded()
+            ):
+                raise ValueError("replay import guard did not load for python check")
+        return rc, output, tampered
     finally:
-        restore_tree_state(state)
+        if guard is not None:
+            guard.cleanup()
+        if state is not None:
+            restore_tree_state(state)
 
 
 def _receipt(
@@ -2675,7 +2676,8 @@ def replay_cited_frozen_checks(
                 project_root=project_root,
                 contract=contract,
                 freeze_dir=freeze_dir,
-                isolated_workspace=copy is not None and freeze_dir is None,
+                isolated_workspace=copy is not None,
+                source_work_dir=exec_cwd,
                 deadline=item_deadline, cancel=cancel,
             )
         except (TimeoutError, subprocess.TimeoutExpired):
