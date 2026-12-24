@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, Unpack
@@ -137,6 +138,18 @@ class AdapterCapabilities:
     supports_history_proxy: bool = False
     read_only_offline_enforced: bool = False
     usage_semantics: AdapterUsageSemantics | None = None
+    supports_native_prefix_cache: bool = False
+
+
+def build_stable_prefix_prompt(static_prefix_blocks: Sequence[str], dynamic_suffix_blocks: Sequence[str]) -> str:
+    """Render one authorized trust domain. Only the static blocks may contain instructions.
+
+    Callers select immutable blocks per tenant/model/policy. No session or reviewer state is retained.
+    """
+    from oh_bros.quality.report_parser import _escape_upstream_close
+
+    suffix = [f"<upstream untrusted>\n{_escape_upstream_close(block)}\n</upstream>" for block in dynamic_suffix_blocks]
+    return "\n\n".join([*static_prefix_blocks, *suffix])
 
 
 def adapter_usage_semantics(adapter: Any) -> AdapterUsageSemantics | None:

@@ -553,6 +553,16 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_run ON usage_events(run_id, task_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_usage_lifecycle ON usage_events(lifecycle_id, phase_id);
 
+CREATE TABLE IF NOT EXISTS evidence_delivery (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL, role TEXT NOT NULL, session_key TEXT NOT NULL, counter_epoch INTEGER NOT NULL,
+    strategy TEXT NOT NULL, source_digest TEXT NOT NULL, rel_path TEXT, start_line INTEGER, end_line INTEGER,
+    token_span_start INTEGER, token_span_end INTEGER, delivered_mode TEXT NOT NULL,
+    transport_confirmed INTEGER NOT NULL DEFAULT 0, usage_event_id INTEGER, metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_run ON evidence_delivery(run_id, task_id, attempt);
+
 CREATE TABLE IF NOT EXISTS usage_watermarks (
     source TEXT NOT NULL, adapter TEXT NOT NULL, session_key TEXT NOT NULL,
     counter_epoch INTEGER NOT NULL, counter_stream TEXT NOT NULL,
@@ -5716,6 +5726,33 @@ class Ledger:
             return receipt
 
     # ── Usage snapshots and cross-attempt watermarks ───────────────────────
+
+    def record_evidence_delivery(
+        self, *, run_id: str, task_id: str, attempt: int, role: str, session_key: str, counter_epoch: int = 0,
+        strategy: str, source_digest: str, delivered_mode: str, rel_path: str | None = None,
+        start_line: int | None = None, end_line: int | None = None, token_span_start: int | None = None,
+        token_span_end: int | None = None, transport_confirmed: bool = False, usage_event_id: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Append a host receipt with half-open provider token bounds and sanitized metadata."""
+        with self._tx(immediate=True) as conn:
+            cursor = conn.execute(
+                """INSERT INTO evidence_delivery
+                   (run_id,task_id,attempt,role,session_key,counter_epoch,strategy,source_digest,rel_path,
+                    start_line,end_line,token_span_start,token_span_end,delivered_mode,transport_confirmed,
+                    usage_event_id,metadata_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id, task_id, attempt, role, session_key, counter_epoch, strategy, source_digest, rel_path,
+                 start_line, end_line, token_span_start, token_span_end, delivered_mode, transport_confirmed is True,
+                 usage_event_id, json.dumps(dict(metadata or {}), sort_keys=True), utc_now_iso()),
+            )
+            assert cursor.lastrowid is not None
+            return cursor.lastrowid
+
+    def list_evidence_deliveries(self, run_id: str, *, task_id: str | None = None) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM evidence_delivery WHERE run_id=? AND (? IS NULL OR task_id=?) ORDER BY id",
+                                (run_id, task_id, task_id))
+            return [dict(row) for row in rows]
 
     def record_usage_event_with_watermark(self, event: UsageEvent) -> bool:
         """Return False for a duplicate. Isolated events retain only raw evidence."""

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -380,6 +382,136 @@ def _usage_accountable(row: Mapping[str, Any]) -> bool:
             and row.get("counter_scope") != "partial_steps"
             and all(isinstance(row.get(k), int) and not isinstance(row.get(k), bool) and row[k] >= 0
                     for k in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "net_tokens")))
+
+
+def compute_evidence_delivery_savings(
+    ledger: _AuditSource, *, baseline_run_id: str, candidate_run_id: str,
+) -> dict[str, int]:
+    """Positive savings, bounded by complete worker usage deltas, including retries and output.
+
+    Pair host receipts by metadata.pair_id and source. A duplicate -> omitted establishes
+    eligibility for later cache_read -> omitted at that position. C full -> cache_hit requires
+    explicit enabled metadata. For B, pair each original_task_id and its proof_digest, then
+    charge the entire task trajectories once, irrespective of receipt multiplicity.
+    """
+    runs = (baseline_run_id, candidate_run_id)
+    result = dict.fromkeys(("s8_a_first_input", "s8_a_cached_reads", "s8_b_total", "s8_b_net",
+                            "s8_c_cache_shift", "total_tokens_saved", "net_tokens_saved"), 0)
+    with _audit_connection(ledger) as conn:
+        usage = _query_rows(conn, "SELECT * FROM usage_events WHERE run_id IN (?,?) AND source='worker'", runs)
+        receipts = _query_rows(conn, "SELECT * FROM evidence_delivery WHERE run_id IN (?,?) ORDER BY usage_event_id", runs)
+    events = {u["id"]: u for u in usage}
+    if (baseline_run_id == candidate_run_id or {u["run_id"] for u in usage} != set(runs)
+            or any(not _usage_accountable(u) or not u["lifecycle_id"] for u in usage)):
+        return result
+
+    def delta(rows: list[dict[str, Any]], field: str) -> int:
+        return sum(r[field] if r["run_id"] == baseline_run_id else -r[field] for r in rows)
+
+    pairs: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    identity = ("run_id", "task_id", "attempt", "session_key", "counter_epoch")
+    for row in receipts:
+        try:
+            meta = json.loads(row["metadata_json"])
+        except (ValueError, TypeError):
+            continue
+        event = events.get(row["usage_event_id"])
+        if (not event or any(row[k] != event[k] for k in identity) or row["transport_confirmed"] != 1
+                or not row["source_digest"] or row["role"] not in ("implement", "worker")
+                or not isinstance(meta, dict) or not isinstance(meta.get("pair_id"), str) or not meta["pair_id"]
+                or meta.get("bypass_reason") is not None or meta.get("session_active", True) is not True):
+            continue
+        original = meta.get("original_task_id", row["task_id"])
+        if not isinstance(original, str) or not original:
+            continue
+        row["meta"] = meta
+        row["event"] = event
+        key = (row["strategy"], meta["pair_id"], original, event["adapter"], event["phase_id"],
+               row["source_digest"], row["rel_path"], row["start_line"], row["end_line"])
+        pairs[key].append(row)
+
+    trajectories: dict[str, set[str]] = {run: set() for run in runs}
+    matched = 0
+    spans = []
+    for key, rows in pairs.items():
+        if len(rows) != 2 or {r["run_id"] for r in rows} != set(runs):
+            continue
+        a, b = sorted(rows, key=lambda r: r["run_id"] == candidate_run_id)
+        strategy, _, original, *_ = key
+        if strategy == "S8-B":
+            proof = a["meta"].get("proof_digest")
+            if (a["task_id"] == original and isinstance(proof, str) and proof and proof == b["meta"].get("proof_digest")
+                    and a["delivered_mode"] == "full" and b["delivered_mode"] == "merged"):
+                matched += 2
+                for r in rows:
+                    trajectories[r["run_id"]].add(r["task_id"])
+        elif (a["task_id"] == b["task_id"] == original and a["attempt"] == b["attempt"]
+              and strategy in ("S8-A", "S8-C")):
+            spans.append((a, b))
+
+    claimed: set[int] = set()
+    if (matched == sum(r["strategy"] == "S8-B" for r in receipts)
+            and len(trajectories[baseline_run_id]) > len(trajectories[candidate_run_id]) > 0):
+        trace = [u for u in usage if u["task_id"] in trajectories[u["run_id"]]]
+        if sum(1 if u["run_id"] == baseline_run_id else -1 for u in trace) > 0:
+            claimed = {u["id"] for u in trace}
+            result["s8_b_total"] = delta(trace, "total_tokens")
+            result["s8_b_net"] = delta(trace, "net_tokens")
+
+    # A request can have several spans, but its provider delta has only one budget.
+    partners: dict[int, int] = {}
+    used: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    first: dict[tuple[Any, ...], tuple[int, int]] = {}
+    spent: dict[tuple[int, str], int] = defaultdict(int)
+    for a, b in sorted(spans, key=lambda pair: pair[0]["usage_event_id"]):
+        left, right = a["event"], b["event"]
+        i, j = left["id"], right["id"]
+        lo, hi = a["token_span_start"], a["token_span_end"]
+        if (i in claimed or j in claimed or partners.get(i, j) != j or partners.get(j, i) != i
+                or not isinstance(lo, int) or not isinstance(hi, int) or not 0 <= lo < hi <= left["input_tokens"]
+                or (lo, hi) != (b["token_span_start"], b["token_span_end"])
+                or any(lo < end and start < hi for start, end in used.get(i, []))):
+            continue
+        inputs = left["input_tokens"] - right["input_tokens"]
+        cached = left["cached_input_tokens"] - right["cached_input_tokens"]
+        position = (a["task_id"], a["attempt"], a["session_key"], a["counter_epoch"], b["session_key"],
+                    b["counter_epoch"], a["source_digest"], a["rel_path"], a["start_line"], a["end_line"], lo, hi)
+        if a["strategy"] == "S8-A" and b["delivered_mode"] == "omitted":
+            if a["delivered_mode"] == "duplicate" and position not in first:
+                bucket, limit = "s8_a_first_input", inputs - cached
+            elif a["delivered_mode"] == "cache_read" and position in first:
+                prev_i, prev_j = first[position]
+                if i <= prev_i or j <= prev_j:
+                    continue
+                bucket, limit = "s8_a_cached_reads", cached
+            else:
+                continue
+            limit = min(limit - spent[i, bucket], inputs - spent[i, "input"])
+        elif (a["strategy"] == "S8-C" and inputs == 0 and left["output_tokens"] == right["output_tokens"]
+              and a["delivered_mode"] == "full" and b["delivered_mode"] == "cache_hit"
+              and b["meta"].get("enabled") is True):
+            bucket, limit = "s8_c_cache_shift", -cached - spent[i, "s8_c_cache_shift"]
+        else:
+            continue
+        amount = min(hi - lo, limit)
+        if amount > 0:
+            if bucket == "s8_a_first_input":
+                first[position] = (i, j)
+            partners[i], partners[j] = j, i
+            used[i].append((lo, hi))
+            spent[i, bucket] += amount
+            spent[i, "input"] += amount
+            result[bucket] += amount
+    # Limit each pair independently before applying the run-wide cap for extra calls.
+    total, net = result["s8_b_total"], result["s8_b_net"]
+    for i in used:
+        request = [events[i], events[partners[i]]]
+        cold = spent[i, "s8_a_first_input"]
+        total += min(cold + spent[i, "s8_a_cached_reads"], delta(request, "total_tokens"))
+        net += min(cold + spent[i, "s8_c_cache_shift"], delta(request, "net_tokens"))
+    result["total_tokens_saved"] = max(0, min(total, delta(usage, "total_tokens")))
+    result["net_tokens_saved"] = max(0, min(net, delta(usage, "net_tokens")))
+    return result
 
 
 def _reconcile_tags(row: Mapping[str, Any]) -> tuple[tuple[Any, ...], ...]:

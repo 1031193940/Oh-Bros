@@ -62,6 +62,21 @@ def _kernel32() -> Any:
     return _KERNEL32
 
 
+class DeliveredInterval(BaseModel, frozen=True):
+    """One-based inclusive body lines bound to the whole file's byte digest."""
+    rel_path: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    content_sha256: str
+    ref: str = Field(min_length=1)
+
+
+class EvidenceRead(BaseModel):
+    text: str
+    delivered_manifest: list[DeliveredInterval]
+    omitted: list[DeliveredInterval]
+
+
 class ContextPack(BaseModel):
     """Deterministic host-verified workspace context pack embedded into worker prompts."""
 
@@ -69,6 +84,7 @@ class ContextPack(BaseModel):
     base_commit: str
     included_files: list[str] = Field(default_factory=list)
     deliveries: list[FileDelivery] = Field(default_factory=list)
+    delivered_manifest: list[DeliveredInterval] = Field(default_factory=list)
     symbol_definitions: list[dict[str, Any]] = Field(default_factory=list)
     symbol_callers: list[dict[str, Any]] = Field(default_factory=list)
     grading_checks: list[dict[str, Any]] = Field(default_factory=list)
@@ -516,6 +532,51 @@ def _read_text_safe(
 ) -> str | None:
     result = _read_text_with_meta_safe(work_dir, work_resolved, rel, max_bytes=max_bytes)
     return result[0] if result is not None else None
+
+
+def read_evidence_interval(
+    work_dir: Path, rel_path: str, *, delivered_manifest: Sequence[DeliveredInterval],
+    start_line: int | None = None, end_line: int | None = None, force_full: bool = False,
+    transport_confirmed: bool = False, session_active: bool = True, bypass_reason: str | None = None,
+) -> EvidenceRead:
+    """Pass only confirmed body receipts from this attempt, tree, session and epoch.
+
+    Any bypass reason (review, mandatory evidence, first read, cross-family, etc.) disables reuse.
+    Returned intervals describe actual text in order. Omitted references are never new receipts.
+    """
+    rel = _normalize_rel(rel_path)
+    if not rel or rel_path.strip().startswith(("/", "\\")) or "\x00" in rel:
+        raise ValueError("invalid evidence path")
+    start = 1 if start_line is None else start_line
+    if start < 1 or (end_line is not None and end_line < start):
+        raise ValueError("invalid evidence interval")
+    body = _read_text_with_meta_safe(work_dir, work_dir.resolve(), rel, max_bytes=sys.maxsize)
+    if body is None:
+        raise ValueError("unavailable evidence")
+    text, digest, _ = body
+    lines = text.splitlines(keepends=True)
+    end = min(end_line or len(lines), len(lines))
+    sent: list[DeliveredInterval] = []
+    omitted: list[DeliveredInterval] = []
+    parts: list[str] = []
+
+    def emit(lo: int, hi: int) -> None:
+        if lo <= hi:
+            parts.append("".join(lines[lo - 1:hi]))
+            sent.append(DeliveredInterval(rel_path=rel, start_line=lo, end_line=hi, content_sha256=digest,
+                                          ref=f"{rel}:{lo}-{hi}@{digest}"))
+
+    if transport_confirmed is True and session_active is True and not force_full and bypass_reason is None:
+        matches = (d for d in delivered_manifest if isinstance(d, DeliveredInterval) and d.rel_path == rel
+                   and d.content_sha256 == digest and d.end_line <= len(lines))
+        for d in sorted(matches, key=lambda item: item.start_line):
+            lo, hi = max(start, d.start_line), min(end, d.end_line)
+            if lo <= hi:
+                emit(start, lo - 1)
+                omitted.append(d.model_copy(update={"start_line": lo, "end_line": hi}))
+                start = hi + 1
+    emit(start, end)
+    return EvidenceRead(text="".join(parts), delivered_manifest=sent, omitted=omitted)
 
 
 def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:
@@ -974,6 +1035,11 @@ def build_context_pack(
     pack = ContextPack(
         pack_id=pack_id, base_commit=str(base_commit or ""), included_files=included_files,
         deliveries=deliveries,
+        delivered_manifest=[
+            DeliveredInterval(rel_path=d.path, start_line=1, end_line=len(file_bodies[d.path][0].splitlines()),
+                              content_sha256=d.content_sha256, ref=f"{pack_id}:{d.path}")
+            for d in deliveries if d.representation == "full" and d.content_sha256 and file_bodies[d.path][0]
+        ],
         symbol_definitions=symbol_definitions, symbol_callers=symbol_callers,
         grading_checks=grading_checks, baseline_excerpts=baseline_dict,
         rendered_markdown=rendered, char_count=len(rendered), truncated=truncated, cache_hit=False,

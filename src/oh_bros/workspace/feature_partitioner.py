@@ -10,7 +10,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -84,6 +84,11 @@ class ModuleSlice(BaseModel):
     @classmethod
     def _validate_timeouts(cls, value: Any) -> int | None:
         return _coerce_optional_int(value, field_name="timeout", allow_zero=False)
+
+
+class _CoalescedSlice(ModuleSlice):
+    # Original criterion IDs remain the evidence keys, including for command-less checks.
+    originals: dict[str, ModuleSlice]
 
 
 class ContractStageSpec(BaseModel):
@@ -386,3 +391,69 @@ def validate_and_partition_feature(
         wave_count=wave_count,
         max_parallelism=max_parallelism,
     )
+
+
+def coalesce_homogeneous_micro_slices(
+    slices: Sequence[ModuleSlice], *, max_changed_lines: int = 500, estimated_lines: Mapping[str, int] | None = None,
+) -> list[ModuleSlice]:
+    """Coalesce explicitly marked, non-conflicting micro-doc or micro-config edits within a directory.
+
+    The planner's profile attests segment independence. Never infer it from small estimates alone.
+    """
+    original = list(slices)
+    suffixes = {"micro-doc": (".md", ".mdx", ".rst", ".txt", ".adoc"),
+                "micro-config": (".yaml", ".yml", ".toml", ".json", ".ini", ".cfg")}
+    if not estimated_lines or type(max_changed_lines) is not int or max_changed_lines <= 0:
+        return original
+    groups: dict[tuple[str, str], list[ModuleSlice]] = {}
+    try:
+        _validate_slice_ids(original)
+        scopes = _normalize_slice_scopes(original)
+        for item in original:
+            profile = item.task_profile or ""
+            paths = scopes[item.slice_id.strip()]
+            if (profile not in suffixes or not paths or isinstance(item, _CoalescedSlice)
+                    or item.role != TaskRole.IMPLEMENT or item.access != AccessMode.WRITE
+                    or any(not p.lower().endswith(suffixes[profile]) or any(c in p for c in _GLOB_CHARS) for p in paths)
+                    or len({posixpath.dirname(p) for p in paths}) != 1):
+                continue
+            groups.setdefault((profile, posixpath.dirname(paths[0])), []).append(item)
+        owners: dict[str, str] = {}
+        merged: dict[str, ModuleSlice] = {}
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            first = group[0]
+            ids = {s.slice_id.strip() for s in group}
+            sizes = [estimated_lines.get(key, 0) for key in ids]
+            if any(type(n) is not int or n <= 0 for n in sizes) or sum(sizes) > max_changed_lines:
+                return original
+            # Matching incoming AND outgoing edges prevents introducing new ordering or hiding overlaps.
+            varying = {"slice_id", "goal", "summary", "write_scope", "acceptance_criteria", "frozen_paths"}
+            if any(s.model_dump(exclude=varying) != first.model_dump(exclude=varying) for s in group):
+                return original
+            if any(0 < len(ids.intersection(d.strip() for d in peer.depends_on)) < len(ids) for peer in original):
+                return original
+            checks = [ac for s in group for ac in s.acceptance_criteria]
+            scope = list(dict.fromkeys(p for s in group for p in scopes[s.slice_id.strip()]))
+            frozen = list(dict.fromkeys(p for s in group for p in s.frozen_paths))
+            requirements = [{(a.mode, a.kind, bool(a.check)) for a in s.acceptance_criteria} for s in group]
+            if (len({ac.id.strip() for ac in checks if ac.id.strip()}) != len(checks)
+                    or any(req != requirements[0] for req in requirements)
+                    or (frozen and scopes_overlap(scope, frozen))):
+                return original
+            owner = first.slice_id.strip()
+            owners.update(dict.fromkeys(ids, owner))
+            merged[owner] = _CoalescedSlice(**first.model_dump(exclude=varying), slice_id=owner,
+                goal="\n".join(f"[{s.slice_id}] {s.goal}" for s in group), summary=first.summary,
+                write_scope=scope, acceptance_criteria=checks, frozen_paths=frozen,
+                originals={s.slice_id: s.model_copy(deep=True) for s in group})
+        if not merged:
+            return original
+        candidate = [merged.get(s.slice_id.strip(), s) for s in original
+                     if s.slice_id.strip() not in owners or s.slice_id.strip() in merged]
+        candidate = [s.model_copy(update={"depends_on": list(dict.fromkeys(owners.get(d.strip(), d) for d in s.depends_on))})
+                     for s in candidate]
+        return validate_and_partition_feature(run_id="", project_root=".", objective="", slices=candidate).stage1_slices
+    except ValueError:
+        return original
