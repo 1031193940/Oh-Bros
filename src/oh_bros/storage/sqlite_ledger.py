@@ -40,6 +40,7 @@ from oh_bros.contracts import (
     CircuitBreakerRecord,
     DecisionKind,
     FailureKind,
+    IntegrationObservationRecord,
     RiskLevel,
     TaskBrief,
     TaskExecutionResult,
@@ -4852,6 +4853,7 @@ class Ledger:
         self, run_id: str, *, integration_state_id: str, spec_digest: str, passed: bool,
         checks: list[dict[str, Any]], detail: str = "", verification_level: str = "full",
         expected_gen: int | None = None,
+        observations: Sequence[dict[str, Any]] | None = None,
     ) -> bool:
         """Upsert one verification proof.
 
@@ -4859,6 +4861,10 @@ class Ledger:
         a stale generation returns `False` without touching the proof row.
         """
         level = self._validate_verification_level(verification_level)
+        if observations and expected_gen is None:
+            expected_gen = observations[0].get("verify_gen")
+            if expected_gen is None:
+                raise ValueError("Observations require a verification generation")
         with self._tx(immediate=True) as conn:
             if job := self._integration_job:
                 self._check_job(conn, job)
@@ -4881,9 +4887,40 @@ class Ledger:
                 (run_id, integration_state_id, spec_digest, passed, json.dumps(checks), detail,
                  utc_now_iso(), level),
             )
+            identity = dict(run_id=run_id, state_id=integration_state_id, spec_digest=spec_digest, verify_gen=expected_gen)
+            for observation in observations or ():
+                record = IntegrationObservationRecord.model_validate({**identity, **observation})
+                if any(getattr(record, key) != value for key, value in identity.items()):
+                    raise ConflictError("Observation belongs to a different verification")
+                conn.execute(
+                    """INSERT INTO integration_observations
+                       (run_id,state_id,spec_digest,verify_gen,logical_id,execution_id,binding_json,result_json,evidence_digest)
+                       VALUES (:run_id,:state_id,:spec_digest,:verify_gen,:logical_id,:execution_id,:binding_json,:result_json,:evidence_digest)""",
+                    record.model_dump(),
+                )
             if job and passed:
                 conn.execute("UPDATE integration_jobs SET batch_json=json_set(batch_json,'$.verified_fence',fence) WHERE job_id=?", (job["job_id"],))
             return True
+
+    def list_integration_observations(
+        self, run_id: str, *, state_id: str, spec_digest: str, verify_gen: int,
+    ) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT * FROM integration_observations WHERE run_id=? AND state_id=? AND spec_digest=?
+                   AND verify_gen=? ORDER BY logical_id""", (run_id, state_id, spec_digest, verify_gen),
+            )
+            return [dict(row) for row in rows]
+
+    def get_integration_observation(
+        self, run_id: str, *, state_id: str, spec_digest: str, verify_gen: int, logical_id: str,
+    ) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                """SELECT * FROM integration_observations WHERE run_id=? AND state_id=? AND spec_digest=?
+                   AND verify_gen=? AND logical_id=?""", (run_id, state_id, spec_digest, verify_gen, logical_id),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_integration_verification(
         self, run_id: str, *, integration_state_id: str, spec_digest: str,

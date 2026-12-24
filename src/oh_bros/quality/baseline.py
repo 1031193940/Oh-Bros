@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -45,6 +46,7 @@ from oh_bros.workspace.snapshot_evidence import ENV_MANAGED_DIRS, tree_fingerpri
 from oh_bros.check_rules import (
     _command_basename,
     _effective_command_tokens,
+    _tokenize_command_spans,
     _top_level_segments,
     resolve_check_mode,
 )
@@ -334,6 +336,59 @@ def is_pytest_command(cmd: str) -> bool:
     return False
 
 
+_DIRECT_PYTEST = re.compile(
+    r"^\s*(?:uv(?:\.exe)?\s+run\s+(?:(?:--frozen|--locked|--extra(?:=|\s+)dev)\s+)*)?"
+    r"(?:(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+-m\s+)?(?:pytest|py\.test)(?:\.exe)?(?=\s|$)"
+)
+
+
+def build_pytest_slot_env(
+    cmd: str, slot_dir: Path | str, base_env: dict[str, str], *, cwd: Path | None = None,
+) -> tuple[dict[str, str], bool]:
+    """Only direct pytest with cache-independent options may use a parallel slot."""
+    match = _DIRECT_PYTEST.match(cmd)
+    opts = _env_get(base_env, "PYTEST_ADDOPTS") or ""
+    path = str(slot_dir).replace("\\", "/")
+    if (not match or re.search(r"[&|;<>\x60$%^!()\r\n]", cmd) or _env_get(base_env, "PYTEST_PLUGINS")
+            or not re.match(r"^(?:[a-zA-Z]:)?/", path) or re.search(r'["\r\n\x00]', path)):
+        return base_env, False
+    try:
+        # Inspect options only. The shell receives the exact original command.
+        tail = cmd[match.end():]
+        if IS_WINDOWS and (tail.count('"') % 2 or "'" in tail):
+            return base_env, False
+        args = shlex.split(opts)
+        if "--" in args:
+            return base_env, False
+        args.extend([t for t, _, _ in _tokenize_command_spans(tail)] if IS_WINDOWS else shlex.split(tail))
+        for name in ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
+                     "pyproject.toml", "conftest.py"):
+            config = (cwd or Path.cwd()) / name
+            if config.exists() and (is_reparse_or_symlink(config) or re.search(
+                r"(?i)\b(?:cache_dir|addopts|required_plugins|pytest_plugins|cache|cacheprovider)\b",
+                config.read_text(encoding="utf-8")
+            )):
+                return base_env, False
+    except (OSError, ValueError):
+        return base_env, False
+    disabled = False
+    for index, arg in enumerate(args):
+        if arg == "-pno:cacheprovider" or (arg == "-p" and args[index+1:index+2] == ["no:cacheprovider"]):
+            disabled = True
+        elif arg.startswith(("-p", "-c", "-o", "@", "--override-ini", "--config-file", "--rootdir",
+                             "--cache", "--lf", "--ff", "--nf", "--failed-first", "--last-failed",
+                             "--new-first", "--stepwise", "--sw")):
+            return base_env, False
+    if disabled:
+        return base_env, True
+    env = base_env.copy()
+    value = f"cache_dir={path}"
+    if any(c.isspace() for c in path) or "'" in path:
+        value = f'"{value}"'
+    _set_env_ci(env, {"PYTEST_ADDOPTS": " ".join(filter(None, (opts, f"-o {value}")))})
+    return env, True
+
+
 def _install_pytest_observer(env: dict[str, str], directory: Path) -> Path:
     # Preserve the exact command, the project's own plugins and its import roots.
     name = "_oh_bros_cases_" + secrets.token_hex(8)
@@ -380,6 +435,7 @@ def run_trusted_check_command(
     cancel: threading.Event | None = None,
     pytest_passed_cases: set[str] | None = None,
     pytest_differential: bool = False,
+    slot_cache_dir: Path | None = None,
 ) -> tuple[int, str, list[str]]:
     """Run a verification command in an isolated env with ONLY allowlisted `.env` vars and redaction.
 
@@ -436,12 +492,24 @@ def run_trusted_check_command(
             # Per-slot isolation vars (TMPDIR/TEMP/TMP/COVERAGE_FILE/...) MUST win over a project
             # `.env`, otherwise parallel slots would share cache/temp/coverage state.
             _set_env_ci(env, extra_env)
+        parallel = True
+        if slot_cache_dir is not None:
+            env, parallel = build_pytest_slot_env(cmd, slot_cache_dir, env, cwd=cwd)
         report = _install_pytest_observer(env, pyc_dir) if pytest_passed_cases is not None or pytest_differential else None
         try:
-            rc, raw, timed_out = _run_shell_with_tree_timeout(
-                cmd, cwd=cwd, env=env, timeout_s=timeout, deadline=deadline, cancel=cancel,
-            )
+            if not parallel:
+                deadline = time.monotonic() + check_remaining(deadline, cancel, timeout)
+            with (nullcontext() if parallel else _baseline_lock(
+                resolve_paths().data_dir / "workspace_locks" / "pytest-serial.sqlite", timeout_s=timeout,
+            )):
+                rc, raw, timed_out = _run_shell_with_tree_timeout(
+                    cmd, cwd=cwd, env=env, timeout_s=timeout, deadline=deadline, cancel=cancel,
+                )
             cases = _read_pytest_cases(report) if report is not None else {}
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            return TIMEOUT_EXIT_CODE, "Verification timed out waiting for serial slot.", [TIMEOUT_CASE]
         except OSError as exc:
             return 127, _redact(f"Failed to launch verification check: {exc}"), []
     finally:

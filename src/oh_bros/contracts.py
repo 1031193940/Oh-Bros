@@ -526,6 +526,43 @@ class VerificationBinding(BaseModel):
         return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+class LogicalCheck(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    task_id: _Identifier
+    original_id: str
+    ordinal: _Counter
+    cmd: str
+    original_mode: CheckMode
+    resolved_mode: CheckMode
+    kind: ObservedCheckKind
+    baseline_ref: str | None = None
+    required_case_ids: tuple[str, ...] = ()
+    logical_id: _Identifier
+
+
+class PhysicalExecution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    execution_id: _Identifier
+    key_digest: _FullDigest
+    representative: LogicalCheck
+    aliases: tuple[LogicalCheck, ...] = Field(min_length=1)
+    require_cases: bool
+    pytest_differential: bool
+
+
+class IntegrationObservationRecord(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    run_id: _Identifier
+    state_id: _Identifier
+    spec_digest: _Identifier
+    verify_gen: _Counter
+    logical_id: _Identifier
+    execution_id: _Identifier
+    binding_json: str
+    result_json: str
+    evidence_digest: _Identifier
+
+
 class VerificationCheckResult(BaseModel):
     id: str
     cmd: str
