@@ -113,6 +113,8 @@ from oh_bros.execution.acp_bridge import ACPTurnResult, run_acp_turn
 from oh_bros.execution.context_budget import (
     HIGH_CONFIDENCE_SOURCES,
     ContextBudgetMachine,
+    audit_fresh_epoch_cold_start,
+    build_fresh_epoch_card,
     can_inner_heal_same_session,
     decide_continuation,
     fresh_epoch_exhausted,
@@ -121,6 +123,7 @@ from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
 from oh_bros.execution.tool_budget import (
     FILE_INSPECTION_TOOLS as _FILE_INSPECTION_TOOLS,
+    ExecutionBudget,
     ToolBudgetContext,
     ToolBudgetPlan,
     ToolBudgetTracker,
@@ -3009,6 +3012,38 @@ def _extract_v2_snapshot(
         "unknown" if semantics is None else "complete", "usage")
 
 
+def _execution_usage(
+    events: Sequence[NormalizedEvent], *, adapter_kind: str, semantics: AdapterUsageSemantics | None,
+    is_resume: bool, previous: Mapping[str, Any] | None,
+) -> tuple[int | None, int]:
+    """Measured U and a lower bound on N. A resumed session total is not a turn delta."""
+    snapshot = _extract_v2_snapshot(
+        events, adapter_kind=adapter_kind, semantics=semantics, is_resume=is_resume,
+        has_cum_wm=previous is not None, has_step_wm=False,
+    )
+    if not snapshot or not semantics:
+        return None, 0
+    counters, scope, completeness, _ = snapshot
+
+    def delta(key: str) -> int | None:
+        value = _ucount(counters.get(key))
+        if is_resume and scope == "session_cumulative":
+            before = _ucount(previous.get(key)) if previous else None
+            return value - before if value is not None and before is not None and value >= before else None
+        return value
+
+    inputs = delta("input_tokens")
+    cached = delta("cached_input_tokens") if semantics.input_includes_cache_read else 0
+    writes = 0 if semantics.input_includes_cache_write else delta("cache_write_tokens")
+    uncached = None
+    if inputs is not None and cached is not None and writes is not None and inputs >= cached:
+        uncached = inputs - cached + writes
+    output = delta("output_tokens") or 0
+    if not semantics.output_includes_reasoning:
+        output += delta("reasoning_output_tokens") or 0
+    return uncached if completeness == "complete" else None, (uncached or 0) + output
+
+
 def record_round_usage_v2(
     ledger: Ledger, events: Sequence[NormalizedEvent], *, adapter_kind: str, run_id: str,
     task_id: str | None = None, attempt: int | None = None, lifecycle_id: str | None = None,
@@ -5066,12 +5101,8 @@ def _run_claimed_attempt(
                 exclude_paths=tuple(copied_excludes),
             )
 
-        if requires_write_takeover:
-            _cleanup_windows_ps_transcripts()
-            try:
-                takeover_obs = _observe_workspace()
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-                return block_write_takeover("workspace_observation_failed")
+        def checkpoint_identity() -> str:
+            takeover_obs = _observe_workspace()
             copied_env = set(hydration.copied_env_files) - set(takeover_obs.diff_files)
             touched_paths = [*takeover_obs.diff_files, *takeover_obs.untracked_files]
             if (
@@ -5079,6 +5110,17 @@ def _run_claimed_attempt(
                 or set(takeover_obs.scope_violations) - copied_env
                 or find_frozen_scope_conflicts(touched_paths, frozen_paths, brief.allow_frozen_path_updates)
             ):
+                raise ValueError("unsafe checkpoint")
+            if perf_rollout.context_epoch_enforce:
+                return compute_workspace_diff_sha256(ws.work_dir, sorted(set(touched_paths) - copied_env))
+            return ""
+
+        checkpoint_diff = ""
+        if requires_write_takeover:
+            _cleanup_windows_ps_transcripts()
+            try:
+                checkpoint_diff = checkpoint_identity()
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
                 return block_write_takeover("workspace_observation_failed")
 
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
@@ -5118,6 +5160,7 @@ def _run_claimed_attempt(
         requires_takeover_bundle = requires_write_takeover or (
             continuation_plan.session_action == "fresh" and continuation_plan.prompt_mode == "fresh_epoch"
         )
+        controlled_epoch = perf_rollout.context_epoch_enforce and not is_read_only and requires_takeover_bundle
         if continuation_plan.epoch_fuse_tripped or (
             requires_takeover_bundle and fresh_epoch_exhausted(prev_epoch_id, ctx_cfg)
         ):
@@ -5135,6 +5178,12 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.NEEDS_DECISION, obs=obs)
+
+        if controlled_epoch and (
+            not checkpoint_diff or not isinstance(prev_observed.get("cwd"), str) or not prev_observed["cwd"].strip()
+            or prev_observed.get("revert_failures") or checkpoint_diff != prev_observed.get("diff_sha256")
+        ):
+            return block_write_takeover("unverified_checkpoint")
 
         # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
         carried_binding_families: list[str] | None = None
@@ -5333,7 +5382,21 @@ def _run_claimed_attempt(
                 not workspace_binding["head"] or workspace_binding["head"] != ws.base_commit
             ):
                 return block_write_takeover("workspace_observation_failed")
-        if requires_takeover_bundle and brief.role != TaskRole.VERIFY_REVIEW:
+        if controlled_epoch:
+            _, objective_hash = _run_intent_binding(run_row)
+            objective_hash = objective_hash or hashlib.sha256(brief.goal.encode()).hexdigest()
+            evidence_prefix = f"{task_id}/attempt-{attempt - 1}/diff:"
+            try:
+                epoch_card_text = build_fresh_epoch_card(
+                    objective=f"intent:{current_intent_rev} sha256:{objective_hash}",
+                    remaining_goal=brief.goal,
+                    original_evidence_refs=[evidence_prefix + prev_observed["diff_sha256"]],
+                    verified_evidence_refs=[evidence_prefix + checkpoint_diff],
+                    recoverable_checkpoint=workspace_reused and requires_write_takeover,
+                )
+            except ValueError as exc:
+                return block_write_takeover(str(exc))
+        elif requires_takeover_bundle and brief.role != TaskRole.VERIFY_REVIEW:
             epoch_card_text = render_epoch_card(
                 task_id=task_id, attempt=attempt, epoch_id=active_epoch_id, intent_revision=current_intent_rev,
                 access=brief.access.value, write_scope=brief.write_scope, goal=brief.goal,
@@ -5575,6 +5638,8 @@ def _run_claimed_attempt(
         )
         assert budget_plan is not None
         budget_tracker = _RunnerBudgetTracker(budget_plan, role=role_label)
+        if controlled_epoch and epoch_card_text not in prompt_text:
+            return block_write_takeover("epoch_card_missing")
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
         summary_ref = None
@@ -5665,11 +5730,18 @@ def _run_claimed_attempt(
 
     if budget_plan is None or budget_tracker is None:
         raise RuntimeError("Tool budget resolution did not run before execution.")
+    execution_budget = None
+    if perf_rollout.context_epoch_enforce and is_read_only:
+        execution_budget = ExecutionBudget(
+            float(brief.timeout_s), new_token_limit=_positive_int(os.getenv("OH_BROS_MAX_NEW_TOKENS"), 0) or None,
+        )
+        budget_tracker.execution_budget = execution_budget
     tool_use_count = 0
     inner_heal_rounds = 0
     auto_resume_count = 0
     budget_wrapup_count = 0
     wrapup_completed = False
+    cold_audit_failed = False
     acp_disabled_for_attempt = False
     acp_attempted = False
     cli_attempted = False
@@ -5914,7 +5986,23 @@ def _run_claimed_attempt(
             missing = prev_observed.get("missing_fields") or []
             prior_session_usage = {key: prev_observed.get(key) for key in _ROUND_USAGE_FIELDS[:4] if key not in missing}
 
+    token_cap = execution_budget.new_token_limit if execution_budget else None
+    budget_semantics = adapter_usage_semantics(adapter) if token_cap or controlled_epoch else None
+    previous_usage: Mapping[str, Any] | None = prior_session_usage
+    if token_cap and resume_sid and adapter_kind in ("codex", "antigravity"):
+        mark = ledger.get_usage_watermark("worker", adapter_kind, resume_sid, active_epoch_id, "usage")
+        if mark:
+            with suppress(ValueError):
+                previous_usage = UsageEvent.model_validate_json(mark["raw_json"]).model_dump()
+        elif adapter_kind == "codex" and prev_observed.get("session_id") == resume_sid and prev_observed.get("rounds_total") == 1:
+            previous_usage = prev_observed
+
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
+        tokens_before_round = execution_budget.new_tokens if execution_budget else 0
+        usage_cursor = 0
+        usage_frames: list[NormalizedEvent] = []
+        measure_usage = partial(_execution_usage, adapter_kind=adapter_kind, semantics=budget_semantics,
+                                is_resume=bool(resume_sid), previous=previous_usage)
         evidence_round = None
         accepting = True
         breaker_snapshot.clear()
@@ -6079,6 +6167,17 @@ def _run_claimed_attempt(
             breaker_block = check_queued_breakers(lkey)
             if breaker_block:
                 return _abort_after_channel_wait(breaker_block[1], breaker_block[0])
+            if controlled_epoch and _spawn_round == 0:
+                # Baseline checks and a queued channel wait separate card creation from dispatch.
+                try:
+                    unchanged = checkpoint_identity() == checkpoint_diff
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                    unchanged = False
+                if not unchanged:
+                    common_obs["context"] = ContextObservation(
+                        epoch_id=prev_epoch_id, epoch_reason="checkpoint_changed", requires_context_decision=True,
+                    )
+                    return _abort_after_channel_wait("Write checkpoint changed before fresh-epoch dispatch.")
 
         if use_decoupled_leases and not budget_exhausted_before_spawn and chan_slot is not None:
             post_chan_unmet = ledger.get_unmet_dependencies(task_id)
@@ -6460,6 +6559,17 @@ def _run_claimed_attempt(
                             )
                             elapsed_budget_s = _non_neg_s(budget_poll_now - budget_origin_now)
                             remaining_budget_s = float(brief.timeout_s) - elapsed_budget_s
+                            if execution_budget and token_cap and len(io_state.events) > usage_cursor:
+                                batch = io_state.events[usage_cursor:]
+                                usage_cursor += len(batch)
+                                before = len(usage_frames)
+                                usage_frames.extend(ev for ev in batch if (
+                                    ev.input_tokens is not None or ev.output_tokens is not None
+                                    or ev.kind in ("final", "error") or "usage" in (ev.raw or {})
+                                    or _antigravity_step(ev.raw or {}) is not None
+                                ))
+                                if len(usage_frames) != before:
+                                    execution_budget.new_tokens = tokens_before_round + measure_usage(usage_frames)[1]
                             budget_decision = budget_tracker.evaluate(
                                 elapsed_s=elapsed_budget_s,
                                 remaining_wall_s=remaining_budget_s,
@@ -6791,6 +6901,32 @@ def _run_claimed_attempt(
                 # Wrap-up and inner retries resume this round's session, even after a fresh start.
                 prior_session_usage = _antigravity_snapshot(events)
         _accumulate_round_usage(common_obs, round_usage)
+        execution_reason = None
+        cold_u, round_n = measure_usage(events) if token_cap or controlled_epoch else (None, 0)
+        if execution_budget and exec_budget_start is not None:
+            # Fast exits and ACP can deliver the last usage frame after the final live poll.
+            if acp_result is not None:
+                round_n = acp_result.output_tokens or 0
+            execution_budget.new_tokens = max(execution_budget.new_tokens, tokens_before_round + round_n)
+            if token_cap and adapter_kind in ("codex", "antigravity"):
+                previous_usage = (_antigravity_snapshot(events) if adapter_kind == "antigravity"
+                                  else dict(zip(_ROUND_USAGE_FIELDS, round_usage, strict=True)))
+            execution_reason = execution_budget.evaluate(elapsed_s=turn_exit_ts - exec_budget_start)
+            if execution_reason and not sandbox_aborted and not sandbox_fast_fail:
+                tool_budget_aborted = True
+                tool_budget_detail = f"Execution budget exhausted ({execution_reason})"
+                budget_tracker.mark_live_abort(execution_reason)
+                if execution_reason == "hard_timeout":
+                    timed_out_reason = "timeout"
+                    if timeout_triggered_ts is None:
+                        timeout_triggered_ts = turn_exit_ts
+        if controlled_epoch and _spawn_round == 0:
+            # This attempt starts at zero. Charge the entire first turn, including on failure.
+            summary_payload["fresh_epoch_cold_start"] = (
+                audit_fresh_epoch_cold_start(0, cold_u) if cold_u is not None
+                else {"delta_u": None, "preset_n_savings": 0}
+            )
+            cold_audit_failed = _write_context_summary(attempt_dir, summary_payload) is None
         if (perf_rollout.usage_v2 or evidence_enabled) and acp_result is None:
             round_events = record_round_usage_v2(
                 ledger, events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id, task_id=task_id,
@@ -6923,7 +7059,7 @@ def _run_claimed_attempt(
                 stdout_text=stdout_text if (adapter_uses_text_stdout(adapter) or isinstance(adapter, GenericCLIAdapter)) else "",
                 last_message_file=last_message_file,
             )
-        preserve_budget_report = tool_budget_aborted and is_valid_structured_report(final_text)
+        preserve_budget_report = tool_budget_aborted and not execution_reason and is_valid_structured_report(final_text)
         if (
             is_read_only
             and tool_budget_aborted
@@ -6936,11 +7072,13 @@ def _run_claimed_attempt(
             and _adapter_supports_resume(adapter, agent, session_id)
             and remaining_wall_s > 0.0
             and budget_wrapup_count == 0
+            and (execution_budget is None or remaining_wall_s >= execution_budget.MIN_WRAPUP_S)
         ):
             budget_wrapup_count += 1
             budget_tracker.wrapup_attempted = True
             budget_tracker.wrapup_failure_reason = None
-            wrapup_prompt = _BUDGET_WRAPUP_PROMPT
+            wrapup_prompt = (_BUDGET_WRAPUP_PROMPT.replace("TOOL BUDGET", "EXECUTION BUDGET")
+                             if execution_reason else _BUDGET_WRAPUP_PROMPT)
             wrap_effort = _wrapup_effort(agent, model_slug, task_row.get("effort"))
             wrapup_dir = attempt_dir / "wrapup"
             try:
@@ -7014,6 +7152,15 @@ def _run_claimed_attempt(
                 if wrapup_timeout_s <= 0.0:
                     wrapup_deadline_exhausted = True
             wrapup_deadline = wrapup_start_ts + max(0.0, wrapup_timeout_s)
+
+            def wrapup_lease_valid() -> bool:
+                if execution_budget and not lease_lost.is_set():
+                    for slot in (slot_id, wrap_chan_slot):
+                        if slot and not ledger.refresh_lease(slot, lease_ttl_s=LEASE_TTL_S):
+                            lease_lost.set()
+                            break
+                return not lease_lost.is_set()
+
             wrapup_fence = ToolBudgetTracker(
                 ToolBudgetPlan(
                     mode="strict",
@@ -7047,6 +7194,11 @@ def _run_claimed_attempt(
             wrap_error = ""
             tracker.acp_tool_times = {} if adapter_kind == "kimi-code" else None
             try:
+                if execution_budget and wrapup_allowed and not execution_budget.claim_wrapup(
+                    lease_valid=wrapup_lease_valid(), remaining_s=wrapup_deadline - time.monotonic(),
+                ):
+                    wrapup_allowed = False
+                    wrapup_deadline_exhausted = not lease_lost.is_set()
                 if not wrapup_allowed:
                     pass
                 elif adapter_kind == "kimi-code":
@@ -7091,7 +7243,7 @@ def _run_claimed_attempt(
                         budget_tracker=wrapup_fence,
                         on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
                     )
-                    if lease_lost.is_set() or time.monotonic() >= wrapup_deadline:
+                    if not wrapup_lease_valid() or time.monotonic() >= wrapup_deadline:
                         wrapup_allowed = False
                         if not lease_lost.is_set():
                             wrapup_deadline_exhausted = True
@@ -7129,6 +7281,8 @@ def _run_claimed_attempt(
                         wrapup_fence_aborted = bool(
                             getattr(wrap_res, "tool_budget_aborted", False)
                         ) or wrapup_fence.abort_event.is_set()
+                        if execution_budget and wrap_res.tool_use_count:
+                            wrapup_fence.wrapup_tool_calls = max(wrapup_fence.wrapup_tool_calls, wrap_res.tool_use_count)
                         wrapup_usage = (
                             getattr(wrap_res, "input_tokens", None),
                             getattr(wrap_res, "cached_input_tokens", None),
@@ -7179,7 +7333,7 @@ def _run_claimed_attempt(
                         reasoning_timeout_s=float(brief.reasoning_timeout_s),
                         **wrap_wd_extra,
                     )
-                    if lease_lost.is_set() or time.monotonic() >= wrapup_deadline:
+                    if not wrapup_lease_valid() or time.monotonic() >= wrapup_deadline:
                         wrapup_allowed = False
                         if not lease_lost.is_set():
                             wrapup_deadline_exhausted = True
@@ -7276,6 +7430,10 @@ def _run_claimed_attempt(
                     )
                     if wrapup_fence.abort_event.is_set():
                         wrapup_fence_aborted = True
+                if execution_budget and wrap_exit_ts is not None:
+                    wrapup_lease_valid()
+                    if wrap_exit_ts >= wrapup_deadline:
+                        wrapup_timed_out = "timeout"
             except _WrapupSkipped:
                 pass
             except Exception as exc:
@@ -7384,7 +7542,8 @@ def _run_claimed_attempt(
         if preserve_budget_report:
             report_text = final_text
         elif wrapup_completed:
-            report_text = final_text + _BUDGET_WRAPUP_NOTE
+            report_text = final_text + (_BUDGET_WRAPUP_NOTE.replace("Tool budget", "Execution budget")
+                                        if execution_reason else _BUDGET_WRAPUP_NOTE)
         else:
             report_text = _format_bounded_failure_report(
                 final_text=assistant_text,
@@ -8000,6 +8159,9 @@ def _run_claimed_attempt(
                 failure_detail = (
                     "Frozen test overlay integrity failure: " + ", ".join(detail_parts[:5])
                 )[:400]
+        elif cold_audit_failed:
+            final_state = TaskState.FAILED
+            failure_detail = "Could not persist fresh-epoch cold-start usage."
         elif salvaged_from_timeout:
             # The host verified the timed-out diff and its checks are green: hold it for an
             # explicit accept/continue decision while preserving the TIMEOUT failure kind.

@@ -1,5 +1,7 @@
 """Context pressure and continuation policy, independent of execution and storage."""
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -8,6 +10,37 @@ from oh_bros.contracts import ContextBudgetConfig
 HIGH_CONFIDENCE_SOURCES = frozenset({"reported_window", "per_step_total"})
 PressureState = Literal["normal", "soft", "high", "critical", "unknown"]
 EpochAction = Literal["none", "resume_delta", "resume_full", "fresh_epoch", "shadow_would_cut"]
+
+
+def build_fresh_epoch_card(
+    *, objective: str, remaining_goal: str, original_evidence_refs: Sequence[str],
+    verified_evidence_refs: Sequence[str], recoverable_checkpoint: bool,
+) -> str:
+    """Only carry original references independently verified against the retained workspace."""
+    if recoverable_checkpoint is not True:
+        raise ValueError("unrecoverable_checkpoint")
+    if isinstance(original_evidence_refs, str) or isinstance(verified_evidence_refs, str):
+        raise ValueError("unbound_evidence")
+    refs = tuple(original_evidence_refs)
+    if not refs or refs != tuple(verified_evidence_refs) or not all(
+        isinstance(item, str) and item.strip() for item in (objective, remaining_goal, *refs)
+    ):
+        raise ValueError("unbound_epoch_card")
+    card = json.dumps({
+        "objective": objective, "remaining_goal": remaining_goal, "original_evidence_refs": refs,
+        "workspace": "Workspace contains uncommitted edits. Preserve them.",
+    }, ensure_ascii=False, separators=(",", ":"))
+    if len(card.encode("utf-8")) > 4096:
+        raise ValueError("epoch_card_too_large")
+    return card
+
+
+def audit_fresh_epoch_cold_start(pre_uncached: int, post_uncached: int) -> dict[str, int]:
+    """Measure cumulative U across the first turn. Never infer savings from a reset."""
+    if type(pre_uncached) is not int or type(post_uncached) is not int or not 0 <= pre_uncached <= post_uncached:
+        raise ValueError("invalid_uncached_counters")
+    return {"pre_uncached": pre_uncached, "post_uncached": post_uncached,
+            "delta_u": post_uncached - pre_uncached, "preset_n_savings": 0}
 
 
 @dataclass(frozen=True)

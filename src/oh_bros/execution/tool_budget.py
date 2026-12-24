@@ -390,6 +390,32 @@ class ToolBudgetDecision:
     entered_draining: bool = False
 
 
+@dataclass
+class ExecutionBudget:
+    """One read-only attempt, shared across transport changes and retries."""
+
+    MIN_WRAPUP_S = 1.0
+    timeout_s: float
+    new_token_limit: int | None = None
+    new_tokens: int = 0
+    wrapup_claimed: bool = False
+
+    def evaluate(self, *, elapsed_s: float, tool_budget: ToolBudgetDecision | None = None) -> str | None:
+        if elapsed_s >= self.timeout_s:
+            return "hard_timeout"
+        if elapsed_s >= 0.88 * self.timeout_s:
+            return "soft_wall_timeout"
+        if self.new_token_limit is not None and self.new_tokens >= self.new_token_limit:
+            return "new_token_limit"
+        return tool_budget.reason if tool_budget and tool_budget.should_abort else None
+
+    def claim_wrapup(self, *, remaining_s: float, lease_valid: bool) -> bool:
+        if self.wrapup_claimed or not lease_valid or not remaining_s >= self.MIN_WRAPUP_S:
+            return False
+        self.wrapup_claimed = True
+        return True
+
+
 def _add_saturated(current: int, delta: int) -> int:
     return current if delta <= 0 else min(_MAX_INT, current + delta)
 
@@ -436,6 +462,7 @@ class ToolBudgetTracker:
         deny_all_tools: bool = False,
     ) -> None:
         self.plan = plan
+        self.execution_budget: ExecutionBudget | None = None
         self.role = role
         self.abort_event = abort_event if abort_event is not None else threading.Event()
         self.deny_all_tools = bool(deny_all_tools)
@@ -516,8 +543,10 @@ class ToolBudgetTracker:
         return False
 
     def _abort_locked(self, reason: str) -> None:
-        if self.phase == "abort" or (not self.plan.enabled and not self.deny_all_tools):
+        if self.phase == "abort" or (not self.plan.enabled and not self.deny_all_tools and not self.execution_budget):
             return
+        if reason in ("soft_wall_timeout", "new_token_limit"):
+            self.soft_reached = True
         self.phase = "abort"
         self.live_aborted = True
         self.abort_reason = reason
@@ -682,9 +711,17 @@ class ToolBudgetTracker:
         self, *, now: float | None = None, elapsed_s: float = 0.0, remaining_wall_s: float | None = None,
     ) -> ToolBudgetDecision:
         with self._lock:
-            return self._evaluate_locked(
+            decision = self._evaluate_locked(
                 time.monotonic() if now is None else now, elapsed_s=elapsed_s, remaining_wall_s=remaining_wall_s
             )
+            if self.execution_budget and self.plan.is_read_only:
+                if remaining_wall_s is not None:
+                    elapsed_s = max(elapsed_s, self.execution_budget.timeout_s - remaining_wall_s)
+                reason = self.execution_budget.evaluate(elapsed_s=elapsed_s, tool_budget=decision)
+                if reason:
+                    self._abort_locked(reason)
+                    return ToolBudgetDecision(phase="abort", should_abort=True, reason=reason)
+            return decision
 
     def is_draining(self) -> bool:
         with self._lock:
