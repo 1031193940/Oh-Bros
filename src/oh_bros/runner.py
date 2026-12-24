@@ -173,6 +173,7 @@ from oh_bros.quality.report_parser import (
     _escape_upstream_close,
     _has_blind_pack,
     detect_tool_degraded,
+    evidence_bypass_reason,
     extract_review_verdict,
     is_valid_structured_report,
     parse_claimed_report,
@@ -212,13 +213,15 @@ from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.host_context import (
     STOPPING_INTENT_ACTIONS,
     SUBSTANTIAL_INTENT_ACTIONS,
+    evidence_tree_key,
+    get_run_checkpoint_epoch,
     read_intent_log,
     resolve_intent_state,
 )
 from oh_bros import ports
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
 from oh_bros.storage.live_state import LiveActivityTracker
-from oh_bros.workspace.context_pack import ContextPack, _extract_check_referenced_files, build_context_pack
+from oh_bros.workspace.context_pack import ContextPack, DeliveredInterval, _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.perforce import P4DiffParseError
 from oh_bros.workspace.isolation import (
@@ -523,6 +526,84 @@ def _drain_stream_chunks(
 
 
 @dataclass
+class _EvidenceRound:
+    ledger: Ledger
+    run_id: str
+    task_id: str
+    attempt: int
+    epoch: int
+    brief: TaskBrief
+    protected: list[str]
+    tree: str
+    checkpoint: int
+    prompt: list[DeliveredInterval]
+    round_id: str = field(default_factory=lambda: os.urandom(16).hex())
+    session: str = ""
+    cursor: int = 0
+    bound_epoch: int | None = None
+
+    def observe(self, event: NormalizedEvent) -> None:
+        raw = event.raw or {}
+        item_type = raw["item"].get("type") if isinstance(raw.get("item"), dict) else None
+        compacted = any("compact" in str(k).lower() for k in
+                        (event.kind, raw.get("type"), raw.get("subtype"), raw.get("method"), item_type))
+        changed = bool(event.session_id and self.session and self.session != event.session_id)
+        if compacted or changed or event.transport_error or self.bound_epoch not in (None, self.epoch):
+            self.prompt = []
+            self.cursor = 0
+        self.session = _clean_uid(event.session_id, self.session)
+        if not self.session:
+            return
+        meta = {"round": self.round_id, "checkpoint": self.checkpoint}
+        if not self.cursor:
+            self.bound_epoch = self.epoch
+            self.cursor = self.ledger.record_evidence_delivery(
+                run_id=self.run_id, task_id=self.task_id, attempt=self.attempt, role=self.brief.role.value,
+                session_key=self.session, counter_epoch=self.epoch, strategy="context", source_digest=self.tree,
+                delivered_mode="active", metadata={**meta, "protected": self.protected},
+            )
+        if self.prompt and event.kind in _CONTENT_EVENT_KINDS:
+            for item in self.prompt:
+                self.ledger.record_evidence_delivery(
+                    run_id=self.run_id, task_id=self.task_id, attempt=self.attempt, role=self.brief.role.value,
+                    session_key=self.session, counter_epoch=self.epoch, strategy="S8-A", source_digest=item.content_sha256,
+                    rel_path=item.rel_path, start_line=item.start_line, end_line=item.end_line, delivered_mode="full",
+                    transport_confirmed=True, metadata={**meta, "cursor": self.cursor, "ref": item.ref, "origin": "prompt",
+                        "bypass_reason": evidence_bypass_reason(self.brief, item.rel_path, self.protected)},
+                )
+            self.prompt = []
+        # Never infer receipt from CLI invocation or exit alone. Match the entire returned tool payload.
+        if event.kind == "tool_end" and event.exit_code == 0 and event.text:
+            digest = hashlib.sha256(event.text.replace("\r\n", "\n").encode()).hexdigest()
+            with self.ledger._tx(immediate=True) as conn:
+                conn.execute("""UPDATE evidence_delivery SET transport_confirmed=1
+                    WHERE run_id=? AND task_id=? AND attempt=? AND strategy='S8-A'
+                    AND json_extract(metadata_json,'$.cursor')=? AND json_extract(metadata_json,'$.round')=?
+                    AND json_extract(metadata_json,'$.output_sha256')=?""",
+                    (self.run_id, self.task_id, self.attempt, self.cursor, self.round_id, digest))
+
+    def close(self, usage: Sequence[UsageEvent]) -> list[dict[str, Any]]:
+        with self.ledger._tx(immediate=True) as conn:
+            identity = (self.run_id, self.task_id, self.attempt, self.round_id)
+            conn.execute("""UPDATE evidence_delivery SET delivered_mode='closed'
+                WHERE run_id=? AND task_id=? AND attempt=? AND json_extract(metadata_json,'$.round')=?
+                AND strategy='context'""", identity)
+            for event in usage:
+                conn.execute("""UPDATE evidence_delivery SET usage_event_id=(
+                    SELECT id FROM usage_events WHERE source=? AND adapter=? AND session_key=? AND counter_epoch=?
+                    AND counter_stream=? AND event_id=? AND run_id=? AND task_id=? AND attempt=?)
+                    WHERE run_id=? AND task_id=? AND attempt=? AND json_extract(metadata_json,'$.round')=?
+                    AND session_key=? AND counter_epoch=?""",
+                    (event.source, event.adapter, event.session_key, event.counter_epoch, event.counter_stream,
+                     event.event_id, self.run_id, self.task_id, self.attempt, *identity, event.session_key, event.counter_epoch))
+            return [dict(row) for row in conn.execute("""SELECT id, session_key, counter_epoch, usage_event_id,
+                rel_path, start_line, end_line, source_digest AS content_sha256, json_extract(metadata_json,'$.ref') AS ref,
+                json_extract(metadata_json,'$.cursor') AS cursor, json_extract(metadata_json,'$.checkpoint') AS checkpoint
+                FROM evidence_delivery WHERE run_id=? AND task_id=? AND attempt=? AND strategy='S8-A'
+                AND transport_confirmed=1 AND delivered_mode='full' ORDER BY id""", identity[:3])]
+
+
+@dataclass
 class _RoundIOState:
     """Isolated per-round stream reader state so late threads from round N never mutate round N+1."""
 
@@ -562,6 +643,7 @@ class _RoundIOState:
     first_content_ts: float | None = None
     tool_open: dict[str, float] = field(default_factory=dict)
     tool_intervals: list[tuple[float, float]] = field(default_factory=list)
+    evidence: _EvidenceRound | None = None
 
 
 def _normalize_parsed_events(parsed: Any) -> list[NormalizedEvent]:
@@ -649,6 +731,12 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                         if ev.kind in _CONTENT_EVENT_KINDS and io_state.first_content_ts is None:
                             io_state.first_content_ts = event_ts
                         io_state.events.append(ev)
+                        if io_state.evidence:
+                            try:
+                                io_state.evidence.observe(ev)
+                            except sqlite3.Error as exc:
+                                io_state.event_errors.append(f"Evidence ledger unavailable: {exc}")
+                                io_state.evidence = None
                         if ev.session_id and not io_state.session_id:
                             io_state.session_id = ev.session_id
                         if ev.kind == "tool_start":
@@ -4843,6 +4931,13 @@ def _run_claimed_attempt(
             if receipts_enabled else render_worker_prompt
         )
         frozen_paths = list(dict.fromkeys([*brief.frozen_paths, *project_frozen]))
+        evidence_enabled = (perf_rollout.evidence_delivery and not is_read_only
+                            and brief.role not in (TaskRole.VERIFY_REVIEW, TaskRole.VERIFY_UI))
+        delivered: list[DeliveredInterval] = []
+        protected = frozen_paths
+        if evidence_enabled:
+            protected = [*frozen_paths, *_extract_check_referenced_files(
+                ws.work_dir, ws.work_dir.resolve(), all_checks, exclude=set(), allowed_paths=[])]
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
         hyd_span_start = time.monotonic()
         hyd_span = phase_span("hydrate", hyd_span_start, wt_span, ("worktree", "queue_wait"))
@@ -5410,6 +5505,12 @@ def _run_claimed_attempt(
                 common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
         if not use_resume_delta:
+            if evidence_enabled:
+                prefix_caps = resolve_adapter_capabilities(adapter)
+                renderer = partial(renderer, evidence_delivery_enabled=True, run_id=run_id,
+                    supports_native_prefix_cache=bool(prefix_caps and prefix_caps.supports_native_prefix_cache),
+                    evidence_manifest=ctx_pack.delivered_manifest if ctx_pack else (),
+                    protected_paths=protected, delivered_manifest_out=delivered)
             full_feedback = effective_feedback
             if brief.session_mode == "resume" and effective_feedback:
                 # Keep leading/trailing whitespace inside the full renderer's upstream block.
@@ -5477,14 +5578,17 @@ def _run_claimed_attempt(
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
         summary_ref = None
-        if requires_takeover_bundle or composed_prompt is not None:
+        if requires_takeover_bundle or composed_prompt is not None or evidence_enabled:
             summary_payload: dict[str, Any] = {
                 "task_id": task_id, "attempt": attempt, "intent_revision": current_intent_rev,
                 "epoch_id": active_epoch_id, "epoch_reason": epoch_reason, "epoch_card": epoch_card_text,
-                "prompt_mode": composed_prompt.prompt_mode if composed_prompt else "fresh_epoch",
+                "prompt_mode": composed_prompt.prompt_mode if composed_prompt else (
+                    "resume_delta" if use_resume_delta else full_mode),
                 "workspace_action": continuation_plan.workspace_action,
                 "workspace_reused": workspace_reused, "workspace_binding": workspace_binding,
             }
+            if evidence_enabled:
+                summary_payload["delivered_manifest"] = [item.model_dump() for item in delivered]
             if composed_prompt is not None:
                 summary_payload.update(
                     prompt_budget_bytes=prompt_budget_bytes, prompt_bytes=composed_prompt.utf8_bytes,
@@ -5806,6 +5910,7 @@ def _run_claimed_attempt(
             prior_session_usage = {key: prev_observed.get(key) for key in _ROUND_USAGE_FIELDS[:4] if key not in missing}
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
+        evidence_round = None
         accepting = True
         breaker_snapshot.clear()
         budget_tracker.begin_round()
@@ -6250,6 +6355,13 @@ def _run_claimed_attempt(
             except ValueError as exc:
                 return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
             spec.env.update(hydration.extra_env)
+            if evidence_enabled:
+                evidence_round = _EvidenceRound(
+                    ledger, run_id, task_id, attempt, active_epoch_id, brief, protected, evidence_tree_key(ws.work_dir),
+                    get_run_checkpoint_epoch(paths, run_id),
+                    delivered if prompt_text == initial_prompt_text and spec.stdin_bytes == prompt_text.encode() else [],
+                )
+                spec.env["OH_BROS_EVIDENCE_ROUND"] = evidence_round.round_id
             last_message_file = spec.last_message_file
             if agent_id == "codex":
                 argv_tokens = spec.argv if isinstance(spec.argv, list) else [spec.argv]
@@ -6290,6 +6402,7 @@ def _run_claimed_attempt(
                     cli_process_started = not prestart_lease_lost
                     io_state = _RoundIOState(
                         mp=mp,
+                        evidence=evidence_round,
                         adapter=adapter,
                         watchdog=watchdog,
                         tracker=tracker,
@@ -6673,13 +6786,16 @@ def _run_claimed_attempt(
                 # Wrap-up and inner retries resume this round's session, even after a fresh start.
                 prior_session_usage = _antigravity_snapshot(events)
         _accumulate_round_usage(common_obs, round_usage)
-        if perf_rollout.usage_v2 and acp_result is None:
-            record_round_usage_v2(
+        if (perf_rollout.usage_v2 or evidence_enabled) and acp_result is None:
+            round_events = record_round_usage_v2(
                 ledger, events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id, task_id=task_id,
                 attempt=attempt, lifecycle_id=str(run_row.get("lifecycle_id") or "").strip() or run_id,
                 phase_id=str(brief.role.value), session_id=session_id or resume_sid, is_resume=bool(resume_sid),
                 counter_epoch=active_epoch_id, round_label=f"round:{_spawn_round}",
             )
+            if evidence_round:
+                summary_payload["confirmed_manifest"] = evidence_round.close(round_events)
+                _write_context_summary(attempt_dir, summary_payload)
         # A crash after this point must still persist the tokens already observed for this attempt.
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:

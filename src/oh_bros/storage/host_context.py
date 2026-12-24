@@ -287,6 +287,11 @@ def get_host_projection_bytes(paths: OhBrosPaths, run_id: str) -> dict[str, int]
     return _projection_bytes(_read(_run_path(paths, run_id))) if run_id.strip() else {}
 
 
+def evidence_tree_key(root: Path) -> str:
+    info = root.stat()
+    return _key(f"{root.resolve()}:{info.st_dev}:{info.st_ino}")
+
+
 def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | None = None) -> dict[str, Any]:
     """Make a JSON handoff. Large fields remain addressable through the full run status."""
     from oh_bros.contracts import TaskBrief
@@ -331,6 +336,12 @@ def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | 
             capsule.update(proof_ref=f"{run_id}/integration/proof.json", proof_sha256=digest(doc))
             frozen.update(doc.get("frozen_paths", []))
     capsule["frozen_paths"] = sorted(frozen)
+    receipts = ledger.list_evidence_deliveries(run_id)
+    capsule["evidence_delivery"] = dict(
+        cursor=receipts[-1]["id"] if receipts else 0, sha256=digest(receipts),
+        confirmed=sum(r["transport_confirmed"] for r in receipts),
+        checkpoint_epoch=get_run_checkpoint_epoch(paths, run_id),
+    )
     if ledger.latest_context_change_seq(run_id) != seq or ledger.get_integration_verify_gen(run_id) != capsule["verify_gen"]:
         raise ValueError("Run changed while building capsule")
     for key in sorted(("objective", "amendments", "open_items", "write_scope", "frozen_paths"),

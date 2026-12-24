@@ -447,6 +447,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oh-bros", description="Oh-Bros multi-agent orchestration CLI.")
     parser.add_argument("-V", "--version", action="version", version=f"oh-bros {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    evidence = sub.add_parser("evidence", help="Read local workspace lines, omitting confirmed intervals.")
+    evidence.add_argument("run_id")
+    evidence.add_argument("--task", required=True)
+    evidence.add_argument("--path", required=True)
+    evidence.add_argument("--start", type=int)
+    evidence.add_argument("--end", type=int)
+    evidence.add_argument("--full", action="store_true", help="Refetch even previously delivered lines.")
+    evidence.add_argument("--json", action="store_true", dest="as_json")
 
     _queue_parser(sub.add_parser("queue", help="Manage the mission queue and isolated delivery."))
 
@@ -757,6 +765,87 @@ def _wait_for_integration(args: argparse.Namespace, ledger: Any, paths: Any) -> 
             delay = min(1.0, delay * 2) if hint() == before else 0.05
 
 
+def _evidence_command(args: argparse.Namespace) -> int:
+    import hashlib
+
+    from oh_bros.contracts import TaskBrief
+    from oh_bros.quality.report_parser import evidence_bypass_reason
+    from oh_bros.storage.host_context import evidence_tree_key, get_run_checkpoint_epoch
+    from oh_bros.storage.sqlite_ledger import Ledger
+    from oh_bros.workspace.context_pack import DeliveredInterval, _normalize_rel, read_evidence_interval
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run = _validate_cli_run_id(args.run_id)
+    task = ledger.get_task(args.task)
+    root = Path.cwd()
+    if (not task or task["run_id"] != run or task["state"] != "running" or not task["worktree_path"]
+            or Path(task["worktree_path"]).resolve(strict=True) != root.resolve()):
+        raise ValueError("Expected the active task's workspace")
+    brief = TaskBrief.model_validate_json(task["brief_json"])
+    rel = _normalize_rel(args.path)
+    if not rel or Path(args.path).anchor:
+        raise ValueError("Invalid evidence path")
+    checkpoint = get_run_checkpoint_epoch(paths, run)
+    rows = [r for r in ledger.list_evidence_deliveries(run, task_id=args.task) if r["attempt"] == task["attempt"]]
+    scope = next((r for r in reversed(rows) if r["strategy"] == "context"), None)
+    context = json.loads(scope["metadata_json"]) if scope else {}
+    token = os.environ.get("OH_BROS_EVIDENCE_ROUND")
+    active = bool(scope and token and context.get("round") == token and scope["delivered_mode"] == "active"
+                  and scope["source_digest"] == evidence_tree_key(root))
+    reason = evidence_bypass_reason(brief, rel, context.get("protected", []))
+    prior: list[DeliveredInterval] = []
+    last_digest = None
+    if active and scope and not reason:
+        for row in reversed(rows):
+            if row["id"] <= scope["id"]:
+                break
+            meta = json.loads(row["metadata_json"])
+            if row["rel_path"] != rel or meta.get("round") != token or meta.get("cursor") != scope["id"]:
+                continue
+            if last_digest is None:
+                last_digest = row["source_digest"]
+            if (row["session_key"] != scope["session_key"] or row["counter_epoch"] != scope["counter_epoch"]
+                    or meta.get("checkpoint") != checkpoint or row["source_digest"] != last_digest):
+                break
+            if row["transport_confirmed"] and row["delivered_mode"] == "full" and not meta.get("bypass_reason"):
+                prior.append(DeliveredInterval(rel_path=rel, content_sha256=row["source_digest"],
+                    start_line=row["start_line"], end_line=row["end_line"], ref=meta["ref"]))
+    result = read_evidence_interval(root, args.path, delivered_manifest=prior, start_line=args.start, end_line=args.end,
+                                    force_full=args.full, transport_confirmed=active, bypass_reason=reason)
+    if result.omitted:
+        # A compaction fence may have advanced while a large file was being read.
+        current = next((r for r in reversed(ledger.list_evidence_deliveries(run, task_id=args.task))
+                        if r["strategy"] == "context"), None)
+        if current != scope or get_run_checkpoint_epoch(paths, run) != checkpoint:
+            active = False
+            result = read_evidence_interval(root, args.path, delivered_manifest=[], start_line=args.start, end_line=args.end)
+    if args.as_json:
+        output = result.model_dump_json() + "\n"
+    else:
+        output = "".join(f"[already delivered {d.rel_path}:{d.start_line}-{d.end_line} {d.ref}]\n"
+                         for d in result.omitted) + result.text
+    metadata = dict(round=token if active else None, cursor=scope["id"] if active and scope else None,
+                    checkpoint=checkpoint, bypass_reason=reason,
+                    output_sha256=hashlib.sha256(output.replace("\r\n", "\n").encode()).hexdigest(),
+                    requested=[args.start, args.end], force_full=args.full)
+    intervals: list[DeliveredInterval | None] = [*result.delivered_manifest, *result.omitted]
+    if not intervals:
+        intervals.append(None)
+    for item in intervals:
+        ledger.record_evidence_delivery(run_id=run, task_id=args.task, attempt=task["attempt"], role=brief.role.value,
+            session_key=scope["session_key"] if active and scope else "unconfirmed",
+            counter_epoch=scope["counter_epoch"] if active and scope else 0, strategy="S8-A",
+            source_digest=item.content_sha256 if item else "", rel_path=rel,
+            start_line=item.start_line if item else None, end_line=item.end_line if item else None,
+            delivered_mode="empty" if not item else "omitted" if item in result.omitted else "full",
+            metadata={**metadata, "ref": item.ref if item else None})
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(newline="")  # Preserve source CRLF on Windows.
+    sys.stdout.write(output)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -764,6 +853,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     args = build_parser().parse_args(argv)
+
+    if args.command == "evidence":
+        import sqlite3
+
+        try:
+            return _evidence_command(args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            _cli_error("evidence", exc, task_id=args.task)
+            return 2
 
     if args.command == "queue":
         return _queue_command(args)
