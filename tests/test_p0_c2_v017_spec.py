@@ -12,7 +12,7 @@ from oh_bros.paths import resolve_paths
 from oh_bros.storage.host_context import verify_host_capsule
 from oh_bros.storage.sqlite_ledger import ConflictError
 from oh_bros.workspace import integrator as integration
-from test_p0_c1_v017_spec import setup as setup
+from test_p0_c1_v017_spec import assert_no_enqueue, setup as setup, write_rollout
 
 
 @pytest.fixture
@@ -25,6 +25,20 @@ def host(setup, monkeypatch):
 def submit(tid, run="r"):
     return json.loads(mcp_server.oh_bros_decide(run, tid, 1, "accept", override_reason="fixture",
                                                 integration_mode="async", idempotency_key="key"))
+
+
+def test_mcp_async_requires_rollout_and_capability(host, monkeypatch):
+    db, tid = host
+    monkeypatch.setattr("oh_bros.execution.integration_jobs.spawn_integration_drain",
+                        lambda *a, **kw: pytest.fail("unexpected drain"))
+    write_rollout(False)
+    assert submit(tid)["error"] == "async_integration_disabled"
+    assert_no_enqueue(db, tid)
+    write_rollout(True)
+    with db._tx() as conn:
+        conn.execute("DELETE FROM feature_capabilities")
+    assert submit(tid)["error"] == "async_integration_capability_mismatch"
+    assert_no_enqueue(db, tid)
 
 
 def test_async_p99_takeover_without_marker(host, setup, tmp_path, capsys):

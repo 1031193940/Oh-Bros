@@ -27,7 +27,7 @@ from oh_bros import native_verify
 from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
     TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, AuthState, CredentialStatus, DecisionKind, ExecutorKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
-    TaskBrief, TaskRole, TaskState,
+    TaskBrief, TaskRole, TaskState, load_perf_rollout_config_with_diagnostics,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
@@ -2995,6 +2995,14 @@ def decide_task_operation(
             return _err(str(exc))
         if integration_mode != "async" or dec_kind != DecisionKind.ACCEPT or defer_integration_verify or task_row["access"] != "write":
             return _err("invalid_async_accept")
+        rollout, diag = load_perf_rollout_config_with_diagnostics(paths)
+        if not rollout.async_integration:
+            return _err("async_integration_disabled", detail=diag or "PerfRolloutConfig.async_integration is false.")
+        if not ledger.is_feature_capability_compatible("async_integration"):
+            return _err(
+                "async_integration_capability_mismatch",
+                detail="feature_capabilities entry for async_integration is missing or incompatible.",
+            )
         async_request = (idempotency_key, digest, norm_verify_scope)
     if int(task_row["revision"]) != expected_revision:
         # Cheap pre-CAS check: stale requests never build (or overwrite) handoff artifacts.

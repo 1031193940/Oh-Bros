@@ -5,16 +5,27 @@ from pathlib import Path
 
 import pytest
 
-from oh_bros.contracts import DecisionKind, TaskBrief
+from oh_bros.contracts import DecisionKind, TaskBrief, load_perf_rollout_config
 from oh_bros.execution import integration_jobs as jobs
 from oh_bros.paths import resolve_paths
+from oh_bros.quality.blind_review import compute_contract_sha256
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError
 from oh_bros.task_ops import _same_run_scope_conflicts, decide_task_operation
 
 
+def write_rollout(enabled):
+    config = resolve_paths().config_dir
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "preferences.yaml").write_text(
+        f"perf_rollout:\n  async_integration: {str(enabled).lower()}\n", encoding="utf-8",
+    )
+
+
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
+    write_rollout(True)
     db = Ledger(resolve_paths().db_path)
+    db.register_feature_capability("async_integration")
     brief = TaskBrief(goal="change", access="write", write_scope=["src/**"], competing_group="race")
     args = dict(project_root=str(tmp_path / "main"), brief=brief, agent_id="a", family="b", model=None, effort=None)
     row, _ = db.prepare_task(run_id="r", request_id="first", **args)
@@ -31,6 +42,133 @@ def setup(tmp_path, monkeypatch):
         return decide_task_operation("r", tid, 1, "accept", integration_mode="async", idempotency_key="k",
                                      override_reason="fixture", _guard=lambda: None, **kwargs)
     return db, tid, args, accept
+
+
+def assert_no_enqueue(db, tid):
+    assert db.get_task(tid)["revision"] == 1
+    with db._tx() as conn:
+        for table in ("pending_merge", "integration_jobs", "decision_idempotency"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("preferences", ["missing", "disabled", "malformed"])
+def test_rollout_fails_closed(setup, monkeypatch, preferences):
+    db, tid, _, accept = setup
+    monkeypatch.setattr(jobs, "spawn_integration_drain", lambda *a, **kw: pytest.fail("unexpected drain"))
+    path = resolve_paths().config_dir / "preferences.yaml"
+    if preferences == "missing":
+        path.unlink()
+    elif preferences == "disabled":
+        write_rollout(False)
+    else:
+        path.write_text("perf_rollout: [", encoding="utf-8")
+    result = json.loads(accept())
+    assert result["error"] == "async_integration_disabled"
+    if preferences == "malformed":
+        assert "preferences.yaml perf_rollout:" in result["detail"]
+    else:
+        assert result["detail"] == "PerfRolloutConfig.async_integration is false."
+    assert_no_enqueue(db, tid)
+
+
+def test_explicit_capability_registration(tmp_path):
+    db = Ledger(tmp_path / "empty.db")
+    assert db.get_feature_capability("async_integration") is None
+    db = Ledger(db.db_path)
+    assert not db.is_feature_capability_compatible("async_integration")
+    row = db.register_feature_capability("async_integration")
+    expected = {"pending_merge_fenced": True, "mode": "one_shot_drain"}
+    assert row["version"] == 1 and json.loads(row["capabilities_json"]) == expected
+    assert db.register_feature_capability("async_integration", version=1, capabilities=expected) == row
+    assert Ledger(db.db_path).is_feature_capability_compatible("async_integration")
+    with pytest.raises(ConflictError, match="feature_capability_version_conflict"):
+        db.register_feature_capability("async_integration", capabilities={})
+    db.register_feature_capability("unknown", version=1, capabilities=expected)
+    assert not db.is_feature_capability_compatible("unknown")
+
+
+@pytest.mark.parametrize("fault", ["deleted", "version", "corrupt", "mismatched", "numeric"])
+def test_incompatible_capability_blocks_decision_enqueue_and_claim(setup, monkeypatch, fault):
+    db, tid, _, accept = setup
+    monkeypatch.setattr(jobs, "spawn_integration_drain", lambda *a, **kw: pytest.fail("unexpected drain"))
+    with db._tx() as conn:
+        if fault == "deleted":
+            conn.execute("DELETE FROM feature_capabilities")
+        elif fault == "version":
+            conn.execute("UPDATE feature_capabilities SET version=2")
+        else:
+            raw = {"corrupt": "{", "mismatched": "{}", "numeric": '{"mode":"one_shot_drain","pending_merge_fenced":1}'}
+            conn.execute("UPDATE feature_capabilities SET capabilities_json=?", (raw[fault],))
+    db = Ledger(db.db_path)
+    row = db.get_feature_capability("async_integration")
+    if fault == "deleted":
+        assert row is None
+    else:
+        with pytest.raises(ConflictError, match="feature_capability_version_conflict"):
+            db.register_feature_capability("async_integration")
+        assert db.get_feature_capability("async_integration") == row
+    assert not db.is_feature_capability_compatible("async_integration")
+    result = json.loads(accept())
+    assert result["error"] == "async_integration_capability_mismatch"
+    assert result["detail"] == "feature_capabilities entry for async_integration is missing or incompatible."
+    with pytest.raises(ConflictError, match="async_integration_capability_mismatch"):
+        db.record_decision(run_id="r", task_id=tid, expected_revision=1, decision=DecisionKind.ACCEPT,
+                           override_reason="fixture", async_request=("k", "digest", "auto"))
+    with pytest.raises(ConflictError, match="async_integration_capability_mismatch"):
+        db.claim_integration_job("r", "worker")
+    assert_no_enqueue(db, tid)
+
+
+def test_enqueue_rechecks_capability_in_decision_transaction(setup):
+    db, tid, _, accept = setup
+    with db._tx() as conn:
+        conn.execute("""CREATE TRIGGER revoke AFTER UPDATE OF state ON tasks WHEN NEW.state='accepted'
+                        BEGIN DELETE FROM feature_capabilities; END""")
+    assert json.loads(accept())["error"] == "async_integration_capability_mismatch"
+    assert_no_enqueue(db, tid)
+    assert db.is_feature_capability_compatible("async_integration")
+
+
+def test_revoked_capability_preserves_queued_job_and_replay(setup):
+    db, _, _, accept = setup
+    receipt = accept()
+    jid = json.loads(receipt)["job_id"]
+    before = db.get_integration_job(jid)
+    with db._tx() as conn:
+        conn.execute("DELETE FROM feature_capabilities")
+    assert accept() == receipt
+    with pytest.raises(ConflictError, match="async_integration_capability_mismatch"):
+        Ledger(db.db_path).claim_integration_job("r", "worker")
+    assert db.get_integration_job(jid) == before and db.list_pending_merges("r")
+
+
+def test_rollout_toggle_preserves_contract(tmp_path):
+    (tmp_path / ".oh-bros.yaml").write_text("version: 1\n", encoding="utf-8")
+    digest = compute_contract_sha256(tmp_path)
+    assert len(digest) == 64
+    for enabled in (False, True, False):
+        write_rollout(enabled)
+        assert load_perf_rollout_config().async_integration is enabled
+        assert compute_contract_sha256(tmp_path) == digest
+
+
+def test_rollout_rollback_replays_and_drains_only_existing_jobs(setup, monkeypatch):
+    db, tid, args, accept = setup
+    other, _ = db.prepare_task(run_id="other", request_id="second", **args)
+    with db._tx() as conn:
+        conn.execute("UPDATE tasks SET state='succeeded' WHERE task_id=?", (other["task_id"],))
+    receipt = accept()
+    jid = json.loads(receipt)["job_id"]
+    write_rollout(False)
+    monkeypatch.setattr(jobs, "spawn_integration_drain", lambda *a, **kw: pytest.fail("unexpected drain"))
+    assert accept() == receipt
+    result = decide_task_operation("other", other["task_id"], 1, "accept", integration_mode="async",
+                                   idempotency_key="new", override_reason="fixture", _guard=lambda: None)
+    assert json.loads(result)["error"] == "async_integration_disabled"
+    assert db.get_task(other["task_id"])["revision"] == 1 and not db.list_pending_merges("other")
+    assert jobs.drain_integration_jobs("r", ledger=db) == 0
+    assert db.get_integration_job(jid)["state"] == "passed"
+    assert db.get_task(tid)["integrated"] and not db.list_pending_merges("r")
 
 
 def test_replay_before_revision_and_atomic_rollback(setup):

@@ -68,6 +68,9 @@ from oh_bros.storage.host_context import (
 )
 
 SCHEMA_VERSION = 7
+FEATURE_CAPABILITIES: dict[str, tuple[int, dict[str, Any]]] = {
+    "async_integration": (1, {"mode": "one_shot_drain", "pending_merge_fenced": True}),
+}
 LEASE_QUEUE_AGING_SECONDS = 120.0
 
 MAX_CONTINUES = 2
@@ -3500,6 +3503,55 @@ class Ledger:
             )
             return True
 
+    def get_feature_capability(
+        self, feature: str, *, conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        with (nullcontext(conn) if conn else self._tx()) as db:
+            row = db.execute("SELECT * FROM feature_capabilities WHERE feature=?", (feature,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _matches_feature_capability(row: dict[str, Any], version: int, capabilities: dict[str, Any]) -> bool:
+        if row["version"] != version or not isinstance(row["capabilities_json"], str):
+            return False
+        try:
+            stored = json.loads(row["capabilities_json"])
+            # Compare canonical JSON so numeric 1 cannot stand in for true.
+            return json.dumps(stored, sort_keys=True) == json.dumps(capabilities, sort_keys=True)
+        except (ValueError, RecursionError):
+            return False
+
+    def register_feature_capability(
+        self, feature: str, *, version: int | None = None, capabilities: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if version is None or capabilities is None:
+            defaults = FEATURE_CAPABILITIES.get(feature)
+            if defaults is None:
+                raise ValueError("unknown_feature_capability")
+            if version is None:
+                version = defaults[0]
+            if capabilities is None:
+                capabilities = defaults[1]
+        with self._tx(immediate=True) as conn:
+            row = self.get_feature_capability(feature, conn=conn)
+            if row is not None:
+                if not self._matches_feature_capability(row, version, capabilities):
+                    raise ConflictError("feature_capability_version_conflict")
+                return row
+            return dict(conn.execute(
+                "INSERT INTO feature_capabilities(feature, version, capabilities_json) VALUES (?,?,?) RETURNING *",
+                (feature, version, json.dumps(capabilities, sort_keys=True)),
+            ).fetchone())
+
+    def is_feature_capability_compatible(
+        self, feature: str, *, conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        expected = FEATURE_CAPABILITIES.get(feature)
+        if expected is None:
+            return False
+        row = self.get_feature_capability(feature, conn=conn)
+        return row is not None and self._matches_feature_capability(row, *expected)
+
     # ── Decisions (Revision CAS) ────────────────────────────────────────────
 
     def decision_receipt(self, run_id: str, key: str, digest: str, *, conn: sqlite3.Connection | None = None) -> str | None:
@@ -3510,6 +3562,8 @@ class Ledger:
             return row["receipt_json"] if row else None
 
     def _enqueue_integration(self, conn: sqlite3.Connection, task: sqlite3.Row, key: str, digest: str, scope: str) -> str:
+        if not self.is_feature_capability_compatible("async_integration", conn=conn):
+            raise ConflictError("async_integration_capability_mismatch")
         rid, tid, rev = task["run_id"], task["task_id"], task["revision"]
         run = conn.execute("SELECT * FROM runs WHERE run_id=?", (rid,)).fetchone()
         if run["status"] == "cancelled" or run["applied_state"] == "applied" or self._unmet_dependencies_in_tx(conn, tid):
@@ -3541,6 +3595,8 @@ class Ledger:
 
     def claim_integration_job(self, run_id: str, owner: str) -> dict[str, Any] | None:
         with self._tx(immediate=True) as conn:
+            if not self.is_feature_capability_compatible("async_integration", conn=conn):
+                raise ConflictError("async_integration_capability_mismatch")
             now = _now()
             row = conn.execute(_ACTIVE_JOB, (run_id,)).fetchone()
             if not row or (row["state"] != "queued" and (row["lease_until"] or "") > _iso(now)):
