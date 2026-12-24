@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import glob
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
@@ -43,15 +44,21 @@ from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
     CheckMode,
+    FrozenCheckSpec,
+    LogicalCheck,
+    PathGateSpec,
     RiskLevel,
     TaskBrief,
     TaskRole,
     TaskState,
+    VerificationBinding,
     VerificationCheckResult,
+    load_perf_rollout_config,
     utc_now_iso,
 )
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import (
+    BASELINE_LOCKFILES,
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
     baseline_cache_key,
@@ -62,6 +69,7 @@ from oh_bros.quality.baseline import (
     tree_fingerprint,
 )
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
+from oh_bros.quality.check_plan import build_logical_checks
 from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
@@ -78,7 +86,7 @@ from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import (
     _ACTIVE_JOB, ConflictError, Ledger, compute_task_logged_state_digest, extract_task_author_families,
 )
-from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.hydrate import build_isolated_env, hydrate_workspace
 from oh_bros.workspace.isolation import (
     _matches_scope,
     _norm_link_target,
@@ -3440,6 +3448,7 @@ def _drain(
             ledger,
             outcome,
             run_dir,
+            paths=paths,
             max_parallel_checks=max_parallel_checks,
             parallel_hook=parallel_hook,
             batch_mode=batch_mode,
@@ -4663,12 +4672,44 @@ def _run_checks_with_speedup(
     return _merge_verification_summaries(summaries, expanded)
 
 
+def _full_digest(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _binding_tree(root: Path | None, *, workspace: bool = False, targets: Mapping[str, str] | None = None,
+                  identities: Mapping[str, Mapping[str, Any]] | None = None) -> str:
+    entries = []
+    if root is not None:
+        if is_reparse_or_symlink(root) or not root.is_dir():
+            raise ValueError("Invalid verification root")
+        for parent, dirs, files in os.walk(root, onerror=_raise_walk_error):
+            for name in [*dirs, *files]:
+                path = Path(parent) / name
+                rel = path.relative_to(root).as_posix()
+                if is_reparse_or_symlink(path):
+                    if not _is_approved_reparse_link(root, rel, targets or {}, identities):
+                        raise ValueError(f"Unapproved verification link: {rel}")
+                    if name in dirs:
+                        dirs.remove(name)
+                    entries.append((rel, 0, _readlink_or_marker(path)))
+                elif name in dirs:
+                    if workspace and name in snapshot_evidence.ENV_MANAGED_DIRS | {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}:
+                        dirs.remove(name)
+                else:
+                    mode = path.stat().st_mode
+                    if not stat.S_ISREG(mode) or not (digest := _sha256(path)):
+                        raise ValueError(f"Invalid verification input: {rel}")
+                    entries.append((rel, mode, digest))
+    return _full_digest(sorted(entries))
+
+
 def _verify_integration(
     run: dict[str, Any],
     ledger: Ledger,
     outcome: IntegrationOutcome,
     run_dir: Path,
     *,
+    paths: OhBrosPaths | None = None,
     max_parallel_checks: int = 4,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
     batch_mode: bool = False,
@@ -4776,6 +4817,9 @@ def _verify_integration(
         verify_scope == "incremental" or (verify_scope == "auto" and incremental_possible)
     )
     actual_level = "incremental" if incremental_active else "full"
+    rollout = load_perf_rollout_config(paths)
+    planned = not incremental_active and (rollout.exact_check_sharing or rollout.resource_scheduler)
+    observations: list[dict[str, Any]] = []
     outcome.verification_level = actual_level
 
     # Fail-closed prologue: a crash during checks or inside `parallel_hook` must never leave the
@@ -5029,13 +5073,22 @@ def _verify_integration(
     ) -> list[dict[str, Any]]:
         nonlocal proof_effective_checks, proof_frozen_paths
         checks_dicts: list[dict[str, Any]] = []
+        logical: list[LogicalCheck] = []
         try:
             effective_checks, merged_frozen = _collect_integration_checks(
-                integrated_writers, contract, changed_files=changed_files)
+                integrated_writers, contract, changed_files=changed_files, **({"logical_out": logical} if planned else {}))
         except ValueError as exc:
             outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
             return checks_dicts
         proof_effective_checks = effective_checks
+        if planned:
+            # The baseline cache distinguishes an omitted mode from an explicit one.
+            originals = {(t["task_id"], i): ac for t, b in integrated_writers for i, ac in enumerate(b.acceptance_criteria)}
+            project_checks, _ = merge_effective_checks([], contract, scope_paths=changed_files or None)
+            originals_by_id = {ac.id: ac for ac in project_checks}
+            effective_checks = [(originals.get((c.task_id, c.ordinal)) or originals_by_id[c.original_id]).model_copy(
+                update={"id": c.logical_id}) for c in logical]
+        baseline_checks = effective_checks
         # Only execution promotes red_to_green. The signed spec must retain the original mode.
         effective_checks = [
             ac.model_copy(update={"mode": "must_pass"}) if ac.mode == "red_to_green" else ac
@@ -5070,6 +5123,7 @@ def _verify_integration(
             outcome.verification_detail = f"Frozen test overlay materialization failed: {exc}"
             return checks_dicts
         baseline_map: dict[str, dict[str, object]] = {}
+        binding: VerificationBinding | None = None
         if contract.verification.baseline_required and (base or (run_dir / "baseline_snapshot").is_dir()):
             repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
             commit_key = base or baseline_identity(run_dir / "baseline_snapshot", None)[0]
@@ -5079,7 +5133,7 @@ def _verify_integration(
                 extra_env=extra_env,
             )
             frozen_digest = compute_frozen_dir_digest(freeze_dir)
-            for check in effective_checks:
+            for check in baseline_checks if planned else effective_checks:
                 cached = ledger.get_baseline(
                     repo_hash=repo_hash,
                     base_commit=commit_key,
@@ -5089,6 +5143,45 @@ def _verify_integration(
                 )
                 if cached is not None:
                     baseline_map[check.id] = cached
+        if planned:
+            logical = [c.model_copy(update={"baseline_ref": _full_digest(baseline_map[c.logical_id])})
+                       if c.logical_id in baseline_map else c for c in logical]
+
+            def current_tree() -> str:
+                isolated = verify_wt != int_wt_path
+                return _binding_tree(
+                    verify_wt, workspace=True,
+                    targets=verify_allowed_targets if isolated else git_allowed_reparse_targets or non_git_allowed_reparse_targets,
+                    identities=verify_allowed_identities if isolated else git_allowed_reparse_identities or non_git_allowed_reparse_identities,
+                )
+
+            tree = current_tree()
+            if base:
+                diff = hashlib.sha256(_git(verify_wt, "diff", *_DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
+                full_state = state_id
+            else:
+                manifest = run_dir / "integration" / "manifest.json"
+                if is_reparse_or_symlink(manifest) or not (manifest_hash := _sha256(manifest)):
+                    raise ValueError("Missing or redirected integration manifest")
+                diff = manifest_hash
+                full_state = f"manifest-sha256:{diff}:tree-sha256:{tree}"
+            env = build_isolated_env(work_dir=verify_wt, project_root=project_root)
+            env.update(effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env))
+            env.update(extra_env or {})
+            spec = _full_digest([(t["task_id"], b.model_dump(mode="json")) for t, b in integrated_writers])
+            plugins = sorted((p.name, p.value, p.dist.version if p.dist else "")
+                             for p in importlib.metadata.entry_points(group="pytest11"))
+            binding = VerificationBinding(
+                run_id=run_id, state_id=full_state, intent_revision=run["intent_revision"], spec_digest=spec,
+                effective_spec_digest=_full_digest(spec, [c.model_dump() for c in logical], merged_frozen, allowed_updates,
+                                                   contract.verification.model_dump(mode="json")),
+                contract_sha256=compute_contract_sha256(project_root) or _full_digest(contract.model_dump(mode="json")),
+                review_policy_digest=_full_digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(run_id)),
+                diff_sha256=diff, tree_fingerprint=tree, frozen_dir_digest=_binding_tree(freeze_dir),
+                environment_digest=_full_digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
+                                                {name: _sha256(verify_wt / name) for name in BASELINE_LOCKFILES}),
+                verification_version=VERIFICATION_VERSION, verify_gen=verify_gen,
+            )
         outcome.verification_runs_count = 1
         if incremental_active:
             ver = _run_checks_with_speedup(
@@ -5098,17 +5191,35 @@ def _verify_integration(
             )
         else:
             # A full proof attests to each original command, including its process/session boundary.
+            plan_options: dict[str, Any] = {}
+            if binding:
+                plan_options.update(logical_checks=logical, binding_sha256=binding.binding_sha256,
+                                    sharing_enabled=rollout.exact_check_sharing, resource_scheduler_enabled=rollout.resource_scheduler)
             ver = verify_with_frozen_overlay(
                 checks=effective_checks, work_dir=verify_wt, project_root=project_root, contract=contract,
                 freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env, max_parallel_checks=max_parallel_checks,
                 allow_frozen_path_updates=allowed_updates,
-                required_passed_cases=_integration_red_cases(integrated_writers, proof_effective_checks, contract),
+                required_passed_cases={} if planned else _integration_red_cases(integrated_writers, proof_effective_checks, contract),
+                **plan_options,
             )
         checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
         if not incremental_active:
             for row in checks_dicts:
                 row["verification_version"] = VERIFICATION_VERSION
+            if binding and (ver.all_passed or any(c.execution_id for c in ver.checks)):
+                for row, alias in zip(checks_dicts, logical, strict=True):
+                    if row["id"] != alias.logical_id or not row["execution_id"]:
+                        raise ValueError("Missing logical verification evidence")
+                    row.update(logical_id=alias.logical_id, original_id=alias.original_id, task_id=alias.task_id,
+                               ordinal=alias.ordinal, mode=alias.original_mode, cmd=alias.cmd)
+                    result = json.dumps(row, sort_keys=True, separators=(",", ":"))
+                    digest = hashlib.sha256(result.encode()).hexdigest()
+                    observations.append(dict(logical_id=alias.logical_id, execution_id=row["execution_id"],
+                                             result_json=result, evidence_digest=digest, binding_json=binding.model_dump_json()))
+                    row.update(evidence_digest=digest, evidence_ref=[run_id, state_id, spec_digest, verify_gen, alias.logical_id])
         outcome.verification_passed = ver.all_passed
+        if binding and ver.all_passed and (current_tree() != binding.tree_fingerprint or _binding_tree(freeze_dir) != binding.frozen_dir_digest):
+            outcome.verification_passed, outcome.verification_detail = False, "Verification inputs changed during checks"
         if not ver.all_passed:
             details = [
                 f"newly_failed={ver.newly_failed_cases}",
@@ -5341,6 +5452,7 @@ def _verify_integration(
                 committed = ledger.record_integration_verification(
                     run_id, integration_state_id=state_id, spec_digest=spec_digest,
                     passed=False, checks=checks_dicts, detail=detail,
+                    **({"observations": observations} if checks_dicts and observations else {}),
                     verification_level=actual_level, expected_gen=verify_gen,
                 )
             except (sqlite3.Error, KeyError, OSError, ValueError):
@@ -5466,6 +5578,7 @@ def _verify_integration(
             committed = ledger.record_integration_verification(
                 run_id, integration_state_id=state_id, spec_digest=spec_digest,
                 passed=True, checks=checks_dicts, detail=outcome.verification_detail,
+                **({"observations": observations} if observations else {}),
                 verification_level=actual_level, expected_gen=verify_gen,
             )
         except BaseException:
@@ -5492,6 +5605,7 @@ def _verify_integration(
         committed = ledger.record_integration_verification(
             run_id, integration_state_id=state_id, spec_digest=spec_digest,
             passed=False, checks=checks_dicts, detail=outcome.verification_detail,
+            **({"observations": observations} if observations else {}),
             verification_level=actual_level, expected_gen=verify_gen,
         )
         if committed and _integration_dir_reparse_error(run_dir) is None:
@@ -5560,9 +5674,46 @@ def compute_effective_spec_digest(
     return hashlib.sha256(material.encode()).hexdigest()[:12]
 
 
+def _logical_integration_checks(
+    writers: list[tuple[dict[str, Any], TaskBrief]], contract: ProjectContract, project: list[AcceptanceCriterion],
+) -> list[LogicalCheck]:
+    sources: list[tuple[str, AcceptanceCriterion]] = []
+    cases: dict[tuple[str, int], list[str]] = {}
+    project_red: set[str] = set()
+    for task, brief in writers:
+        author = task["task_id"]
+        criteria = list(brief.acceptance_criteria)
+        # Project regression witnesses also belong to the writer whose scope triggered them.
+        active, _ = merge_effective_checks([], contract, scope_paths=brief.write_scope)
+        for ac in project:
+            if ac.mode == "red_to_green" and ac in active:
+                project_red.add(ac.id)
+                if not any(a.id == ac.id for a in criteria):
+                    criteria.append(ac)
+        try:
+            observed = json.loads(task.get("result_json") or "{}")["observed"]["checks"]
+        except (ValueError, KeyError, TypeError):
+            observed = []
+        for ordinal, ac in enumerate(criteria):
+            sources.append((author, ac))
+            if ac.mode == "red_to_green" and isinstance(observed, list):
+                matches = [r.get("red_case_ids") for r in observed if isinstance(r, dict) and r.get("passed") is True
+                           and r.get("mode") == ac.mode and r.get("id") == ac.id and r.get("cmd") == ac.check]
+                if len(matches) == 1 and isinstance(matches[0], list):
+                    cases[author, ordinal] = matches[0]
+    sources.extend(("project", ac) for ac in project if ac.id not in project_red)
+    return build_logical_checks(sources, required_case_ids=cases)
+
+
 def _collect_integration_checks(
     integrated_writers: list[tuple[dict[str, Any], TaskBrief]], contract: ProjectContract, *, changed_files: list[str],
+    logical_out: list[LogicalCheck] | None = None,
 ) -> tuple[list[AcceptanceCriterion], list[str]]:
+    if logical_out is not None:
+        project, _ = merge_effective_checks([], contract, scope_paths=changed_files or None)
+        logical_out.extend(_logical_integration_checks(integrated_writers, contract, project))
+        for _, brief in integrated_writers:
+            merge_effective_checks(brief.acceptance_criteria, contract, scope_paths=changed_files or None)
     project_ids = {fc.id for fc in contract.verification.frozen_checks} | {g.id for g in contract.verification.path_gates}
     task_checks: list[AcceptanceCriterion] = []
     seen: dict[str, tuple[str, str]] = {}
@@ -5647,6 +5798,27 @@ def integration_checks_error(
         return "unreadable checks_json in integration verification proof"
     if not isinstance(entries, list):
         return "invalid checks_json in integration verification proof"
+    if any(isinstance(r, dict) and "logical_id" in r for r in entries):
+        active = {ac.id for ac in checks}
+        configured: list[FrozenCheckSpec | PathGateSpec] = [*contract.verification.frozen_checks, *contract.verification.path_gates]
+        project = {ac.id: AcceptanceCriterion(id=ac.id, text=ac.id, check=ac.cmd, mode=ac.mode, kind=ac.kind)
+                   for ac in configured if ac.id in active}
+        try:
+            logical = _logical_integration_checks(writers, contract, list(project.values()))
+        except ValueError as exc:
+            return f"integration check conflict: {exc}"
+        if len(logical) != len(entries):
+            return "incomplete logical integration proof"
+        for c, entry in zip(logical, entries, strict=True):
+            if (not isinstance(entry, dict) or entry.get("logical_id") != c.logical_id or entry.get("id") != c.logical_id
+                    or not entry.get("execution_id") or not entry.get("evidence_digest") or not entry.get("evidence_ref")
+                    or entry.get("mode") != c.original_mode or entry.get("cmd") != c.cmd):
+                return "mismatched logical integration proof"
+            evidence = {k: v for k, v in entry.items() if k not in ("evidence_ref", "evidence_digest")}
+            encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+            if entry["evidence_digest"] != hashlib.sha256(encoded).hexdigest():
+                return "mismatched logical evidence digest"
+        checks = [AcceptanceCriterion(id=c.logical_id, text=c.original_id, mode=c.original_mode, check=c.cmd) for c in logical]
     executed: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -5662,7 +5834,11 @@ def integration_checks_error(
     if not executed:
         return "integration verification proof contains zero executed passing checks"
     try:
-        targets = _integration_red_cases(writers, checks, contract)
+        if "logical_id" in entries[0]:
+            targets = {c.logical_id: list(c.required_case_ids) for c in logical
+                       if c.original_mode == "red_to_green" and is_pytest_command(c.cmd)}
+        else:
+            targets = _integration_red_cases(writers, checks, contract)
     except ValueError as exc:
         return f"integration check conflict: {exc}"
     for ac in checks:

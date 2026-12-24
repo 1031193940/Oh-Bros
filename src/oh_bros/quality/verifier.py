@@ -32,7 +32,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -100,7 +100,9 @@ from oh_bros.contracts import (
     AcceptanceCriterion,
     CheckKind as CheckKind,
     CheckMode,
+    LogicalCheck,
     ObservedCheckKind as ObservedCheckKind,
+    PhysicalExecution,
     RiskLevel,
     VerificationCheckResult,
 )
@@ -108,17 +110,24 @@ from oh_bros.paths import resolve_paths
 from oh_bros.quality.baseline import (
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
+    _baseline_lock,
     _set_env_ci,
+    build_pytest_slot_env,
     capture_tree_state,
     check_remaining,
+    effective_allowlist_env,
     is_launch_failure,
     is_pytest_command,
     restore_tree_state,
     run_trusted_check_command,
 )
+from oh_bros.quality.check_plan import (
+    ExecutionInputs, ResourceScheduler, build_logical_checks, fan_out_physical_result, plan_physical_executions,
+)
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+from oh_bros.runtime_primitives import build_shell_invocation
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace.hydrate import is_path_within, remove_entry, resolve_inside
+from oh_bros.workspace.hydrate import build_isolated_env, is_path_within, remove_entry, resolve_inside
 from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern, scopes_overlap
@@ -1668,6 +1677,46 @@ class _CheckExecution:
     new_fails: list[str]
     pytest_passed_cases: set[str] | None = None
     missing_test: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+def _resource_bucket(cmd: str) -> str:
+    if re.search(r"(?i)fixed[-_]port|--port\b|localhost:\d|127\.0\.0\.1:\d", cmd):
+        return "fixed_port"
+    if re.search(r"(?i)exclusive[-_]db|--database\b|\.sqlite\b", cmd):
+        return "exclusive_db"
+    if is_pytest_command(cmd):
+        return "heavy_pytest"
+    return "static" if _command_is_static(_effective_command_tokens(cmd)) else "exclusive_db"
+
+
+def _execution_plan(
+    logical: Sequence[LogicalCheck], cwd: Path, env: dict[str, str], binding: str, sharing: bool,
+    required: Mapping[str, Sequence[str]], slot: Path,
+) -> tuple[list[PhysicalExecution], set[str]]:
+    inputs = {}
+    isolated = set()
+    for c in logical:
+        argv = tuple(t for t, _, _ in _tokenize_command_spans(c.cmd))
+        exe = shutil.which(argv[0], path=_env_lookup(env, "PATH")) if argv else None
+        _, safe = build_pytest_slot_env(c.cmd, slot, env, cwd=cwd)
+        static = re.fullmatch(r"(?:uv run (?:--frozen |--extra dev )*)?(?:python -m )?(?:ruff check|mypy)(?: (?!-)[\w./\\:-]+)*", c.cmd)
+        # Unknown extensions and output-producing options cannot be assumed read-only.
+        opts = (*argv, *_env_lookup(env, "PYTEST_ADDOPTS").split())
+        safe = safe and all(not arg.startswith("-") or re.fullmatch(
+            r"-(?:[qvxskmp]+|r\w+|-frozen|-locked|-extra(?:=dev)?|-quiet|-verbose|-no-header|-disable-warnings|-tb=\w+|-color=\w+)", arg
+        ) for arg in opts)
+        if exe and (safe or static):
+            isolated.add(c.logical_id)
+        known = c.logical_id in isolated and _resource_bucket(c.cmd) in {"heavy_pytest", "static"}
+        inputs[c.logical_id] = ExecutionInputs(
+            argv, exe or "", str(build_shell_invocation(c.cmd)), deterministic=known, shareable=known,
+            side_effects=not known, require_cases=c.logical_id in required,
+        )
+    return plan_physical_executions(
+        logical, binding_sha256=binding, cwd=cwd, env_digest=_sha256(json.dumps(env, sort_keys=True).encode()),
+        overlay_phase="frozen", sharing_enabled=sharing, inputs=inputs,
+    ), isolated
 
 
 def _execute_check(
@@ -1679,6 +1728,9 @@ def _execute_check(
     base_info: dict[str, object] | None,
     extra_env: dict[str, str] | None,
     require_cases: bool = False,
+    physical: PhysicalExecution | None = None,
+    scheduler: ResourceScheduler | None = None,
+    slot: Path | None = None,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> _CheckExecution:
@@ -1686,20 +1738,21 @@ def _execute_check(
     eff_mode = resolve_check_mode(ac.id, ac.mode)
     raw_rc = base_info.get("exit_code") if base_info else None
     base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
-    track_cases = require_cases or (eff_mode == "red_to_green" and is_pytest_command(ac.check))
+    track_cases = require_cases or (physical.require_cases if physical else eff_mode == "red_to_green" and is_pytest_command(ac.check))
     passed_cases: set[str] | None = set() if track_cases else None
     check_start = time.monotonic()
-    rc, out, failed_cases = run_trusted_check_command(
-        ac.check,
-        deadline=deadline, cancel=cancel,
-        timeout_s=None if deadline is None else max(0.0, deadline - check_start),
-        cwd=work_dir,
-        project_root=project_root,
-        env_allowlist=contract.verification.env_allowlist,
-        extra_env=extra_env,
-        pytest_passed_cases=passed_cases,
-        pytest_differential=eff_mode == "no_regression" and is_pytest_command(ac.check),
-    )
+    differential = physical.pytest_differential if physical else eff_mode == "no_regression" and is_pytest_command(ac.check)
+    lease = scheduler.acquire(_resource_bucket(ac.check), timeout_s=check_remaining(deadline, cancel, 600)) if scheduler else nullcontext()
+    serial = physical and slot is None and is_pytest_command(ac.check)
+    with lease, (_baseline_lock(resolve_paths().data_dir / "workspace_locks" / "pytest-serial.sqlite",
+                                timeout_s=check_remaining(deadline, cancel, 600)) if serial else nullcontext()):
+        rc, out, failed_cases = run_trusted_check_command(
+            ac.check, deadline=deadline, cancel=cancel,
+            timeout_s=None if deadline is None else max(0.0, deadline - check_start),
+            cwd=work_dir, project_root=project_root, env_allowlist=contract.verification.env_allowlist,
+            extra_env=extra_env, pytest_passed_cases=passed_cases, pytest_differential=differential,
+            **({"slot_cache_dir": slot} if slot else {}),
+        )
     check_duration_s = round(max(0.0, time.monotonic() - check_start), 4)
     raw_failed = base_info.get("failed_cases", []) if base_info else []
     preexisting = [str(p) for p in raw_failed] if isinstance(raw_failed, (list, tuple, set)) else []
@@ -1766,6 +1819,7 @@ def _execute_check(
         new_fails=new_fails,
         pytest_passed_cases=passed_cases,
         missing_test=missing_test,
+        raw=dict(exit_code=rc, output=out, failed_cases=failed_cases, passed_cases=passed_cases) if physical else {},
     )
 
 
@@ -1821,6 +1875,8 @@ def _rerun_candidate_check(
     extra_env: dict[str, str] | None,
     require_cases: bool,
     summary: VerificationSummary,
+    physical: PhysicalExecution | None = None,
+    scheduler: ResourceScheduler | None = None,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> _CheckExecution:
@@ -1830,6 +1886,7 @@ def _rerun_candidate_check(
         execution = _execute_check(
             ac, work_dir=work_dir, project_root=project_root, contract=contract, base_info=base_info,
             extra_env=extra_env, require_cases=require_cases,
+            physical=physical, scheduler=scheduler,
             deadline=deadline, cancel=cancel,
         )
     finally:
@@ -1869,6 +1926,10 @@ def verify_with_frozen_overlay(
     task_profile: str | None = None,
     changed_files: Sequence[str] | None = None,
     required_passed_cases: Mapping[str, Sequence[str]] | None = None,
+    logical_checks: Sequence[LogicalCheck] | None = None,
+    sharing_enabled: bool = False,
+    resource_scheduler_enabled: bool = False,
+    binding_sha256: str = "",
     deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> VerificationSummary:
@@ -1925,6 +1986,15 @@ def verify_with_frozen_overlay(
                 )
             )
             return summary
+    planned = sharing_enabled or resource_scheduler_enabled
+    logical = list(logical_checks or ()) if planned else []
+    if planned and logical_checks is None and not any(ac.mode in ("expect_red", "red_to_green") for ac in checks):
+        logical = build_logical_checks([("local", ac) for ac in checks], promote_red=False)
+        if len({c.original_id for c in logical}) == len(logical):
+            logical = [c.model_copy(update={"logical_id": c.original_id}) for c in logical]
+    if logical:
+        checks = [AcceptanceCriterion(id=c.logical_id, text=c.original_id, check=c.cmd, mode=c.resolved_mode,
+                  kind=c.kind if c.kind in ("static", "behavioral") else None) for c in logical]
     if direct_workspace:
         runnable = [ac for ac in checks if ac.check and ac.check.strip()]
         if runnable:
@@ -2008,6 +2078,10 @@ def verify_with_frozen_overlay(
     replay_base = base_commit.strip() if isinstance(base_commit, str) and base_commit.strip() else ""
     replay_files = [str(path) for path in changed_files] if changed_files else []
     ordered: list[_CheckExecution] = []
+    physical: dict[str, PhysicalExecution] = {}
+    isolated: set[str] = set()
+    scheduler = ResourceScheduler(resolve_paths().data_dir / "workspace_locks", max_parallel=max(1, max_parallel_checks),
+                                  resource_scheduler=True) if resource_scheduler_enabled else None
     overlay_ok = True
 
     try:
@@ -2039,11 +2113,21 @@ def verify_with_frozen_overlay(
             summary.all_passed = False
         elif runnable:
             wall_start = time.monotonic()
-            parallel = max_parallel_checks > 1 and len(runnable) > 1
-            if parallel:
-                workers = min(max_parallel_checks, len(runnable))
-                summary.parallel_workers = workers
+            if logical:
                 slot_root = _make_check_slot_root(work_dir)
+                env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+                _set_env_ci(env, effective_allowlist_env(project_root, contract.verification.env_allowlist))
+                _set_env_ci(env, extra_env or {})
+                groups, isolated = _execution_plan(logical, work_dir, env, binding_sha256, sharing_enabled, required, slot_root)
+                physical = {p.representative.logical_id: p for p in groups}
+                runnable = [ac for ac in runnable if ac.id in physical]
+            parallel = max_parallel_checks > 1 and len(runnable) > 1
+            if parallel or physical:
+                workers = max(1, min(max_parallel_checks, len(runnable)))
+                if planned and any(ac.id not in isolated for ac in runnable):
+                    workers = 1
+                summary.parallel_workers = workers
+                slot_root = slot_root or _make_check_slot_root(work_dir)
 
                 def _run_slot(index: int, ac: AcceptanceCriterion) -> _CheckExecution:
                     assert slot_root is not None
@@ -2067,7 +2151,9 @@ def verify_with_frozen_overlay(
                         project_root=project_root,
                         contract=contract,
                         base_info=base_map.get(ac.id),
-                        extra_env=slot_env,
+                        extra_env=extra_env if planned and ac.id not in isolated else slot_env,
+                        slot=slot_dir if ac.id in isolated and is_pytest_command(ac.check or "") else None,
+                        physical=physical.get(ac.id), scheduler=scheduler,
                         deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
                     )
@@ -2089,6 +2175,7 @@ def verify_with_frozen_overlay(
                         contract=contract,
                         base_info=base_map.get(ac.id),
                         extra_env=extra_env,
+                        scheduler=scheduler,
                         deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
                     )
@@ -2123,6 +2210,7 @@ def verify_with_frozen_overlay(
     matched_test_files = _matching_test_patch_files(replay_files, contract)
     hidden_keys = {_lookup_key(rel) for rel in summary.hidden_added_files}
     hidden_regression_test = any(_lookup_key(rel) in hidden_keys for rel in matched_test_files)
+    frozen_results: dict[str, bool] = {}
     if (
         ordered
         and overlay_ok
@@ -2144,10 +2232,14 @@ def verify_with_frozen_overlay(
                 if red_to_green:
                     if result.exit_code != 0 or result.kind == "vacuous":
                         continue
-                elif not result.passed:
+                elif not result.passed and not (physical and summary.hidden_added_files):
                     continue
 
             if summary.hidden_added_files and result.mode != "expect_red":
+                if physical and not hidden_rerun:
+                    frozen_results.update((r.id, r.passed) for r in fan_out_physical_result(
+                        physical[ac.id], execution.raw, baseline=base_map, required_passed_cases=required, restore_ok=True,
+                    ))
                 if check_remaining(deadline, cancel, 1.0) <= 0:
                     result.passed, result.exit_code, result.excerpt = False, TIMEOUT_EXIT_CODE, "Candidate replay expired"
                     continue
@@ -2156,7 +2248,9 @@ def verify_with_frozen_overlay(
                     ac, work_dir=work_dir, project_root=project_root, contract=contract,
                     base_info=base_map.get(ac.id), extra_env=extra_env, require_cases=ac.id in required,
                     summary=summary, deadline=deadline, cancel=cancel,
+                    physical=physical.get(ac.id), scheduler=scheduler,
                 )
+                ordered[index] = execution
                 result = summary.checks[index] = execution.result
                 summary.wall_clock_s += result.duration_s
                 summary.sum_check_s += result.duration_s
@@ -2170,6 +2264,8 @@ def verify_with_frozen_overlay(
                     result.excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "") + _CANDIDATE_ADDED_TEST_MARKER
                     continue
 
+            if physical:
+                continue
             if not red_to_green:
                 if result.passed and ac.id in required:
                     _require_passing_cases(execution, required[ac.id])
@@ -2196,6 +2292,19 @@ def verify_with_frozen_overlay(
                     result.excerpt += _BASE_REPLAY_REJECT_MARKER
             if result.passed and execution.pytest_passed_cases is not None:
                 _require_passing_cases(execution, targets)
+    if physical:
+        restored = not (summary.overlay_errors or summary.unrestored_artifacts or summary.test_tampering_detected)
+        results = {}
+        for group, item in zip(physical.values(), ordered, strict=True):
+            raw = dict(item.raw, duration_s=item.result.duration_s, exit_code=item.result.exit_code)
+            for result in fan_out_physical_result(group, raw, baseline=base_map, required_passed_cases=required, restore_ok=restored):
+                result.passed &= frozen_results.get(result.id, True)
+                prior = base_map.get(result.id, {}).get("failed_cases")
+                if isinstance(prior, (list, tuple, set)):
+                    summary.preexisting_failures.extend(p for p in prior if p not in summary.preexisting_failures)
+                    summary.newly_failed_cases.extend(p for p in raw["failed_cases"] if p not in prior and p not in summary.newly_failed_cases)
+                results[result.id] = result
+        summary.checks = [results[c.logical_id] for c in logical]
     if summary.unrestored_artifacts:
         # Checks mutated files we could not restore: the tree no longer matches the candidate, so
         # this verification must never be exported as a passing proof.
