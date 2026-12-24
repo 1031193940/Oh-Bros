@@ -47,6 +47,7 @@ from oh_bros.queue.prescan import (
     measure_isolation_scopes,
     prescan_workspace_prompt,
 )
+from oh_bros.routing.ratchet import evaluate_release_gate_policy
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.mission_view import build_human_decisions_projection
@@ -939,6 +940,14 @@ def _evidence(ledger: Ledger, run: Row) -> Row:
     return integrator.collect_release_gate_evidence(run, _run_dir(ledger, run), ledger)
 
 
+def _review_approved(proof: Row) -> bool:
+    if not proof.get("review_task_id") or proof.get("active_failures") or proof.get("review_pending") is not None:
+        return False
+    if "review_verdicts" not in proof and "delivered_review_families" not in proof:
+        return True
+    return bool(evaluate_release_gate_policy(proof)["review_ok"])
+
+
 def _auto_apply(ledger: Ledger, row: Row, runs: list[Row]) -> None:
     writers = [r for r in runs if _writer(r)]
     if not writers or any(r["applied_state"] != "applied" for r in writers[:-1]):
@@ -951,9 +960,9 @@ def _auto_apply(ledger: Ledger, row: Row, runs: list[Row]) -> None:
         return
     proof = _evidence(ledger, latest)
     if (
-        not proof["review_task_id"]
+        not _review_approved(proof)
         or not proof["proof_ok"]
-        or proof["active_failures"]
+        or proof.get("verification_deferred")
         or _card(ledger, row["item_id"]) != row
         or runs != related_runs(ledger, row)
     ):
@@ -989,6 +998,8 @@ class ReviewedBaseline:
     exempt_lines: int = 0
     snapshot: Path | None = None
     superseded_runs: frozenset[str] = frozenset()
+    applied_runs: frozenset[str] = frozenset()
+    stop_index: int = 0
 
 
 def _small_delta(row: Row, baseline: ReviewedBaseline, target: str, path: Path) -> tuple[str, int] | None:
@@ -1038,47 +1049,55 @@ def record_stop_evidence(
     ):
         raise ConflictError("stale Stop evidence")
     fp = isolation_fingerprint(row)
+    runs = related_runs(ledger, row)
+    applied = sorted(r["run_id"] for r in runs if _writer(r) and r["applied_state"] == "applied")
     if normal_allow:
         try:
-            _workspace_review(ledger, row, related_runs(ledger, row), fp)
+            _workspace_review(ledger, row, runs, fp)
         except (*_ERRORS, KeyError, TypeError):
             pass  # Stop history is still required even if no review can be pinned.
     log = _runtime(ledger, row, "stops")
     with runtime_lock(ledger.db_path.parent, "stops-" + row["dispatch_token"]):
         history = json.loads(log.read_bytes()) if log.exists() else []
-        history.append(dict(turn=turn, fp=fp, allow=normal_allow, phase=row["state"]))
+        history.append(dict(turn=turn, fp=fp, allow=normal_allow, phase=row["state"], runs=applied))
         write_text_atomic(log, json.dumps(history))
 
 
 def _normal_stop(
-    ledger: Ledger, row: Row, fp: str, baseline: str, *,
-    after_handoff: bool = False, historical: bool = False, initial: bool = False,
-) -> bool:
+    ledger: Ledger, row: Row, fp: str, baseline: ReviewedBaseline, active_writers: frozenset[str], *,
+    after_handoff: bool = False, historical: bool = False,
+) -> int | None:
+    """Consume only the final Stop in this applied-run epoch, never an earlier matching tree."""
     log = _runtime(ledger, row, "stops")
     if not log.exists():
-        return False
-    all_entries = entries = json.loads(log.read_bytes())
+        return None
+    all_entries = json.loads(log.read_bytes())
+    expected = baseline.applied_runs & active_writers
+
+    def in_epoch(entry: Row) -> bool:
+        return (frozenset(entry.get("runs", ())) & active_writers) == expected
+
     if historical:
-        target = next((i for i in reversed(range(len(all_entries))) if all_entries[i]["fp"] == fp), None)
-        if target is None:
-            return False
-        entries = all_entries[: target + 1]
-        # A baseline seen only later cannot authorize a jump back to this Stop.
-        if (
-            not initial
-            and any(e["fp"] == baseline for e in all_entries[target + 1 :])
-            and not any(e["fp"] == baseline for e in entries)
-        ):
-            return False
-    if not entries or entries[-1]["fp"] != fp or (after_handoff and entries[-1]["phase"] != "handed_off"):
-        return False
-    for i in reversed(range(len(entries))):
-        entry = entries[i]
-        if i < len(entries) - 1 and entry["fp"] == baseline:
+        target = next(
+            (i for i in reversed(range(baseline.stop_index, len(all_entries))) if in_epoch(all_entries[i])),
+            None,
+        )
+    else:
+        target = len(all_entries) - 1 if len(all_entries) > baseline.stop_index else None
+    if (
+        target is None
+        or all_entries[target]["fp"] != fp
+        or not in_epoch(all_entries[target])
+        or (after_handoff and all_entries[target]["phase"] != "handed_off")
+    ):
+        return None
+    for i in reversed(range(baseline.stop_index, target + 1)):
+        entry = all_entries[i]
+        if not in_epoch(entry) or (i < target and entry["fp"] == baseline.fingerprint):
             break
         if entry["allow"] is not True:
-            return False
-    return True
+            return None
+    return target + 1
 
 
 def _snapshot_run(ledger: Ledger, run: Row) -> tuple[dict[str, str], dict[str, str]]:
@@ -1126,6 +1145,7 @@ def compute_reviewed_isolation_baseline(
     item_id: str,
     *,
     runs: list[Row] | None = None,
+    ignore_unapplied: bool = False,
 ) -> ReviewedBaseline:
     row = _card(ledger, item_id)
     path = Path(row["isolation_path"])
@@ -1141,7 +1161,9 @@ def compute_reviewed_isolation_baseline(
     writers = [
         r for r in runs
         if r["run_id"] not in baseline.superseded_runs and _writer(r) and r["applied_state"] != "rolled_back"
+        and not (ignore_unapplied and r["applied_state"] in ("unapplied", "branch_ready", "patch_exported"))
     ]
+    active_writers = baseline.superseded_runs | {r["run_id"] for r in writers}
     writers.sort(key=lambda r: (r.get("applied_seq") or 0, r["updated_at"], r["created_at"]))
     for run in writers:
         if run["applied_state"] != "applied" or normalize_project_root(run["project_root"]) != row["isolation_path"]:
@@ -1149,7 +1171,7 @@ def compute_reviewed_isolation_baseline(
     pending: list[tuple[str, str, str, Row, Row, dict[str, str] | None, dict[str, str] | None]] = []
     for run in writers:
         proof = _evidence(ledger, run)
-        if not proof["review_task_id"]:
+        if not _review_approved(proof):
             return replace(baseline, continuous=False)
         if files is None:
             tip = proof["state_id"].removeprefix("git:")
@@ -1173,6 +1195,7 @@ def compute_reviewed_isolation_baseline(
             ]
         index = next((i for i in eligible if pending[i][0] == baseline.fingerprint), None)
         name, used = baseline.exempt_path, baseline.exempt_lines
+        next_stop = baseline.stop_index
         if index is None:
             # Bridge a small edit only at the start of a remaining chain.
             sources = [
@@ -1181,9 +1204,8 @@ def compute_reviewed_isolation_baseline(
             ]
             for i in sources or eligible:
                 before, _, _, run, _, prior, candidate_files = pending[i]
-                if not _normal_stop(
-                    ledger, row, before, baseline.fingerprint, historical=True, initial=not baseline.run_id
-                ):
+                stop_after = _normal_stop(ledger, row, before, baseline, active_writers, historical=True)
+                if stop_after is None:
                     continue
                 directory = _run_dir(ledger, run)
                 source = directory / "baseline_snapshot" if prior is not None else path
@@ -1201,6 +1223,7 @@ def compute_reviewed_isolation_baseline(
                     delta = _small_delta(row, baseline, before, source)
                 if delta:
                     index = i
+                    next_stop = stop_after
                     name, used = delta
                     break
             else:
@@ -1209,13 +1232,15 @@ def compute_reviewed_isolation_baseline(
         baseline = ReviewedBaseline(
             after,
             run["run_id"],
-            proof["proof_ok"] and not proof["active_failures"],
+            proof["proof_ok"] and not proof.get("verification_deferred"),
             True,
             files,
             name,
             used,
             Path(run["integration_worktree"]) if files is not None else None,
             baseline.superseded_runs,
+            applied_runs=baseline.applied_runs | {run["run_id"]},
+            stop_index=next_stop,
         )
     return baseline
 
@@ -1282,8 +1307,10 @@ def _workspace_review(
                 and _snapshot_files(snapshot) == saved["files"]
                 and _digest(saved["files"]) == saved["fp"]
             ):
-                previous = ReviewedBaseline(saved["fp"], run_id=run["run_id"], files=saved["files"],
-                                            snapshot=snapshot, superseded_runs=pinned)
+                previous = ReviewedBaseline(
+                    saved["fp"], run_id=run["run_id"], files=saved["files"], snapshot=snapshot,
+                    superseded_runs=pinned, applied_runs=pinned, stop_index=int(saved.get("stop_index", 0)),
+                )
                 if fp == previous.fingerprint:
                     return previous
             continue
@@ -1316,9 +1343,14 @@ def _workspace_review(
                 if snapshot.exists():
                     shutil.rmtree(snapshot)
                 staged.replace(snapshot)
-        write_text_atomic(receipt, json.dumps(dict(proof=proof, fp=fp, files=files, applied_runs=applied)))
+        stops_log = _runtime(ledger, row, "stops")
+        stop_index = len(json.loads(stops_log.read_bytes())) if stops_log.exists() else 0
+        write_text_atomic(receipt, json.dumps(dict(
+            proof=proof, fp=fp, files=files, applied_runs=applied, stop_index=stop_index,
+        )))
+        pinned = frozenset(applied)
         return ReviewedBaseline(fp, run_id=run["run_id"], files=files, snapshot=snapshot,
-                                superseded_runs=frozenset(applied))
+                                superseded_runs=pinned, applied_runs=pinned, stop_index=stop_index)
     return previous
 
 
@@ -1343,7 +1375,7 @@ def delivery_proofs(ledger: Ledger, row: Row, runs: list[Row], fp: str) -> tuple
         if not checked and latest:
             try:
                 evidence = _evidence(ledger, latest)
-                if evidence["proof_ok"] and not evidence["active_failures"]:
+                if evidence["proof_ok"] and not evidence["active_failures"] and not evidence.get("verification_deferred"):
                     if latest["base_commit"]:
                         tip = evidence["state_id"].removeprefix("git:")
                         checked = _git_tree(Path(row["isolation_path"]), tip) == fp
@@ -1352,10 +1384,11 @@ def delivery_proofs(ledger: Ledger, row: Row, runs: list[Row], fp: str) -> tuple
             except (*_ERRORS, TypeError, KeyError):
                 checked = False
         return checked, True
+    active_writers = frozenset(r["run_id"] for r in runs if _writer(r) and r["applied_state"] != "rolled_back")
     quick = (
         base.continuous
         and (not runs or row["state"] == "handed_off")
-        and _normal_stop(ledger, row, fp, base.fingerprint, after_handoff=bool(runs))
+        and _normal_stop(ledger, row, fp, base, active_writers, after_handoff=bool(runs)) is not None
         and _small_delta(row, base, fp, Path(row["isolation_path"])) is not None
     )
     return checked, quick

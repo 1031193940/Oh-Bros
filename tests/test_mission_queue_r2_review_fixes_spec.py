@@ -14,6 +14,7 @@ import test_mission_queue_wave2b_hooks_spec as hooks
 from oh_bros import hooks_cmd as h
 from oh_bros.contracts import DecisionKind, TaskBrief
 from oh_bros.queue import dispatcher as d
+from oh_bros.routing.ratchet import evaluate_release_gate_policy
 
 env = engine.env
 p4env = engine.p4env
@@ -353,14 +354,150 @@ def test_historical_stop_cannot_rewind_or_skip_a_denied_target(env):
     (path / "a.py").write_bytes(b"x=1\n")
     edited = d.isolation_fingerprint(row)
     d.record_stop_evidence(db, *identity, normal_allow=True, turn="edit")
+    base = d.ReviewedBaseline(initial)
+    assert d._normal_stop(db, row, edited, base, frozenset(), historical=True) == 1
     (path / "a.py").write_bytes(engine.CODE.encode())
     d.record_stop_evidence(db, *identity, normal_allow=True, turn="restore")
-    assert not d._normal_stop(db, row, edited, initial, historical=True)
-    assert d._normal_stop(db, row, edited, initial, historical=True, initial=True)
-    assert d._normal_stop(db, row, initial, edited, historical=True)
+    assert d._normal_stop(db, row, edited, base, frozenset(), historical=True) is None
+    assert d._normal_stop(db, row, initial, base, frozenset(), historical=True) == 2
+    consumed = d.ReviewedBaseline(edited, stop_index=2)
+    assert d._normal_stop(db, row, initial, consumed, frozenset(), historical=True) is None
     d.record_stop_evidence(db, *identity, normal_allow=False, turn="denied")
-    assert not d._normal_stop(db, row, initial, initial, historical=True)
-    assert not d._normal_stop(db, row, initial, initial)
+    assert d._normal_stop(db, row, initial, base, frozenset(), historical=True) is None
+    assert d._normal_stop(db, row, initial, base, frozenset()) is None
+
+
+def _blocked(db, row, turn):
+    key = row["item_id"]
+    assert not d.compute_reviewed_isolation_baseline(db, key).continuous
+    assert e2e.act("verify", key)["ok"]
+    assert h.handle_stop(turn)["decision"] == "continue"
+    result = e2e.act("merge", key)
+    assert not result["ok"] and "independent review" in result["message"], result
+
+
+@pytest.mark.parametrize("case", ["missing", "denied", "nonfinal"])
+def test_revert_needs_final_stop_in_its_own_epoch(env, root, case):
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    first = engine.CODE.encode() + b"x=1\n" * 10
+    second = first + b"y=2\n" * 35
+    file = path / "a.py"
+    file.write_bytes(first)
+    assert h.handle_stop(root) == {"decision": "allow"}
+    engine.pin(path, row["base_fingerprint"])
+    turn = dict(root, lastUserInput="apply and revert")
+    h.handle_pre_invocation(turn)
+    tip = _integrate(db, path, "r2", "anthropic", "openai", second)
+    events = {"missing": [], "denied": [(first, False)], "nonfinal": [(second, True), (first, True), (second, True)]}
+    for content, allow in events[case]:
+        file.write_bytes(content)
+        d.record_stop_evidence(db, row["item_id"], row["dispatch_gen"], row["conversation_id"],
+                               normal_allow=allow, turn=case)
+    file.write_bytes(first)
+    engine.pin(path, tip)
+    _integrate(db, path, "r3", "anthropic", "openai", first + b"z=3\n")
+    _blocked(db, row, turn)
+    e2e.review(db, path)
+    assert h.handle_stop(turn) == {"decision": "allow"}
+    assert d.compute_reviewed_isolation_baseline(db, row["item_id"]).superseded_runs == {"r2", "r3"}
+
+
+def test_legacy_p4_stops_order_two_small_bridges(p4env, monkeypatch):
+    host, _, _ = p4env
+    db, _, _, _ = host
+    root = e2e.connect(host, monkeypatch)
+    row, path = engine.start(host)
+    first = engine.CODE.encode() + b"x=1\n" * 10
+    second = first + b"y=2\n" * 35
+    (path / "a.py").write_bytes(first)
+    assert h.handle_stop(root) == {"decision": "allow"}
+    turn = dict(root, lastUserInput="edit after r2")
+    h.handle_pre_invocation(turn)
+    _integrate(db, path, "r2", "anthropic", "openai", second, backend="p4")
+    (path / "a.py").write_bytes(second + b"w=4\n" * 2)
+    assert h.handle_stop(turn) == {"decision": "allow"}
+    turn = dict(root, lastUserInput="apply r3 then revert")
+    h.handle_pre_invocation(turn)
+    _integrate(db, path, "r3", "anthropic", "openai", first + b"z=3\n" * 20, backend="p4")
+    _reorder_runs(db)
+    with db._tx(immediate=True) as conn:
+        conn.execute("DELETE FROM context_changes WHERE change_kind='run_applied'")
+    runs = d.related_runs(db, db.get_queue_item(row["item_id"]))
+    assert [r["applied_seq"] for r in runs] == [0, 0]
+    base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
+    assert base.continuous and base.run_id == "r3" and base.fingerprint == d.isolation_fingerprint(row)
+    assert base.stop_index == 2 and base.exempt_lines == 12
+    (path / "a.py").write_bytes(second)
+    assert h.handle_stop(turn)["decision"] == "continue"
+    assert "independent review" in e2e.act("merge", row["item_id"])["message"]
+
+
+@pytest.mark.parametrize("reason", ["fail", "unverified", "critical", "active_failure"])
+def test_applied_review_must_still_satisfy_policy(env, root, reason):
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    assert h.handle_stop(root) == {"decision": "allow"}
+    turn = dict(root, lastUserInput="apply a small change")
+    h.handle_pre_invocation(turn)
+    _integrate(db, path, "build", "anthropic", "openai", engine.CODE.encode() + b"x=1\n")
+    writer = next(t["task_id"] for t in db.list_tasks("build") if t["integrated"])
+    if reason == "critical":
+        db.append_risk_ratchet("build", writer, "change", "medium", "critical")
+    elif reason == "active_failure":
+        e2e.task_result(db, writer, "accepted", family="anthropic", scope_violations=["b.py"])
+    else:
+        proof = d._evidence(db, db.get_run("build"))
+        tid = _task(db, path, "build", "google", "second", role="verify_review", review_target="integration")
+        e2e.task_result(db, tid, "findings_logged", family="google", review_target="integration", review_verdict=reason,
+                        integration_state_id=proof["state_id"], spec_digest=proof["spec_digest"],
+                        review_policy_digest=proof["review_policy_digest"])
+    proof = d._evidence(db, db.get_run("build"))
+    assert proof["proof_ok"] and proof["review_task_id"]
+    assert proof["active_failures"] or not evaluate_release_gate_policy(proof)["review_ok"]
+    _blocked(db, row, turn)
+
+
+def test_unavailable_baseline_blocks_even_empty_diff(env, root, monkeypatch):
+    db, _, _, _ = env
+    row, _ = engine.start(env)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable baseline")
+
+    monkeypatch.setattr(d, "compute_reviewed_isolation_baseline", unavailable)
+    monkeypatch.setattr(h, "_has_fresh_passing_external_review", lambda *args: True)
+    monkeypatch.setattr(h, "_is_confirmed_external_offline", lambda *args: False)
+    assert h.handle_stop(root)["decision"] == "continue"
+    monkeypatch.setattr(h, "_is_confirmed_external_offline", lambda *args: True)
+    result = h.handle_stop(root)
+    assert result["decision"] == "allow" and "systemMessage" in result
+    item = db.get_queue_item(row["item_id"])
+    assert item["state"] == "handed_off" and item["outcome"] == "decision"
+
+
+def test_unapplied_writes_do_not_block_stop(env, root, monkeypatch):
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    tid = _task(db, path, "build", "anthropic", "write", access="write", write_scope=["a.py"])
+    db.mark_task_integrated(run_id="build", task_id=tid, status="merged")
+    e2e.task_result(db, tid, "accepted")
+    runs = d.related_runs(db, row)
+    assert len(runs) == 1 and d._settled(db, row, runs[0], before_apply=True)
+    proof = dict(proof_ok=True, review_task_id="pass", active_failures=[], state_id="state", spec_digest="spec",
+                 delivered_review_families=["openai"], review_verdicts=["pass"])
+    monkeypatch.setattr(d.integrator, "apply_run_to_main", lambda *a, **kw: pytest.fail("unsafe auto-apply"))
+    for invalid in (dict(risk_effective_final="critical"), dict(review_pending="pending"),
+                    dict(verification_deferred=True), dict(active_failures=["failure"])):
+        monkeypatch.setattr(d, "_evidence", lambda *a, evidence=proof | invalid: evidence)
+        d._auto_apply(db, row, runs)
+    assert h.handle_stop(root) == {"decision": "allow"}
+    turn = dict(root, lastUserInput="small edit")
+    h.handle_pre_invocation(turn)
+    (path / "a.py").write_bytes(engine.CODE.encode() + b"x=1\n")
+    assert h.handle_stop(turn) == {"decision": "allow"}
+    assert db.get_run("build")["applied_state"] == "unapplied"
+    assert not d.compute_reviewed_isolation_baseline(db, row["item_id"]).continuous
 
 
 @pytest.mark.parametrize("backend", ["git", "p4"])
@@ -452,6 +589,7 @@ def test_pinned_reviewer_can_write_next_turn(env, root, monkeypatch, same_run):
     assert json.loads(receipt.read_bytes())["applied_runs"] == ["first"]
     base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
     assert base.continuous and base.run_id == run and base.fingerprint == d.isolation_fingerprint(row)
+    assert base.applied_runs == {"first", run} and base.stop_index == 1
     result = e2e.act("merge", row["item_id"])
     assert result["ok"], result
     assert (main / "a.py").read_bytes() == final

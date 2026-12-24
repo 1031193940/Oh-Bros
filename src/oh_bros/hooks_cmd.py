@@ -5662,7 +5662,7 @@ def _queue_gate(
         if isolation:
             try:
                 scope.baseline = dispatcher.compute_reviewed_isolation_baseline(
-                    _queue_hook_ledger(paths.db_path, read_only=True), card["item_id"]
+                    _queue_hook_ledger(paths.db_path, read_only=True), card["item_id"], ignore_unapplied=True
                 )
             except _HOOK_ERRORS:
                 scope.baseline = None
@@ -5689,7 +5689,8 @@ def _queue_gate(
         if current != seen_for_root:
             bumped = _utc_now_iso()
             clocks[root] = bumped
-        needs = not ok or len(current) >= 2
+        broken = isolation and (scope.baseline is None or not scope.baseline.continuous)
+        needs = not ok or broken or len(current) >= 2
         if not needs and current:
             count = _count_git_changed_lines(list(current), root, repo_top=tops[0] if tops else None)
             if isolation:
@@ -5699,9 +5700,9 @@ def _queue_gate(
                         needs = True
                     count += base.exempt_lines
             needs |= count > _STOP_FAST_PATH_LINE_LIMIT
-        if needs and (not ok or not _has_fresh_passing_external_review(
+        if broken or (needs and (not ok or not _has_fresh_passing_external_review(
             paths.db_path, root, clocks.get(root, started_at), family
-        )):
+        ))):
             passed = False
     candidate: dict[str, Any] | None = None
     if passed:
