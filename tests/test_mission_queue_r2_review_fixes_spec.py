@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -87,8 +88,30 @@ def test_reverting_the_second_apply_to_turn_start_requires_review(env, root, mon
     assert h.handle_stop(second)["decision"] == "continue"
 
 
-@pytest.mark.parametrize("target", ["integration", "task", "workspace_diff", "foreign"])
-def test_native_receipts_are_bound_to_the_review_run_and_target(env, root, tmp_path, target):
+def _alias(link, target, monkeypatch):
+    if os.name == "nt":
+        import _winapi
+        try:
+            _winapi.CreateJunction(str(target), str(link))
+        except PermissionError:
+            # Restricted Windows workers cannot create junctions. Model only how
+            # the filesystem exposes this alias, leaving the containment checks intact.
+            link.mkdir(exist_ok=True)
+            resolve = Path.resolve
+            is_link = h._is_symlink_or_reparse
+
+            def resolve_alias(path, strict=False):
+                real = resolve(path, strict=strict)
+                return target / real.relative_to(link) if real.is_relative_to(link) else real
+
+            monkeypatch.setattr(Path, "resolve", resolve_alias)
+            monkeypatch.setattr(h, "_is_symlink_or_reparse", lambda p: p == link or is_link(p))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("target", ["integration", "task", "workspace_diff", "foreign", "alias"])
+def test_native_receipts_are_bound_to_the_review_run_and_target(env, root, tmp_path, target, monkeypatch):
     db, main, _, _ = env
     _, path = engine.start(env)
     assert h.handle_stop(root) == {"decision": "allow"}
@@ -97,6 +120,16 @@ def test_native_receipts_are_bound_to_the_review_run_and_target(env, root, tmp_p
     integration, worktree, other = (tmp_path / n for n in ("integration", "worktree", "other"))
     for folder in (pack, integration, worktree, other, runs / "other" / "reviews"):
         folder.mkdir(parents=True, exist_ok=True)
+    extra_reads = []
+    if target == "alias":
+        parent = tmp_path / "trees"
+        parent.mkdir()
+        _alias(tmp_path / "alias", parent, monkeypatch)
+        integration = tmp_path / "alias/integration"
+        integration.mkdir()
+        _alias(integration / "redirect", other, monkeypatch)
+        extra_reads.append(integration / "redirect/a.py")
+        target = "integration"
     writer = hooks.task(db, path, "audit", write=True)
     foreign = hooks.task(db, main, "other", write=True)
     review_target = {"task": writer, "foreign": foreign}.get(target, target)
@@ -117,7 +150,7 @@ def test_native_receipts_are_bound_to_the_review_run_and_target(env, root, tmp_p
         filename.write_bytes(b"content")
     for name in ("a.py", main / "a.py", integration / "a.py", worktree / "a.py", other / "a.py",
                  pack / "spec.ac.md", pack / "bundle.md", runs / "other" / "reviews" / "spec.ac.md",
-                 pack / ".." / "private.md"):
+                 pack / ".." / "private.md", *extra_reads):
         h.handle_post_tool(hooks.tool(payload, "read_file", Path=str(name)))
     expected = {path / "a.py", integration / "a.py", pack / "spec.ac.md", pack / "bundle.md"}
     if target == "task":
@@ -192,3 +225,135 @@ def test_current_workspace_review_can_be_pinned_independently(env, root, pin_by)
         assert d.compute_reviewed_isolation_baseline(db, row["item_id"]).fingerprint == fp
     receipt = d._runtime(db, row, "workspace-review")
     assert receipt.is_file() and json.loads(receipt.read_bytes())["fp"] == fp
+
+
+def _task(db, path, run, family, request, **brief):
+    task, _ = db.prepare_task(
+        run_id=run, project_root=str(path), request_id=request, agent_id=family, family=family,
+        model=None, effort=None, brief=TaskBrief(goal=request, **brief),
+    )
+    return task["task_id"]
+
+
+def _review(db, path, run, family="openai"):
+    tid = _task(db, path, run, family, "workspace", role="verify_review", review_target="workspace_diff")
+    e2e.task_result(db, tid, "succeeded", family=family, review_target="workspace_diff", review_verdict="pass",
+                    diff_sha256=d.compute_live_workspace_diff_sha256(path, ledger=db))
+
+
+def test_live_review_uses_only_effective_authors_and_latest_task(env, root, monkeypatch):
+    monkeypatch.setenv("OH_BROS_HOST_MODEL", "gemini")
+    db, _, _, _ = env
+    row, path = engine.start(env)
+    db.ensure_run("early", str(path))
+    _integrate(db, path, "build", "anthropic", "openai", b"x=1\n" * 60)
+    (path / "a.py").write_bytes(b"y=2\n" * 60)
+    _review(db, path, "self", "anthropic")
+    _review(db, path, "host", "google")
+    fp = d.isolation_fingerprint(row)
+    assert not d._workspace_review(db, row, d.related_runs(db, row), fp)
+    for state in ("cancelled", "superseded", "rolled_back"):
+        tid = _task(db, path, state, "openai", "write", access="write", write_scope=["a.py"])
+        if state == "rolled_back":
+            db.mark_task_integrated(run_id=state, task_id=tid, status="merged")
+            db.set_run_applied(state, applied_state=state)
+            state = "accepted"
+        e2e.task_result(db, tid, state)
+    _review(db, path, "latest-run")
+    assert d.compute_reviewed_isolation_baseline(db, row["item_id"]).run_id == "latest-run"
+    _review(db, path, "early")
+    base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
+    assert base.run_id == "early" and base.superseded_runs == {"build"}
+
+
+def _integrate(db, path, run, author, reviewer, content):
+    before = engine.git(path, "rev-parse", "HEAD")
+    db.ensure_run(run, str(path), base_commit=before)
+    writer = _task(db, path, run, author, "write", access="write", write_scope=["a.py"])
+    work = db.db_path.parent / "runs" / run / "integration/worktree"
+    engine.git(path, "worktree", "add", "-b", run, str(work), before)
+    (work / "a.py").write_bytes(content)
+    tip = engine.pin(work, before)
+    db.set_run_integration_info(run, branch=run, worktree=str(work))
+    db.mark_task_integrated(run_id=run, task_id=writer, status="merged", commit_sha=tip)
+    e2e.task_result(db, writer, "accepted", family=author)
+    proof = d._evidence(db, db.get_run(run))
+    db.record_integration_verification(
+        run, integration_state_id=proof["state_id"], spec_digest=proof["spec_digest"], passed=True,
+        checks=[{"id": "smoke", "cmd": 'python -c "assert 1"', "passed": True, "exit_code": 0,
+                 "mode": "must_pass", "verification_version": d.integrator.VERIFICATION_VERSION}],
+    )
+    audit = _task(db, path, run, reviewer, "audit", role="verify_review", review_target="integration")
+    e2e.task_result(db, audit, "succeeded", family=reviewer, review_target="integration", review_verdict="pass",
+                    integration_state_id=proof["state_id"], spec_digest=proof["spec_digest"],
+                    review_policy_digest=proof["review_policy_digest"])
+    result = d.integrator.apply_run_to_main(run, mode="apply", ledger=db, paths=d._paths(db),
+                                            expected_state_id=proof["state_id"], expected_spec_digest=proof["spec_digest"])
+    assert result["ok"], result
+    return tip
+
+
+@pytest.mark.parametrize("same_run", [False, True])
+def test_pinned_reviewer_can_write_next_turn(env, root, monkeypatch, same_run):
+    monkeypatch.setenv("OH_BROS_HOST_MODEL", "gemini")
+    db, main, _, _ = env
+    row, path = engine.start(env)
+    assert d.resolve_host_native_family(d._paths(db))[0] == "google"
+    tip = _integrate(db, path, "first", "anthropic", "openai", b"x=1\n" * 60)
+    assert h.handle_stop(root) == {"decision": "allow"}
+
+    second = dict(root, lastUserInput="review direct edits")
+    h.handle_pre_invocation(second)
+    (path / "a.py").write_bytes(b"y=2\n" * 60)
+    fp2 = d.isolation_fingerprint(row)
+    if same_run:
+        db.ensure_run("audit", str(path), base_commit=engine.pin(path, tip))
+    _review(db, path, "audit")
+    assert h.handle_stop(second) == {"decision": "allow"}
+    receipt = d._runtime(db, row, "workspace-review")
+    assert json.loads(receipt.read_bytes())["fp"] == fp2
+
+    third = dict(root, lastUserInput="apply next integration")
+    h.handle_pre_invocation(third)
+    if not same_run:
+        engine.pin(path, tip)
+    run = "audit" if same_run else "next"
+    final = b"z=3\n" * 80
+    _integrate(db, path, run, "openai", "anthropic", final)
+    assert h.handle_stop(third) == {"decision": "allow"}
+    assert json.loads(receipt.read_bytes())["applied_runs"] == ["first"]
+    base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
+    assert base.continuous and base.run_id == run and base.fingerprint == d.isolation_fingerprint(row)
+    result = e2e.act("merge", row["item_id"])
+    assert result["ok"], result
+    assert (main / "a.py").read_bytes() == final
+
+
+def test_new_review_in_earlier_queue_run_covers_later_apply(env, root, monkeypatch):
+    monkeypatch.setenv("OH_BROS_HOST_MODEL", "gemini")
+    db, main, _, _ = env
+    row, path = engine.start(env)
+    db.ensure_run("early", str(path))
+    assert h.handle_stop(root) == {"decision": "allow"}
+    second = dict(root, lastUserInput="apply interactive run")
+    h.handle_pre_invocation(second)
+    _integrate(db, path, "later", "anthropic", "openai", b"x=1\n" * 60)
+    _review(db, path, "later")
+    assert h.handle_stop(second) == {"decision": "allow"}
+    third = dict(root, lastUserInput="review in earlier run")
+    h.handle_pre_invocation(third)
+    content = b"y=2\n" * 60
+    (path / "a.py").write_bytes(content)
+    fp3 = d.isolation_fingerprint(row)
+    _review(db, path, "early")
+    base = d.compute_reviewed_isolation_baseline(db, row["item_id"])
+    assert base.continuous and base.run_id == "early" and base.fingerprint == fp3
+    assert h.handle_stop(third) == {"decision": "allow"}
+    fourth = dict(root, lastUserInput="small edit")
+    h.handle_pre_invocation(fourth)
+    final = content + b"z=3\n" * 3
+    (path / "a.py").write_bytes(final)
+    assert h.handle_stop(fourth) == {"decision": "allow"}
+    result = e2e.act("merge", row["item_id"])
+    assert result["ok"], result
+    assert (main / "a.py").read_bytes() == final

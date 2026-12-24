@@ -3070,6 +3070,8 @@ def _inside(root: str, cwd: Path, raw: str, *, directory: bool = False) -> bool:
                 return False
             existing = existing.parent
     resolved = existing.resolve(strict=True) / path.relative_to(existing)
+    # Only ancestors above the lexically checked worktree may be aliases.
+    base = base.resolve(strict=True)
     if not resolved.is_relative_to(base) or (not directory and resolved == base):
         return False
     return not any(part.lower().rstrip(". ") in {".git", ".baseline", "base_manifest.json"}

@@ -986,6 +986,7 @@ class ReviewedBaseline:
     exempt_path: str = ""
     exempt_lines: int = 0
     snapshot: Path | None = None
+    superseded_runs: frozenset[str] = frozenset()
 
 
 def _small_delta(row: Row, baseline: ReviewedBaseline, target: str, path: Path) -> tuple[str, int] | None:
@@ -1114,24 +1115,29 @@ def compute_reviewed_isolation_baseline(
     # Prefer a newer matching review, retaining the last verified pin as the
     # starting point for subsequent edits and integration proofs.
     baseline = _workspace_review(ledger, row, runs, isolation_fingerprint(row), allow_previous=True) if runs else None
-    if baseline:
-        # A complete O -> reviewed proof supersedes earlier materializations.
-        index = next(i for i, run in enumerate(runs) if run["run_id"] == baseline.run_id)
-        runs = runs[index + 1:]
-    else:
+    if baseline is None:
         baseline = ReviewedBaseline(_digest(files) if files is not None else _initial(row), files=files)
-    for run in runs:
-        if not _writer(run) or run["applied_state"] == "rolled_back":
+    # A Run can be opened long before it writes, even before its own workspace review.
+    pending: list[tuple[str, Row, dict[str, str] | None, dict[str, str] | None]] = []
+    for run in sorted(runs, key=lambda r: r["updated_at"]):
+        if run["run_id"] in baseline.superseded_runs or not _writer(run) or run["applied_state"] == "rolled_back":
             continue
         if run["applied_state"] != "applied" or normalize_project_root(run["project_root"]) != row["isolation_path"]:
             return replace(baseline, continuous=False)
+        if files is None:
+            pending.append((_git_tree(path, run["base_commit"]), run, None, None))
+        else:
+            preimage, current = _snapshot_run(ledger, run)
+            pending.append((_digest(preimage), run, preimage, current))
+    while pending:
+        # Prefer exact tree continuity over timestamps, which can change after apply.
+        index = next((i for i, entry in enumerate(pending) if entry[0] == baseline.fingerprint), 0)
+        before, run, prior, files = pending.pop(index)
         proof = _evidence(ledger, run)
         if not proof["review_task_id"]:
             return replace(baseline, continuous=False)
         directory = _run_dir(ledger, run)
-        prior = None
         if files is None:
-            before = _git_tree(path, run["base_commit"])
             tip = proof["state_id"].removeprefix("git:")
             after = _git_tree(path, tip)
             receipt = directory / "integration/applied-git.json"
@@ -1140,8 +1146,7 @@ def compute_reviewed_isolation_baseline(
             _git(path, "merge-base", "--is-ancestor", tip, _git_head(path))
             source = path
         else:
-            prior, files = _snapshot_run(ledger, run)
-            before, after = _digest(prior), _digest(files)
+            after = _digest(files)
             source = directory / "baseline_snapshot"
         name, used = baseline.exempt_path, baseline.exempt_lines
         if before != baseline.fingerprint:
@@ -1169,8 +1174,18 @@ def compute_reviewed_isolation_baseline(
             name,
             used,
             Path(run["integration_worktree"]) if files is not None else None,
+            baseline.superseded_runs,
         )
     return baseline
+
+
+def _integrated_authors(tasks: list[Row]) -> set[str]:
+    return {
+        family
+        for task in tasks
+        if task["integrated"] and task["state"] not in {"cancelled", "superseded"} and _access(task) == "write"
+        for family in extract_task_author_families(task)
+    }
 
 
 def _workspace_review(
@@ -1182,13 +1197,17 @@ def _workspace_review(
     receipt = _runtime(ledger, row, "workspace-review")
     saved = json.loads(receipt.read_bytes()) if receipt.exists() else {}
     snapshot = _runtime(ledger, row, "workspace-review-snapshot") if row["base_fingerprint"].startswith("p4:") else None
-    excluded = {"", "unknown", resolve_host_native_family(_paths(ledger))[0].casefold()}
+    host = {"", "unknown", resolve_host_native_family(_paths(ledger))[0].casefold()}
+    applied = [r["run_id"] for r in runs if _writer(r) and r["applied_state"] == "applied"]
+    pinned = frozenset(saved.get("applied_runs") or ())
+    live_excluded, pinned_excluded = host.copy(), host.copy()
+    candidates = []
     for run in runs:
-        for task in run["tasks"]:
-            if _access(task) == "write":
-                excluded.update(extract_task_author_families(task))
-    for run in reversed(runs):
-        for task in reversed(run["tasks"]):
+        if run["applied_state"] == "applied":
+            live_excluded.update(_integrated_authors(run["tasks"]))
+        if run["run_id"] in pinned and run["applied_state"] != "rolled_back":
+            pinned_excluded.update(_integrated_authors(run["tasks"]))
+        for index, task in enumerate(run["tasks"]):
             if (
                 task["role"] != "verify_review"
                 or _access(task) != "read_only"
@@ -1203,45 +1222,63 @@ def _workspace_review(
                 obs.get("review_target") != "workspace_diff"
                 or obs.get("review_verdict") != "pass"
                 or obs.get("review_coverage_ok") is False
-                or task["family"].casefold() in excluded
-                or str(obs.get("family", task["family"])).casefold() in excluded
                 or not obs.get("diff_sha256")
             ):
                 continue
-            proof = [task["task_id"], task["revision"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
-            if saved.get("proof") == proof and (allow_previous or fp == saved["fp"]):
-                if snapshot is None or (
-                    snapshot.is_dir()
-                    and not is_reparse_or_symlink(snapshot)
-                    and _snapshot_files(snapshot) == saved["files"]
-                    and _digest(saved["files"]) == saved["fp"]
-                ):
-                    return ReviewedBaseline(saved["fp"], run_id=run["run_id"], files=saved["files"], snapshot=snapshot)
-            if obs["diff_sha256"] != compute_live_workspace_diff_sha256(root, ledger=ledger):
+            candidates.append((task, obs, run, index))
+
+    previous = None
+    live_diff = None
+    for task, obs, run, index in sorted(candidates, key=lambda c: (c[0]["updated_at"], c[0]["created_at"]), reverse=True):
+        proof = [task["task_id"], task["revision"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
+        families = {task["family"].casefold(), str(obs.get("family", task["family"])).casefold()}
+        if saved.get("proof") == proof:
+            if families & pinned_excluded or not (allow_previous or fp == saved["fp"]):
                 continue
-            files = _snapshot_files(root) if snapshot else None
-            if files is None:
-                names = _git(root, "diff", "--name-only", "--no-renames", "-z", row["base_fingerprint"], fp, "--")
-                changed = names.decode().split("\0")
-            else:
-                changed = [c.path for c in _p4_changes(root, row["base_fingerprint"])]
-            if any(is_secret_filename(p) for name in changed for p in Path(name).parts):
-                continue
-            if isolation_fingerprint(row) != fp:
-                raise ConflictError("review changed while pinning")
-            if snapshot is not None and files is not None:
-                if _digest(files) != fp or is_reparse_or_symlink(snapshot):
-                    raise ConflictError("invalid reviewed snapshot")
-                with TemporaryDirectory(dir=receipt.parent) as tmp:
-                    staged = Path(tmp) / "snapshot"
-                    staged.mkdir()
-                    _copy_snapshot(staged, root, files)
-                    if snapshot.exists():
-                        shutil.rmtree(snapshot)
-                    staged.replace(snapshot)
-            write_text_atomic(receipt, json.dumps(dict(proof=proof, fp=fp, files=files)))
-            return ReviewedBaseline(fp, run_id=run["run_id"], files=files, snapshot=snapshot)
-    return None
+            if snapshot is None or (
+                snapshot.is_dir()
+                and not is_reparse_or_symlink(snapshot)
+                and _snapshot_files(snapshot) == saved["files"]
+                and _digest(saved["files"]) == saved["fp"]
+            ):
+                previous = ReviewedBaseline(saved["fp"], run_id=run["run_id"], files=saved["files"],
+                                            snapshot=snapshot, superseded_runs=pinned)
+                if fp == previous.fingerprint:
+                    return previous
+            continue
+        if families & live_excluded or (
+            run["applied_state"] not in {"applied", "rolled_back"}
+            and families & _integrated_authors(run["tasks"][:index])
+        ):
+            continue
+        if live_diff is None:
+            live_diff = compute_live_workspace_diff_sha256(root, ledger=ledger)
+        if obs["diff_sha256"] != live_diff:
+            continue
+        files = _snapshot_files(root) if snapshot else None
+        if files is None:
+            names = _git(root, "diff", "--name-only", "--no-renames", "-z", row["base_fingerprint"], fp, "--")
+            changed = names.decode().split("\0")
+        else:
+            changed = [c.path for c in _p4_changes(root, row["base_fingerprint"])]
+        if any(is_secret_filename(p) for name in changed for p in Path(name).parts):
+            continue
+        if isolation_fingerprint(row) != fp:
+            raise ConflictError("review changed while pinning")
+        if snapshot is not None and files is not None:
+            if _digest(files) != fp or is_reparse_or_symlink(snapshot):
+                raise ConflictError("invalid reviewed snapshot")
+            with TemporaryDirectory(dir=receipt.parent) as tmp:
+                staged = Path(tmp) / "snapshot"
+                staged.mkdir()
+                _copy_snapshot(staged, root, files)
+                if snapshot.exists():
+                    shutil.rmtree(snapshot)
+                staged.replace(snapshot)
+        write_text_atomic(receipt, json.dumps(dict(proof=proof, fp=fp, files=files, applied_runs=applied)))
+        return ReviewedBaseline(fp, run_id=run["run_id"], files=files, snapshot=snapshot,
+                                superseded_runs=frozenset(applied))
+    return previous
 
 
 def delivery_proofs(ledger: Ledger, row: Row, runs: list[Row], fp: str) -> tuple[bool, bool]:
