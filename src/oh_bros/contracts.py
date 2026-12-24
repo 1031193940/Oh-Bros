@@ -954,6 +954,7 @@ class PathGateSpec(BaseModel):
 
 class VerificationConfig(BaseModel):
     baseline_required: bool = True
+    shareable_pytest_subsets: bool = Field(default=False, strict=True)
     frozen_checks: list[FrozenCheckSpec] = Field(default_factory=list)
     path_gates: list[PathGateSpec] = Field(default_factory=list)
     env_allowlist: list[str] = Field(default_factory=list)

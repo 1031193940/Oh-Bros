@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from oh_bros.check_rules import classify_check_kind, resolve_check_mode
 from oh_bros.contracts import AcceptanceCriterion, LogicalCheck, PhysicalExecution, VerificationCheckResult
-from oh_bros.quality.baseline import TIMEOUT_CASE, TIMEOUT_EXIT_CODE, _baseline_lock, is_launch_failure, is_pytest_command
+from oh_bros.quality.baseline import TIMEOUT_CASE, TIMEOUT_EXIT_CODE, _DIRECT_PYTEST, _baseline_lock, is_launch_failure, is_pytest_command
 
 
 def _digest(*parts: object) -> str:
@@ -154,6 +154,94 @@ def fan_out_physical_result(
             passed=passed and restore_ok is True and kind != "vacuous", red_case_ids=sorted(targets & witnessed),
         ))
     return results
+
+
+_NODE = re.compile(r"(?:\w[\w-]*/)*\w[\w-]*\.py::(?:[A-Za-z_]\w*::)?test\w*(?:\[[\w.-]+\])?")
+_PASSED = dict.fromkeys(("setup", "call", "teardown"), "passed")
+
+
+def parse_exact_pytest_nodeids(cmd: str) -> tuple[str, ...] | None:
+    """Allow only literal same-file selectors following a direct, matching launcher."""
+    match = _DIRECT_PYTEST.match(cmd)
+    if not match or re.search(r"[^\S ]", cmd):
+        return None
+    args = cmd[match.end():].split()
+    while args and args[0] in ("-q", "-qq", "-v", "-vv", "--disable-warnings"):
+        args.pop(0)
+    nodes: list[str] = []
+    for arg in args:
+        # Unquoted brackets can be expanded as a shell glob.
+        if arg.startswith('"') and arg.endswith('"'):
+            arg = arg[1:-1]
+        elif "[" in arg:
+            return None
+        if not _NODE.fullmatch(arg) or arg in nodes:
+            return None
+        nodes.append(arg)
+    return tuple(nodes) if len({n.partition("::")[0] for n in nodes}) == 1 else None
+
+
+def plan_exact_pytest_subsets(
+    checks: Sequence[LogicalCheck], *, shareable_pytest_subsets: bool = False, release_full: bool = False,
+    excluded: Collection[str] = (),
+) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Map each shadow child to its unique whole-file parent and ordered targets."""
+    if shareable_pytest_subsets is not True or release_full:
+        return {}
+    eligible = [c for c in checks if c.original_mode == c.resolved_mode == "must_pass"
+                and c.kind == "behavioral" and not c.required_case_ids and c.logical_id not in excluded]
+    commands: dict[str, list[str]] = {}
+    for check in eligible:
+        commands.setdefault(check.cmd, []).append(check.logical_id)
+    pairs = {}
+    for check in eligible:
+        if not (nodes := parse_exact_pytest_nodeids(check.cmd)):
+            continue
+        prefix = check.cmd.rsplit(None, len(nodes))[0]
+        parents = commands.get(prefix + " " + nodes[0].partition("::")[0], [])
+        if len(parents) == 1:
+            pairs[check.logical_id] = parents[0], nodes
+    return pairs
+
+
+def evaluate_subset_from_parent(
+    targets: Sequence[str], session: Mapping[str, Any], *, parent_rc: int,
+) -> bool:
+    """Require positive evidence for each phase. Missing, duplicated or partial evidence fails closed."""
+    collected, phases = session.get("collected"), session.get("phase_outcomes")
+    dependent = session.get("dependent", [])
+    if (type(parent_rc) is not int or parent_rc != 0 or session.get("session_complete") is not True
+            or session.get("filtered", False) is not False
+            or not targets or not all(isinstance(n, str) and _NODE.fullmatch(n) for n in targets)
+            or not isinstance(collected, list) or not all(isinstance(n, str) for n in collected)
+            or not isinstance(phases, dict) or not isinstance(dependent, list)
+            or len(set(targets)) != len(targets) or len(set(collected)) != len(collected)
+            or set(phases) != set(collected) or any(p != _PASSED for p in phases.values())):
+        return False
+    file = targets[0].partition("::")[0]
+    if "cases" in session and session["cases"] != [[n, "passed"] for n in collected]:
+        return False
+    return (all(n.startswith(file + "::") for n in collected)
+            and [n for n in collected if n in targets] == list(targets)
+            and all(n not in dependent and not any(c.startswith((n + "[", n + "::")) for c in collected)
+                    for n in targets))
+
+
+def compare_subset_shadow(
+    targets: Sequence[str], parent: Mapping[str, Any], child: Mapping[str, Any], *,
+    parent_rc: int, child_rc: int, binding_sha256: str, selector: str,
+    shadow: dict[tuple[str, str], bool],
+) -> bool:
+    """Track eligibility only. An independent verdict remains authoritative during shadow rollout."""
+    key = binding_sha256, selector
+    matched = (re.fullmatch("[0-9a-f]{64}", binding_sha256) is not None
+               and parse_exact_pytest_nodeids(selector) == tuple(targets)
+               and child.get("collected") == list(targets) and parent_rc == child_rc
+               and evaluate_subset_from_parent(targets, parent, parent_rc=parent_rc)
+               and evaluate_subset_from_parent(targets, child, parent_rc=child_rc)
+               and all(parent["phase_outcomes"][n] == child["phase_outcomes"][n] for n in targets))
+    shadow[key] = shadow.get(key, True) and matched
+    return shadow[key]
 
 
 class ResourceScheduler:

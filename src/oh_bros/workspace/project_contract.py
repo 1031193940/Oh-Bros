@@ -74,6 +74,7 @@ def load_project_contract(project_root: Path) -> ProjectContract:
         p = project_root / fname
         if p.exists() and p.is_file():
             raw = load_yaml_file(p)
+            # verification.shareable_pytest_subsets comes from the YAML pinned by compute_contract_sha256.
             contract = ProjectContract.model_validate(raw)
             contract.source_path = str(p)
             return contract

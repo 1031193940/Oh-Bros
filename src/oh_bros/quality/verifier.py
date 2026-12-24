@@ -123,6 +123,7 @@ from oh_bros.quality.baseline import (
 )
 from oh_bros.quality.check_plan import (
     ExecutionInputs, ResourceScheduler, build_logical_checks, fan_out_physical_result, plan_physical_executions,
+    compare_subset_shadow, plan_exact_pytest_subsets,
 )
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.runtime_primitives import build_shell_invocation
@@ -173,6 +174,7 @@ class VerificationSummary:
     parallel_workers: int = 1
     wall_clock_s: float = 0.0
     sum_check_s: float = 0.0
+    subset_shadow: dict[tuple[str, str], bool] = field(default_factory=dict)
 
 
 class AffectedTestsPlan(BaseModel):
@@ -1728,6 +1730,7 @@ def _execute_check(
     base_info: dict[str, object] | None,
     extra_env: dict[str, str] | None,
     require_cases: bool = False,
+    pytest_session: dict[str, Any] | None = None,
     physical: PhysicalExecution | None = None,
     scheduler: ResourceScheduler | None = None,
     slot: Path | None = None,
@@ -1744,6 +1747,9 @@ def _execute_check(
     differential = physical.pytest_differential if physical else eff_mode == "no_regression" and is_pytest_command(ac.check)
     lease = scheduler.acquire(_resource_bucket(ac.check), timeout_s=check_remaining(deadline, cancel, 600)) if scheduler else nullcontext()
     serial = physical and slot is None and is_pytest_command(ac.check)
+    options: dict[str, Any] = {"slot_cache_dir": slot} if slot else {}
+    if pytest_session is not None:
+        options["pytest_session"] = pytest_session
     with lease, (_baseline_lock(resolve_paths().data_dir / "workspace_locks" / "pytest-serial.sqlite",
                                 timeout_s=check_remaining(deadline, cancel, 600)) if serial else nullcontext()):
         rc, out, failed_cases = run_trusted_check_command(
@@ -1751,7 +1757,7 @@ def _execute_check(
             timeout_s=None if deadline is None else max(0.0, deadline - check_start),
             cwd=work_dir, project_root=project_root, env_allowlist=contract.verification.env_allowlist,
             extra_env=extra_env, pytest_passed_cases=passed_cases, pytest_differential=differential,
-            **({"slot_cache_dir": slot} if slot else {}),
+            **options,
         )
     check_duration_s = round(max(0.0, time.monotonic() - check_start), 4)
     raw_failed = base_info.get("failed_cases", []) if base_info else []
@@ -1928,6 +1934,8 @@ def verify_with_frozen_overlay(
     required_passed_cases: Mapping[str, Sequence[str]] | None = None,
     logical_checks: Sequence[LogicalCheck] | None = None,
     sharing_enabled: bool = False,
+    shareable_pytest_subsets: bool | None = None,
+    release_full: bool = False,
     resource_scheduler_enabled: bool = False,
     binding_sha256: str = "",
     deadline: float | None = None,
@@ -2078,6 +2086,8 @@ def verify_with_frozen_overlay(
     replay_base = base_commit.strip() if isinstance(base_commit, str) and base_commit.strip() else ""
     replay_files = [str(path) for path in changed_files] if changed_files else []
     ordered: list[_CheckExecution] = []
+    subsets: dict[str, tuple[str, tuple[str, ...]]] = {}
+    sessions: dict[str, dict[str, Any]] = {}
     physical: dict[str, PhysicalExecution] = {}
     isolated: set[str] = set()
     scheduler = ResourceScheduler(resolve_paths().data_dir / "workspace_locks", max_parallel=max(1, max_parallel_checks),
@@ -2121,6 +2131,21 @@ def verify_with_frozen_overlay(
                 groups, isolated = _execution_plan(logical, work_dir, env, binding_sha256, sharing_enabled, required, slot_root)
                 physical = {p.representative.logical_id: p for p in groups}
                 runnable = [ac for ac in runnable if ac.id in physical]
+            # Preserve original modes, including promoted red checks. Never remove a shadow child.
+            if (contract.verification.shareable_pytest_subsets is True
+                    and (shareable_pytest_subsets is None or shareable_pytest_subsets is True)
+                    and not release_full and not insp.added and not tampered
+                    and len({ac.id for ac in runnable}) == len(runnable)):
+                candidates = list(logical_checks) if logical_checks is not None else [
+                    c.model_copy(update={"logical_id": c.original_id})
+                    for c in build_logical_checks([("local", ac) for ac in runnable], promote_red=False)
+                ]
+                active = {ac.id: ac.check for ac in runnable if resolve_check_mode(ac.id, ac.mode) == "must_pass"}
+                subsets = plan_exact_pytest_subsets(
+                    [c for c in candidates if active.get(c.logical_id) == c.cmd],
+                    shareable_pytest_subsets=contract.verification.shareable_pytest_subsets, excluded=required,
+                )
+                sessions = {key: {} for child, (parent, _) in subsets.items() for key in (child, parent)}
             parallel = max_parallel_checks > 1 and len(runnable) > 1
             if parallel or physical:
                 workers = max(1, min(max_parallel_checks, len(runnable)))
@@ -2154,6 +2179,7 @@ def verify_with_frozen_overlay(
                         extra_env=extra_env if planned and ac.id not in isolated else slot_env,
                         slot=slot_dir if ac.id in isolated and is_pytest_command(ac.check or "") else None,
                         physical=physical.get(ac.id), scheduler=scheduler,
+                        pytest_session=sessions.get(ac.id),
                         deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
                     )
@@ -2176,6 +2202,7 @@ def verify_with_frozen_overlay(
                         base_info=base_map.get(ac.id),
                         extra_env=extra_env,
                         scheduler=scheduler,
+                        pytest_session=sessions.get(ac.id),
                         deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
                     )
@@ -2309,6 +2336,15 @@ def verify_with_frozen_overlay(
                     summary.newly_failed_cases.extend(p for p in raw["failed_cases"] if p not in prior and p not in summary.newly_failed_cases)
                 results[result.id] = result
         summary.checks = [results[c.logical_id] for c in logical]
+    if subsets and not (summary.overlay_errors or summary.unrestored_artifacts):
+        results_by_id = {r.id: r for r in summary.checks}
+        for child, (parent, nodes) in subsets.items():
+            if not compare_subset_shadow(
+                nodes, sessions[parent], sessions[child], parent_rc=results_by_id[parent].exit_code,
+                child_rc=results_by_id[child].exit_code, binding_sha256=binding_sha256,
+                selector=results_by_id[child].cmd, shadow=summary.subset_shadow,
+            ):
+                summary.diagnostics.append(f"Pytest subset isolated for {child}")
     if summary.unrestored_artifacts:
         # Checks mutated files we could not restore: the tree no longer matches the candidate, so
         # this verification must never be exported as a passing proof.

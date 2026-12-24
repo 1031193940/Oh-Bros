@@ -39,7 +39,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from oh_bros.runtime_primitives import IS_WINDOWS, ManagedProcess, spawn_managed_process
 from oh_bros.workspace.snapshot_evidence import ENV_MANAGED_DIRS, tree_fingerprint as _snapshot_tree_fingerprint
@@ -403,21 +403,37 @@ def _install_pytest_observer(env: dict[str, str], directory: Path) -> Path:
     return module.with_suffix(".jsonl")
 
 
-def _read_pytest_cases(report: Path) -> dict[str, set[str]]:
+def _read_pytest_cases(report: Path, pytest_session: dict[str, Any] | None = None) -> dict[str, set[str]]:
     """Keep every outcome, including multiple sessions selecting the same node ID."""
     cases: dict[str, set[str]] = {}
+    if pytest_session is not None:
+        pytest_session.clear()
     try:
-        for index, line in enumerate(report.read_text(encoding="utf-8").splitlines(), start=1):
+        lines = report.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines, start=1):
             session = json.loads(line)
-            if not isinstance(session, list):
+            pairs = session.get("cases") if isinstance(session, dict) else session
+            if isinstance(session, dict) and "cases" not in session:
+                phases = session.get("phase_outcomes")
+                if not isinstance(phases, dict) or not all(isinstance(p, dict) for p in phases.values()):
+                    return {}
+                pairs = [[node, status] for node, outcomes in phases.items() for phase, status in outcomes.items()
+                         if phase == "call" or status != "passed"]
+            if not isinstance(pairs, list):
                 return {}
-            for case, status in session:
+            for pair in pairs:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    return {}
+                case, status = pair
                 if not isinstance(case, str) or not isinstance(status, str):
                     return {}
                 # A later invocation may select the same node under different flags. Keep
                 # the first ID stable when an initial failure short-circuits an && chain.
                 key = case if index == 1 else f"[pytest {index}] {case}"
                 cases.setdefault(key, set()).add(status)
+            # A command chain cannot witness a single independent pytest invocation.
+            if pytest_session is not None and len(lines) == 1 and isinstance(session, dict):
+                pytest_session.update(session)
     except (OSError, TypeError, ValueError):
         return {}
     return cases
@@ -435,6 +451,7 @@ def run_trusted_check_command(
     cancel: threading.Event | None = None,
     pytest_passed_cases: set[str] | None = None,
     pytest_differential: bool = False,
+    pytest_session: dict[str, Any] | None = None,
     slot_cache_dir: Path | None = None,
 ) -> tuple[int, str, list[str]]:
     """Run a verification command in an isolated env with ONLY allowlisted `.env` vars and redaction.
@@ -443,6 +460,8 @@ def run_trusted_check_command(
     and `(124, output + notice, ["<timeout>"])` is returned. `timeout_s=None` -> `OH_BROS_CHECK_TIMEOUT_S`
     or 600s.
     """
+    if pytest_session is not None:
+        pytest_session.clear()
     timeout = check_remaining(deadline, cancel, _resolve_timeout(timeout_s))
     if timeout <= 0:
         return TIMEOUT_EXIT_CODE, "Verification cancelled or deadline expired before launch.", [TIMEOUT_CASE]
@@ -495,7 +514,10 @@ def run_trusted_check_command(
         parallel = True
         if slot_cache_dir is not None:
             env, parallel = build_pytest_slot_env(cmd, slot_cache_dir, env, cwd=cwd)
-        report = _install_pytest_observer(env, pyc_dir) if pytest_passed_cases is not None or pytest_differential else None
+        observe_cases = pytest_passed_cases is not None or pytest_differential
+        if pytest_session is not None:
+            _set_env_ci(env, {"OH_BROS_PYTEST_SESSION": "1"})
+        report = _install_pytest_observer(env, pyc_dir) if observe_cases or pytest_session is not None else None
         try:
             if not parallel:
                 deadline = time.monotonic() + check_remaining(deadline, cancel, timeout)
@@ -505,7 +527,7 @@ def run_trusted_check_command(
                 rc, raw, timed_out = _run_shell_with_tree_timeout(
                     cmd, cwd=cwd, env=env, timeout_s=timeout, deadline=deadline, cancel=cancel,
                 )
-            cases = _read_pytest_cases(report) if report is not None else {}
+            cases = _read_pytest_cases(report, pytest_session) if report is not None and not timed_out else {}
         except sqlite3.OperationalError as exc:
             if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
                 raise
@@ -521,7 +543,7 @@ def run_trusted_check_command(
         if cancel is not None and cancel.is_set():
             notice = "Verification check cancelled (process tree killed)."
         return TIMEOUT_EXIT_CODE, f"{safe_out}\n{notice}".strip(), [TIMEOUT_CASE]
-    if report is not None:
+    if observe_cases:
         # Differential checks must also catch fixture errors. Only real call failures can
         # establish a red baseline, and every observation of a fixed case must be a pass.
         if pytest_passed_cases is not None:

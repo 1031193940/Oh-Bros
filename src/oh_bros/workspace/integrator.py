@@ -4817,6 +4817,7 @@ def _verify_integration(
         verify_scope == "incremental" or (verify_scope == "auto" and incremental_possible)
     )
     actual_level = "incremental" if incremental_active else "full"
+    subset_shadow = incremental_active and contract.verification.shareable_pytest_subsets
     rollout = load_perf_rollout_config(paths)
     planned = not incremental_active and (rollout.exact_check_sharing or rollout.resource_scheduler)
     observations: list[dict[str, Any]] = []
@@ -5095,8 +5096,14 @@ def _verify_integration(
             for ac in effective_checks
         ]
         if incremental_active:
+            protected = path_gate_ids
+            if subset_shadow:
+                protected |= frozenset(
+                    ac.id for ac in baseline_checks if ac.mode == "red_to_green"
+                    or ((union := _parse_pytest_file_union(ac.check or "")) and len(union.files) > 1)
+                )
             effective_checks, _ = _incremental_prune(
-                effective_checks, affected_plan, protected_ids=path_gate_ids
+                effective_checks, affected_plan, protected_ids=protected
             )
         proof_frozen_paths = list(merged_frozen)
         if not effective_checks:
@@ -5143,18 +5150,23 @@ def _verify_integration(
                 )
                 if cached is not None:
                     baseline_map[check.id] = cached
-        if planned:
+        if subset_shadow:
+            # Retain pre-promotion modes and original commands. A pruned list is not a single-file parent.
+            logical = [c.model_copy(update={"logical_id": c.original_id}) for c in build_logical_checks(
+                [("incremental", ac) for ac in baseline_checks])]
+        if planned or subset_shadow:
             logical = [c.model_copy(update={"baseline_ref": _full_digest(baseline_map[c.logical_id])})
                        if c.logical_id in baseline_map else c for c in logical]
 
-            def current_tree() -> str:
-                isolated = verify_wt != int_wt_path
-                return _binding_tree(
-                    verify_wt, workspace=True,
-                    targets=verify_allowed_targets if isolated else git_allowed_reparse_targets or non_git_allowed_reparse_targets,
-                    identities=verify_allowed_identities if isolated else git_allowed_reparse_identities or non_git_allowed_reparse_identities,
-                )
+        def current_tree() -> str:
+            isolated = verify_wt != int_wt_path
+            return _binding_tree(
+                verify_wt, workspace=True,
+                targets=verify_allowed_targets if isolated else git_allowed_reparse_targets or non_git_allowed_reparse_targets,
+                identities=verify_allowed_identities if isolated else git_allowed_reparse_identities or non_git_allowed_reparse_identities,
+            )
 
+        def make_binding() -> VerificationBinding:
             tree = current_tree()
             if base:
                 diff = hashlib.sha256(_git(verify_wt, "diff", *_DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
@@ -5171,7 +5183,7 @@ def _verify_integration(
             spec = _full_digest([(t["task_id"], b.model_dump(mode="json")) for t, b in integrated_writers])
             plugins = sorted((p.name, p.value, p.dist.version if p.dist else "")
                              for p in importlib.metadata.entry_points(group="pytest11"))
-            binding = VerificationBinding(
+            return VerificationBinding(
                 run_id=run_id, state_id=full_state, intent_revision=run["intent_revision"], spec_digest=spec,
                 effective_spec_digest=_full_digest(spec, [c.model_dump() for c in logical], merged_frozen, allowed_updates,
                                                    contract.verification.model_dump(mode="json")),
@@ -5182,24 +5194,33 @@ def _verify_integration(
                                                 {name: _sha256(verify_wt / name) for name in BASELINE_LOCKFILES}),
                 verification_version=VERIFICATION_VERSION, verify_gen=verify_gen,
             )
+        if planned:
+            binding = make_binding()
+        elif subset_shadow:
+            try:
+                binding = make_binding()
+            except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired):
+                pass  # No sharing without a trusted binding. Still run both original commands.
         outcome.verification_runs_count = 1
-        if incremental_active:
+        if incremental_active and not subset_shadow:
             ver = _run_checks_with_speedup(
                 effective_checks, work_dir=verify_wt, project_root=project_root, contract=contract,
                 freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env, max_parallel_checks=max_parallel_checks,
                 allow_frozen_path_updates=allowed_updates,
             )
         else:
-            # A full proof attests to each original command, including its process/session boundary.
+            # FULL and shadow both need the original session boundaries, without file bucketing.
             plan_options: dict[str, Any] = {}
             if binding:
                 plan_options.update(logical_checks=logical, binding_sha256=binding.binding_sha256,
-                                    sharing_enabled=rollout.exact_check_sharing, resource_scheduler_enabled=rollout.resource_scheduler)
+                                    sharing_enabled=planned and rollout.exact_check_sharing,
+                                    resource_scheduler_enabled=planned and rollout.resource_scheduler)
             ver = verify_with_frozen_overlay(
                 checks=effective_checks, work_dir=verify_wt, project_root=project_root, contract=contract,
                 freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env, max_parallel_checks=max_parallel_checks,
                 allow_frozen_path_updates=allowed_updates,
-                required_passed_cases={} if planned else _integration_red_cases(integrated_writers, proof_effective_checks, contract),
+                shareable_pytest_subsets=subset_shadow and binding is not None, release_full=not incremental_active,
+                required_passed_cases={} if planned or subset_shadow else _integration_red_cases(integrated_writers, proof_effective_checks, contract),
                 **plan_options,
             )
         checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
@@ -5302,6 +5323,10 @@ def _verify_integration(
                         "Integration checks modified source files in the isolated non-Git verification "
                         f"worktree ({verify_wt_initial_fp} -> {after_fp}); refusing to sign the proof."
                     )
+        if subset_shadow and ver.subset_shadow:
+            isolated_keys = [_full_digest(*key) for key, matched in ver.subset_shadow.items() if not matched]
+            detail = f"Pytest subsets isolated: {len(isolated_keys)} of {len(ver.subset_shadow)}"
+            outcome.verification_detail = " ".join(filter(None, (outcome.verification_detail, detail, *isolated_keys)))
         return checks_dicts
 
     hook_thread: Thread | None = None
