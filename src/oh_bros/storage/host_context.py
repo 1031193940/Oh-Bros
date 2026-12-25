@@ -348,9 +348,9 @@ _capsule_ledger: Callable[[Path], Any] = _CapsuleReader
 
 def _stored_capsule_gate(
     conn: sqlite3.Connection, run: dict[str, Any], tasks: list[dict[str, Any]],
-    briefs: list[TaskBrief], doc: dict[str, Any],
+    briefs: list[TaskBrief],
 ) -> dict[str, Any]:
-    """Bind the handoff to stored evidence when the workspace gate is unavailable."""
+    """Report ledger metadata only. Proof requires a live workspace check."""
     from oh_bros.check_rules import compute_spec_digest
 
     run_id = run["run_id"]
@@ -361,19 +361,10 @@ def _stored_capsule_gate(
         brief for task, brief in zip(tasks, briefs, strict=True)
         if brief.access == "write" and (task["integrated"] or task["task_id"] in logged)
     ])
-    state = doc.get("integration_state_id")
+    state = None
     if run["base_commit"] and merged and merged[-1]["commit_sha"]:
         state = "git:" + merged[-1]["commit_sha"]
-    elif not isinstance(state, str) or doc.get("run_id") != run_id:
-        state = None
-    passed = (
-        bool(state) and doc.get("verification_level", "full") == "full"
-        and conn.execute(_UNRESOLVED_JOB_TASKS, (run_id,)).fetchone() is None
-        and conn.execute("""SELECT 1 FROM integration_verifications WHERE run_id=?
-            AND integration_state_id=? AND spec_digest=? AND verification_level='full'
-            AND passed=1""", (run_id, state, spec)).fetchone() is not None
-    )
-    return dict(state_id=state, spec_digest=spec, proof_ok=passed)
+    return dict(state_id=state, spec_digest=spec, proof_ok=False)
 
 
 def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | None = None) -> dict[str, Any]:
@@ -408,17 +399,16 @@ def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | 
         raise ValueError("Unsafe integration proof path")
     if ports.collect_release_gate_evidence_port is not None:
         gate = ports.collect_release_gate_evidence_port(run, directory, ledger)
-        doc = _read(proof) if gate["proof_ok"] and proof.is_file() else {}
     else:
-        doc = _read(proof) if proof.is_file() else {}
         with ledger._tx() as conn:
-            gate = _stored_capsule_gate(conn, run, tasks, briefs, doc)
+            gate = _stored_capsule_gate(conn, run, tasks, briefs)
     capsule: dict[str, Any] = dict(run_id=run_id, objective=run["objective"], intent_revision=run["intent_revision"],
         amendments=amendments, effective_objective_sha256=objective_hash, state_id=gate["state_id"],
         spec_digest=gate["spec_digest"], verify_gen=run["integration_verify_gen"], proof_ref=None,
         write_scope=sorted({p for b in briefs if b.access == "write" for p in b.write_scope or ["*"]}),
         open_items=pending, after_seq=seq)
-    if gate["proof_ok"] and doc:
+    if gate["proof_ok"] and proof.is_file():
+        doc = _read(proof)
         if (doc.get("run_id") == run_id and doc.get("integration_state_id") == gate["state_id"]
                 and all(doc.get(k) == capsule[k] for k in ("verify_gen", "spec_digest")) and doc.get("passed") is True):
             capsule.update(proof_ref=f"{run_id}/integration/proof.json", proof_sha256=digest(doc))

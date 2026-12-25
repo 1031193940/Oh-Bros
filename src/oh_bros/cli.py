@@ -920,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
             ledger = Ledger(paths.db_path)
             if args.command == "status":
                 from oh_bros.storage.host_context import build_host_capsule
+                from oh_bros.workspace import integrator  # Register the live release gate.
 
                 print(json.dumps(build_host_capsule(rid, ledger=ledger, paths=paths)))
                 return 0
