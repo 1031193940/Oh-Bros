@@ -16,6 +16,47 @@ from pydantic import (
 )
 
 
+VERIFICATION_VERSION = 2
+_UPSTREAM_CLOSE_RE = re.compile(r"<\s*/\s*upstream\s*>", re.IGNORECASE)
+
+# Canonical run-id contract shared with the MCP server and CLI. Leading `_` is allowed (`_run`);
+# a leading `.`, trailing `.`/whitespace, path separators, `:` and `..` are all rejected.
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_RUN_ID_RESERVED_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$", re.IGNORECASE)
+
+
+def _escape_upstream_close(text: str) -> str:
+    return _UPSTREAM_CLOSE_RE.sub("&lt;/upstream&gt;", text)
+
+
+def validate_run_id(run_id: str) -> str:
+    """Validate a run_id that is joined into filesystem paths (`runs_dir / run_id`).
+
+    One canonical contract is shared by the ledger, the MCP server and the CLI: no leading/trailing
+    dot, no trailing whitespace, no Windows reserved device names (with or without extensions), no
+    path separators/`:`/`..`, and at most 128 characters of `[A-Za-z0-9._-]` starting with an
+    alphanumeric or `_`.
+    """
+    if not isinstance(run_id, str):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    if run_id.rstrip(". ") != run_id:
+        raise ValueError(f"Invalid run_id {run_id!r}: trailing '.' or whitespace is not allowed.")
+    if (
+        not _RUN_ID_RE.fullmatch(run_id)
+        or ".." in run_id
+        or "/" in run_id
+        or "\\" in run_id
+        or ":" in run_id
+        or _RUN_ID_RESERVED_RE.fullmatch(run_id)
+    ):
+        raise ValueError(
+            f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-] starting with an "
+            "alphanumeric or '_', with no '..', path separators, drive prefix, trailing dot/whitespace, "
+            "or Windows reserved device name."
+        )
+    return run_id
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -516,8 +557,6 @@ class VerificationBinding(BaseModel):
     @field_validator("run_id")
     @classmethod
     def _check_run_id(cls, value: str) -> str:
-        from oh_bros.storage.sqlite_ledger import validate_run_id
-
         return validate_run_id(value)
 
     @property
@@ -1157,7 +1196,7 @@ def load_perf_rollout_config_with_diagnostics(paths: Any = None) -> tuple[PerfRo
         return PerfRolloutConfig.model_validate(preferences.get("perf_rollout", {})), None
     except FileNotFoundError:
         return PerfRolloutConfig(), None
-    except (yaml.YAMLError, OSError, ValueError, RuntimeError) as exc:
+    except (yaml.YAMLError, OSError, ValueError, RuntimeError, TypeError) as exc:
         return PerfRolloutConfig(), f"preferences.yaml perf_rollout: {type(exc).__name__}"
 
 

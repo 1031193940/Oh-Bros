@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from oh_bros.check_rules import _is_build_or_dependency_path
 from oh_bros.contracts import (
     AgentRecord,
     CredentialStatus,
@@ -1295,7 +1296,6 @@ def check_delta_rereview_eligibility(
         problems.append("spec digest changed since the prior review")
     if not set(delta_files) <= set(prev_files):
         problems.append("delta touches files outside the previously reviewed set")
-    from oh_bros.runtime import _is_build_or_dependency_path
 
     sensitive = re.compile(r"(?:^|[^a-z0-9])(?:auth\w*|permissions?|privileges?|acl|tx|transactions?|"
                            r"commit|rollback|begin|savepoint|contracts?|schema|spec)(?:$|[^a-z0-9])", re.I)

@@ -26,6 +26,8 @@ class MissionRefreshPort(Protocol):
 
 
 refresh_mission_view: MissionRefreshPort | None = None
+collect_integration_observations_port: Callable[..., dict[str, dict[str, Any]]] | None = None
+collect_release_gate_evidence_port: Callable[..., dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

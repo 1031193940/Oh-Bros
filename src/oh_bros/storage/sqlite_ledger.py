@@ -23,9 +23,10 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -53,6 +54,7 @@ from oh_bros.contracts import (
     load_perf_rollout_config,
     normalize_task_profile,
     utc_now_iso,
+    validate_run_id as validate_run_id,
 )
 from oh_bros.contracts import VerificationConfig
 from oh_bros.check_rules import (
@@ -61,7 +63,10 @@ from oh_bros.check_rules import (
     path_matches_any, resolve_check_mode, scopes_overlap, compute_spec_digest,
 )
 
+from oh_bros.paths import OhBrosPaths
+from oh_bros.storage import host_context
 from oh_bros.storage.host_context import (
+    _UNRESOLVED_JOB_TASKS,
     STOPPING_INTENT_ACTIONS,
     append_intent_log_entry,
     compute_effective_objective_sha256,
@@ -127,11 +132,6 @@ DECISION_IMMUTABLE_STATES: tuple[str, ...] = (
     TaskState.FINDINGS_LOGGED.value,
     TaskState.SUPERSEDED.value,
 )
-
-# Canonical run-id contract shared with the MCP server and CLI. Leading `_` is allowed (`_run`);
-# a leading `.`, trailing `.`/whitespace, path separators, `:` and `..` are all rejected.
-_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
-_RUN_ID_RESERVED_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$", re.IGNORECASE)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -754,34 +754,6 @@ class LeaseUnavailableError(RuntimeError):
 
 
 # ── Public helpers ─────────────────────────────────────────────────────────────
-
-
-def validate_run_id(run_id: str) -> str:
-    """Validate a run_id that is joined into filesystem paths (`runs_dir / run_id`).
-
-    One canonical contract is shared by the ledger, the MCP server and the CLI: no leading/trailing
-    dot, no trailing whitespace, no Windows reserved device names (with or without extensions), no
-    path separators/`:`/`..`, and at most 128 characters of `[A-Za-z0-9._-]` starting with an
-    alphanumeric or `_`.
-    """
-    if not isinstance(run_id, str):
-        raise ValueError(f"Invalid run_id: {run_id!r}")
-    if run_id.rstrip(". ") != run_id:
-        raise ValueError(f"Invalid run_id {run_id!r}: trailing '.' or whitespace is not allowed.")
-    if (
-        not _RUN_ID_RE.fullmatch(run_id)
-        or ".." in run_id
-        or "/" in run_id
-        or "\\" in run_id
-        or ":" in run_id
-        or _RUN_ID_RESERVED_RE.fullmatch(run_id)
-    ):
-        raise ValueError(
-            f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-] starting with an "
-            "alphanumeric or '_', with no '..', path separators, drive prefix, trailing dot/whitespace, "
-            "or Windows reserved device name."
-        )
-    return run_id
 
 
 def normalize_project_root(path: str | Path) -> str:
@@ -1543,6 +1515,19 @@ _PENDING = """SELECT p.*, r.norm_project_root FROM pending_merge p
     JOIN tasks t USING(run_id,task_id) JOIN runs r USING(run_id)
     WHERE t.state='accepted' AND t.integrated=0"""
 _ACTIVE_JOB = "SELECT * FROM integration_jobs WHERE run_id=? AND state IN ('queued','claimed','merging','verifying')"
+
+
+def touch_integration_wake_marker(paths: OhBrosPaths) -> None:
+    with suppress(OSError):
+        marker = paths.data_dir / "runtime/integration.wake"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+
+
+def renew_integration_job_loop(ledger: Ledger, job: dict[str, Any], stop: threading.Event) -> None:
+    while not stop.wait(10):
+        if not ledger.renew_integration_job(job):
+            return
 
 
 class Ledger:
@@ -2986,8 +2971,15 @@ class Ledger:
     ) -> tuple[int, str]:
         task_id = str(task["task_id"])
         Ledger._check_pending_writes(conn, task)
-        if task["depends_on_json"] != "[]" and Ledger._unmet_dependencies_in_tx(conn, task_id):
-            raise ConflictError("unmet_dependencies")
+        if task["depends_on_json"] != "[]":
+            # Direct claims allow synchronous prerequisites. Async merges stay fenced through verification.
+            run_id = task["run_id"]
+            blocked = {r["task_id"] for r in conn.execute(_PENDING + " AND p.run_id=?", (run_id,))}
+            blocked.update(r["tid"] for r in conn.execute(_UNRESOLVED_JOB_TASKS, (run_id,)))
+            if blocked:
+                parents = Ledger._parse_dependency_ids(task["depends_on_json"]) or []
+                if blocked.intersection(Ledger._transitive_dependency_ancestors(conn, run_id, parents)):
+                    raise ConflictError("unmet_dependencies")
         next_attempt = int(task["attempt"]) + 1
         slot_id = f"{slot_prefix}-{task_id}-{next_attempt}"
         now_iso = _iso(now_dt)
@@ -4668,11 +4660,8 @@ class Ledger:
                WHERE run_id = (SELECT run_id FROM tasks WHERE task_id = ?)""", (task_id,),
         )
         by_id = {row["task_id"]: dict(row) for row in rows}
-        for job in conn.execute("""SELECT json_extract(batch_json,'$.task_id') AS tid FROM integration_jobs
-                WHERE run_id=(SELECT run_id FROM tasks WHERE task_id=?) AND state NOT IN ('passed','cancelled')
-                AND json_extract(batch_json,'$.revision')=(SELECT revision FROM tasks
-                    WHERE task_id=json_extract(batch_json,'$.task_id'))""", (task_id,)):
-            if job["tid"] in by_id:
+        if task_id in by_id:
+            for job in conn.execute(_UNRESOLVED_JOB_TASKS, (by_id[task_id]["run_id"],)):
                 by_id[job["tid"]]["integrated"] = 0
         unmet = unmet_transitive_dependencies(by_id, task_id)
         # For an unresolved parent distinguish a foreign task from a missing one
@@ -5117,9 +5106,7 @@ class Ledger:
     ) -> dict[str, Any] | None:
         level = self._validate_verification_level(verification_level)
         with self._tx() as conn:
-            if conn.execute("""SELECT 1 FROM integration_jobs j JOIN tasks t ON t.task_id=json_extract(j.batch_json,'$.task_id')
-                    WHERE j.run_id=? AND j.state NOT IN ('passed','cancelled')
-                    AND t.revision=json_extract(j.batch_json,'$.revision')""", (run_id,)).fetchone():
+            if conn.execute(_UNRESOLVED_JOB_TASKS, (run_id,)).fetchone():
                 return None
             row = conn.execute(
                 "SELECT * FROM integration_verifications WHERE run_id = ? AND integration_state_id = ? "
@@ -6028,3 +6015,6 @@ class Ledger:
                 best_rank = rank
                 best_risk = val
         return best_risk
+
+
+host_context._capsule_ledger = Ledger

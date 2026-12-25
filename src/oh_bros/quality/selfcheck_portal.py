@@ -26,7 +26,7 @@ from typing import Any
 
 from pydantic import BaseModel, TypeAdapter
 
-from oh_bros.contracts import AcceptanceCriterion, SelfCheckReceipt, VerificationBinding, normalize_task_profile
+from oh_bros.contracts import VERIFICATION_VERSION, AcceptanceCriterion, SelfCheckReceipt, VerificationBinding, normalize_task_profile
 from oh_bros.quality.baseline import _env_get, _set_env_ci, effective_allowlist_env
 from oh_bros.quality.blind_review import compute_contract_sha256
 from oh_bros.quality.check_plan import build_logical_checks
@@ -222,8 +222,6 @@ class ReceiptSession:
     hydration_links: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def identity(self, inputs: Step9Inputs, tree: str) -> dict[str, str]:
-        from oh_bros.workspace.integrator import VERIFICATION_VERSION
-
         run = self.ledger.get_run(self.run_id) or {}
         contract = compute_contract_sha256(inputs.project_root)
         if contract == "unreadable":

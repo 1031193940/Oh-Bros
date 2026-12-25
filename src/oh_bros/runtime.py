@@ -13,7 +13,6 @@ import inspect
 import json
 import math
 import os
-import posixpath
 import queue
 import re
 import stat
@@ -33,7 +32,11 @@ from typing import Any, Literal, overload
 
 from pydantic import BaseModel, Field, ValidationError
 
-from oh_bros.check_rules import dep_is_write, parse_task_dependency_ids, unmet_transitive_dependencies
+from oh_bros.check_rules import (
+    _is_build_or_dependency_path as _is_build_or_dependency_path,
+    _normalize_rel as _normalize_rel,
+    dep_is_write, parse_task_dependency_ids, unmet_transitive_dependencies,
+)
 from oh_bros.ports import strip_inline_comment as _strip_inline_comment
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -171,40 +174,6 @@ _GIT_BASE85_ALPHABET = (
 _GIT_BASE85_DECODE: dict[str, int] = {ch: idx for idx, ch in enumerate(_GIT_BASE85_ALPHABET)}
 _MAX_BINARY_STANZA_INFLATED_BYTES = 64 * 1024 * 1024
 _DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
-_BUILD_OR_DEPENDENCY_FILENAMES = frozenset(
-    {
-        "cmakelists.txt",
-        "cmakecache.txt",
-        "requirements.txt",
-        "constraints.txt",
-        "pip.conf",
-        "pyproject.toml",
-        "setup.cfg",
-        "makefile",
-        "gnumakefile",
-        "meson_options.txt",
-        "meson.build",
-        "meson.options",
-        "vcpkg.json",
-        "conanfile.txt",
-        "go.mod",
-        "go.sum",
-        "cargo.toml",
-        "cargo.lock",
-        "package.json",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "pom.xml",
-        "build.gradle",
-        "build.gradle.kts",
-        "settings.gradle",
-        "settings.gradle.kts",
-    }
-)
-_BUILD_OR_DEPENDENCY_TXT_RE = re.compile(
-    r"^(?:requirements|constraints)[._-].+\.txt$|^.+[._-](?:requirements|constraints)\.txt$|^cmake.*\.txt$"
-)
 _BINARY_ASSET_SUFFIXES = frozenset(
     {
         ".png",
@@ -1209,25 +1178,6 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
     return unclean
 
 
-def _normalize_rel(path: Any) -> str:
-    text = str(path or "").replace("\\", "/").strip()
-    if not text:
-        return ""
-    had_trailing_slash = text.endswith("/")
-    while text.startswith("./"):
-        text = text[2:]
-    if not text:
-        return ""
-    if not text.startswith("/"):
-        norm = posixpath.normpath(text)
-        if norm == ".":
-            return ""
-        if had_trailing_slash and not norm.endswith("/") and norm != ".." and not norm.startswith("../"):
-            return norm + "/"
-        return norm
-    return text.strip("/")
-
-
 def _path_is_contracted(rel_path: str, contract_paths: Sequence[str]) -> bool:
     if not rel_path:
         return True
@@ -1247,24 +1197,6 @@ def _observed_paths(observed: ObservedReport) -> list[str]:
         if norm and norm not in paths:
             paths.append(norm)
     return paths
-
-
-def _is_build_or_dependency_path(rel: str) -> bool:
-    norm = _normalize_rel(rel).lower()
-    if not norm:
-        return False
-    parts = [part for part in norm.split("/") if part]
-    if not parts:
-        return False
-    name = parts[-1]
-    if name in _BUILD_OR_DEPENDENCY_FILENAMES:
-        return True
-    if name.endswith(".txt"):
-        if _BUILD_OR_DEPENDENCY_TXT_RE.match(name) is not None:
-            return True
-        if any(seg in ("requirements", "constraints") for seg in parts[:-1]):
-            return True
-    return False
 
 
 def _is_doc_only_path(rel: str) -> bool:

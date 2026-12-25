@@ -184,7 +184,7 @@ def test_public_surface_baseline() -> None:
     assert {kind.value for kind in DecisionKind} == set("accept continue reroute cancel acknowledge_findings supersede".split())
     subcommands, = (a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == set(
-        "setup doctor discover exec status run resume audit apply rollback calibrate hook clean bench uninstall queue".split()
+        "setup doctor discover exec status run resume audit apply rollback calibrate hook clean bench uninstall queue integrate wait evidence".split()
     )
     tools = asyncio.run(mcp.list_tools())
     app_only = {t.name for t in tools if ((t.meta or {}).get("ui") or {}).get("visibility") == ["app"]}

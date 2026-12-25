@@ -6,13 +6,18 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from oh_bros.paths import OhBrosPaths
+
+if TYPE_CHECKING:
+    from oh_bros.contracts import TaskBrief
 
 _CHANNELS = ("status", "artifact", "hook_inject")
 INTENT_ACTIONS = ("add", "supersede", "tighten", "relax")
@@ -292,19 +297,97 @@ def evidence_tree_key(root: Path) -> str:
     return _key(f"{root.resolve()}:{info.st_dev}:{info.st_ino}")
 
 
+_UNRESOLVED_JOB_TASKS = """SELECT t.task_id AS tid FROM integration_jobs j
+    JOIN tasks t ON t.run_id=j.run_id AND t.task_id=json_extract(j.batch_json,'$.task_id')
+    WHERE j.run_id=? AND j.state NOT IN ('passed','cancelled')
+    AND t.revision=json_extract(j.batch_json,'$.revision')"""
+
+
+class _CapsuleReader:
+    """Read an existing ledger without importing the writer or initializing its schema."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            yield conn
+
+    @staticmethod
+    def _seq(conn: sqlite3.Connection, run_id: str) -> int:
+        return int(conn.execute("SELECT COALESCE(MAX(seq),0) FROM context_changes WHERE run_id=?", (run_id,)).fetchone()[0])
+
+    def _status_snapshot(self, run_id: str) -> tuple[dict[str, Any] | None, int, list[dict[str, Any]], list[str]]:
+        with self._tx() as conn:
+            run = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            tasks = conn.execute("SELECT * FROM tasks WHERE run_id=? ORDER BY created_at", (run_id,))
+            return dict(run) if run else None, self._seq(conn, run_id), [dict(t) for t in tasks], []
+
+    def latest_context_change_seq(self, run_id: str) -> int:
+        with self._tx() as conn:
+            return self._seq(conn, run_id)
+
+    def get_integration_verify_gen(self, run_id: str) -> int:
+        with self._tx() as conn:
+            row = conn.execute("SELECT integration_verify_gen FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(run_id)
+            return int(row[0])
+
+    def list_evidence_deliveries(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM evidence_delivery WHERE run_id=? ORDER BY id", (run_id,))
+            return [dict(row) for row in rows]
+
+
+_capsule_ledger: Callable[[Path], Any] = _CapsuleReader
+
+
+def _stored_capsule_gate(
+    conn: sqlite3.Connection, run: dict[str, Any], tasks: list[dict[str, Any]],
+    briefs: list[TaskBrief], doc: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind the handoff to stored evidence when the workspace gate is unavailable."""
+    from oh_bros.check_rules import compute_spec_digest
+
+    run_id = run["run_id"]
+    merged = conn.execute("""SELECT task_id,commit_sha FROM integration_log
+        WHERE run_id=? AND status='merged' ORDER BY seq""", (run_id,)).fetchall()
+    logged = {row["task_id"] for row in merged}
+    spec = compute_spec_digest([
+        brief for task, brief in zip(tasks, briefs, strict=True)
+        if brief.access == "write" and (task["integrated"] or task["task_id"] in logged)
+    ])
+    state = doc.get("integration_state_id")
+    if run["base_commit"] and merged and merged[-1]["commit_sha"]:
+        state = "git:" + merged[-1]["commit_sha"]
+    elif not isinstance(state, str) or doc.get("run_id") != run_id:
+        state = None
+    passed = (
+        bool(state) and doc.get("verification_level", "full") == "full"
+        and conn.execute(_UNRESOLVED_JOB_TASKS, (run_id,)).fetchone() is None
+        and conn.execute("""SELECT 1 FROM integration_verifications WHERE run_id=?
+            AND integration_state_id=? AND spec_digest=? AND verification_level='full'
+            AND passed=1""", (run_id, state, spec)).fetchone() is not None
+    )
+    return dict(state_id=state, spec_digest=spec, proof_ok=passed)
+
+
 def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | None = None) -> dict[str, Any]:
     """Make a JSON handoff. Large fields remain addressable through the full run status."""
-    from oh_bros.contracts import TaskBrief
+    from oh_bros import ports
+    from oh_bros.contracts import TaskBrief, validate_run_id
     from oh_bros.paths import resolve_paths
-    from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
-    from oh_bros.workspace.integrator import _integration_dir_reparse_error, collect_release_gate_evidence
 
     def digest(value: Any) -> str:
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     paths = paths or resolve_paths()
     directory = paths.runs_dir / validate_run_id(run_id)
-    ledger = ledger or Ledger(paths.db_path)
+    ledger = ledger or _capsule_ledger(paths.db_path)
     run, seq, tasks, _ = ledger._status_snapshot(run_id)
     if not run:
         raise ValueError("Unknown run")
@@ -321,16 +404,21 @@ def build_host_capsule(run_id: str, *, ledger: Any = None, paths: OhBrosPaths | 
         pending.extend(dict(j) for j in conn.execute("""SELECT job_id,state FROM integration_jobs
             WHERE run_id=? AND state NOT IN ('passed','cancelled') ORDER BY rowid""", (run_id,)))
     proof = directory / "integration/proof.json"
-    if _integration_dir_reparse_error(directory) or _is_link(proof):
+    if _is_link(directory) or _is_link(proof.parent) or _is_link(proof):
         raise ValueError("Unsafe integration proof path")
-    gate = collect_release_gate_evidence(run, directory, ledger)
+    if ports.collect_release_gate_evidence_port is not None:
+        gate = ports.collect_release_gate_evidence_port(run, directory, ledger)
+        doc = _read(proof) if gate["proof_ok"] and proof.is_file() else {}
+    else:
+        doc = _read(proof) if proof.is_file() else {}
+        with ledger._tx() as conn:
+            gate = _stored_capsule_gate(conn, run, tasks, briefs, doc)
     capsule: dict[str, Any] = dict(run_id=run_id, objective=run["objective"], intent_revision=run["intent_revision"],
         amendments=amendments, effective_objective_sha256=objective_hash, state_id=gate["state_id"],
         spec_digest=gate["spec_digest"], verify_gen=run["integration_verify_gen"], proof_ref=None,
         write_scope=sorted({p for b in briefs if b.access == "write" for p in b.write_scope or ["*"]}),
         open_items=pending, after_seq=seq)
-    if gate["proof_ok"] and proof.is_file():
-        doc = json.loads(proof.read_text(encoding="utf-8"))
+    if gate["proof_ok"] and doc:
         if (doc.get("run_id") == run_id and doc.get("integration_state_id") == gate["state_id"]
                 and all(doc.get(k) == capsule[k] for k in ("verify_gen", "spec_digest")) and doc.get("passed") is True):
             capsule.update(proof_ref=f"{run_id}/integration/proof.json", proof_sha256=digest(doc))

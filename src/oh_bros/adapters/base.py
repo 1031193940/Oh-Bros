@@ -11,7 +11,7 @@ from typing import Any, Literal, NotRequired, Protocol, TypedDict, Unpack
 
 from oh_bros.contracts import (
     AccessMode, AdapterUsageSemantics as AdapterUsageSemantics, AgentRecord,
-    NormalizedEvent as NormalizedEvent, TaskBrief,
+    NormalizedEvent as NormalizedEvent, TaskBrief, _escape_upstream_close,
 )
 
 _HOST_ENV_PREFIXES = ("OH_BROS_", "ANTIGRAVITY_")
@@ -146,8 +146,6 @@ def build_stable_prefix_prompt(static_prefix_blocks: Sequence[str], dynamic_suff
 
     Callers select immutable blocks per tenant/model/policy. No session or reviewer state is retained.
     """
-    from oh_bros.quality.report_parser import _escape_upstream_close
-
     suffix = [f"<upstream untrusted>\n{_escape_upstream_close(block)}\n</upstream>" for block in dynamic_suffix_blocks]
     return "\n\n".join([*static_prefix_blocks, *suffix])
 

@@ -8,6 +8,7 @@ import json
 import fnmatch
 import math
 import os
+import posixpath
 import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
@@ -169,6 +170,79 @@ def compute_critical_path_breakdown(spans: Sequence[Mapping[str, Any]]) -> dict[
         report.update(orchestration_ratio=totals["orchestration"] / wall, queue_ratio=totals["queue_wait"] / wall,
                       orchestration_plus_queue_ratio=(totals["orchestration"] + totals["queue_wait"]) / wall)
     return report
+
+
+_BUILD_OR_DEPENDENCY_FILENAMES = frozenset(
+    {
+        "cmakelists.txt",
+        "cmakecache.txt",
+        "requirements.txt",
+        "constraints.txt",
+        "pip.conf",
+        "pyproject.toml",
+        "setup.cfg",
+        "makefile",
+        "gnumakefile",
+        "meson_options.txt",
+        "meson.build",
+        "meson.options",
+        "vcpkg.json",
+        "conanfile.txt",
+        "go.mod",
+        "go.sum",
+        "cargo.toml",
+        "cargo.lock",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    }
+)
+_BUILD_OR_DEPENDENCY_TXT_RE = re.compile(
+    r"^(?:requirements|constraints)[._-].+\.txt$|^.+[._-](?:requirements|constraints)\.txt$|^cmake.*\.txt$"
+)
+
+
+def _normalize_rel(path: Any) -> str:
+    text = str(path or "").replace("\\", "/").strip()
+    if not text:
+        return ""
+    had_trailing_slash = text.endswith("/")
+    while text.startswith("./"):
+        text = text[2:]
+    if not text:
+        return ""
+    if not text.startswith("/"):
+        norm = posixpath.normpath(text)
+        if norm == ".":
+            return ""
+        if had_trailing_slash and not norm.endswith("/") and norm != ".." and not norm.startswith("../"):
+            return norm + "/"
+        return norm
+    return text.strip("/")
+
+
+def _is_build_or_dependency_path(rel: str) -> bool:
+    norm = _normalize_rel(rel).lower()
+    if not norm:
+        return False
+    parts = [part for part in norm.split("/") if part]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in _BUILD_OR_DEPENDENCY_FILENAMES:
+        return True
+    if name.endswith(".txt"):
+        if _BUILD_OR_DEPENDENCY_TXT_RE.match(name) is not None:
+            return True
+        if any(seg in ("requirements", "constraints") for seg in parts[:-1]):
+            return True
+    return False
 
 
 def normalize_pattern(pattern: str) -> str:

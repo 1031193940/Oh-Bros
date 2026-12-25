@@ -14,16 +14,13 @@ from typing import Any
 
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.recursion_guard import check_recursion_guard
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, compute_task_logged_state_digest, validate_run_id
+from oh_bros.storage.sqlite_ledger import (
+    ConflictError, Ledger, compute_task_logged_state_digest, validate_run_id,
+    renew_integration_job_loop as _renew,
+    touch_integration_wake_marker as _wake,
+)
 from oh_bros.workspace import integrator as integration
 from oh_bros.workspace.snapshot_evidence import _checked_worktree, _integration_state_id, tree_fingerprint
-
-
-def _wake(paths: OhBrosPaths) -> None:
-    with suppress(OSError):
-        marker = paths.data_dir / "runtime/integration.wake"
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
 
 
 def spawn_integration_drain(run_id: str, job_id: str, *, paths: OhBrosPaths) -> None:
@@ -40,12 +37,6 @@ def spawn_integration_drain(run_id: str, job_id: str, *, paths: OhBrosPaths) -> 
             subprocess.Popen([sys.executable, "-m", __name__, run_id, "--drain"], stdin=subprocess.DEVNULL,
                              stdout=stream, stderr=stream, env=dict(os.environ, OH_BROS_DATA_DIR=str(paths.data_dir)),
                              **options)
-
-
-def _renew(ledger: Ledger, job: dict[str, Any], stop: threading.Event) -> None:
-    while not stop.wait(10):
-        if not ledger.renew_integration_job(job):
-            return
 
 
 def _execute(ledger: Ledger, run: dict[str, Any], paths: OhBrosPaths, job: dict[str, Any]) -> None:
