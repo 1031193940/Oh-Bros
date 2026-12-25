@@ -123,7 +123,7 @@ from oh_bros.quality.baseline import (
 )
 from oh_bros.quality.check_plan import (
     ExecutionInputs, ResourceScheduler, build_logical_checks, fan_out_physical_result, plan_physical_executions,
-    compare_subset_shadow, plan_exact_pytest_subsets,
+    compare_subset_shadow, is_clean_red_exit as is_clean_red_exit, plan_exact_pytest_subsets,
 )
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.runtime_primitives import build_shell_invocation
@@ -918,59 +918,9 @@ class _FrozenOverlay:
 
 # ── Check mode resolution & effective check merging ─────────────────────────
 
-_NON_RED_EXIT_CODES = frozenset({0, 2, 3, 4, 5, TIMEOUT_EXIT_CODE})
 _RED_TO_GREEN_MARKER = " [red_to_green requires failing baseline]"
 _BASE_REPLAY_REJECT_MARKER = " [base test-patch replay did not fail cleanly]"
 _CANDIDATE_ADDED_TEST_MARKER = " [candidate failed with added regression test]"
-
-# A crashed setup/collection/import is never a clean red: it proves nothing about the candidate.
-_CRASH_MARKERS = (
-    "syntaxerror",
-    "indentationerror",
-    "taberror",
-    "modulenotfounderror",
-    "importerror",
-    "filenotfounderror",
-    "no module named",
-    "cannot find module",
-    "command not found",
-    "error: could not compile",
-    "error collecting",
-    "usage: pytest",
-    "unrecognized arguments:",
-)
-# `ERROR <nodeid>` is a fixture/setup/collection crash, never an individual assertion failure.
-# Only an explicit `FAILED <nodeid>` line may waive crash/launch diagnostics.
-_FAILED_NODEID_RE = re.compile(r"^\s*FAILED\s+\S+::\S+", re.MULTILINE)
-_ERROR_LINE_RE = re.compile(r"^\s*ERROR\s+", re.MULTILINE)
-def _has_individual_test_failure(out: str) -> bool:
-    """True only for an explicit `FAILED <nodeid>` line from a test runner.
-
-    `ERROR <nodeid>` is a fixture/setup/collection crash: a node id alone never makes it an
-    individual assertion failure, so it must not waive crash diagnostics.
-    """
-    return _FAILED_NODEID_RE.search(out) is not None
-
-
-def is_clean_red_exit(rc: int, out: str, *, cmd: str = "") -> bool:
-    """Return True iff `rc`/`out` represents a genuine test/assertion failure (never pass/infra/launch).
-
-    Syntax/import/collection/missing-tool crashes are rejected UNLESS at least one individual test case
-    failed (`FAILED <nodeid>`). `ERROR <nodeid>` is a fixture/setup error, so an output with an ERROR
-    line and no FAILED nodeid is never a clean red. `cmd` is optional and keyword-only so existing
-    two-argument callers keep working.
-    """
-    _ = cmd  # accepted for command-aware diagnostics; classification stays rc/output driven
-    if rc in _NON_RED_EXIT_CODES or is_launch_failure(rc, out):
-        return False
-    text = _strip_ansi(out)
-    lowered = text.casefold()
-    has_failed_case = _has_individual_test_failure(text)
-    if _ERROR_LINE_RE.search(text) is not None and not has_failed_case:
-        return False
-    if any(marker in lowered for marker in _CRASH_MARKERS) and not has_failed_case:
-        return False
-    return True
 
 
 def _matching_test_patch_files(changed_files: Sequence[str], contract: ProjectContract) -> list[str]:

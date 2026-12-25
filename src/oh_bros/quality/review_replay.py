@@ -9,32 +9,29 @@ acceptance criteria) and runs ONLY those commands, bound to the exact reviewed s
 from __future__ import annotations
 
 import hashlib
-import importlib.metadata
 import json
 import os
 import re
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from oh_bros import ports
 from oh_bros.contracts import (
     AcceptanceCriterion,
     AccessMode,
     CheckKind,
     CheckMode,
-    LogicalCheck,
     ParsedFinding,
     ReviewReplayReceipt,
     TaskBrief,
-    VerificationBinding,
     normalize_task_profile,
 )
 from oh_bros.paths import OhBrosPaths
@@ -1847,88 +1844,6 @@ _INDEPENDENT = re.compile(
 )
 
 
-def _integration_observations(
-    ledger: Ledger, run: dict[str, Any], directory: Path, tree: Path, frozen: Path | None,
-    state: str, spec: str, contract: ProjectContract, catalog: Mapping[str, Mapping[str, Any]],
-    requested: list[str],
-) -> dict[str, dict[str, Any]]:
-    """Reconstruct the FULL verifier's inputs independently. Unprovable inputs are misses."""
-    from oh_bros.quality.verifier import _execution_plan, _resource_bucket
-    from oh_bros.workspace import integrator as hub
-
-    rid, gen, base = run["run_id"], run["integration_verify_gen"], run.get("base_commit")
-    root = Path(run["project_root"])
-    proof_path = directory / "integration" / "proof.json"
-    iv = ledger.get_integration_verification(rid, integration_state_id=state, spec_digest=spec)
-    latest = max(ledger.list_integration_verifications(rid), key=lambda r: (r["created_at"], r["id"]), default=None)
-    if (not iv or iv != latest or not iv["passed"] or iv["verification_level"] != "full" or hub._integration_dir_reparse_error(directory)
-            or is_reparse_or_symlink(proof_path) or hub._verification_deferred(directory)
-            or (proof_path.parent / "verification-failure.txt").exists()):
-        return {}
-    proof = json.loads(proof_path.read_text(encoding="utf-8"))
-    merged = {r["task_id"] for r in ledger.list_integrations(rid) if r["status"] == "merged"}
-    writers = hub._integrated_write_tasks(ledger.list_tasks(rid), merged)
-    changed = hub._integrated_changed_files(directory, tree, base_commit=base, strict=True)
-    logical: list[LogicalCheck] = []
-    checks, patterns = hub._collect_integration_checks(writers, contract, changed_files=changed, logical_out=logical)
-    updates = hub._integration_frozen_updates(writers, changed)
-    rows = json.loads(iv["checks_json"])
-    expected = dict(run_id=rid, integration_state_id=state, spec_digest=spec, verification_level="full",
-                    verify_gen=gen, checks=rows, frozen_paths=patterns,
-                    effective_spec_digest=hub.compute_effective_spec_digest(checks, patterns, allowed_updates=updates))
-    if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
-            or hub.integration_checks_error(iv, checks, writers, contract) or updates):
-        return {}
-    fingerprint = hub._binding_tree(tree, workspace=True)
-    if base:
-        diff = hashlib.sha256(hub._git(tree, "diff", *hub._DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
-        full_state = state
-    else:
-        diff = hub._read_non_git_manifest_pinned(directory)[0] or ""
-        full_state = f"manifest-sha256:{diff}:tree-sha256:{fingerprint}"
-    env = hub.build_isolated_env(work_dir=tree, project_root=root)
-    env.update(hub.effective_allowlist_env(root, contract.verification.env_allowlist, None))
-    plugins = sorted((p.name, p.value, p.dist.version if p.dist else "") for p in importlib.metadata.entry_points(group="pytest11"))
-    digest = hub._full_digest
-    original = digest([(t["task_id"], b.model_dump(mode="json")) for t, b in writers])
-    binding = VerificationBinding(
-        run_id=rid, state_id=full_state, verify_gen=gen, verification_version=hub.VERIFICATION_VERSION,
-        intent_revision=run["intent_revision"], spec_digest=original, diff_sha256=diff,
-        effective_spec_digest=digest(original, [c.model_dump() for c in logical], patterns, updates,
-                                     contract.verification.model_dump(mode="json")),
-        tree_fingerprint=fingerprint, frozen_dir_digest=hub._binding_tree(frozen),
-        contract_sha256=compute_contract_sha256(root) or digest(contract.model_dump(mode="json")),
-        review_policy_digest=digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(rid)),
-        environment_digest=digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
-                                  {name: hub._sha256(tree / name) for name in hub.BASELINE_LOCKFILES}),
-    )
-    _, safe = _execution_plan(logical, tree, env, binding.binding_sha256, False, {}, directory)
-    hits = {}
-    for cid in requested:
-        candidates = [c for c in logical if cid in (c.original_id, f"{c.task_id}:{c.original_id}")]
-        if len(candidates) != 1:
-            continue
-        c, pinned = candidates[0], catalog[cid]
-        if (c.logical_id not in safe or _resource_bucket(c.cmd) not in ("static", "heavy_pytest")
-                or c.cmd != pinned["cmd"] or c.original_mode != "must_pass" or pinned["mode"] != c.original_mode
-                or c.kind != classify_check_kind(c.cmd, explicit_kind=pinned.get("kind") or None)
-                or c.required_case_ids or _INDEPENDENT.search(c.cmd + " " + cid)):
-            continue
-        obs = ledger.get_integration_observation(rid, state_id=state, spec_digest=spec, verify_gen=gen, logical_id=c.logical_id)
-        if not obs or VerificationBinding.model_validate_json(obs["binding_json"]) != binding:
-            continue
-        row = json.loads(obs["result_json"])
-        evidence = hashlib.sha256(obs["result_json"].encode()).hexdigest()
-        if (row["kind"] == c.kind and row["execution_id"] == obs["execution_id"] and row["logical_id"] == c.logical_id
-                and row["original_id"] == c.original_id and row["task_id"] == c.task_id and row["ordinal"] == c.ordinal
-                and isinstance(row.get("excerpt"), str) and not row.get("red_case_ids") and row.get("baseline_exit_code") is None
-                and row["verification_version"] == binding.verification_version and obs["evidence_digest"] == evidence
-                and dict(row, evidence_digest=evidence, evidence_ref=[rid, state, spec, gen, c.logical_id]) in rows):
-            hits[cid] = dict(row, binding_sha256=binding.binding_sha256, evidence_digest=evidence)
-    current = ledger.get_run(rid) or {}
-    return hits if current.get("integration_verify_gen") == gen and current.get("intent_revision") == run["intent_revision"] else {}
-
-
 def replay_cited_frozen_checks(
     *,
     run_id: str,
@@ -1947,6 +1862,7 @@ def replay_cited_frozen_checks(
     attempt: int = 1,
     diagnostics: dict[str, Any] | None = None,
     review_observation_reuse: bool = False,
+    observation_loader: Callable[..., dict[str, dict[str, Any]]] | None = None,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> list[ReviewReplayReceipt]:
@@ -2040,7 +1956,8 @@ def replay_cited_frozen_checks(
     if diagnostics is None:
         diagnostics = {}
     diagnostics.pop("review_replay_pending", None)
-    if failing_review and not raw_requested:
+    approved = spec_state.value if spec_state.state == "valid" else checks_state.value
+    if failing_review and not raw_requested and bool(approved) and bool(findings):
         diagnostics["review_replay_status"] = "unlocated"
         return [_receipt("review:unlocated", cmd="", verdict="inconclusive", meta_state=meta_state,
                          meta_spec=meta_spec, meta_diff=meta_diff, excerpt="unlocated failing review")]
@@ -2617,11 +2534,16 @@ def replay_cited_frozen_checks(
                     excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
                 )
         return finish([receipts_by_key[(cid, kind)] for cid, kind in ordered_items])
+    if observation_loader is None:
+        observation_loader = ports.collect_integration_observations_port
     if (review_target == "integration" and review_observation_reuse and exec_cwd is not None
+            and observation_loader is not None
             and not _INDEPENDENT.search(review_text)):
         try:
-            hits = _integration_observations(ledger, run_row, paths.runs_dir / run_id, exec_cwd, freeze_dir,
-                                             meta_state, meta_spec, contract, catalog, executable_ids)
+            hits = observation_loader(
+                ledger, run_row, paths.runs_dir / run_id, exec_cwd, freeze_dir,
+                meta_state, meta_spec, contract, catalog, executable_ids,
+            )
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
             hits = {}
         if hits and (reason := _binding_staleness()):

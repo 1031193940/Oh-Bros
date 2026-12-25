@@ -50,7 +50,7 @@ from oh_bros.runtime_primitives import (
     _budget_violations, _expand_dependency_ancestors as _expand_dependency_ancestors, _file_mutex,
     matching_account_failure, resolve_model_binding,
 )
-from oh_bros.workspace import snapshot_evidence
+from oh_bros.workspace import integrator, snapshot_evidence
 from oh_bros.workspace.snapshot_evidence import (
     _NON_GIT_BASELINE_SKIP_DIRS as _NON_GIT_BASELINE_SKIP_DIRS, _NON_GIT_INTEGRATION_EXCLUDES,
     _bounded_filtered_snapshot_hashes,
@@ -1970,6 +1970,24 @@ def _is_selfcheck_worktree_active(path: Path, *, paths: OhBrosPaths | None = Non
 
 def _selfcheck_join_timeout_s(brief_timeout_s: float, elapsed_s: float) -> float:
     return max(0.0, float(brief_timeout_s) - max(0.0, float(elapsed_s)))
+
+
+def _clean_timeout_worktree(ws: PreparedWorkspace) -> bool:
+    """Skip waiting for salvage only if Git confirms an unchanged base and no edits."""
+    if ws.mode != "git_worktree" or not ws.base_commit:
+        return False
+    try:
+        status = _run_git(
+            ws.work_dir,
+            ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+             "--untracked-files=all", "--ignore-submodules=none"],
+            timeout=0.5,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    lines = status.stdout.splitlines()
+    return (status.returncode == 0 and not status.stderr and f"# branch.oid {ws.base_commit}" in lines
+            and all(line.startswith("# ") for line in lines))
 
 
 def _timeout_salvage_eligible(
@@ -7790,7 +7808,9 @@ def _run_claimed_attempt(
                 and _selfcheck_is_alive()
             ):
                 assert timeout_triggered_ts is not None
-                salvage_join_s = max(0.0, 4.0 - (time.monotonic() - timeout_triggered_ts))
+                salvage_join_s = 0.0
+                if not _clean_timeout_worktree(ws):
+                    salvage_join_s = max(0.0, 4.0 - (time.monotonic() - timeout_triggered_ts))
                 if not _join_in_flight_selfcheck(salvage_join_s) or lease_lost.is_set():
                     selfcheck_still_running = True
             elif _selfcheck_is_alive():
@@ -8545,6 +8565,7 @@ def _run_claimed_attempt(
                 try:
                     replay_receipts = _bounded_review_replay(
                         replay_cited_frozen_checks, deadline=deadline, cancel=lease_lost,
+                        observation_loader=integrator.collect_integration_observations,
                         diagnostics=liveness_diag, report=report_file,
                         task_id=task_id, attempt=attempt, review_observation_reuse=perf_rollout.review_observation_reuse,
                         run_id=run_id, review_target=brief.review_target, review_text=final_text,

@@ -7,13 +7,13 @@ description: >-
   Standalone reviews use `bros-review`.
 ---
 
-# Orchestration
+# Michelin squad
 
 > Default `review.threat_model` is `local_trusted_host`. Use `review_mode="auto"`. Ineligible forced `"delta"` fails.
 
 ## Routing
 
-`oh_bros_discover` first. Pick healthy `fam`. Omit `agent`, `model`, `tier` for FAST/STANDARD/DEEP defaults. Direct lookups. Fast Path for trivial low-risk edits (1 file, ≤50 lines) except `/bros-bugfix` (orchestrate, independent review).
+`oh_bros_discover` first. Pick healthy `fam`. Omit `agent`, `model`, `tier` for FAST/STANDARD/DEEP defaults. Don't use for lookups. Fast Path for trivial low-risk edits (1 file, ≤50 lines) except `/bros-bugfix` (orchestrate, independent review).
 
 - `design`, `implement`, `verify_review`, high/critical `explore` use flagship/high (critical xhigh).
 - Read-only `explore` uses workhorse/medium for low/medium.

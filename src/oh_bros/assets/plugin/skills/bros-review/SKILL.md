@@ -12,11 +12,11 @@ description: >-
 > Only on explicit `/bros-review` or within explicit Oh-Bros workflows.
 > Standalone `/bros-review` is report-only: no edits, write tasks or apply. Report failed checks, scope violations or tampering and stop. End standalone at step 4.
 
-1. `oh_bros_discover`, then `oh_bros_prepare` with `role="verify_review"`, `access="read_only"`, `review_target="<task_id>"` (candidate), `review_target="workspace_diff"` (host edits) or `review_target="integration"` (batch). `summary` 用 10–30 字中文。 `review_paths` shards yield findings only, never a Delta anchor or final sign-off. Only FULL unsharded integration review earns `review_ok`. Always run FULL after Delta.
+1. `oh_bros_discover`, then `oh_bros_prepare` with `role="verify_review"`, `access="read_only"`, `review_target="<task_id>"` (candidate), `review_target="workspace_diff"` (scoped audit of host edits) or `review_target="integration"` (batch). `summary` 用 10–30 字中文。 `review_paths` shards yield findings only, never a Delta anchor or final sign-off. Only FULL unsharded integration review earns `review_ok`. Always run FULL after Delta.
 
 2. R-IQ: Use one independent cross-family flagship at high effort for low/medium/high. CRITICAL requires independent flagships from >=2 distinct non-author families at xhigh. All must pass. Exclude writer families and host for host edits. Never downgrade to weaker models. If unavailable report `review_independence: degraded`. Verify receipt family, tier and effort.
 
-3. Review full blind diff, spec, checks and integration proof. Recheck prior findings and regressions first. Exclude author identity and self-reports. Explore <=10 files. Read omitted P0/P1 only in the authorized tree. Mark gaps `unverified`. Cite only supplied IDs. Declarative items run no commands. For truncated specs read all criteria and cite each outside fences on one line like `criterion: AC-0001 src/app.py:4`.
+3. Go diff-first. Review full blind diff, spec, checks and integration proof. Recheck prior findings and regressions first. Exclude author identity and self-reports. Explore <=10 files. Read omitted P0/P1 only in the authorized tree. Mark gaps `unverified`. Cite only supplied IDs. Declarative items run no commands. For truncated specs read all criteria and cite each outside fences on one line like `criterion: AC-0001 src/app.py:4`.
 
 4. **Worker evidence (internal/L2)**. In `## Summary` list inspected changed paths, invariants and gaps. End with a separate `Verdict: <pass|fail|unverified>` line (choose one, unverified if insufficient). Under `## Findings` give `path:line` and repro, violated contract or missing check per issue, or only `- none`.
 

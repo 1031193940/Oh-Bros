@@ -219,6 +219,7 @@ from oh_bros.workspace.feature_partitioner import (
     ModuleSlice,
     validate_and_partition_feature,
 )
+from oh_bros.workspace import integrator
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError,
@@ -3451,6 +3452,7 @@ def oh_bros_report_submit(
             try:
                 receipts = runner._bounded_review_replay(
                     replay_cited_frozen_checks, deadline=deadline, cancel=cancel,
+                    observation_loader=integrator.collect_integration_observations,
                     diagnostics=observed.liveness_diagnostics, report=staged_report,
                     task_id=task_id, attempt=attempt_num,
                     review_observation_reuse=runner.load_perf_rollout_config(paths).review_observation_reuse,

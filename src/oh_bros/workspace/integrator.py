@@ -29,6 +29,8 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import TIMEOUT_MAX, Event, Thread
 from typing import Any, Literal
 
+from oh_bros import ports
+from oh_bros.check_rules import classify_check_kind
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.workspace import snapshot_evidence
 from oh_bros.workspace.snapshot_evidence import (
@@ -51,6 +53,7 @@ from oh_bros.contracts import (
     TaskBrief,
     TaskRole,
     TaskState,
+    VERIFICATION_VERSION as VERIFICATION_VERSION,
     VerificationBinding,
     VerificationCheckResult,
     load_perf_rollout_config,
@@ -71,6 +74,7 @@ from oh_bros.quality.baseline import (
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
 from oh_bros.quality.check_plan import build_logical_checks
 from oh_bros.quality.review_pack_meta import has_delta_pack
+from oh_bros.quality.review_replay import _INDEPENDENT
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
     VerificationSummary,
@@ -85,6 +89,7 @@ from oh_bros.routing.ratchet import evaluate_release_gate_policy
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import (
     _ACTIVE_JOB, ConflictError, Ledger, compute_task_logged_state_digest, extract_task_author_families,
+    renew_integration_job_loop as _renew, touch_integration_wake_marker as _wake,
 )
 from oh_bros.workspace.hydrate import build_isolated_env, hydrate_workspace
 from oh_bros.workspace.isolation import (
@@ -3142,8 +3147,6 @@ def reverify_integration(
     max_parallel_checks: int = 4, expected_intent_revision: int | None = None,
 ) -> IntegrationOutcome:
     """Fence a full verification of the recorded tip. Never enroll new candidates."""
-    from oh_bros.execution.integration_jobs import _renew, _wake
-
     if not idempotency_key or not idempotency_key.strip() or type(expected_verify_gen) is not int:
         raise ValueError("idempotency_key and expected_verify_gen required")
     payload = ["verify_only", run_id, expected_state_id, expected_spec_digest, expected_verify_gen,
@@ -4217,9 +4220,6 @@ def _remap_env_for_verify_worktree(
 
 
 # ── Verification speedup: quote-aware dedup, pytest file-union buckets, incremental pruning ─────
-
-VERIFICATION_VERSION = 2
-
 
 _UV_RUN_FILLER = frozenset({"--frozen", "--extra", "dev"})
 # Rebuilding a union command is only safe when every token survives a plain space join unchanged.
@@ -6109,6 +6109,93 @@ def _read_non_git_manifest_pinned(
     return digest, pinned_files, None
 
 
+def collect_integration_observations(
+    ledger: Ledger, run: dict[str, Any], directory: Path, tree: Path, frozen: Path | None,
+    state: str, spec: str, contract: ProjectContract, catalog: Mapping[str, Mapping[str, Any]],
+    requested: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Reconstruct the FULL verifier's inputs independently. Unprovable inputs are misses."""
+    from oh_bros.quality.verifier import _execution_plan, _resource_bucket
+
+    rid, gen, base = run["run_id"], run["integration_verify_gen"], run.get("base_commit")
+    root = Path(run["project_root"])
+    proof_path = directory / "integration" / "proof.json"
+    iv = ledger.get_integration_verification(rid, integration_state_id=state, spec_digest=spec)
+    latest = max(ledger.list_integration_verifications(rid), key=lambda r: (r["created_at"], r["id"]), default=None)
+    if (not iv or iv != latest or not iv["passed"] or iv["verification_level"] != "full" or _integration_dir_reparse_error(directory)
+            or is_reparse_or_symlink(proof_path) or _verification_deferred(directory)
+            or (proof_path.parent / "verification-failure.txt").exists()):
+        return {}
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    merged = {r["task_id"] for r in ledger.list_integrations(rid) if r["status"] == "merged"}
+    writers = _integrated_write_tasks(ledger.list_tasks(rid), merged)
+    changed = _integrated_changed_files(directory, tree, base_commit=base, strict=True)
+    logical: list[LogicalCheck] = []
+    checks, patterns = _collect_integration_checks(writers, contract, changed_files=changed, logical_out=logical)
+    updates = _integration_frozen_updates(writers, changed)
+    rows = json.loads(iv["checks_json"])
+    expected = dict(run_id=rid, integration_state_id=state, spec_digest=spec, verification_level="full",
+                    verify_gen=gen, checks=rows, frozen_paths=patterns,
+                    effective_spec_digest=compute_effective_spec_digest(checks, patterns, allowed_updates=updates))
+    if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
+            or integration_checks_error(iv, checks, writers, contract) or updates):
+        return {}
+    fingerprint = _binding_tree(tree, workspace=True)
+    if base:
+        diff = hashlib.sha256(_git(tree, "diff", *_DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
+        full_state = state
+    else:
+        diff = _read_non_git_manifest_pinned(directory)[0] or ""
+        full_state = f"manifest-sha256:{diff}:tree-sha256:{fingerprint}"
+    env = build_isolated_env(work_dir=tree, project_root=root)
+    env.update(effective_allowlist_env(root, contract.verification.env_allowlist, None))
+    plugins = sorted((p.name, p.value, p.dist.version if p.dist else "") for p in importlib.metadata.entry_points(group="pytest11"))
+    digest = _full_digest
+    original = digest([(t["task_id"], b.model_dump(mode="json")) for t, b in writers])
+    binding = VerificationBinding(
+        run_id=rid, state_id=full_state, verify_gen=gen, verification_version=VERIFICATION_VERSION,
+        intent_revision=run["intent_revision"], spec_digest=original, diff_sha256=diff,
+        effective_spec_digest=digest(original, [c.model_dump() for c in logical], patterns, updates,
+                                     contract.verification.model_dump(mode="json")),
+        tree_fingerprint=fingerprint, frozen_dir_digest=_binding_tree(frozen),
+        contract_sha256=compute_contract_sha256(root) or digest(contract.model_dump(mode="json")),
+        review_policy_digest=digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(rid)),
+        environment_digest=digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
+                                  {name: _sha256(tree / name) for name in BASELINE_LOCKFILES}),
+    )
+    _, safe = _execution_plan(logical, tree, env, binding.binding_sha256, False, {}, directory)
+    hits = {}
+    for cid in requested:
+        candidates = [c for c in logical if cid in (c.original_id, f"{c.task_id}:{c.original_id}")]
+        if len(candidates) != 1:
+            continue
+        c, pinned = candidates[0], catalog[cid]
+        if (c.logical_id not in safe or _resource_bucket(c.cmd) not in ("static", "heavy_pytest")
+                or c.cmd != pinned["cmd"] or c.original_mode != "must_pass" or pinned["mode"] != c.original_mode
+                or c.kind != classify_check_kind(c.cmd, explicit_kind=pinned.get("kind") or None)
+                or c.required_case_ids or _INDEPENDENT.search(c.cmd + " " + cid)):
+            continue
+        obs = ledger.get_integration_observation(rid, state_id=state, spec_digest=spec, verify_gen=gen, logical_id=c.logical_id)
+        if not obs or VerificationBinding.model_validate_json(obs["binding_json"]) != binding:
+            continue
+        row = json.loads(obs["result_json"])
+        evidence = hashlib.sha256(obs["result_json"].encode()).hexdigest()
+        if (row["kind"] == c.kind and row["execution_id"] == obs["execution_id"] and row["logical_id"] == c.logical_id
+                and row["original_id"] == c.original_id and row["task_id"] == c.task_id and row["ordinal"] == c.ordinal
+                and isinstance(row.get("excerpt"), str) and not row.get("red_case_ids") and row.get("baseline_exit_code") is None
+                and row["verification_version"] == binding.verification_version and obs["evidence_digest"] == evidence
+                and dict(row, evidence_digest=evidence, evidence_ref=[rid, state, spec, gen, c.logical_id]) in rows):
+            hits[cid] = dict(row, binding_sha256=binding.binding_sha256, evidence_digest=evidence)
+    current = ledger.get_run(rid) or {}
+    return hits if current.get("integration_verify_gen") == gen and current.get("intent_revision") == run["intent_revision"] else {}
+
+
+_KNOWN_REVIEW_FAMILIES = frozenset({
+    "openai", "anthropic", "google", "deepseek", "xai", "zhipu",
+    "moonshot", "mistral", "meta", "qwen", "cohere", "amazon",
+})
+
+
 def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
     """Compute current verification proof, active failures, and independent review status for a run."""
     run_id, project_root = run["run_id"], Path(run["project_root"])
@@ -6326,7 +6413,7 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                     brief_data = TaskBrief.model_validate_json(raw_brief)
                 except (TypeError, ValueError, RecursionError):
                     continue
-                if brief_data.review_target != "integration":
+                if brief_data.review_target != "integration" and (plan_v2 or brief_data.review_target is not None):
                     continue
             elif plan_v2:
                 continue
@@ -6345,8 +6432,10 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                 or (obs_contract_sha and obs_contract_sha != current_contract_sha)
             ):
                 continue
+            verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
             refs = brief_data.upstream_refs if brief_data is not None else []
-            if ((brief_data is not None and brief_data.review_paths) or has_delta_pack(refs)
+            if ((brief_data is not None and brief_data.review_paths)
+                    or (has_delta_pack(refs) and (plan_v2 or verdict == "pass"))
                     or any(Path(ref).name.startswith("blind-integration-focused-") for ref in refs)):
                 if plan_v2:
                     # Older passes on this same tree predate the diagnostic round.
@@ -6355,15 +6444,20 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             if plan_v2 and (not proof_ok or not any(Path(ref).name.startswith("blind-integration-") for ref in refs)):
                 continue
             task_fam = str(t.get("family") or "").strip().casefold()
-            obs_fam = str(obs.get("family") or "").strip().casefold()
+            raw_obs_fam = obs.get("family")
+            obs_fam = str(raw_obs_fam or "").strip().casefold()
             if task_fam in writer_families:
                 continue
-            if (plan_v2 or obs_fam) and (obs_fam in writer_families or obs_fam != task_fam):
-                continue
+            if plan_v2:
+                if raw_obs_fam is None or obs_fam != task_fam or obs_fam in writer_families:
+                    continue
+            elif raw_obs_fam is not None:
+                # Legacy gateways sometimes reported an alias instead of the routed family.
+                if obs_fam in writer_families or (obs_fam != task_fam and obs_fam in _KNOWN_REVIEW_FAMILIES):
+                    continue
             eff_fam = task_fam
             if eff_fam in latest_by_family:
                 continue
-            verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
             if verdict == "pass":
                 coverage = obs.get("review_coverage_ok")
                 if coverage is False or (plan_v2 and coverage is not True):
@@ -7295,6 +7389,9 @@ def rollback_run(
             except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 return {"ok": False, "error": str(exc)}
 
+
+ports.collect_integration_observations_port = collect_integration_observations
+ports.collect_release_gate_evidence_port = collect_release_gate_evidence
 
 share_legacy_bindings(__name__, snapshot_evidence, (
     "_is_approved_reparse_link",
