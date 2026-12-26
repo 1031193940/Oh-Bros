@@ -50,6 +50,24 @@ _BAD_HEALTH = frozenset({"", "absent", "broken", "down"})
 _HIGH_AST_TRIGGERS = frozenset({"A1", "A2", "A3", "A5", "A7", "A8"})
 _DELTA_MAX_LOC = 60
 _DELTA_MAX_FINDINGS = 3
+_DELTA_SENSITIVE_FILENAMES = frozenset({".oh-bros.yaml", ".oh-bros.yml", "uv.lock", "poetry.lock", "setup.py"})
+_DELTA_SENSITIVE_DIFF_META_RE = re.compile(
+    r"(?m)^(?:Binary files |GIT binary patch\r?$|new file mode |old mode |new mode |rename from )"
+)
+_DELTA_BOUNDARY_START = r"(?:^|\\r\\n|\\n|\\t|[^A-Za-z0-9]|(?<=[a-z])(?=[A-Z]))"
+_DELTA_BOUNDARY_END = r"(?=$|[^A-Za-z0-9]|(?<=[a-z])(?=[A-Z])|(?=[A-Z][a-z]))"
+_DELTA_AUTH_NOT_AUTHOR = (
+    r"(?!(?:(?<=[a-z])or(?:s|ed|ing|ship)?|(?<=[A-Z])OR(?:S|ED|ING|SHIP)?)"
+    r"(?=$|[^A-Za-z0-9]|(?<=[a-z])(?=[A-Z])))"
+)
+_DELTA_SENSITIVE_RE = re.compile(
+    r"(?i:rollback|savepoint)"
+    rf"|{_DELTA_BOUNDARY_START}(?:"
+    rf"(?:(?i:(?:un|re|de|pre|non|no)?auth){_DELTA_AUTH_NOT_AUTHOR}|(?i:oauth))[A-Za-z0-9]*"
+    rf"|(?i:permissions?|privileges?|acls?|tx|transactions?|commits?|begin|contracts?|schemas?)"
+    rf"{_DELTA_BOUNDARY_END}"
+    r")"
+)
 _ROUND_LIMIT_LOW_MEDIUM = 5
 _ROUND_LIMIT_HIGH_CRITICAL = 8
 _REPAIR_GROWTH_CHECKPOINT = 500
@@ -1237,6 +1255,98 @@ def _normalize_diff_for_ast_ratchet(diff_text: str, delta_files: Sequence[str]) 
     return "\n".join(out)
 
 
+def _is_sensitive_delta_path(path: str) -> bool:
+    """Return True when a repo-relative path matches narrow auth/tx/schema/contract tokens."""
+    return bool(_DELTA_SENSITIVE_RE.search(_normalize_repo_path(path)))
+
+
+def _is_unified_diff_header_pair(
+    old_line: str,
+    new_line: str,
+    *,
+    delta_file_set: set[str],
+    has_git_header: bool,
+    in_hunk: bool,
+) -> bool:
+    """Identify a unified `--- ` / `+++ ` file header pair without hiding in-hunk code lines."""
+    if not (old_line.startswith("--- ") and new_line.startswith("+++ ")):
+        return False
+    if in_hunk and has_git_header:
+        return False
+    old_raw = old_line[4:].split("\t", 1)[0].strip()
+    new_raw = new_line[4:].split("\t", 1)[0].strip()
+    if not old_raw or not new_raw:
+        return False
+    old_unquoted = old_raw[1:-1] if len(old_raw) >= 2 and old_raw[0] == '"' and old_raw[-1] == '"' else old_raw
+    new_unquoted = new_raw[1:-1] if len(new_raw) >= 2 and new_raw[0] == '"' and new_raw[-1] == '"' else new_raw
+    old_norm_raw = old_unquoted.replace("\\", "/")
+    new_norm_raw = new_unquoted.replace("\\", "/")
+    old_path = _clean_unified_diff_path(old_line[4:], side="old")
+    new_path = _clean_unified_diff_path(new_line[4:], side="new")
+    git_prefixed = (
+        (old_norm_raw == "/dev/null" or old_norm_raw.startswith("a/"))
+        and (new_norm_raw == "/dev/null" or new_norm_raw.startswith("b/"))
+        and bool(old_path or new_path)
+    )
+    if delta_file_set:
+        old_ok = old_norm_raw == "/dev/null" or old_path in delta_file_set
+        new_ok = new_norm_raw == "/dev/null" or new_path in delta_file_set
+        return old_ok and new_ok and (old_path in delta_file_set or new_path in delta_file_set)
+    return git_prefixed
+
+
+def _iter_delta_diff_content_lines(
+    diff_text: str,
+    delta_files: Sequence[str] = (),
+) -> list[str]:
+    """Extract added/removed diff content lines while skipping unified file header pairs."""
+    if not diff_text:
+        return []
+    delta_file_set = {norm for raw in delta_files if (norm := _normalize_repo_path(raw))}
+    lines = diff_text.splitlines()
+    content_lines: list[str] = []
+    has_git_header = False
+    in_hunk = False
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith("diff --git "):
+            has_git_header = True
+            in_hunk = False
+            idx += 1
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            idx += 1
+            continue
+        if (
+            idx + 1 < len(lines)
+            and _is_unified_diff_header_pair(
+                line,
+                lines[idx + 1],
+                delta_file_set=delta_file_set,
+                has_git_header=has_git_header,
+                in_hunk=in_hunk,
+            )
+            and (
+                (has_git_header and not in_hunk)
+                or (idx + 2 < len(lines) and lines[idx + 2].startswith("@@ "))
+            )
+        ):
+            in_hunk = False
+            idx += 2
+            continue
+        if line.startswith(("+", "-")):
+            content_lines.append(line[1:])
+        idx += 1
+    return content_lines
+
+
+def _is_sensitive_delta_diff_line(content: str) -> bool:
+    """Return True when a changed diff content line touches sensitive auth/tx/schema/contract tokens."""
+    return bool(_DELTA_SENSITIVE_RE.search(content))
+
+
 def check_delta_rereview_eligibility(
     *,
     round_index: int,
@@ -1297,14 +1407,17 @@ def check_delta_rereview_eligibility(
     if not set(delta_files) <= set(prev_files):
         problems.append("delta touches files outside the previously reviewed set")
 
-    sensitive = re.compile(r"(?:^|[^a-z0-9])(?:auth\w*|permissions?|privileges?|acl|tx|transactions?|"
-                           r"commit|rollback|begin|savepoint|contracts?|schema|spec)(?:$|[^a-z0-9])", re.I)
-    if any(_is_build_or_dependency_path(p) or path_matches_any(p, list(protected_paths), basename_fallback=True)
-           or Path(p).name in {".oh-bros.yaml", ".oh-bros.yml", "uv.lock", "poetry.lock", "setup.py"}
-           or sensitive.search(p) for p in normalized_delta_files):
+    if any(
+        _is_build_or_dependency_path(p)
+        or path_matches_any(p, list(protected_paths), basename_fallback=True)
+        or Path(p).name.lower() in _DELTA_SENSITIVE_FILENAMES
+        or _is_sensitive_delta_path(p)
+        for p in normalized_delta_files
+    ):
         problems.append("protected, dependency or shared contract change")
-    if re.search(r"(?m)^(?:Binary files |new file mode |old mode |rename from )", delta_diff_text) or any(
-        sensitive.search(line) for line in delta_diff_text.splitlines() if line.startswith(("+", "-"))
+    if _DELTA_SENSITIVE_DIFF_META_RE.search(delta_diff_text) or any(
+        _is_sensitive_delta_diff_line(content)
+        for content in _iter_delta_diff_content_lines(delta_diff_text, normalized_delta_files)
     ):
         problems.append("new file, binary, permissions or transaction change")
     if delta_loc > _DELTA_MAX_LOC:

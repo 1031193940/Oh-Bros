@@ -55,8 +55,10 @@ from oh_bros.workspace.project_contract import ProjectContract, load_project_con
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
-# Variables that steer *which* interpreter / environment / import path a child process uses. Inherited
-# from the Hub, they can make a worktree check silently import the MAIN repo's code => false green.
+# Variables that steer *which* interpreter / environment / import path / pytest runner flags a child
+# process uses. Inherited from the Hub — or from an outer `ResourceScheduler` pytest slot injecting
+# `-o cache_dir=...` / observer plugin flags — they can make a worktree check silently import the MAIN
+# repo's code => false green, or break nested pytest slot isolation and `ReceiptSession.reusable`.
 ENV_SELECTION_KEYS: tuple[str, ...] = (
     "PYTHONPATH",
     "PYTHONHOME",
@@ -68,6 +70,8 @@ ENV_SELECTION_KEYS: tuple[str, ...] = (
     "UV_PROJECT_ENVIRONMENT",
     "PIPENV_ACTIVE",
     "POETRY_ACTIVE",
+    "PYTEST_ADDOPTS",
+    "PYTEST_PLUGINS",
 )
 
 MIN_REDACT_LEN = 4
