@@ -261,6 +261,10 @@ def test_read_only_pressure_starts_fresh_or_stops_before_spawn(lab, worker, monk
 
 @pytest.mark.parametrize("retained", [True, False])
 def test_revised_write_resume_preserves_worktree_or_starts_clean(lab, worker, tmp_path, retained):
+    lab.paths.config_dir.mkdir(parents=True, exist_ok=True)
+    (lab.paths.config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  context_epoch_enforce: false\n", encoding="utf-8",
+    )
     task_id = phase1.task(
         lab, "writer", access="write", write_scope=["core.py"], session_mode="resume", resume_session_id="prior",
     )

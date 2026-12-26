@@ -96,6 +96,9 @@ def test_reverify_cas_and_retry(host, monkeypatch, code, expected):
             integration.reverify_integration("r", *args, "verify", ledger=db)
     attempts = []
     check = AcceptanceCriterion(id="a", text="check", check="python probe.py")
+    (resolve_paths().config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  async_integration: true\n  exact_check_sharing: false\n", encoding="utf-8",
+    )
     monkeypatch.setattr(integration, "_collect_integration_checks", lambda *a, **kw: ([check], []))
 
     def verify(**kw):

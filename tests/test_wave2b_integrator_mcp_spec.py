@@ -324,7 +324,7 @@ def test_red_then_green_drains_hydrates_and_persists_current_evidence(repo, tmp_
     assert {"gate", "green"} <= set(actual) and not {"red", "fail-unrelated"}.intersection(actual)
     row = proof()
     assert row["passed"] == 1 and row["integration_state_id"] != old_state
-    assert {c["id"] for c in json.loads(row["checks_json"])} == {"global", "gate", "spec-green"}
+    assert {c.get("original_id") or c["id"] for c in json.loads(row["checks_json"])} == {"global", "gate", "spec-green"}
     export = area() / "proof.json"
     exported = json.dumps(json.loads(export.read_text(encoding="utf-8")))
     assert all(value in exported for value in binding()) and not (export.stat().st_mode & stat.S_IWUSR)

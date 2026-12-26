@@ -439,7 +439,7 @@ def _assert_clean_patch(path):
 
 
 def test_runner_cleanup_before_takeover(lab, worker, tmp_path, monkeypatch, windows_policy):
-    task_id, work = takeover._resume_writer(lab, tmp_path, monkeypatch)
+    task_id, work = takeover._resume_writer(lab, tmp_path, monkeypatch, checkpoint_digest=True)
     transcript = _put(work / LOG)
     result = runner.execute_task(task_id, paths=lab.paths)
     assert result.state == TaskState.SUCCEEDED and result.observed.context.workspace_reused

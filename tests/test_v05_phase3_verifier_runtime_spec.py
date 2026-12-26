@@ -195,7 +195,7 @@ def test_topological_merge_and_authoritative_proof(repo, tmp_path, monkeypatch, 
     tree = Path(db.get_run(RUN)["integration_worktree"])
     assert all((tree / n).read_bytes() == n.encode() and not (repo / n).exists() for n in ["upstream", "downstream"])
     row = harness.proof()
-    assert row["passed"] and [c["id"] for c in json.loads(row["checks_json"]) if c["passed"]] == ["probe"]
+    assert row["passed"] and [c.get("original_id") or c["id"] for c in json.loads(row["checks_json"]) if c["passed"]] == ["probe"]
     proof = harness.area() / "proof.json"
     export = json.loads(proof.read_bytes())
     assert all(row[k] == export[k] for k in ("integration_state_id", "spec_digest", "passed"))

@@ -271,6 +271,6 @@ def test_read_only_review_skips_gates_while_write_attaches_and_integrates(
     proof_path = paths.runs_dir / RUN / "integration" / "proof.json"
     proof = json.loads(proof_path.read_text(encoding="utf-8"))
     assert proof["passed"] is True, proof
-    assert {check["id"] for check in proof["checks"]} == expected_ids, (
+    assert {check.get("original_id") or check["id"] for check in proof["checks"]} == expected_ids, (
         f"integration must re-run the attached gates; proof checks {proof['checks']}"
     )

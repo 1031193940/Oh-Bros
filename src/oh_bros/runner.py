@@ -5590,7 +5590,7 @@ def _run_claimed_attempt(
                 prefix_caps = resolve_adapter_capabilities(adapter)
                 renderer = partial(renderer, evidence_delivery_enabled=True, run_id=run_id,
                     supports_native_prefix_cache=bool(prefix_caps and prefix_caps.supports_native_prefix_cache),
-                    evidence_manifest=ctx_pack.delivered_manifest if ctx_pack else (),
+                    evidence_manifest=getattr(ctx_pack, "delivered_manifest", ()),
                     protected_paths=protected, delivered_manifest_out=delivered)
             full_feedback = effective_feedback
             if brief.session_mode == "resume" and effective_feedback:
@@ -7299,7 +7299,7 @@ def _run_claimed_attempt(
                         wrapup_fence_aborted = bool(
                             getattr(wrap_res, "tool_budget_aborted", False)
                         ) or wrapup_fence.abort_event.is_set()
-                        if execution_budget and wrap_res.tool_use_count:
+                        if execution_budget and wrap_res.tool_use_count and not any(ev.kind == "tool_start" for ev in wrapup_events):
                             wrapup_fence.wrapup_tool_calls = max(wrapup_fence.wrapup_tool_calls, wrap_res.tool_use_count)
                         wrapup_usage = (
                             getattr(wrap_res, "input_tokens", None),

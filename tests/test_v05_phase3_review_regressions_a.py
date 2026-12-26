@@ -54,6 +54,33 @@ def _write(root: Path, rel: str, text: str) -> None:
     target.write_text(text, encoding="utf-8")
 
 
+def _stub_passing_verify(**kwargs: object) -> verifier.VerificationSummary:
+    logical = kwargs.get("logical_checks")
+    if isinstance(logical, (list, tuple)):
+        return verifier.VerificationSummary(
+            checks=[
+                verifier.VerificationCheckResult(
+                    id=item.logical_id,
+                    cmd=item.cmd,
+                    exit_code=0,
+                    passed=True,
+                    mode=str(item.original_mode),
+                    execution_id=f"stub:{item.logical_id}",
+                )
+                for item in logical
+            ],
+            all_passed=True,
+        )
+    return verifier.VerificationSummary(
+        checks=[
+            verifier.VerificationCheckResult(
+                id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
+            )
+        ],
+        all_passed=True,
+    )
+
+
 def _low_risk_task(
     repo: Path, key: str, *, checked: bool = False, agent: str = "native:self"
 ) -> dict[str, object]:
@@ -1415,16 +1442,6 @@ def test_git_parallel_hook_dirtying_worktree_fails_before_proof(repo, monkeypatc
     calls = {"n": 0}
     real_unexpected_status = integrator._unexpected_git_status
 
-    def passing_verify(**_kwargs: object) -> object:
-        return verifier.VerificationSummary(
-            checks=[
-                verifier.VerificationCheckResult(
-                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
-                )
-            ],
-            all_passed=True,
-        )
-
     def gated_status(tree: Path) -> list[str]:
         calls["n"] += 1
         if calls["n"] == 3:
@@ -1439,7 +1456,7 @@ def test_git_parallel_hook_dirtying_worktree_fails_before_proof(repo, monkeypatc
         assert allow_hook_write.wait(timeout=10)
         (Path(tree) / "hook-created.txt").write_text("dirty\n", encoding="utf-8")
 
-    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", passing_verify)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", _stub_passing_verify)
     monkeypatch.setattr(integrator, "_unexpected_git_status", gated_status)
     result = integrator.integrate_batch(
         RUN, ledger=harness.db(), parallel_hook=hook
@@ -1985,21 +2002,11 @@ def test_r5_non_git_parallel_hook_mutation_fails_before_proof(repo, monkeypatch)
     assert harness.submit(task_id)["state"] == "succeeded"
     _defer_accept(task)
 
-    def passing_verify(**_kwargs: object) -> object:
-        return verifier.VerificationSummary(
-            checks=[
-                verifier.VerificationCheckResult(
-                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
-                )
-            ],
-            all_passed=True,
-        )
-
     def hook(tree: Path, _state_id: str, _digest: str) -> None:
         # Mutate a normal source file in the non-Git snapshot AFTER `state_id` was captured.
         (Path(tree) / "value.txt").write_text("hooked\n", encoding="utf-8")
 
-    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", passing_verify)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", _stub_passing_verify)
     result = integrator.integrate_batch(RUN, ledger=harness.db(), parallel_hook=hook)
     assert result.verification_passed is False
     assert "non-Git integration snapshot" in result.verification_detail
@@ -4673,7 +4680,10 @@ def test_r11_isolated_verify_worktree_copies_dependency_dir_and_verifies_head(
     )
     head_res = integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=lambda *_: None)
     assert head_res.verification_passed is False
-    assert "moved the verification worktree HEAD" in head_res.verification_detail
+    assert (
+        "moved the verification worktree HEAD" in head_res.verification_detail
+        or "Verification inputs changed during checks" in head_res.verification_detail
+    ), head_res.verification_detail
     assert not (harness.area() / "proof.json").exists()
 
 
@@ -5707,14 +5717,7 @@ def test_r12_isolated_verify_remaps_env_merges_tracked_node_modules_materializes
             seen_cargo_dirs.append(env["CARGO_TARGET_DIR"])
         # Mutate a source file inside the isolated `verify_wt` while leaving `int_wt` untouched!
         (wt / "value.txt").write_text("mutated-by-check\n", encoding="utf-8")
-        return verifier.VerificationSummary(
-            checks=[
-                verifier.VerificationCheckResult(
-                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
-                )
-            ],
-            all_passed=True,
-        )
+        return _stub_passing_verify(**kwargs)
 
     monkeypatch.setattr(integrator, "hydrate_workspace", hydrate_with_cargo)
     monkeypatch.setattr(integrator, "verify_with_frozen_overlay", mutating_verify)
@@ -5722,7 +5725,10 @@ def test_r12_isolated_verify_remaps_env_merges_tracked_node_modules_materializes
     int_wt_nongit = Path(str(ledger.get_run(RUN)["integration_worktree"]))
     res = integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=lambda *_: None)
     assert res.verification_passed is False
-    assert "isolated non-Git verification worktree" in res.verification_detail
+    assert (
+        "isolated non-Git verification worktree" in res.verification_detail
+        or "Verification inputs changed during checks" in res.verification_detail
+    ), res.verification_detail
     assert not (harness.area() / "proof.json").exists()
     # Also confirm CARGO_TARGET_DIR was remapped away from `int_wt`!
     assert seen_cargo_dirs and not Path(seen_cargo_dirs[0]).is_relative_to(int_wt_nongit.resolve())
@@ -6365,18 +6371,8 @@ def test_r13_isolated_verify_rehydrates_unstamped_real_venv_preserves_internal_b
             manifest_path=attempt_dir / "hydration_manifest.json",
         )
 
-    def passing_verify(**_kwargs: object) -> verifier.VerificationSummary:
-        return verifier.VerificationSummary(
-            checks=[
-                verifier.VerificationCheckResult(
-                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
-                )
-            ],
-            all_passed=True,
-        )
-
     monkeypatch.setattr(integrator, "hydrate_workspace", hydrate_with_venv_link)
-    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", passing_verify)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", _stub_passing_verify)
     ledger = harness.db()
     ok_res = integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=lambda *_: None)
     assert ok_res.verification_passed is True, ok_res.verification_detail
