@@ -5815,6 +5815,7 @@ def _integration_red_cases(
 def integration_checks_error(
     row: dict[str, Any], checks: list[AcceptanceCriterion],
     writers: list[tuple[dict[str, Any], TaskBrief]], contract: ProjectContract,
+    *, changed_files: Sequence[str] | None = None,
 ) -> str:
     """Delivery and DAG resume must agree on the exact checks a full proof attests to."""
     try:
@@ -5824,12 +5825,20 @@ def integration_checks_error(
     if not isinstance(entries, list):
         return "invalid checks_json in integration verification proof"
     if any(isinstance(r, dict) and "logical_id" in r for r in entries):
-        active = {ac.id for ac in checks}
-        configured: list[FrozenCheckSpec | PathGateSpec] = [*contract.verification.frozen_checks, *contract.verification.path_gates]
-        project = {ac.id: AcceptanceCriterion(id=ac.id, text=ac.id, check=ac.cmd, mode=ac.mode, kind=ac.kind)
-                   for ac in configured if ac.id in active}
         try:
-            logical = _logical_integration_checks(writers, contract, list(project.values()))
+            if changed_files is not None:
+                project, _ = merge_effective_checks([], contract, scope_paths=list(changed_files) or None)
+            else:
+                active = {(ac.id, (ac.check or "").strip(), resolve_check_mode(ac.id, ac.mode)) for ac in checks}
+                configured: list[FrozenCheckSpec | PathGateSpec] = [
+                    *contract.verification.frozen_checks, *contract.verification.path_gates,
+                ]
+                project = list({
+                    ac.id: AcceptanceCriterion(id=ac.id, text=ac.id, check=ac.cmd, mode=ac.mode, kind=ac.kind)
+                    for ac in configured
+                    if (ac.id, ac.cmd.strip(), resolve_check_mode(ac.id, ac.mode)) in active
+                }.values())
+            logical = _logical_integration_checks(writers, contract, project)
         except ValueError as exc:
             return f"integration check conflict: {exc}"
         if len(logical) != len(entries):
@@ -6138,7 +6147,7 @@ def collect_integration_observations(
                     verify_gen=gen, checks=rows, frozen_paths=patterns,
                     effective_spec_digest=compute_effective_spec_digest(checks, patterns, allowed_updates=updates))
     if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
-            or integration_checks_error(iv, checks, writers, contract) or updates):
+            or integration_checks_error(iv, checks, writers, contract, changed_files=changed) or updates):
         return {}
     fingerprint = _binding_tree(tree, workspace=True)
     if base:
@@ -6319,7 +6328,9 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
     proof_passed: bool | None = None if proof_row is None else bool(proof_row["passed"])
     proof_ok = proof_passed is True
     if proof_ok and effective_checks and proof_row is not None:
-        proof_ok = not integration_checks_error(proof_row, effective_checks, integrated_writers, contract)
+        proof_ok = not integration_checks_error(
+            proof_row, effective_checks, integrated_writers, contract, changed_files=changed_files
+        )
     if deferred_pending:
         proof_ok = False
     if changed_files_error is not None or corrupt_brief_error is not None or manifest_pin_error is not None:

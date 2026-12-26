@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from oh_bros.contracts import ProjectContract, TaskBrief, VerificationBinding
+from oh_bros.contracts import PathGateSpec, ProjectContract, TaskBrief, VerificationBinding
 from oh_bros.quality import baseline, verifier
 from oh_bros.quality.check_plan import build_logical_checks
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -181,3 +181,41 @@ def test_full_observations(tmp_path, monkeypatch):
             result = next(r for r in results if r["logical_id"] == record["logical_id"])
             assert result["evidence_ref"][-2:] == [gen, record["logical_id"]]
             assert result["evidence_digest"] == hashlib.sha256(record["result_json"].encode()).hexdigest()
+
+
+@pytest.mark.parametrize("writer_cmd", ["python -m ruff check src/x.py", "python -m ruff check docs/guide.md"])
+def test_inactive_path_gate_id_collision_passes_proof_and_release_gate(tmp_path, monkeypatch, writer_cmd):
+    gate_cmd = "python -m ruff check docs/guide.md"
+    collect = hub._collect_integration_checks
+    run, directory, tree, _ = _install_verify_env(monkeypatch, tmp_path, git=True, checks=[])
+    contract = ProjectContract.model_validate({"verification": {
+        "baseline_required": False,
+        "path_gates": [PathGateSpec(id="lint", paths=["docs/guide.md"], cmd=gate_cmd)],
+    }})
+    monkeypatch.setattr(hub, "_collect_integration_checks", collect)
+    monkeypatch.setattr(hub, "load_project_contract", lambda root: contract)
+    monkeypatch.setattr(hub, "_integrated_changed_files", lambda *a, **k: ["src/x.py"])
+    monkeypatch.setattr(verifier, "run_trusted_check_command", lambda cmd, **kw: (0, "passed", []))
+    ledger = Ledger(tmp_path / "ledger.db")
+    run = {**ledger.ensure_run(**run), "integration_worktree": str(tree)}
+    task = _gate_task()
+    brief = TaskBrief.model_validate_json(task["brief_json"]).model_copy(
+        update={"write_scope": ["src/x.py"], "acceptance_criteria": [_check("lint", writer_cmd)]}
+    )
+    task["brief_json"] = brief.model_dump_json()
+    writers = [(task, brief)]
+    monkeypatch.setattr(ledger, "list_tasks", lambda run_id: [task])
+    paths = SimpleNamespace(config_dir=tmp_path)
+    assert hub.load_perf_rollout_config(paths).exact_check_sharing is True
+    outcome = _outcome(tree)
+    hub._verify_integration(run, ledger, outcome, directory, batch_mode=True, paths=paths, max_parallel_checks=1)
+    assert outcome.verification_passed is True
+    spec = hub.compute_spec_digest([brief])
+    row = ledger.get_integration_verification(RUN, integration_state_id="git:" + HEAD, spec_digest=spec)
+    assert row is not None
+    checks, _ = collect(writers, contract, changed_files=["src/x.py"])
+    assert hub.integration_checks_error(row, checks, writers, contract, changed_files=["src/x.py"]) == ""
+    if writer_cmd != gate_cmd:
+        assert hub.integration_checks_error(row, checks, writers, contract) == ""
+    assert hub.integration_checks_error(row, checks, writers, contract, changed_files=["docs/guide.md"]) != ""
+    assert hub.collect_release_gate_evidence(run, directory, ledger)["proof_ok"] is True

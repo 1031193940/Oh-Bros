@@ -5520,7 +5520,9 @@ class AutonomousDagRuntime:
 
         if (require_writers or integrated_writers) and not effective_checks:
             return False, stale_meta, "no executable verification checks configured for write tasks"
-        error = integration_checks_error(proof_row, effective_checks, integrated_writers, contract)
+        error = integration_checks_error(
+            proof_row, effective_checks, integrated_writers, contract, changed_files=changed_files
+        )
         if error:
             return False, stale_meta, error
         if proof_doc is not None and proof_doc.get("checks") != json.loads(proof_row["checks_json"]):

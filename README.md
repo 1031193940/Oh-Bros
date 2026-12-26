@@ -118,7 +118,9 @@ defaults to `false` and is bound to `contract_sha256` through the project's `ver
 
 For safe rollback, stop new submissions, drain active jobs with `oh-bros integrate <run_id> --drain`,
 then check pending reservations and proofs. Resolve outstanding merges and refresh stale proofs
-before disabling switches or restoring older writers. Resume in sync mode.
+before disabling switches or restoring older writers. Because `evidence_delivery` links delivered
+evidence records to `usage_events`, suppressing usage event recording for write tasks requires
+disabling both `usage_v2: false` and `evidence_delivery: false`. Resume in sync mode.
 
 `oh-bros bench --suite benchmark_lifecycle --json` checks six injected faults and a clean control offline.
 Performance stays unverified until at least three alternating measured pairs each meet the W/T/N limits

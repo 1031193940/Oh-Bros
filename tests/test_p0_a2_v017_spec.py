@@ -20,7 +20,7 @@ from oh_bros.adapters.codex import CodexAdapter
 from oh_bros.adapters.cursor_agent import CursorAgentAdapter
 from oh_bros.adapters.deepseek_harness import DeepSeekHarnessAdapter
 from oh_bros.adapters.omp import OmpAdapter
-from oh_bros.contracts import DecisionKind, TaskBrief, UsageEvent
+from oh_bros.contracts import AccessMode, DecisionKind, TaskBrief, UsageEvent
 from oh_bros.storage.sqlite_ledger import Ledger
 
 isolated = phase1.isolated
@@ -317,6 +317,56 @@ def test_runner_usage_v2_flag_gating_and_codex_resume_e2e(lab, monkeypatch) -> N
 
     kpis = audit.compute_lifecycle_token_kpis(lab.db, lifecycle_id="life-e2e")
     assert (kpis["accounted_event_count"], kpis["total_tokens"], kpis["net_tokens"], kpis["certifiable"]) == (3, 420, 180, True)
+
+
+def test_write_task_usage_v2_rollback_requires_disabling_evidence_delivery(lab, monkeypatch) -> None:
+    def fake_invocation(self, *, cwd, resume_session_id, **options):
+        frames = [
+            {"type": "thread.started", "thread_id": "th-write"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\nOK"}},
+            {"type": "turn.completed", "thread_id": "th-write",
+             "usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 40}},
+        ]
+        script = "from pathlib import Path\nPath('core.py').write_text('answer = 42\\n')\n" + "\n".join(
+            f"print({json.dumps(f)!r})" for f in frames
+        )
+        return SimpleNamespace(
+            argv=[sys.executable, "-I", "-c", script], env=os.environ.copy(),
+            cwd=cwd, stdin_bytes=b"", last_message_file=None, notes=[],
+        )
+
+    monkeypatch.setattr(CodexAdapter, "build_invocation", fake_invocation)
+    brief = TaskBrief(goal="update core", role="implement", access=AccessMode.WRITE, write_scope=["core.py"])
+
+    # Disabling usage_v2 alone with default evidence_delivery=true still records and links usage_events.
+    phase1.put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  usage_v2: false\n")
+    cfg = runner.load_perf_rollout_config(lab.paths)
+    assert cfg.usage_v2 is False and cfg.evidence_delivery is True
+    row1, _ = lab.db.prepare_task(
+        run_id="r-write-linked", request_id="w1", project_root=str(lab.repo), brief=brief,
+        agent_id="codex", family="openai", model="flagship-model", effort="high",
+    )
+    res1 = runner.execute_task(row1["task_id"], paths=lab.paths)
+    assert res1.observed.session_id == "th-write"
+    linked_usage = lab.db.list_usage_events("r-write-linked")
+    assert len(linked_usage) == 1
+    with sqlite3.connect(lab.paths.db_path) as conn:
+        delivery_links = [
+            r[0] for r in conn.execute("SELECT usage_event_id FROM evidence_delivery WHERE run_id=?", ("r-write-linked",))
+        ]
+    assert delivery_links and all(uid == linked_usage[0]["id"] for uid in delivery_links)
+
+    # Disabling both usage_v2 and evidence_delivery suppresses usage_events for write tasks.
+    phase1.put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  usage_v2: false\n  evidence_delivery: false\n")
+    cfg_off = runner.load_perf_rollout_config(lab.paths)
+    assert cfg_off.usage_v2 is False and cfg_off.evidence_delivery is False
+    row2, _ = lab.db.prepare_task(
+        run_id="r-write-off", request_id="w2", project_root=str(lab.repo), brief=brief,
+        agent_id="codex", family="openai", model="flagship-model", effort="high",
+    )
+    res2 = runner.execute_task(row2["task_id"], paths=lab.paths)
+    assert res2.observed.session_id == "th-write"
+    assert lab.db.list_usage_events("r-write-off") == []
 
 
 def test_audit_lifecycle_kpis_host_worker_split_and_legacy_db_readonly(tmp_path: Path) -> None:
