@@ -6389,8 +6389,11 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
     latest_by_family: dict[str, tuple[str, str]] = {}
     list_findings = getattr(ledger, "list_review_findings", None)
     findings = list_findings(run_id) if callable(list_findings) else []
-    blocking = [f for f in findings if f["severity"] in ("high", "blocker")]
-    fresh_after = max((f["updated_at"] for f in blocking), default="")
+    blocking = [
+        f for f in findings
+        if f["severity"] in ("high", "blocker") and f.get("status") not in ("resolved", "adjudicated")
+    ]
+    fresh_after = max((str(f.get("updated_at") or "") for f in blocking), default="")
     plan_v2 = bool(findings) or load_perf_rollout_config().review_plan_v2
     if scoped_writers and plan_v2:
         strict = True
@@ -6485,7 +6488,7 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         None,
     )
     review_pending = _has_pending_native_review(tasks)
-    if any(f["status"] not in ("resolved", "adjudicated") for f in blocking):
+    if blocking:
         review_pending = "integration"
     current = _git_revision(project_root) if base and int_wt is not None and detect_git_repo(project_root)[0] else None
     return {

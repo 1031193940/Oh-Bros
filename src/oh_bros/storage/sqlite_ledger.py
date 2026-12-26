@@ -1132,41 +1132,427 @@ def _record_finding_pattern_in_tx(
         )
 
 
-def _record_review_evidence(
-    conn: sqlite3.Connection, brief: TaskBrief, result: TaskExecutionResult, now: str,
-) -> None:
-    obs = result.observed
-    binding = (result.run_id, obs.integration_state_id, obs.spec_digest)
-    source = f"{result.task_id}:{result.attempt}"
-    delta = any(Path(ref).name.startswith("blind-delta-") for ref in brief.upstream_refs)
-    evidence = dict(paths=brief.review_paths, delta=delta, state_id=obs.integration_state_id, spec_digest=obs.spec_digest,
-                    verdict=obs.review_verdict, coverage_ok=obs.review_coverage_ok, diff_sha256=obs.diff_sha256)
-    for plan in conn.execute("SELECT * FROM review_plans WHERE run_id=? AND state_id=? AND spec_digest=?", binding):
-        manifest = json.loads(plan["manifest_json"])
-        if delta or manifest.get("policy") != obs.review_policy_digest or manifest.get("contract") != obs.contract_sha256:
-            continue
-        coverage = json.loads(plan["coverage_json"])
-        coverage[source] = evidence
-        conn.execute("UPDATE review_plans SET coverage_json=?,updated_at=? WHERE plan_id=?",
-                     (json.dumps(coverage), now, plan["plan_id"]))
-    if not result.claimed.findings:
-        return
-    # Count prior distinct reviewed trees, never individual shards or parallel reviewers.
-    index = conn.execute(
-        """SELECT count(DISTINCT json_extract(result_json,'$.observed.integration_state_id')) FROM tasks
-           WHERE run_id=? AND role='verify_review' AND json_valid(result_json)
-           AND json_extract(result_json,'$.observed.review_target')='integration'
-           AND json_extract(result_json,'$.observed.integration_state_id') IS NOT ?""", binding[:2],
-    ).fetchone()[0]
-    for ordinal, finding in enumerate(result.claimed.findings):
-        key = hashlib.sha256(json.dumps([result.run_id, source, ordinal]).encode()).hexdigest()
-        payload = json.dumps({**evidence, "finding": finding.model_dump(), "attempt": result.attempt})
+def _has_review_findings_in_tx(conn: sqlite3.Connection, run_id: str) -> bool:
+    return (
         conn.execute(
-            """INSERT INTO review_findings(finding_id,run_id,round_index,source_task_id,severity,kind,
-               location,evidence_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(finding_id) DO NOTHING""",
-            (key, result.run_id, index, result.task_id, finding.severity.strip().casefold(), finding.kind,
-             finding.location, payload, now, now),
+            "SELECT 1 FROM review_findings WHERE run_id = ? LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _review_ref_names(refs: Sequence[Any]) -> list[str]:
+    return [Path(ref.replace("\\", "/")).name for ref in refs if isinstance(ref, str) and ref.strip()]
+
+
+def _is_diagnostic_review_brief(brief: TaskBrief) -> bool:
+    if brief.review_paths:
+        return True
+    names = _review_ref_names(brief.upstream_refs)
+    return any(
+        name.startswith("blind-delta-") or name.startswith("blind-integration-focused-")
+        for name in names
+    )
+
+
+def _is_full_integration_pack_brief(brief: TaskBrief) -> bool:
+    if _is_diagnostic_review_brief(brief):
+        return False
+    names = _review_ref_names(brief.upstream_refs)
+    return any(name.startswith("blind-integration-") for name in names)
+
+
+def _review_task_order_key(row: Mapping[str, Any]) -> tuple[str, int, str]:
+    try:
+        attempt_num = int(row.get("attempt") or 0)
+    except (TypeError, ValueError):
+        attempt_num = 0
+    return (str(row.get("created_at") or ""), attempt_num, str(row.get("task_id") or ""))
+
+
+def _autoresolve_prior_review_findings_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    task_row: sqlite3.Row | Mapping[str, Any],
+    brief: TaskBrief,
+    result: TaskExecutionResult,
+    now: str,
+) -> int:
+    """Fail-closed auto-resolution of prior-state `review_findings` after a clean passing FULL review."""
+    obs = result.observed
+    task_dict = dict(task_row)
+    run_id = str(task_dict.get("run_id") or "")
+    task_id = str(task_dict.get("task_id") or "")
+    if not run_id or not task_id:
+        return 0
+    if result.run_id and str(result.run_id) != run_id:
+        return 0
+    if str(result.task_id) != task_id:
+        return 0
+    if result.state not in (
+        TaskState.SUCCEEDED,
+        TaskState.NEEDS_DECISION,
+        TaskState.ACCEPTED,
+        TaskState.FINDINGS_LOGGED,
+    ):
+        return 0
+
+    # [1] Passing FULL integration review with confirmed coverage and non-empty state/spec binding.
+    state_id = obs.integration_state_id if isinstance(obs.integration_state_id, str) else ""
+    spec_digest = obs.spec_digest if isinstance(obs.spec_digest, str) else ""
+    if (
+        brief.review_target != "integration"
+        or obs.review_target != "integration"
+        or str(obs.review_verdict or "").strip().casefold() != "pass"
+        or obs.review_coverage_ok is not True
+        or not state_id.strip()
+        or not spec_digest.strip()
+    ):
+        return 0
+
+    # [2] Zero blocking (`high`/`blocker`) findings claimed in this review result.
+    if any(
+        str(finding.severity or "").strip().casefold() in ("high", "blocker")
+        for finding in result.claimed.findings
+    ):
+        return 0
+
+    # [3] Unsharded FULL non-delta non-focused integration pack.
+    if not _is_full_integration_pack_brief(brief):
+        return 0
+
+    # [4] No unresolved async `integration_jobs` for this run.
+    if conn.execute(_UNRESOLVED_JOB_TASKS, (run_id,)).fetchone() is not None:
+        return 0
+
+    # [5] Latest `integration_verifications` row is passing FULL for this exact (state_id, spec_digest),
+    #     and the review task was created at/after that proof.
+    proof_row = conn.execute(
+        """
+        SELECT id, integration_state_id, spec_digest, passed, verification_level, created_at
+        FROM integration_verifications
+        WHERE run_id = ?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (run_id,),
+    ).fetchone()
+    if proof_row is None:
+        return 0
+    if (
+        int(proof_row["passed"]) != 1
+        or str(proof_row["verification_level"] or "") != "full"
+        or str(proof_row["integration_state_id"] or "") != state_id
+        or str(proof_row["spec_digest"] or "") != spec_digest
+    ):
+        return 0
+    proof_created_at = str(proof_row["created_at"] or "")
+    task_created_at = str(task_dict.get("created_at") or "")
+    if not task_created_at or task_created_at < proof_created_at:
+        return 0
+
+    # [6] Latest adjudication timestamp <= task_created_at, and matching review_plans manifest if any exist.
+    adj_row = conn.execute(
+        "SELECT MAX(created_at) AS latest_created_at FROM finding_adjudications WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    latest_adj_created_at = str(adj_row["latest_created_at"] or "") if adj_row is not None else ""
+    if latest_adj_created_at and task_created_at < latest_adj_created_at:
+        return 0
+
+    cur_policy_digest = str(obs.review_policy_digest or "")
+    cur_contract_sha = str(obs.contract_sha256 or "")
+    plan_rows = conn.execute(
+        "SELECT manifest_json FROM review_plans WHERE run_id = ? AND state_id = ? AND spec_digest = ?",
+        (run_id, state_id, spec_digest),
+    ).fetchall()
+    if plan_rows:
+        plan_matched = False
+        for plan_row in plan_rows:
+            try:
+                manifest = json.loads(plan_row["manifest_json"])
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if (
+                isinstance(manifest, dict)
+                and manifest.get("policy") == cur_policy_digest
+                and manifest.get("contract") == cur_contract_sha
+            ):
+                plan_matched = True
+                break
+        if not plan_matched:
+            return 0
+
+    # [7] Reviewer independence against all integrated write tasks (including carried/observed authors).
+    run_tasks = [
+        dict(row)
+        for row in conn.execute(
+            """
+            SELECT task_id, role, state, family, access, attempt, created_at,
+                   brief_json, result_json, author_families_json, integrated
+            FROM tasks
+            WHERE run_id = ?
+            """,
+            (run_id,),
+        ).fetchall()
+    ]
+    integrated_writers: list[tuple[dict[str, Any], TaskBrief | None]] = []
+    writer_families: set[str] = {"", "unknown"}
+    for row_dict in run_tasks:
+        if not row_dict.get("integrated"):
+            continue
+        raw_brief = row_dict.get("brief_json")
+        row_brief = _brief_from_json(raw_brief if isinstance(raw_brief, str) else None)
+        if isinstance(raw_brief, str) and raw_brief.strip() and row_brief is None:
+            return 0
+        is_write = _task_is_write(row_dict) or (
+            row_brief is not None and row_brief.access == AccessMode.WRITE
+        )
+        if not is_write:
+            continue
+        integrated_writers.append((row_dict, row_brief))
+        row_fam = str(row_dict.get("family") or "").strip().casefold()
+        if row_fam:
+            writer_families.add(row_fam)
+        writer_families.update(extract_task_author_families(row_dict))
+
+    task_fam = str(task_dict.get("family") or "").strip().casefold()
+    raw_obs_fam: Any = obs.family
+    obs_fam = str(raw_obs_fam or "").strip().casefold()
+    if raw_obs_fam is None or not obs_fam or task_fam != obs_fam or task_fam in writer_families:
+        return 0
+
+    # [8] Zero unresolved blocking findings on CURRENT state_id, scan review tasks in integrator order,
+    #     enforce no newer diagnostic review, no failing/unverified parallel family, and CRITICAL 2-family quorum.
+    unresolved_current = conn.execute(
+        """
+        SELECT 1 FROM review_findings
+        WHERE run_id = ?
+          AND lower(trim(severity)) IN ('high', 'blocker')
+          AND status NOT IN ('resolved', 'adjudicated')
+          AND json_valid(evidence_json)
+          AND json_extract(evidence_json, '$.state_id') = ?
+        LIMIT 1
+        """,
+        (run_id, state_id),
+    ).fetchone()
+    if unresolved_current is not None:
+        return 0
+
+    is_critical = any(
+        w_brief is not None and w_brief.risk == RiskLevel.CRITICAL
+        for _, w_brief in integrated_writers
+    )
+    if not is_critical and integrated_writers:
+        writer_ids = [str(w_dict["task_id"]) for w_dict, _ in integrated_writers]
+        placeholders = ",".join("?" for _ in writer_ids)
+        crit_row = conn.execute(
+            f"SELECT 1 FROM risk_ratchet WHERE task_id IN ({placeholders}) "
+            "AND LOWER(TRIM(new_risk)) = 'critical' LIMIT 1",
+            tuple(writer_ids),
+        ).fetchone()
+        is_critical = crit_row is not None
+    required_families = 2 if is_critical else 1
+
+    min_review_created_at = max(proof_created_at, latest_adj_created_at)
+    review_states = (
+        TaskState.SUCCEEDED.value,
+        TaskState.ACCEPTED.value,
+        TaskState.FINDINGS_LOGGED.value,
+    )
+    ordered_reviews = sorted(
+        (
+            row_dict
+            for row_dict in run_tasks
+            if str(row_dict.get("role") or "") == TaskRole.VERIFY_REVIEW.value
+            and str(row_dict.get("state") or "") in review_states
+            and isinstance(row_dict.get("result_json"), str)
+            and bool(str(row_dict.get("result_json") or "").strip())
+        ),
+        key=_review_task_order_key,
+        reverse=True,
+    )
+    latest_by_family: dict[str, tuple[str, str, str]] = {}
+    for rev_dict in ordered_reviews:
+        rev_created_at = str(rev_dict.get("created_at") or "")
+        if not rev_created_at or rev_created_at < min_review_created_at:
+            continue
+        rev_raw_brief = rev_dict.get("brief_json")
+        rev_brief = _brief_from_json(rev_raw_brief if isinstance(rev_raw_brief, str) else None)
+        if rev_brief is None or rev_brief.review_target != "integration":
+            continue
+        try:
+            rev_result_obj = json.loads(str(rev_dict["result_json"]))
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(rev_result_obj, dict):
+            continue
+        rev_obs = rev_result_obj.get("observed")
+        if not isinstance(rev_obs, dict):
+            continue
+        rev_contract_sha = str(rev_obs.get("contract_sha256") or "")
+        if (
+            rev_obs.get("review_target") != "integration"
+            or rev_obs.get("integration_state_id") != state_id
+            or rev_obs.get("spec_digest") != spec_digest
+            or str(rev_obs.get("review_policy_digest") or "") != cur_policy_digest
+            or (cur_contract_sha and rev_contract_sha and rev_contract_sha != cur_contract_sha)
+        ):
+            continue
+        if _is_diagnostic_review_brief(rev_brief):
+            # Older passes on this same tree predate the diagnostic round.
+            break
+        if not _is_full_integration_pack_brief(rev_brief):
+            continue
+        rev_fam = str(rev_dict.get("family") or "").strip().casefold()
+        raw_rev_obs_fam = rev_obs.get("family")
+        rev_obs_fam = str(raw_rev_obs_fam or "").strip().casefold()
+        if (
+            rev_fam in writer_families
+            or raw_rev_obs_fam is None
+            or rev_obs_fam != rev_fam
+            or rev_obs_fam in writer_families
+        ):
+            continue
+        if rev_fam in latest_by_family:
+            continue
+        rev_verdict = str(rev_obs.get("review_verdict") or "").strip().casefold() or "unknown"
+        if rev_verdict == "pass":
+            rev_claimed = rev_result_obj.get("claimed")
+            rev_findings = rev_claimed.get("findings") if isinstance(rev_claimed, dict) else []
+            has_blocking = isinstance(rev_findings, list) and any(
+                isinstance(item, dict)
+                and str(item.get("severity") or "").strip().casefold() in ("high", "blocker")
+                for item in rev_findings
+            )
+            if (
+                rev_obs.get("review_coverage_ok") is not True
+                or has_blocking
+                or rev_contract_sha != cur_contract_sha
+            ):
+                rev_verdict = "unverified"
+        latest_by_family[rev_fam] = (str(rev_dict["task_id"]), rev_verdict, rev_created_at)
+
+    current_entry = latest_by_family.get(task_fam)
+    if current_entry is None or current_entry[0] != task_id or current_entry[1] != "pass":
+        return 0
+    if any(verdict != "pass" for _, verdict, _ in latest_by_family.values()):
+        return 0
+    passing_timestamps = sorted(
+        (created_at for _, verdict, created_at in latest_by_family.values() if verdict == "pass"),
+        reverse=True,
+    )
+    if len(passing_timestamps) < required_families:
+        return 0
+    cutoff_ts = min(task_created_at, passing_timestamps[required_families - 1])
+
+    # [9] Surgical UPDATE on prior-state unresolved findings updated at/before cutoff_ts.
+    cur = conn.execute(
+        """
+        UPDATE review_findings
+        SET status = 'resolved', updated_at = ?
+        WHERE run_id = ?
+          AND status IN ('open', 'confirmed', 'fixing', 'fixed_pending_verification')
+          AND json_valid(evidence_json)
+          AND json_extract(evidence_json, '$.state_id') IS NOT NULL
+          AND typeof(json_extract(evidence_json, '$.state_id')) = 'text'
+          AND trim(json_extract(evidence_json, '$.state_id')) != ''
+          AND json_extract(evidence_json, '$.state_id') != ?
+          AND updated_at <= ?
+        """,
+        (now, run_id, state_id, cutoff_ts),
+    )
+    return int(cur.rowcount)
+
+
+def _record_review_evidence(
+    conn: sqlite3.Connection,
+    brief: TaskBrief,
+    result: TaskExecutionResult,
+    now: str,
+    *,
+    task_row: sqlite3.Row | Mapping[str, Any] | None = None,
+) -> None:
+    resolved_task_row: sqlite3.Row | Mapping[str, Any] | None = task_row
+    if resolved_task_row is None:
+        resolved_task_row = conn.execute(
+            "SELECT * FROM tasks WHERE task_id = ?",
+            (result.task_id,),
+        ).fetchone()
+    run_id = str(resolved_task_row["run_id"]) if resolved_task_row is not None else str(result.run_id)
+    if result.run_id and str(result.run_id) != run_id:
+        return
+    obs = result.observed
+    binding = (run_id, obs.integration_state_id, obs.spec_digest)
+    source = f"{result.task_id}:{result.attempt}"
+    delta = any(
+        Path(ref.replace("\\", "/")).name.startswith("blind-delta-")
+        for ref in brief.upstream_refs
+        if isinstance(ref, str)
+    )
+    evidence = dict(
+        paths=brief.review_paths,
+        delta=delta,
+        state_id=obs.integration_state_id,
+        spec_digest=obs.spec_digest,
+        verdict=obs.review_verdict,
+        coverage_ok=obs.review_coverage_ok,
+        diff_sha256=obs.diff_sha256,
+    )
+    for plan in conn.execute(
+        "SELECT * FROM review_plans WHERE run_id=? AND state_id=? AND spec_digest=?", binding
+    ):
+        try:
+            manifest = json.loads(plan["manifest_json"])
+            coverage = json.loads(plan["coverage_json"])
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if (
+            delta
+            or not isinstance(manifest, dict)
+            or not isinstance(coverage, dict)
+            or manifest.get("policy") != obs.review_policy_digest
+            or manifest.get("contract") != obs.contract_sha256
+        ):
+            continue
+        coverage[source] = evidence
+        conn.execute(
+            "UPDATE review_plans SET coverage_json=?,updated_at=? WHERE plan_id=?",
+            (json.dumps(coverage), now, plan["plan_id"]),
+        )
+    if result.claimed.findings:
+        # Count prior distinct reviewed trees, never individual shards or parallel reviewers.
+        index = conn.execute(
+            """SELECT count(DISTINCT json_extract(result_json,'$.observed.integration_state_id')) FROM tasks
+               WHERE run_id=? AND role='verify_review' AND json_valid(result_json)
+               AND json_extract(result_json,'$.observed.review_target')='integration'
+               AND json_extract(result_json,'$.observed.integration_state_id') IS NOT ?""",
+            binding[:2],
+        ).fetchone()[0]
+        for ordinal, finding in enumerate(result.claimed.findings):
+            key = hashlib.sha256(json.dumps([run_id, source, ordinal]).encode()).hexdigest()
+            payload = json.dumps({**evidence, "finding": finding.model_dump(), "attempt": result.attempt})
+            conn.execute(
+                """INSERT INTO review_findings(finding_id,run_id,round_index,source_task_id,severity,kind,
+                   location,evidence_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(finding_id) DO NOTHING""",
+                (
+                    key,
+                    run_id,
+                    index,
+                    result.task_id,
+                    finding.severity.strip().casefold(),
+                    finding.kind,
+                    finding.location,
+                    payload,
+                    now,
+                    now,
+                ),
+            )
+    if resolved_task_row is not None:
+        _autoresolve_prior_review_findings_in_tx(
+            conn, task_row=resolved_task_row, brief=brief, result=result, now=now
         )
 
 
@@ -1196,8 +1582,12 @@ def _record_review_finding_patterns_in_tx(
     if result.run_id and str(result.run_id) != run_id:
         return 0
     brief = _brief_from_json(task_row["brief_json"])
-    if brief and brief.review_target == "integration" and load_perf_rollout_config().review_plan_v2:
-        _record_review_evidence(conn, brief, result, now)
+    if (
+        brief
+        and brief.review_target == "integration"
+        and (load_perf_rollout_config().review_plan_v2 or _has_review_findings_in_tx(conn, run_id))
+    ):
+        _record_review_evidence(conn, brief, result, now, task_row=task_row)
         if brief.review_paths:
             return 0
     selected = [
@@ -3434,7 +3824,7 @@ class Ledger:
             task = conn.execute(
                 """
                 SELECT task_id, run_id, revision, attempt, state, role, brief_json, family, access, result_json, session_id,
-                       author_families_json, last_failure_sig, failure_streak, last_counted_attempt
+                       author_families_json, last_failure_sig, failure_streak, last_counted_attempt, created_at
                 FROM tasks WHERE task_id = ?
                 """,
                 (result.task_id,),
@@ -3984,6 +4374,29 @@ class Ledger:
             else:
                 conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if (
+                decision == DecisionKind.ACKNOWLEDGE_FINDINGS
+                and str(row["role"]) == TaskRole.VERIFY_REVIEW.value
+                and state not in (TaskState.PREPARED.value, TaskState.QUEUED.value, TaskState.RUNNING.value)
+            ):
+                raw_result = row["result_json"]
+                if isinstance(raw_result, str) and raw_result.strip():
+                    try:
+                        parsed_result: TaskExecutionResult | None = TaskExecutionResult.model_validate_json(raw_result)
+                    except Exception:
+                        parsed_result = None
+                    if (
+                        parsed_result is not None
+                        and str(parsed_result.task_id) == str(row["task_id"])
+                        and str(parsed_result.run_id) == str(row["run_id"])
+                    ):
+                        ack_brief = _brief_from_json(row["brief_json"])
+                        if (
+                            ack_brief is not None
+                            and ack_brief.review_target == "integration"
+                            and (load_perf_rollout_config().review_plan_v2 or _has_review_findings_in_tx(conn, run_id))
+                        ):
+                            _record_review_evidence(conn, ack_brief, parsed_result, now, task_row=row)
             conn.execute(
                 """UPDATE native_dispatch_grants SET invalidated_at = ?
                    WHERE task_id = ? AND consumed_at IS NULL AND invalidated_at IS NULL""",
