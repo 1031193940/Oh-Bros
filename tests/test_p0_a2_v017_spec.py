@@ -292,12 +292,14 @@ def test_runner_usage_v2_flag_gating_and_codex_resume_e2e(lab, monkeypatch) -> N
         return SimpleNamespace(argv=argv, env=os.environ.copy(), cwd=cwd, stdin_bytes=b"", last_message_file=None, notes=[])
 
     monkeypatch.setattr(CodexAdapter, "build_invocation", fake_invocation)
-    # Flag off by default: usage_events remains empty.
+    # Explicitly disabling perf_rollout.usage_v2 keeps usage_events empty.
+    prefs = phase1.put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  usage_v2: false\n")
     r1 = runner.execute_task(task_id, paths=lab.paths)
     assert r1.observed.session_id == "th-e2e" and lab.db.list_usage_events("r-e2e") == []
 
-    # Enable perf_rollout.usage_v2 and run fresh + 2x resume on a second task.
-    phase1.put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  usage_v2: true\n")
+    # Default perf_rollout.usage_v2=True records fresh + 2x resume on a second task.
+    prefs.unlink()
+    assert runner.load_perf_rollout_config(lab.paths).usage_v2 is True
     turn_counter["n"] = 0
     row2, _ = lab.db.prepare_task(
         run_id="r-e2e", request_id="req2", project_root=str(lab.repo), brief=brief,

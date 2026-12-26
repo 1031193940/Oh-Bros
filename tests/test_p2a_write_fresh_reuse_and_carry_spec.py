@@ -101,7 +101,10 @@ def test_discard_only_owned_patch_and_binding(tmp_path, precomputed):
     assert cpath.exists() == handoff.carry_patch_meta_path(cpath).exists() == precomputed
 
 
-def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in=True, session_id="prior", epoch=0):
+def _resume_writer(
+    lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in=True, session_id="prior", epoch=0,
+    checkpoint_digest=False,
+):
     cfg = ContextBudgetConfig(mode="enforce")
     cfg.worker.allow_write_fresh_reuse = opt_in
     monkeypatch.setattr(runner, "load_context_budget_config", lambda paths: cfg)
@@ -122,6 +125,8 @@ def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in
     previous = {"context": {"pressure_state": "normal" if intent else "high", "confidence": "reported_window",
                             "epoch_id": epoch}}
     previous["cwd"] = str(lab.repo if fault == "cwd" else worktree)
+    if checkpoint_digest:
+        previous["diff_sha256"] = runner.compute_workspace_diff_sha256(worktree, ["core.py"])
     if fault == "shared":
         other = phase1.task(lab, "other", access="write", write_scope=["other.py"])
         lab.db.set_task_paths(other, worktree_path=str(worktree))
@@ -155,6 +160,7 @@ def _resume_writer(lab, tmp_path, monkeypatch, *, intent=False, fault="", opt_in
     ("missing_sid", "resume_unavailable"), ("unsupported", "resume_unavailable"),
 ])
 def test_write_fresh_epoch_preserves_dirty_workspace(lab, worker, tmp_path, monkeypatch, variant, reason):
+    phase1.put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  context_epoch_enforce: false\n")
     task_id, worktree = _resume_writer(
         lab, tmp_path, monkeypatch, intent=variant == "intent", opt_in=variant != "unsupported", fault=variant,
         session_id=None if variant == "missing_sid" else "prior",
@@ -261,7 +267,7 @@ def test_block_write_takeover_before_invocation(lab, worker, tmp_path, monkeypat
 
 
 def test_summary_link_aborts_before_spawn(lab, worker, tmp_path, monkeypatch):
-    task_id, _ = _resume_writer(lab, tmp_path, monkeypatch, opt_in=False, session_id=None)
+    task_id, _ = _resume_writer(lab, tmp_path, monkeypatch, opt_in=False, session_id=None, checkpoint_digest=True)
     summary = lab.paths.runs_dir / "phase1" / "tasks" / task_id / "a2" / "context_summary.json"
     summary.parent.mkdir(parents=True, exist_ok=True)
     target = phase1.put(tmp_path, "target", "unchanged")

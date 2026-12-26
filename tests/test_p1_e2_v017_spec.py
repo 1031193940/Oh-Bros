@@ -110,7 +110,9 @@ def test_cli_protected_reads_stay_full(lab, monkeypatch, capsys, fields):
 def test_runner_rollout_and_usage_link(lab, worker, monkeypatch):
     (lab.repo / ".oh-bros.yaml").write_bytes(b"{}")
     before = compute_contract_sha256(lab.repo)
-    assert before and not runner.load_perf_rollout_config(lab.paths).evidence_delivery
+    assert before and runner.load_perf_rollout_config(lab.paths).evidence_delivery is True
+    (lab.paths.config_dir / "preferences.yaml").write_bytes(b"perf_rollout: {evidence_delivery: false}")
+    assert not runner.load_perf_rollout_config(lab.paths).evidence_delivery and compute_contract_sha256(lab.repo) == before
     (lab.paths.config_dir / "preferences.yaml").write_bytes(b"perf_rollout: {evidence_delivery: true}")
     assert runner.load_perf_rollout_config(lab.paths).evidence_delivery and compute_contract_sha256(lab.repo) == before
     adapter = runner.get_adapter("codex", paths=lab.paths)

@@ -1170,15 +1170,15 @@ class ContextBudgetConfig(BaseModel):
 
 class PerfRolloutConfig(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    usage_v2: bool = False
+    usage_v2: bool = True
     async_integration: bool = False
     resource_scheduler: bool = False
-    exact_check_sharing: bool = False
+    exact_check_sharing: bool = True
     review_observation_reuse: bool = False
     review_plan_v2: bool = False
     selfcheck_receipts: bool = False
-    evidence_delivery: bool = False
-    context_epoch_enforce: bool = False
+    evidence_delivery: bool = True
+    context_epoch_enforce: bool = True
 
 
 def load_perf_rollout_config_with_diagnostics(paths: Any = None) -> tuple[PerfRolloutConfig, str | None]:

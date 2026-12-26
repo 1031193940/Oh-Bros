@@ -161,6 +161,7 @@ def test_readme_rollout_compatibility():
                    "PerfRolloutConfig", "independent of `contract_sha256`", "VerificationConfig.shareable_pytest_subsets",
                    "bound to `contract_sha256`", "drain active jobs", "pending reservations and proofs", "rollback"):
         assert anchor in README
-    assert len(PerfRolloutConfig.model_fields) == 9
-    for name in PerfRolloutConfig.model_fields:
-        assert f"  {name}: false" in README
+    defaults = PerfRolloutConfig().model_dump()
+    assert len(defaults) == 9
+    for name, default in defaults.items():
+        assert f"  {name}: {str(default).lower()}" in README

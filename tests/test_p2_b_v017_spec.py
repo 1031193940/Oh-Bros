@@ -110,9 +110,10 @@ def test_read_only_execution_fence(lab, monkeypatch, fault):
 def test_rollout_and_final_frame_token_cap(lab, worker, monkeypatch, enabled, limit, wraps):
     (lab.repo / ".oh-bros.yaml").write_bytes(b"{}")
     digest = compute_contract_sha256(lab.repo)
-    assert digest and not runner.load_perf_rollout_config(lab.paths).context_epoch_enforce
-    if enabled:
-        _enable(lab)
+    assert digest and runner.load_perf_rollout_config(lab.paths).context_epoch_enforce is True
+    if not enabled:
+        (lab.paths.config_dir / "preferences.yaml").write_bytes(b"perf_rollout: {context_epoch_enforce: false}")
+        assert runner.load_perf_rollout_config(lab.paths).context_epoch_enforce is False
     assert compute_contract_sha256(lab.repo) == digest
     monkeypatch.setenv("OH_BROS_MAX_NEW_TOKENS", str(limit))
     worker.scripts["count"] = wrap._print_json({"type": "turn.completed", "usage": {

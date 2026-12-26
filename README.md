@@ -93,20 +93,23 @@ Schema v7 remains compatible through additive tables, indexes and columns with d
 There is no Schema v8 bump. Integration stays synchronous by default (`integration_mode="sync"`).
 Keep sync mode whenever writers have mixed capabilities. Stop old writers before enabling async integration.
 
-All nine `PerfRolloutConfig` switches default to off. Set them individually under `perf_rollout` in
-`preferences.yaml`. Invalid settings disable the group and produce a diagnostic.
+Four `PerfRolloutConfig` switches (`usage_v2`, `exact_check_sharing`, `evidence_delivery`,
+`context_epoch_enforce`) default to on, while the remaining five (`async_integration`,
+`resource_scheduler`, `review_observation_reuse`, `review_plan_v2`, `selfcheck_receipts`) default
+to off. Override any switch individually under `perf_rollout` in `preferences.yaml`. Invalid
+settings fall back to `PerfRolloutConfig()` defaults and produce a diagnostic.
 
 ```yaml
 perf_rollout:
-  usage_v2: false
+  usage_v2: true
   async_integration: false
   resource_scheduler: false
-  exact_check_sharing: false
+  exact_check_sharing: true
   review_observation_reuse: false
   review_plan_v2: false
   selfcheck_receipts: false
-  evidence_delivery: false
-  context_epoch_enforce: false
+  evidence_delivery: true
+  context_epoch_enforce: true
 ```
 
 These runtime preferences are independent of `contract_sha256`. Changing a switch alone preserves

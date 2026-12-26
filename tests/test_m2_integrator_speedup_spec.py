@@ -19,6 +19,7 @@ import pytest
 from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
+    PerfRolloutConfig,
     TaskBrief,
     TaskState,
     VerificationCheckResult,
@@ -491,8 +492,12 @@ def _install_verify_env(
     (run_dir / "integration").mkdir(exist_ok=True)
     state_id = f"git:{HEAD}" if git else "state-1"
     ledger = FakeLedger()
+    real_load_rollout = integrator.load_perf_rollout_config
 
     for name, value in {
+        "load_perf_rollout_config": lambda paths=None: (
+            real_load_rollout(paths) if paths is not None else PerfRolloutConfig(exact_check_sharing=False)
+        ),
         "load_project_contract": lambda root: ProjectContract.model_validate(
             {"verification": {"baseline_required": False}}),
         "_integration_dir_reparse_error": lambda *a, **k: None,

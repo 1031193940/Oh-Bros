@@ -55,13 +55,21 @@ def test_rollout_flags_are_independent(tmp_path):
     assert sha and "perf_rollout" not in ProjectContract.model_fields
     assert load_perf_rollout_config_with_diagnostics(paths) == (PerfRolloutConfig(), None)
     defaults = PerfRolloutConfig().model_dump()
-    assert not any(defaults.values())
-    assert set(defaults) == {"usage_v2", "async_integration", "resource_scheduler", "exact_check_sharing",
-                             "review_observation_reuse", "review_plan_v2", "selfcheck_receipts",
-                             "evidence_delivery", "context_epoch_enforce"}
-    for key in defaults:
-        path.write_text(f"perf_rollout:\n  {key}: true\n", encoding="utf-8")
-        assert load_perf_rollout_config(paths).model_dump() == {**defaults, key: True}
+    assert defaults == {
+        "usage_v2": True,
+        "async_integration": False,
+        "resource_scheduler": False,
+        "exact_check_sharing": True,
+        "review_observation_reuse": False,
+        "review_plan_v2": False,
+        "selfcheck_receipts": False,
+        "evidence_delivery": True,
+        "context_epoch_enforce": True,
+    }
+    for key, default in defaults.items():
+        toggled = not default
+        path.write_text(f"perf_rollout:\n  {key}: {str(toggled).lower()}\n", encoding="utf-8")
+        assert load_perf_rollout_config(paths).model_dump() == {**defaults, key: toggled}
         assert compute_contract_sha256(tmp_path) == sha
     for bad in ("[", "[]", "null", "{usage_v2: true, typo: true}", "{usage_v2: 1}", '{usage_v2: "true"}'):
         path.write_text("perf_rollout: " + bad, encoding="utf-8")
