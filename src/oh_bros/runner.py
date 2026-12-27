@@ -528,6 +528,16 @@ def _drain_stream_chunks(
         on_line(bytes(buf))
 
 
+def _static_prompt_prefix(prompt_text: str) -> tuple[str, str, int]:
+    """Return text, digest and byte count through the format fence preceding the mode rule."""
+    boundary = re.search(r"\n```(?=\n\n(?:WRITE|READ-ONLY) MODE:)", prompt_text)
+    if not boundary:
+        return "", "", 0
+    prefix = prompt_text[:boundary.end()]
+    data = prefix.encode()
+    return prefix, hashlib.sha256(data).hexdigest(), len(data)
+
+
 @dataclass
 class _EvidenceRound:
     ledger: Ledger
@@ -557,6 +567,7 @@ class _EvidenceRound:
         if compacted or changed or event.transport_error or self.bound_epoch not in (None, self.epoch):
             self.prompt = []
             self.cursor = 0
+            self.prefix_cache_enabled = False
         self.session = _clean_uid(event.session_id, self.session)
         if not self.session:
             return
@@ -594,9 +605,9 @@ class _EvidenceRound:
             conn.execute("""UPDATE evidence_delivery SET delivered_mode='closed'
                 WHERE run_id=? AND task_id=? AND attempt=? AND json_extract(metadata_json,'$.round')=?
                 AND strategy='context'""", identity)
-            final_usage = None
+            usage_row = None
             for event in usage:
-                final_usage = conn.execute("""SELECT id, cached_input_tokens FROM usage_events
+                usage_row = conn.execute("""SELECT id FROM usage_events
                     WHERE source=? AND adapter=? AND session_key=? AND counter_epoch=?
                     AND counter_stream=? AND event_id=? AND run_id=? AND task_id=? AND attempt=?""",
                     (event.source, event.adapter, event.session_key, event.counter_epoch, event.counter_stream,
@@ -604,17 +615,24 @@ class _EvidenceRound:
                 conn.execute("""UPDATE evidence_delivery SET usage_event_id=?
                     WHERE run_id=? AND task_id=? AND attempt=? AND json_extract(metadata_json,'$.round')=?
                     AND session_key=? AND counter_epoch=?""",
-                    (final_usage["id"] if final_usage else None, *identity, event.session_key, event.counter_epoch))
+                    (usage_row["id"] if usage_row else None, *identity, event.session_key, event.counter_epoch))
+            # Keep S8-A links even when the last snapshot cannot substantiate a cache receipt.
+            final_usage = None
+            if self.prefix_cache_enabled and self.prefix_sha256 and self.session and usage_row is not None:
+                final_usage = conn.execute("""SELECT id, cached_input_tokens FROM usage_events
+                    WHERE id=? AND isolation_reason IS NULL AND completeness='complete'
+                    AND cached_input_tokens IS NOT NULL AND session_key=? AND counter_epoch=?""",
+                    (usage_row["id"], self.session, self.epoch)).fetchone()
             manifest = [dict(row) for row in conn.execute("""SELECT id, session_key, counter_epoch, usage_event_id,
                 rel_path, start_line, end_line, source_digest AS content_sha256, json_extract(metadata_json,'$.ref') AS ref,
                 json_extract(metadata_json,'$.cursor') AS cursor, json_extract(metadata_json,'$.checkpoint') AS checkpoint
                 FROM evidence_delivery WHERE run_id=? AND task_id=? AND attempt=? AND strategy='S8-A'
                 AND transport_confirmed=1 AND delivered_mode='full' ORDER BY id""", identity[:3])]
-        if self.prefix_cache_enabled and self.prefix_sha256 and self.session and final_usage is not None:
+        if final_usage is not None:
             self.ledger.record_evidence_delivery(
                 run_id=self.run_id, task_id=self.task_id, attempt=self.attempt, role=self.brief.role.value,
                 session_key=self.session, counter_epoch=self.epoch, strategy="S8-C", source_digest=self.prefix_sha256,
-                delivered_mode="cache_hit" if (final_usage["cached_input_tokens"] or 0) > 0 else "miss",
+                delivered_mode="cache_hit" if final_usage["cached_input_tokens"] > 0 else "miss",
                 transport_confirmed=True, usage_event_id=final_usage["id"],
                 metadata={"round": self.round_id, "checkpoint": self.checkpoint, "enabled": True,
                           "prefix_bytes": self.prefix_bytes},
@@ -5664,9 +5682,7 @@ def _run_claimed_attempt(
 
         assert stabilized_prompt is not None
         prompt_text, budget_plan, budget_ctx = stabilized_prompt
-        prefix = prompt_text.partition("Assignment:")[0] if prefix_cache_enabled else ""
-        prefix_data = prefix.encode()
-        prefix_sha256 = hashlib.sha256(prefix_data).hexdigest() if prefix_data else ""
+        prefix, prefix_sha256, prefix_bytes = _static_prompt_prefix(prompt_text if prefix_cache_enabled else "")
         context_gap = compute_context_gap(
             role=role_label,
             use_resume_delta=use_resume_delta,
@@ -6503,8 +6519,8 @@ def _run_claimed_attempt(
                     ledger, run_id, task_id, attempt, active_epoch_id, brief, protected, evidence_tree_key(ws.work_dir),
                     get_run_checkpoint_epoch(paths, run_id),
                     delivered if prompt_text == initial_prompt_text and spec.stdin_bytes == prompt_text.encode() else [],
-                    prefix_cache_enabled=prefix_cache_enabled and prompt_text.startswith(prefix),
-                    prefix_sha256=prefix_sha256, prefix_bytes=len(prefix_data),
+                    prefix_cache_enabled=bool(prefix) and prompt_text.startswith(prefix),
+                    prefix_sha256=prefix_sha256, prefix_bytes=prefix_bytes,
                 )
                 spec.env["OH_BROS_EVIDENCE_ROUND"] = evidence_round.round_id
             last_message_file = spec.last_message_file

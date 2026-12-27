@@ -574,6 +574,7 @@ def _cleanup_aborted_prepared_task(
                 return False
             conn.execute("DELETE FROM risk_ratchet WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM evidence_delivery WHERE task_id = ?", (task_id,))
             deleted = True
     except sqlite3.Error:
         return False
@@ -768,6 +769,13 @@ def _rollback_created_tasks(
         )
         if still_active:
             continue
+        if not deleted:
+            # A concurrent claim can force cancellation instead of the transactional delete.
+            try:
+                with ledger._tx(immediate=True) as conn:
+                    conn.execute("DELETE FROM evidence_delivery WHERE task_id = ?", (task_id,))
+            except sqlite3.Error as exc:
+                problems.append(f"rollback_incomplete: {task_id}: evidence cleanup failed: {exc}")
         current = remaining if remaining is not None else row
         problems.extend(
             remove_worktree(
@@ -882,9 +890,12 @@ def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if _json_bytes(trimmed) <= MCP_MAX_BYTES:
         return trimmed
     # 4 KiB cap reached: drop the large maps first, always keep the on-disk plan reference.
+    trimmed.pop("coalesced_slices", None)
+    trimmed["_truncated"] = True
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
     trimmed.pop("waves", None)
     trimmed.pop("slice_task_map", None)
-    trimmed["_truncated"] = True
     trimmed["plan_ref"] = payload["plan_ref"]
     trimmed["tasks"] = [
         {key: value for key, value in task.items() if key in identity_fields}
@@ -2194,18 +2205,33 @@ def prepare_dag_operation(
                       max_parallelism=plan["max_parallelism"], waves=waves, slice_task_map=task_map)
         if coalesced_slices:
             common["coalesced_slices"] = {k: list(v) for k, v in coalesced_slices.items()}
+        receipt_json = cap_mcp_json(_fit_prepare_dag_payload(dict(ok=True, plan_ref=str(plan_ref), tasks=tasks, **common)))
+        plan_json = json.dumps(dict(project_root=project_root, plan=plan, **common), ensure_ascii=False)
+        if coalesced_slices:
+            session_key = f"dag:{run_id}"
             for owner_sid, orig_sids in coalesced_slices.items():
+                task_id = task_map[owner_sid]
+                # The run prepare lock covers both this lookup and all subsequent appends.
+                with ledger._tx() as conn:
+                    recorded = {row[0] for row in conn.execute(
+                        """SELECT source_digest FROM evidence_delivery
+                           WHERE run_id=? AND task_id=? AND session_key=? AND strategy='S8-B'""",
+                        (run_id, task_id, session_key),
+                    )}
                 for orig_sid in orig_sids:
+                    digest = hashlib.sha256(f"{owner_sid}:{orig_sid}".encode()).hexdigest()
+                    if digest in recorded:
+                        continue
                     ledger.record_evidence_delivery(
-                        run_id=run_id, task_id=task_map[owner_sid], attempt=0, role="implement",
-                        session_key=f"dag:{run_id}", strategy="S8-B", delivered_mode="merged",
-                        source_digest=hashlib.sha256(f"{owner_sid}:{orig_sid}".encode()).hexdigest(),
+                        run_id=run_id, task_id=task_id, attempt=0, role="implement",
+                        session_key=session_key, strategy="S8-B", delivered_mode="merged", source_digest=digest,
                         transport_confirmed=True,
                         metadata={"original_slice_id": orig_sid, "owner_slice_id": owner_sid,
                                   "coalesced_count": len(orig_sids)},
                     )
-        receipt_json = cap_mcp_json(_fit_prepare_dag_payload(dict(ok=True, plan_ref=str(plan_ref), tasks=tasks, **common)))
-        write_text_atomic(plan_ref, json.dumps(dict(project_root=project_root, plan=plan, **common), ensure_ascii=False))
+                    recorded.add(digest)
+        # Publish last so a failed receipt append cannot replace a previously valid plan.
+        write_text_atomic(plan_ref, plan_json)
         return receipt_json
     except Exception as exc:
         problems = rollback(ledger, created, run_id=run_id, project_root=root, paths=paths)

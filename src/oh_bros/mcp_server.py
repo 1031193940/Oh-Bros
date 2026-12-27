@@ -1984,7 +1984,10 @@ def oh_bros_prepare_dag(
         if runner.load_perf_rollout_config(paths).evidence_delivery:
             est = {s.slice_id.strip(): s.estimated_lines for s in module_slices if s.estimated_lines is not None}
             if est:
-                merged = coalesce_homogeneous_micro_slices(module_slices, estimated_lines=est)
+                for module in module_slices:
+                    if module.task_profile is None:
+                        module.task_profile = dag_defaults["task_profile"]
+                merged = coalesce_homogeneous_micro_slices(module_slices, estimated_lines=est, contract_stage=stage)
                 module_slices, coalesced_map = extract_coalesced_slice_map(merged)
         plan = validate_and_partition_feature(
             run_id=run_id,

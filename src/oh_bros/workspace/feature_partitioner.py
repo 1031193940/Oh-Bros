@@ -401,6 +401,7 @@ def validate_and_partition_feature(
 
 def coalesce_homogeneous_micro_slices(
     slices: Sequence[ModuleSlice], *, max_changed_lines: int = 500, estimated_lines: Mapping[str, int] | None = None,
+    contract_stage: ContractStageSpec | None = None,
 ) -> list[ModuleSlice]:
     """Coalesce explicitly marked, non-conflicting micro-doc or micro-config edits within a directory.
 
@@ -462,7 +463,9 @@ def coalesce_homogeneous_micro_slices(
                      if s.slice_id.strip() not in owners or s.slice_id.strip() in merged]
         candidate = [s.model_copy(update={"depends_on": list(dict.fromkeys(owners.get(d.strip(), d) for d in s.depends_on))})
                      for s in candidate]
-        return validate_and_partition_feature(run_id="", project_root=".", objective="", slices=candidate).stage1_slices
+        return validate_and_partition_feature(
+            run_id="", project_root=".", objective="", slices=candidate, contract_stage=contract_stage,
+        ).stage1_slices
     except ValueError:
         return original
 
