@@ -171,6 +171,7 @@ class AntigravityAdapter(AccessAwareSessionStreamAdapter):
         output_includes_reasoning=True,
     )
     capabilities = AdapterCapabilities(
+        supports_native_prefix_cache=True,
         read_only_offline_enforced=True,
         direct_read_only=True, resume=True, retained_access_label="An Antigravity",
         context_signal="per_step_total", supports_history_proxy=True,

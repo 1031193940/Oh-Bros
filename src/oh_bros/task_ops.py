@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from functools import wraps
@@ -2112,6 +2112,7 @@ def prepare_dag_operation(
     _guard: Callable[[], str | None] = _check_recursion_guard,
     _mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
     dag_defaults: dict[str, Any] | None = None,
+    coalesced_slices: Mapping[str, Sequence[str]] | None = None,
 ) -> str:
     """Materialize a validated partition under one lock, including publication and rollback.
 
@@ -2191,6 +2192,18 @@ def prepare_dag_operation(
             waves[levels[sid]].append(sid)
         common = dict(run_id=run_id, objective=objective, wave_count=plan["wave_count"],
                       max_parallelism=plan["max_parallelism"], waves=waves, slice_task_map=task_map)
+        if coalesced_slices:
+            common["coalesced_slices"] = {k: list(v) for k, v in coalesced_slices.items()}
+            for owner_sid, orig_sids in coalesced_slices.items():
+                for orig_sid in orig_sids:
+                    ledger.record_evidence_delivery(
+                        run_id=run_id, task_id=task_map[owner_sid], attempt=0, role="implement",
+                        session_key=f"dag:{run_id}", strategy="S8-B", delivered_mode="merged",
+                        source_digest=hashlib.sha256(f"{owner_sid}:{orig_sid}".encode()).hexdigest(),
+                        transport_confirmed=True,
+                        metadata={"original_slice_id": orig_sid, "owner_slice_id": owner_sid,
+                                  "coalesced_count": len(orig_sids)},
+                    )
         receipt_json = cap_mcp_json(_fit_prepare_dag_payload(dict(ok=True, plan_ref=str(plan_ref), tasks=tasks, **common)))
         write_text_atomic(plan_ref, json.dumps(dict(project_root=project_root, plan=plan, **common), ensure_ascii=False))
         return receipt_json

@@ -62,6 +62,7 @@ class ModuleSlice(BaseModel):
     frozen_paths: list[str] = Field(default_factory=list)
     role: TaskRole = TaskRole.IMPLEMENT
     access: AccessMode = AccessMode.WRITE
+    estimated_lines: int | None = None
     # P5 optional tool-budget knobs (`None` inherits the DAG-level default).
     max_tool_calls: int | None = None  # 0 disables the guard.
     timeout_s: int | None = None
@@ -74,6 +75,11 @@ class ModuleSlice(BaseModel):
     @classmethod
     def _normalize_summary(cls, value: Any) -> str:
         return normalize_task_summary(value)
+
+    @field_validator("estimated_lines", mode="before")
+    @classmethod
+    def _validate_estimated_lines(cls, value: Any) -> int | None:
+        return _coerce_optional_int(value, field_name="estimated_lines", allow_zero=False)
 
     @field_validator("max_tool_calls", mode="before")
     @classmethod
@@ -429,7 +435,8 @@ def coalesce_homogeneous_micro_slices(
             if any(type(n) is not int or n <= 0 for n in sizes) or sum(sizes) > max_changed_lines:
                 return original
             # Matching incoming AND outgoing edges prevents introducing new ordering or hiding overlaps.
-            varying = {"slice_id", "goal", "summary", "write_scope", "acceptance_criteria", "frozen_paths"}
+            varying = {"slice_id", "goal", "summary", "write_scope", "acceptance_criteria", "frozen_paths",
+                       "estimated_lines"}
             if any(s.model_dump(exclude=varying) != first.model_dump(exclude=varying) for s in group):
                 return original
             if any(0 < len(ids.intersection(d.strip() for d in peer.depends_on)) < len(ids) for peer in original):
@@ -447,6 +454,7 @@ def coalesce_homogeneous_micro_slices(
             merged[owner] = _CoalescedSlice(**first.model_dump(exclude=varying), slice_id=owner,
                 goal="\n".join(f"[{s.slice_id}] {s.goal}" for s in group), summary=first.summary,
                 write_scope=scope, acceptance_criteria=checks, frozen_paths=frozen,
+                estimated_lines=sum(sizes) if all(s.estimated_lines is not None for s in group) else None,
                 originals={s.slice_id: s.model_copy(deep=True) for s in group})
         if not merged:
             return original
@@ -457,3 +465,17 @@ def coalesce_homogeneous_micro_slices(
         return validate_and_partition_feature(run_id="", project_root=".", objective="", slices=candidate).stage1_slices
     except ValueError:
         return original
+
+
+def extract_coalesced_slice_map(
+    slices: Sequence[ModuleSlice],
+) -> tuple[list[ModuleSlice], dict[str, list[str]]]:
+    """Keep original slice IDs beside the plan so its modules round-trip through strict validation."""
+    plain: list[ModuleSlice] = []
+    coalesced: dict[str, list[str]] = {}
+    for item in slices:
+        if isinstance(item, _CoalescedSlice):
+            coalesced[item.slice_id] = list(item.originals)
+            item = ModuleSlice.model_validate(item.model_dump(exclude={"originals"}))
+        plain.append(item)
+    return plain, coalesced

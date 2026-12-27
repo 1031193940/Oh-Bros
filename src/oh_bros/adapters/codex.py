@@ -295,6 +295,7 @@ class CodexAdapter:
         output_includes_reasoning=True,
     )
     capabilities = AdapterCapabilities(
+        supports_native_prefix_cache=True,
         direct_read_only=True, resume=True, context_signal="cumulative_only",
         read_only_offline_enforced=True, usage_semantics=usage_semantics,
     )

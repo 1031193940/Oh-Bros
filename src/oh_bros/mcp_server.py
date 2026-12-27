@@ -217,6 +217,8 @@ from oh_bros.storage.sqlite_ledger import (
 from oh_bros.workspace.feature_partitioner import (
     ContractStageSpec,
     ModuleSlice,
+    coalesce_homogeneous_micro_slices,
+    extract_coalesced_slice_map,
     validate_and_partition_feature,
 )
 from oh_bros.workspace import integrator
@@ -1898,6 +1900,9 @@ def oh_bros_prepare_dag(
     Stage 1 slices in topological order with their slice dependencies mapped to real task IDs.
     Both stages reject undeclared fields. Use `oh_bros_prepare` for `non_goals` or `competing_group`.
     Stage 0 writes `contract_paths`. Stage 1 defaults to write access and alone accepts `frozen_paths`.
+    With evidence delivery enabled, eligible Stage 1 peers marked `micro-doc` or `micro-config`
+    with positive `estimated_lines` can merge up to 500 lines per group. The receipt maps each
+    merged task's owner slice to its original slice IDs in `coalesced_slices`.
 
     The `max_tool_calls` / timeout / `task_profile` / `salvage_on_timeout` arguments are
     DAG-level defaults applied to every slice whose own field is `None` (a slice `0` / `False`
@@ -1975,6 +1980,12 @@ def oh_bros_prepare_dag(
         return _err(f"invalid_contract_stage: {exc}")
 
     try:
+        coalesced_map: dict[str, list[str]] = {}
+        if runner.load_perf_rollout_config(paths).evidence_delivery:
+            est = {s.slice_id.strip(): s.estimated_lines for s in module_slices if s.estimated_lines is not None}
+            if est:
+                merged = coalesce_homogeneous_micro_slices(module_slices, estimated_lines=est)
+                module_slices, coalesced_map = extract_coalesced_slice_map(merged)
         plan = validate_and_partition_feature(
             run_id=run_id,
             project_root=project_root,
@@ -2000,6 +2011,7 @@ def oh_bros_prepare_dag(
         plan.model_dump(mode="json"), [sid for sid, _ in AutonomousDagRuntime._ordered_slices(plan)],
         paths=paths, prepare=_oh_bros_prepare_impl, rollback=_rollback_created_tasks,
         _guard=_check_recursion_guard, _mutex=_file_mutex, dag_defaults=dag_defaults,
+        coalesced_slices=coalesced_map,
     )
 
 

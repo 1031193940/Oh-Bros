@@ -57,6 +57,7 @@ class ClaudeCodeAdapter:
         output_includes_reasoning=True,
     )
     capabilities = AdapterCapabilities(
+        supports_native_prefix_cache=True,
         direct_read_only=True, resume=True, context_signal="per_step_total",
         read_only_offline_enforced=True, usage_semantics=usage_semantics,
     )
