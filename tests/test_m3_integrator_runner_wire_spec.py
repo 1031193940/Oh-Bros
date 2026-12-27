@@ -50,8 +50,8 @@ class _GateLedger:
     def list_finding_adjudications(self, run_id: str) -> list[dict[str, Any]]:
         return list(self.adjudications)
 
-    def get_integration_verification(self, run_id: str, **kwargs: Any) -> None:
-        return None
+    def get_integration_verification(self, run_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {"passed": True, "created_at": "2026-01-01T00:00:00+00:00", "checks_json": "[]"}
 
 
 def _write_contract(root: Path, config: dict[str, Any]) -> None:
@@ -81,12 +81,15 @@ def _writer_task() -> dict[str, Any]:
     }
 
 
-def _reviewer_task(writer: dict[str, Any], *, policy: str = "", contract_sha: str = "") -> dict[str, Any]:
+def _reviewer_task(
+    writer: dict[str, Any], *, policy: str = "", contract_sha: str = "", legacy: bool = False
+) -> dict[str, Any]:
     brief = TaskBrief(
         goal="Review integration", role=TaskRole.VERIFY_REVIEW,
         access=AccessMode.READ_ONLY, review_target="integration",
+        upstream_refs=[] if legacy else ["blind-integration-full.md"],
     )
-    observed = {
+    observed: dict[str, Any] = {
         "review_target": "integration",
         "integration_state_id": f"git:{HEAD}",
         "spec_digest": compute_spec_digest([TaskBrief.model_validate_json(writer["brief_json"])]),
@@ -95,7 +98,9 @@ def _reviewer_task(writer: dict[str, Any], *, policy: str = "", contract_sha: st
         "review_verdict": "pass",
         "family": "anthropic",
     }
-    return {
+    if not legacy:
+        observed["review_coverage_ok"] = True
+    row: dict[str, Any] = {
         "task_id": "t-review",
         "state": TaskState.ACCEPTED.value,
         "integrated": 0,
@@ -106,6 +111,9 @@ def _reviewer_task(writer: dict[str, Any], *, policy: str = "", contract_sha: st
         "role": TaskRole.VERIFY_REVIEW.value,
         "agent_id": "reviewer",
     }
+    if not legacy:
+        row["created_at"] = "2026-01-01T00:00:01+00:00"
+    return row
 
 
 def _gate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], Path, _GateLedger]:
@@ -233,8 +241,13 @@ def test_contract_sha_change_invalidates_review_that_recorded_it(
 def test_default_contract_and_no_adjudications_keep_legacy_reviews_compatible(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    config_dir = resolve_paths().config_dir
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8"
+    )
     run, run_dir, ledger = _gate_env(tmp_path, monkeypatch)
-    ledger.tasks.append(_reviewer_task(ledger.tasks[0]))
+    ledger.tasks.append(_reviewer_task(ledger.tasks[0], legacy=True))
 
     gate = _gate(run, run_dir, ledger)
     assert gate["review_policy_digest"] == ""

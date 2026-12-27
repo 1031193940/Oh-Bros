@@ -524,6 +524,9 @@ def test_native_failure_receipt_has_bounded_actionable_check_excerpts(repo):
 @pytest.mark.parametrize("policy,native,strict", [("medium_high", False, False), ("all", False, True),
                                                    ("medium_high", True, True)])
 def test_low_risk_release_policy_and_custom_regression_paths(project, policy, native, strict):
+    (resolve_paths().config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8",
+    )
     contract(project, require_checks=policy, regression_test_paths=["value.txt"])
     args = dict(risk="low", task_profile="bugfix", acceptance_criteria=[dict(CHECK, id="unit", mode="must_pass")])
     if native:

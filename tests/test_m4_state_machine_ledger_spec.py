@@ -682,6 +682,7 @@ def _prepare_gate_review(ledger: Ledger, project: Path, run_id: str, key: str) -
         goal=f"review {key}",
         access=AccessMode.READ_ONLY,
         review_target="integration",
+        upstream_refs=["blind-integration-full.md"],
     )
     row, _ = ledger.prepare_task(
         run_id=run_id,
@@ -719,6 +720,10 @@ def test_release_gate_counts_findings_logged_reviews(
 
     contract = integrator.load_project_contract(project)
     state_id = integrator._integration_state_id(run_dir, int_wt, git=False)
+    spec_digest = integrator.compute_spec_digest([])
+    ledger.record_integration_verification(
+        run_id, integration_state_id=state_id, spec_digest=spec_digest, passed=True, checks=[],
+    )
     task_id = _prepare_gate_review(ledger, project, run_id, f"rev-{verdict}")
     if delta:
         _sql_exec(db, """UPDATE tasks SET brief_json=json_set(brief_json, '$.upstream_refs',
@@ -737,10 +742,11 @@ def test_release_gate_counts_findings_logged_reviews(
             "duration_s": 0.1,
             "review_target": "integration",
             "integration_state_id": state_id,
-            "spec_digest": integrator.compute_spec_digest([]),
+            "spec_digest": spec_digest,
             "review_policy_digest": integrator.compute_review_policy_digest(contract, []),
             "contract_sha256": integrator.compute_contract_sha256(project) or "none",
             "review_verdict": verdict,
+            "review_coverage_ok": True,
         },
     }
     _sql_exec(
@@ -753,7 +759,7 @@ def test_release_gate_counts_findings_logged_reviews(
     assert run is not None
     gate = integrator._evaluate_release_gate(run, run_dir, ledger)
 
-    assert gate["review_verdicts"] == ([] if delta and verdict == "pass" else [verdict])
+    assert gate["review_verdicts"] == ([] if delta else [verdict])
     assert gate["review_ok"] is expected_ok
     assert gate["review_pending"] is None
 

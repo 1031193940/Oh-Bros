@@ -23,6 +23,7 @@ from oh_bros.contracts import (
     RiskLevel,
     TaskBrief,
     TaskExecutionResult,
+    TaskRole,
     TaskState,
 )
 from oh_bros.paths import resolve_paths
@@ -102,6 +103,45 @@ def accept(ledger, task_id, lease_token=None):
     decision = json.loads(mcp_server.oh_bros_decide(row["run_id"], task_id, row["revision"], "accept"))
     assert decision["ok"], decision
     return decision["integration"]
+
+
+def _pass_review(ledger, repo, run="r-integration"):
+    run_row = ledger.get_run(run)
+    run_dir = resolve_paths().runs_dir / run
+    gate = integrator.collect_release_gate_evidence(run_row, run_dir, ledger)
+    assert gate["proof_ok"], gate
+    brief = TaskBrief(
+        goal="review integration",
+        role=TaskRole.VERIFY_REVIEW,
+        access=AccessMode.READ_ONLY,
+        review_target="integration",
+        upstream_refs=["blind-integration-full.md"],
+    )
+    row, _ = ledger.prepare_task(
+        run_id=run,
+        request_id="review",
+        project_root=str(repo),
+        brief=brief,
+        agent_id="reviewer",
+        family="reviewer",
+        model=None,
+        effort=None,
+    )
+    observed = {
+        "family": "reviewer",
+        "review_target": "integration",
+        "integration_state_id": gate["state_id"],
+        "spec_digest": gate["spec_digest"],
+        "review_policy_digest": gate["review_policy_digest"],
+        "contract_sha256": gate["contract_sha256"],
+        "review_verdict": "pass",
+        "review_coverage_ok": True,
+    }
+    with ledger._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = 'succeeded', result_json = ? WHERE task_id = ?",
+            (json.dumps({"observed": observed}), row["task_id"]),
+        )
 
 
 def test_git_conflict_restores_index_and_worktree_and_returns_brief(workspace, tmp_path):
@@ -246,6 +286,7 @@ def test_git_patch_bytes_paths_index_and_guarded_rollback(workspace, tmp_path):
     assert git(integration, "show", f"HEAD:{binary}") == b""
     assert not (integration / "outside.txt").exists()
     assert git(repo, "config", "user.name").strip() == b"Test User"
+    _pass_review(ledger, repo)
 
     def deliver(mode):
         return integrator.apply_run_to_main("r-integration", mode=mode, ledger=ledger)
@@ -367,6 +408,7 @@ def test_non_git_preflight_compensation_and_rollback_protect_live_bytes(workspac
     (worker / "node_modules").mkdir()
     (worker / "node_modules/hydrated").touch()
     assert accept(ledger, task)["merged"] == [task]
+    _pass_review(ledger, repo)
 
     def apply(mode="apply"):
         return integrator.apply_run_to_main("r-integration", mode=mode, ledger=ledger)
@@ -462,6 +504,7 @@ def test_non_git_detects_a_live_edit_during_copy(workspace, tmp_path, monkeypatc
     (worker / "a").write_bytes(b"new a")
     (worker / "b").write_bytes(b"new b")
     assert accept(ledger, task)["merged"] == [task]
+    _pass_review(ledger, repo)
     snapshot = Path(ledger.get_run("r-integration")["integration_worktree"])
     original_copy = shutil.copy2
 
@@ -488,6 +531,7 @@ def test_non_git_retry_after_process_dies_between_replacements(workspace, tmp_pa
     for name in ("a", "b"):
         (worker / name).write_bytes(b"published")
     assert accept(ledger, task)["merged"] == [task]
+    _pass_review(ledger, repo)
     script = dedent("""
         import os
         import sys

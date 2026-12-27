@@ -1698,13 +1698,20 @@ def _prepare_targeted_review(
     excl.extend(f for f in pack.implementer_families if f not in excl)
     brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
     info: dict[str, Any] = {"blind_review_pack": blind_pack_ref, "review_pack_mode": review_pack_mode}
-    if plan_v2 and not brief.review_paths and review_pack_mode == "full" and pack.integration_state_id:
+    pack_state_id = getattr(pack, "integration_state_id", "")
+    if (
+        plan_v2
+        and not brief.review_paths
+        and review_pack_mode == "full"
+        and isinstance(pack_state_id, str)
+        and pack_state_id
+    ):
         plan = ReviewPlan.from_pack(pack)
-        plan_id = ledger.save_review_plan(run_id, pack.integration_state_id, pack.spec_digest,
+        plan_id = ledger.save_review_plan(run_id, pack_state_id, pack.spec_digest,
                                           plan.manifest, plan.shards, plan.cross_domain_shard)
         # Keep the immutable plan reachable even if a receipt or a single rename unit exceeds 4 KiB.
         plan_ref = paths.runs_dir / run_id / "reviews" / f"plan-{plan_id}.json"
-        write_text_atomic(plan_ref, json.dumps(dict(plan_id=plan_id, state_id=pack.integration_state_id,
+        write_text_atomic(plan_ref, json.dumps(dict(plan_id=plan_id, state_id=pack_state_id,
                           spec_digest=pack.spec_digest, manifest=plan.manifest, shards=plan.shards,
                           cross_domain_shard=plan.cross_domain_shard), ensure_ascii=False))
         info["plan_ref"] = str(plan_ref)

@@ -69,7 +69,8 @@ def _verify_and_review(env, rid, tip):
     assert outcome.verification_passed, outcome.verification_detail
     gate = integrator.collect_release_gate_evidence(run, run_dir, ledger)
     assert gate["proof_ok"] and gate["state_id"] == f"git:{tip}"
-    review = TaskBrief(goal="inspect app", role="verify_review", review_target="integration")
+    review = TaskBrief(goal="inspect app", role="verify_review", review_target="integration",
+                       upstream_refs=["blind-integration-full.md"])
     row, _ = ledger.prepare_task(run_id=rid, request_id="review", project_root=str(env.repo),
                                  brief=review, agent_id="reader", family="two", model=None, effort=None)
     observed = dict(family="two", review_target="integration", integration_state_id=gate["state_id"],
@@ -137,6 +138,10 @@ def test_candidate_moved_between_gate_and_apply(tmp_path, monkeypatch):
 
 def test_full_ac_inline_sidecar_and_delta_binding(tmp_path, monkeypatch):
     env = _init_env(tmp_path, monkeypatch)
+    env.paths.config_dir.mkdir(parents=True, exist_ok=True)
+    (env.paths.config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8",
+    )
     tip = _make_integration(env)
     ledger = Ledger(resolve_paths().db_path)
     brief = TaskBrief(goal="code", access="write", acceptance_criteria=[

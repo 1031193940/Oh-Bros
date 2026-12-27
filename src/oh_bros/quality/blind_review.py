@@ -4074,7 +4074,8 @@ def build_blind_review_pack(
     review_headers = ["review_shard: true"] if review_paths else []
     if target == "integration" and load_perf_rollout_config(paths).review_plan_v2:
         ranks = ["low", "medium", "high", "critical"]
-        risks = [ledger.get_effective_risk(tid, b.risk.value) for tid, b in selected_pairs]
+        raw_risks = [ledger.get_effective_risk(tid, b.risk.value) for tid, b in selected_pairs]
+        risks = [r for r in raw_risks if isinstance(r, str) and r in ranks]
         risk = max(["medium", *risks, *(b.risk.value for b in selected_briefs)], key=ranks.index)
         review_headers.append(f"write_risk: {risk}")
     sections = [

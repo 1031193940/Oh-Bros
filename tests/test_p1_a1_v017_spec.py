@@ -135,7 +135,8 @@ def test_live_cache_paths(tmp_path):
     (tmp_path / "test_demo.py").write_text("def test_it(): pass")
     def run(index):
         slot = tmp_path / f"work dir {index}"
-        env, ok = baseline.build_pytest_slot_env("python -m pytest", slot, dict(os.environ, PYTEST_ADDOPTS="-q"))
+        base = {k: v for k, v in os.environ.items() if k.upper() != "PYTEST_PLUGINS"}
+        env, ok = baseline.build_pytest_slot_env("python -m pytest", slot, dict(base, PYTEST_ADDOPTS="-q"))
         assert ok
         subprocess.run([sys.executable, "-m", "pytest"], cwd=tmp_path, env=env, check=True)
         assert (slot / "v/cache/nodeids").is_file()

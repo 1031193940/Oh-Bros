@@ -61,10 +61,14 @@ def test_ac4_1_release_review_scope(tmp_path, paths, malformed, allowed):
     flow.db().set_run_integration_info(flow.RUN, worktree=str(snapshot))
     current = gate()
     assert current["strict"] and current["state_id"] and current["spec_digest"]
+    flow.db().record_integration_verification(
+        flow.RUN, integration_state_id=current["state_id"], spec_digest=current["spec_digest"],
+        passed=True, checks=[],
+    )
     rid = ledger_task(tmp_path, "reader", "deepseek", role="verify_review", review_target="integration",
-                      review_paths=paths)
+                      review_paths=paths, upstream_refs=["blind-integration-full.md"])
     complete(rid, review_target="integration", review_verdict="pass", family="deepseek",
-             integration_state_id=current["state_id"], spec_digest=current["spec_digest"])
+             review_coverage_ok=True, integration_state_id=current["state_id"], spec_digest=current["spec_digest"])
     if malformed:
         flow.query("UPDATE tasks SET brief_json=? WHERE task_id=?", ("{", rid))
     assert gate()["review_ok"] is allowed

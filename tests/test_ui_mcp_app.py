@@ -759,8 +759,13 @@ def test_release_gate_cache_invalidates_on_oh_bros_yml_edit(env):
     with env.ledger._tx() as conn:
         conn.execute("UPDATE tasks SET state = 'accepted', integrated = 1 WHERE task_id = ?", (row["task_id"],))
     first = svc.build_snapshot("run-yml", paths=env.paths)["selected_run"]["release_gate"]
-    assert first["strict"] is False
+    assert first["strict"] is True
     yml = env.project / ".oh-bros.yml"
-    yml.write_text("verification:\n  require_checks: all\n", encoding="utf-8")
+    yml.write_text(
+        "verification:\n  require_checks: all\n  frozen_checks:\n    - id: unit\n      cmd: echo ok\n",
+        encoding="utf-8",
+    )
     second = svc.build_snapshot("run-yml", paths=env.paths)["selected_run"]["release_gate"]
     assert second["strict"] is True
+    assert second["effective_spec_digest"] != first["effective_spec_digest"]
+    assert second["input_digest"] != first["input_digest"]
