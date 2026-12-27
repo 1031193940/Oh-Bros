@@ -61,6 +61,13 @@ AC = AcceptanceCriterion(id="probe", text="Run local probe", check=f"{harness.PY
 AC_DICT = AC.model_dump(mode="json")
 
 
+@pytest.fixture(autouse=True)
+def _legacy_v1_review_plan() -> None:
+    cfg_dir = resolve_paths().config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "preferences.yaml").write_text("perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8")
+
+
 def _slice(
     name: str,
     *deps: str,
@@ -3470,6 +3477,7 @@ def test_r5_rt3_resume_proof_check_fails_closed_when_integrated_changed_files_fa
 
     # (b) Direct _integrated_changed_files RuntimeError & TimeoutExpired also fail closed.
     monkeypatch.setattr(integrator_mod, "_git", orig_git)
+    orig_changed = runtime_mod._integrated_changed_files
     for exc in (
         RuntimeError("changed files boom"),
         subprocess.TimeoutExpired(cmd=["git", "diff"], timeout=120),
@@ -3492,7 +3500,7 @@ def test_r5_rt3_resume_proof_check_fails_closed_when_integrated_changed_files_fa
         assert res_direct.interrupt is not None and res_direct.interrupt.reason == "delivery_gate_unmet"
 
     # (c) Once restored, clean checkpoint still resumes cleanly.
-    monkeypatch.undo()
+    monkeypatch.setattr(runtime_mod, "_integrated_changed_files", orig_changed)
     checkpoint.write_text(clean_cp, encoding="utf-8")
     res_ok = runtime.resume_run(run_id, ledger=db, paths=paths)
     assert res_ok.status == "completed_ready_for_apply" and res_ok.batch_verified is True

@@ -54,6 +54,15 @@ def _preview_keys(run_id: str = RUN) -> tuple[dict, dict[str, str]]:
 def _ready(env):
     tip = _git(Path(env.ledger.get_run(RUN)["integration_worktree"]), "rev-parse", "HEAD")
     _verify_and_review(env, RUN, tip)
+    for row in env.ledger.list_tasks(RUN):
+        if row["role"] != "verify_review":
+            continue
+        brief = json.loads(row["brief_json"])
+        refs = brief.setdefault("upstream_refs", [])
+        if "blind-integration-full.md" not in refs:
+            refs.append("blind-integration-full.md")
+            with env.ledger._tx() as db:
+                db.execute("UPDATE tasks SET brief_json=? WHERE task_id=?", (json.dumps(brief), row["task_id"]))
     return env
 
 

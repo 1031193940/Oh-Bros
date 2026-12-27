@@ -202,6 +202,10 @@ def test_mixed_release_blockers_interrupt(repo, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("kind", ["read", "low", "medium"])
 def test_dag_gate(repo, tmp_path, kind, monkeypatch):
+    if kind == "low":
+        cfg_dir = resolve_paths().config_dir
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "preferences.yaml").write_text("perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8")
     engine, db, paths, state = _run_single_slice(repo, tmp_path, monkeypatch, kind)
     directory = paths.runs_dir / RUN
     if kind != "medium":

@@ -465,10 +465,11 @@ def test_ac_07_materialization_once_with_pinned_integration_proofs(backend, requ
     )
     audit, _ = db.prepare_task(run_id=run, project_root=str(path), request_id="audit", agent_id="reviewer",
                                family="external", model=None, effort=None,
-                               brief=TaskBrief(goal="audit", role="verify_review", review_target="integration"))
+                               brief=TaskBrief(goal="audit", role="verify_review", review_target="integration",
+                                               upstream_refs=["blind-integration-full.md"]))
     task_result(db, audit["task_id"], "succeeded", family="external", review_target="integration",
-                review_verdict="pass", integration_state_id=proof["state_id"], spec_digest=proof["spec_digest"],
-                review_policy_digest=proof["review_policy_digest"])
+                review_verdict="pass", review_coverage_ok=True, integration_state_id=proof["state_id"],
+                spec_digest=proof["spec_digest"], review_policy_digest=proof["review_policy_digest"])
     proof = d._evidence(db, db.get_run(run))
     assert proof["proof_ok"] and proof["review_task_id"], proof
     apply = Mock(wraps=d.integrator.apply_run_to_main)

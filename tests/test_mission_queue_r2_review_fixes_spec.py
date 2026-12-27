@@ -414,10 +414,11 @@ def _integrate(db, path, run, author, reviewer, content, *, backend="git"):
         checks=[{"id": "smoke", "cmd": 'python -c "assert 1"', "passed": True, "exit_code": 0,
                  "mode": "must_pass", "verification_version": d.integrator.VERIFICATION_VERSION}],
     )
-    audit = _task(db, path, run, reviewer, "audit", role="verify_review", review_target="integration")
+    audit = _task(db, path, run, reviewer, "audit", role="verify_review", review_target="integration",
+                  upstream_refs=["blind-integration-full.md"])
     e2e.task_result(db, audit, "succeeded", family=reviewer, review_target="integration", review_verdict="pass",
-                    integration_state_id=proof["state_id"], spec_digest=proof["spec_digest"],
-                    review_policy_digest=proof["review_policy_digest"])
+                    review_coverage_ok=True, integration_state_id=proof["state_id"],
+                    spec_digest=proof["spec_digest"], review_policy_digest=proof["review_policy_digest"])
     result = d.integrator.apply_run_to_main(run, mode="apply", ledger=db, paths=d._paths(db),
                                             expected_state_id=proof["state_id"], expected_spec_digest=proof["spec_digest"])
     assert result["ok"], result
@@ -547,7 +548,8 @@ def test_applied_review_must_still_satisfy_policy(env, root, reason):
         e2e.task_result(db, writer, "accepted", family="anthropic", scope_violations=["b.py"])
     else:
         proof = d._evidence(db, db.get_run("build"))
-        tid = _task(db, path, "build", "google", "second", role="verify_review", review_target="integration")
+        tid = _task(db, path, "build", "google", "second", role="verify_review", review_target="integration",
+                    upstream_refs=["blind-integration-full.md"])
         e2e.task_result(db, tid, "findings_logged", family="google", review_target="integration", review_verdict=reason,
                         integration_state_id=proof["state_id"], spec_digest=proof["spec_digest"],
                         review_policy_digest=proof["review_policy_digest"])

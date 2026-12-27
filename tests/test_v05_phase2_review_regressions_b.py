@@ -318,6 +318,7 @@ def test_integrator_critical_hard_blocks_even_with_override_and_uses_latest_per_
         passed=True,
         checks=json.loads(p["checks_json"]),
     )
+    _query("UPDATE integration_verifications SET created_at=? WHERE run_id=?", (p["created_at"], RUN))
     ok_res = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
     assert ok_res["ok"] is True
 
@@ -943,6 +944,9 @@ def test_r2_blocker1_runner_records_true_routed_family_and_integrator_never_doub
 
     # Even with legacy rows where observed.family stored distinct gateway strings ("gw-alpha" / "gw-beta")
     # while task_row.family is "anthropic", integrator MUST still key by task_row.family -> 1 family!
+    (resolve_paths().config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8"
+    )
     for tid, legacy_obs_fam in zip(rev_ids, ("gateway-alpha", "gateway-beta"), strict=True):
         payload = json.loads(_db().get_task(tid)["result_json"])
         payload["observed"]["family"] = legacy_obs_fam
@@ -1008,6 +1012,7 @@ def test_r2_blocker2_accepting_older_pass_never_shadows_newer_fail_or_unverified
 
     # Ensure strictly monotonic creation timestamps and then accept the OLDER passing review
     # so old_pass.updated_at > new_bad.updated_at.
+    _query("UPDATE integration_verifications SET created_at='2026-01-01T00:00:00+00:00' WHERE run_id=?", (RUN,))
     _query("UPDATE tasks SET created_at='2026-01-01T00:00:01+00:00' WHERE task_id=?", (old_pass,))
     _query("UPDATE tasks SET created_at='2026-01-01T00:00:02+00:00' WHERE task_id=?", (new_bad,))
     acc = json.loads(mcp.oh_bros_decide(RUN, old_pass, _db().get_task(old_pass)["revision"], "accept"))
@@ -1105,6 +1110,10 @@ def test_r2_blocker3_critical_blocks_when_proof_row_is_none_even_with_no_checks(
         passed=True,
         checks=[],
     )
+    proof_created = _query(
+        "SELECT created_at FROM integration_verifications WHERE run_id=? ORDER BY id DESC LIMIT 1", (RUN,)
+    )[0]["created_at"]
+    _query("UPDATE tasks SET created_at=? WHERE run_id=? AND role='verify_review'", (proof_created, RUN))
     gate_ok = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
     assert gate_ok["proof_passed"] is True and gate_ok["proof_ok"] is True
     applied = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
@@ -1163,6 +1172,7 @@ def test_r2_high4_override_never_waives_zero_reviews_or_failing_verdict_on_mediu
         passed=True,
         checks=json.loads(p["checks_json"]),
     )
+    _query("UPDATE integration_verifications SET created_at=? WHERE run_id=?", (p["created_at"], RUN))
     allowed = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
     assert allowed["ok"] is True
 
@@ -2059,6 +2069,9 @@ def test_r4_3_spaced_diff_git_header_never_suppresses_reverted_untracked_root_fi
 
 def test_r5_1_low_checkless_apply_requires_current_passing_integration_proof(env_repo: Path) -> None:
     """LOW/strict=False checkless write apply MUST require a current passing integration_verifications row."""
+    (resolve_paths().config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8"
+    )
     prep = json.loads(
         mcp.oh_bros_prepare(
             RUN,

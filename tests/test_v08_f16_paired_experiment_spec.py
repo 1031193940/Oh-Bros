@@ -131,10 +131,12 @@ e = collect_release_gate_evidence(run, p.runs_dir / rid, db)
 db.record_integration_verification(rid, integration_state_id=e["state_id"], spec_digest=e["spec_digest"],
                                    checks=[], passed=True)
 review, _ = db.prepare_task(run_id=rid, request_id="review", project_root=run["project_root"],
-    brief=TaskBrief(goal="review", role="verify_review", review_target="integration"),
+    brief=TaskBrief(goal="review", role="verify_review", review_target="integration",
+                    upstream_refs=["blind-integration-full.md"]),
     family="reviewer", agent_id="reviewer", model=None, effort=None)
 observed = {"family":"reviewer", "review_target":"integration", "integration_state_id":e["state_id"],
-            "spec_digest":e["spec_digest"], "review_policy_digest":e["review_policy_digest"], "review_verdict":"pass"}
+            "spec_digest":e["spec_digest"], "review_policy_digest":e["review_policy_digest"],
+            "review_verdict":"pass", "review_coverage_ok":True}
 with sqlite3.connect(p.db_path) as conn:
     conn.execute("UPDATE tasks SET state='succeeded',result_json=? WHERE task_id=?",
                  (json.dumps({"observed":observed}), review["task_id"]))

@@ -1155,7 +1155,7 @@ def test_apply_gate_rejects_stale_no_regression_proof_for_must_pass_check(tmp_pa
             return [{"task_id": "task-gate", "status": "merged"}]
 
         def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
-            return {"passed": True, "checks_json": self.checks_json}
+            return {"passed": True, "checks_json": self.checks_json, "created_at": "2026-01-01T00:00:00+00:00"}
 
         def get_effective_risk(self, _task_id: str, default_risk: str) -> str:
             return default_risk
@@ -1648,7 +1648,7 @@ def test_release_gate_rejects_json_false_must_pass_exit_code(tmp_path):
             return [{"task_id": "task-gate-bool", "status": "merged"}]
 
         def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
-            return {"passed": True, "checks_json": self.checks_json}
+            return {"passed": True, "checks_json": self.checks_json, "created_at": "2026-01-01T00:00:00+00:00"}
 
         def get_effective_risk(self, _task_id: str, default_risk: str) -> str:
             return default_risk
@@ -1854,6 +1854,7 @@ def test_r5_release_gate_changed_files_error_is_fatal(tmp_path, monkeypatch):
         def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
             return {
                 "passed": True,
+                "created_at": "2026-01-01T00:00:00+00:00",
                 "checks_json": json.dumps(
                     [{"id": "api", "cmd": "echo api", "passed": True, "exit_code": 0,
                       "verification_version": integrator.VERIFICATION_VERSION}]
@@ -2223,6 +2224,7 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
         def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
             return {
                 "passed": True,
+                "created_at": "2026-01-01T00:00:00+00:00",
                 "checks_json": json.dumps(
                     [{"id": "unit", "cmd": "echo ok", "passed": True, "exit_code": 0,
                       "verification_version": integrator.VERIFICATION_VERSION}]
@@ -4879,6 +4881,7 @@ def test_r11_apply_git_rejects_branch_tip_advance_after_release_gate(repo, monke
             risk="low",
             goal="blind review",
             review_target="integration",
+            upstream_refs=["blind-integration-full.md"],
         ),
         agent_id="codex",
         family="openai",
@@ -4896,8 +4899,11 @@ def test_r11_apply_git_rejects_branch_tip_advance_after_release_gate(repo, monke
                         "review_target": "integration",
                         "integration_state_id": gate_pre["state_id"],
                         "spec_digest": gate_pre["spec_digest"],
+                        "review_policy_digest": gate_pre["review_policy_digest"],
+                        "contract_sha256": gate_pre["contract_sha256"],
                         "family": "openai",
                         "review_verdict": "pass",
+                        "review_coverage_ok": True,
                     }
                 }
             ),
@@ -5767,6 +5773,7 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
             risk="low",
             goal="blind review",
             review_target="integration",
+            upstream_refs=["blind-integration-full.md"],
         ),
         agent_id="codex",
         family="openai",
@@ -5783,8 +5790,11 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
                         "review_target": "integration",
                         "integration_state_id": gate_pre["state_id"],
                         "spec_digest": gate_pre["spec_digest"],
+                        "review_policy_digest": gate_pre["review_policy_digest"],
+                        "contract_sha256": gate_pre["contract_sha256"],
                         "family": "openai",
                         "review_verdict": "pass",
+                        "review_coverage_ok": True,
                     }
                 }
             ),

@@ -239,6 +239,25 @@ def test_prepare_runner_integrator_spans_and_critical_path(
 
     merged = integrator.integrate_accepted_tasks(RUN, ledger=ledger, paths=paths)
     assert merged.merged_tasks == [task_id] and merged.verification_passed, merged
+    gate = integrator.collect_release_gate_evidence(ledger.get_run(RUN), paths.runs_dir / RUN, ledger)
+    rev, _ = ledger.prepare_task(
+        run_id=RUN, request_id="span-review", project_root=str(project_root),
+        brief=TaskBrief(
+            goal="blind review", role=TaskRole.VERIFY_REVIEW, review_target="integration",
+            upstream_refs=["blind-integration-full.md"],
+        ),
+        agent_id="reviewer", family="reviewer", model=None, effort=None,
+    )
+    rev_obs = {
+        "family": "reviewer", "review_target": "integration", "integration_state_id": gate["state_id"],
+        "spec_digest": gate["spec_digest"], "review_policy_digest": gate["review_policy_digest"],
+        "contract_sha256": gate["contract_sha256"], "review_verdict": "pass", "review_coverage_ok": True,
+    }
+    with ledger._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, result_json = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, json.dumps({"observed": rev_obs}), rev["task_id"]),
+        )
     applied = integrator.apply_run_to_main(RUN, mode="apply", ledger=ledger, paths=paths)
     assert applied["ok"], applied
     assert (project_root / "src/app.py").read_text().strip() == "VALUE = 2"
