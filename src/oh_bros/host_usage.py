@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -72,6 +73,18 @@ def _timestamp(value: Any) -> datetime | None:
         return None
 
 
+def _check_usage_lifecycle(ledger: Ledger, run_id: str, lifecycle_id: str) -> None:
+    from oh_bros.storage.sqlite_ledger import ConflictError
+
+    # Events can predate an explicit binding and already use the run ID as their lifecycle.
+    with ledger._tx() as conn:
+        if conn.execute(
+            "SELECT 1 FROM usage_events WHERE run_id=? AND lifecycle_id!=? LIMIT 1",
+            (run_id, lifecycle_id),
+        ).fetchone():
+            raise ConflictError("lifecycle_id_usage_split")
+
+
 def sync_antigravity_transcript_usage(
     ledger: Ledger, *, run_id: str, conversation_id: str, transcript_path: Path | str | None = None,
     lifecycle_id: str | None = None, phase_id: str = "orchestrate", after: str | None = None,
@@ -90,8 +103,8 @@ def sync_antigravity_transcript_usage(
     else:
         _validate_conversation_id(conversation_id)
         path = Path(transcript_path)
-    if not phase_id or not phase_id.strip() or not attribution or not attribution.strip():
-        raise ValueError("phase_id and attribution must be non-empty")
+    if not attribution or not attribution.strip():
+        raise ValueError("attribution must be non-empty")
     start, end = _timestamp(after), _timestamp(before)
     if ((after is not None and start is None) or (before is not None and end is None)
             or (start is not None and end is not None and start > end)):
@@ -100,18 +113,19 @@ def sync_antigravity_transcript_usage(
         raise ValueError("unsafe or missing transcript file")
 
     bound = run.get("lifecycle_id")
-    requested = lifecycle_id if lifecycle_id and lifecycle_id.strip() else None
-    if bound and requested and bound != requested:
+    lid = lifecycle_id if lifecycle_id is not None else (bound or run_id)
+    for key in (conversation_id, phase_id, lid):
+        if not isinstance(key, str) or not key or any(c.isspace() for c in key):
+            raise ValueError("usage event identifiers cannot be empty or contain whitespace")
+    if bound and bound != lid:
         raise ConflictError("run already belongs to another lifecycle")
-    lid = bound or requested or run_id
-    if record_v2 and any(c.isspace() for key in (conversation_id, phase_id, lid) for c in key):
-        raise ValueError("usage event identifiers cannot contain whitespace")
+    _check_usage_lifecycle(ledger, run_id, lid)
 
     totals = dict.fromkeys(("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "net_tokens"), 0)
     matched = recorded_host = recorded_v2 = duplicates = conflicts = incomplete = 0
-    with path.open("rb") as stream:
-        if requested and not bound:
-            ledger.set_run_lifecycle_id(run_id, requested)
+    with path.open("rb") as stream, closing(ledger._connect()) as conn:
+        if lifecycle_id is not None and not bound:
+            ledger.set_run_lifecycle_id(run_id, lid)
         for line in stream:
             if not line.endswith(b"\n"):
                 break
@@ -152,6 +166,13 @@ def sync_antigravity_transcript_usage(
                 source="antigravity_checkpoint" if event_type == "CHECKPOINT" else "antigravity_transcript",
             )
             if not status["recorded"] or status["conflict"]:
+                conflicts += 1
+                continue
+            # A replay can fill counters without changing the original attribution.
+            stored = conn.execute(
+                "SELECT attribution FROM host_usage WHERE run_id=? AND host_call_id=?", (run_id, call_id),
+            ).fetchone()
+            if stored is None or stored["attribution"] == "unattributed":
                 conflicts += 1
                 continue
             recorded_host += 1

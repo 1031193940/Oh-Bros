@@ -4570,7 +4570,9 @@ def _poll_host_transcript(
     """Consume complete JSONL records only. Persist counters and digests, never transcript text."""
     if not conversation_id.strip() or not transcript_path or not _host_transcript_polling_enabled(paths):
         return None
-    from oh_bros.host_usage import antigravity_host_call_id, build_antigravity_host_usage_event, transcript_reasoning
+    from oh_bros.host_usage import (
+        _check_usage_lifecycle, antigravity_host_call_id, build_antigravity_host_usage_event, transcript_reasoning,
+    )
     from oh_bros.storage.host_context import (
         load_conversation_cursor, record_checkpoint_invalidation, record_host_projection_bytes, save_conversation_cursor,
     )
@@ -4667,14 +4669,16 @@ def _poll_host_transcript(
             if not isinstance(created_at, str):
                 created_at = ""
             try:
-                if ledger is None:
+                if write_usage is None:
                     from oh_bros.storage.sqlite_ledger import Ledger
 
-                    ledger = Ledger(paths.db_path)
-                    write_usage = ledger.record_host_usage_checked
-                elif write_usage is None:
-                    # Injected writers retain the original API, which delegates to the checked write.
-                    write_usage = ledger.record_host_usage
+                    if ledger is None:
+                        ledger = Ledger(paths.db_path)
+                    # Some lightweight writers fabricate arbitrary methods on attribute lookup.
+                    checked = None
+                    if isinstance(ledger, Ledger) or "record_host_usage_checked" in dir(ledger):
+                        checked = getattr(ledger, "record_host_usage_checked", None)
+                    write_usage = checked if callable(checked) else ledger.record_host_usage
                 host_call_id = antigravity_host_call_id(conversation_id, step, created_at, event_type)
                 target, attribution = _resolve_host_billing_target(
                     paths, conversation_id=conversation_id, bound_run_ids=bound_run_ids,
@@ -4699,8 +4703,11 @@ def _poll_host_transcript(
                         if usage_v2:
                             get_run = getattr(ledger, "get_run", None)
                             run = get_run(target) if callable(get_run) else None
+                            lifecycle_id = (run or {}).get("lifecycle_id") or target
+                            if isinstance(ledger, Ledger):
+                                _check_usage_lifecycle(ledger, target, lifecycle_id)
                             ledger.record_usage_event_with_watermark(build_antigravity_host_usage_event(
-                                run_id=target, lifecycle_id=(run or {}).get("lifecycle_id") or target,
+                                run_id=target, lifecycle_id=lifecycle_id,
                                 conversation_id=conversation_id, step_index=step, host_call_id=host_call_id,
                                 input_tokens=inputs, cached_input_tokens=cached, output_tokens=outputs,
                                 reasoning_output_tokens=transcript_reasoning(event.get("thinking_tokens"), outputs),

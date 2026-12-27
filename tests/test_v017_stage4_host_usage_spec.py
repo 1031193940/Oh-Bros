@@ -105,6 +105,44 @@ def test_inclusive_filters_and_ownership(ledger, tmp_path):
             _sync(ledger, path, **window)
 
 
+@pytest.mark.parametrize("record_v2", [True, False])
+def test_late_lifecycle_binding_rejected_before_mutation(ledger, tmp_path, record_v2):
+    path = _write(tmp_path, _row(1), _row(2))
+    _sync(ledger, path, max_step=1)
+    before = ledger.get_run("first")["lifecycle_id"]
+    assert not before
+    with pytest.raises(ConflictError, match="^lifecycle_id_usage_split$"):
+        _sync(ledger, path, lifecycle_id="late", record_v2=record_v2)
+    assert ledger.get_run("first")["lifecycle_id"] == before
+    assert len(ledger.list_host_usage("first")) == 1
+    assert [row["lifecycle_id"] for row in ledger.list_usage_events("first")] == ["first"]
+
+
+def test_existing_binding_inconsistent_with_events_blocks_sync_and_poll(ledger, tmp_path):
+    _rollout(True)
+    path = _write(tmp_path, _row(1), _row(2))
+    _sync(ledger, path, max_step=1)
+    ledger.set_run_lifecycle_id("first", "different")
+    with pytest.raises(ConflictError, match="^lifecycle_id_usage_split$"):
+        _sync(ledger, path)
+    hooks_cmd._poll_host_transcript(resolve_paths(), conversation_id="conv", transcript_path=path,
+                                    bound_run_ids=["first"])
+    assert [row["lifecycle_id"] for row in ledger.list_usage_events("first")] == ["first"]
+
+
+def test_sync_excludes_frozen_unattributed_call(ledger, tmp_path):
+    path = _write(tmp_path, _row(1))
+    hooks_cmd._poll_host_transcript(resolve_paths(), conversation_id="conv", transcript_path=path,
+                                    bound_run_ids=["first", "second"])
+    assert ledger.list_host_usage("first")[0]["attribution"] == "unattributed"
+    result = _sync(ledger, path, attribution="manual")
+    assert result["matched"] == result["skipped_conflicts"] == 1
+    assert result["recorded_host_usage"] == result["recorded_usage_events"] == 0
+    assert not any(result["totals"].values())
+    assert ledger.list_host_usage("first")[0]["attribution"] == "unattributed"
+    assert not ledger.list_usage_events()
+
+
 def test_jsonl_incomplete_invalid_and_trailing_lines(ledger, tmp_path):
     missing = _row(1)
     del missing["cache_read_tokens"]
@@ -147,6 +185,21 @@ def test_invalid_sync_arguments(ledger, tmp_path):
         _sync(ledger, path.parent)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("lifecycle_id", "bad life"), ("lifecycle_id", "  "), ("lifecycle_id", ""),
+    ("conversation_id", "bad conv"), ("phase_id", "bad\tphase"),
+])
+def test_legacy_sync_rejects_invalid_identifiers_before_binding(ledger, tmp_path, field, value):
+    args = dict(conversation_id="conv", phase_id="plan", lifecycle_id="life")
+    args[field] = value
+    with pytest.raises(ValueError):
+        sync_antigravity_transcript_usage(
+            ledger, run_id="first", transcript_path=_write(tmp_path, _row(1)), record_v2=False, **args,
+        )
+    assert not ledger.get_run("first")["lifecycle_id"]
+    assert not ledger.list_host_usage("first")
+
+
 @pytest.mark.parametrize("parent", [True, False])
 def test_unsafe_paths(ledger, tmp_path, monkeypatch, parent):
     path = _write(tmp_path, _row(1))
@@ -174,11 +227,27 @@ def test_hook_rollout_and_sync_identity(ledger, tmp_path, enabled):
     assert event["source"] == "host" and event["reasoning_output_tokens"] == 4
 
 
+def test_hook_explicit_ledger_blocks_legacy_cross_run_conflict(ledger, tmp_path):
+    _rollout(True)
+    path = _write(tmp_path, _row(1), _row(2))
+    _sync(ledger, path, max_step=1, record_v2=False)
+    with ledger._tx(immediate=True) as conn:
+        conn.execute(
+            "INSERT INTO host_usage(run_id,host_call_id,created_at) "
+            "SELECT 'second',host_call_id,created_at FROM host_usage WHERE run_id='first'"
+        )
+    hooks_cmd._poll_host_transcript(resolve_paths(), conversation_id="conv", transcript_path=path,
+                                    bound_run_ids=["first"], ledger=ledger)
+    event, = ledger.list_usage_events()
+    assert event["run_id"] == "first" and event["event_id"].startswith("conv:2:")
+
+
+@pytest.mark.parametrize("checked", [True, False])
 @pytest.mark.parametrize("runs,status", [
     (["first", "second"], None), (["first"], {"recorded": False}),
     (["first"], {"recorded": True, "conflict": True}), (["first"], None),
 ])
-def test_hook_injected_writer_attribution_and_conflicts(ledger, tmp_path, runs, status):
+def test_hook_injected_writer_attribution_and_conflicts(ledger, tmp_path, runs, status, checked):
     writes, events = [], []
 
     def write(*args, **kwargs):
@@ -186,6 +255,9 @@ def test_hook_injected_writer_attribution_and_conflicts(ledger, tmp_path, runs, 
         return status
 
     writer = SimpleNamespace(record_host_usage=write, record_usage_event_with_watermark=events.append)
+    if checked:
+        writer.record_host_usage_checked = write
+        writer.record_host_usage = lambda *args, **kwargs: pytest.fail("bypassed checked writer")
     hooks_cmd._poll_host_transcript(resolve_paths(), conversation_id="conv", transcript_path=_write(tmp_path, _row(0)),
                                     bound_run_ids=runs, ledger=writer)
     assert len(writes) == 1
