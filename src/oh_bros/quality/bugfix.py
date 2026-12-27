@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from oh_bros.paths import resolve_paths
 from oh_bros.quality.bugfix_diagnosis import evaluate_diagnosis
+from oh_bros.quality.independence import collect_target_author_families, evaluate_reviewer_independence, normalize_family
 from oh_bros.recursion_guard import check_recursion_guard
 
 if TYPE_CHECKING:
@@ -42,38 +45,44 @@ def _confirmed_failure(proof: dict[str, Any]) -> bool:
 
 def _reviews(
     tasks: list[dict[str, Any]], writer: TaskExecutionResult, *, digest: str, review_digest: str,
-    spec_digest: str, contract_digest: str, policy_digest: str, decisions: dict[str, Any],
+    spec_digest: str, contract_digest: str, policy_digest: str, decisions: dict[str, Any], lineage_ids: set[str],
 ) -> tuple[list[dict[str, Any]], int]:
     """Use the engine's observed verdicts. Only attribution and proof come from the host."""
     from oh_bros.contracts import TaskBrief, TaskExecutionResult
 
+    authors = collect_target_author_families(tasks, target=writer.task_id)
     reviews = []
-    versions: dict[str, dict[str, int]] = {}
+    rounds: set[tuple[str, str, str]] = set()
     for task in tasks:
         if task["role"] != "verify_review":
             continue
         brief = TaskBrief.model_validate_json(task["brief_json"])
-        if brief.review_target != writer.task_id:
+        target = brief.review_target
+        if not target or target not in lineage_ids:
             continue
-        if task["state"] in {"prepared", "queued", "running", "interrupted", "needs_decision"}:
+        if target == writer.task_id and task["state"] in {"prepared", "queued", "running", "interrupted", "needs_decision"}:
             raise ValueError("Candidate review still pending")
         if not task["result_json"]:
             continue
         result = TaskExecutionResult.model_validate_json(task["result_json"])
         observed = result.observed
-        counts = versions.setdefault(observed.diff_sha256, {})
-        counts[observed.family] = counts.get(observed.family, 0) + 1
-        if observed.diff_sha256 != review_digest:
+        rounds.add((target, observed.diff_sha256, normalize_family(observed.family)))
+        if target != writer.task_id or observed.diff_sha256 != review_digest:
             continue
         # A replacement may supply missing coverage. Never drop unresolved evidence.
         if (task["state"] in {"superseded", "cancelled"} and not result.claimed.findings
                 and observed.review_verdict != "fail"):
             continue
+        if observed.review_target != writer.task_id:
+            raise ValueError("Candidate review target mismatch")
         qualified = (
             task["state"] in {"succeeded", "findings_logged", "accepted"}
             and result.attempt == task["attempt"] and result.task_id == task["task_id"]
-            and result.run_id == writer.run_id and observed.review_target == writer.task_id
-            and observed.family == task["family"] and observed.review_independence == "independent"
+            and result.run_id == writer.run_id
+            and evaluate_reviewer_independence(
+                task_family=task["family"], observed_family=observed.family, author_families=authors,
+                observed_independence=observed.review_independence, require_non_empty_authors=True,
+            ).independent
             and observed.review_coverage_ok is True and not brief.review_paths
             and observed.spec_digest == spec_digest and observed.contract_sha256 == contract_digest
             and observed.review_policy_digest == policy_digest
@@ -87,17 +96,33 @@ def _reviews(
             candidate_id=digest, family=observed.family, tier=task["tier"], effort=task["effort"],
             verdict=observed.review_verdict, coverage_ok=qualified, findings=findings,
         ))
-    return reviews, sum(max(counts.values()) for counts in versions.values())
+    return reviews, len(rounds)
+
+
+def _discard_git_delivery(root: Path, directory: Path, branch: str, base: str, raw: bytes) -> None:
+    """Only remove the staged worktree if it still contains exactly our changes."""
+    from oh_bros.workspace.bugfix_git import _NO_HOOKS
+    from oh_bros.workspace.snapshot_evidence import _DIFF_OPTIONS, _checked_worktree, _git, _git_revision
+
+    _checked_worktree(directory, root)
+    ref = f"refs/heads/{branch}"
+    if (_git_revision(directory) != base or _git(directory, "symbolic-ref", "HEAD").rstrip() != os.fsencode(ref)
+            or _git(directory, "ls-files", "--others", "--modified", "-z")
+            or _git(directory, "diff", *_DIFF_OPTIONS, "--cached", base, "--") != raw):
+        raise ValueError(f"Stale delivery changed during cleanup. Preserved for inspection: {directory}")
+    _git(root, *_NO_HOOKS, "worktree", "remove", "--force", "--", str(directory))
+    _git(root, *_NO_HOOKS, "update-ref", "-d", ref, base)
 
 
 def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
     from oh_bros.check_rules import compute_spec_digest
-    from oh_bros.contracts import TaskBrief, TaskExecutionResult, normalize_task_profile
+    from oh_bros.contracts import normalize_task_profile
     from oh_bros.quality.blind_review import compute_contract_sha256, compute_patch_diff_sha256
     from oh_bros.quality.bugfix_review import evaluate_bugfix_review
+    from oh_bros.quality.handoff import _read_patch_bytes_nofollow
     from oh_bros.quality.verifier import merge_effective_checks
-    from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families
-    from oh_bros.workspace.isolation import compute_workspace_diff_sha256, is_reparse_or_symlink
+    from oh_bros.storage.sqlite_ledger import Ledger
+    from oh_bros.workspace.isolation import compute_workspace_diff_sha256
     from oh_bros.workspace.project_contract import compute_review_policy_digest, load_project_contract
     from oh_bros.workspace.scope_lock import path_matches_any
     from oh_bros.workspace.snapshot_evidence import _is_safe_repo_rel, _sha256, _snapshot_diff
@@ -106,60 +131,53 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
     if not paths.db_path.is_file():
         raise ValueError("Missing Oh-Bros ledger")
     ledger = Ledger(paths.db_path)
-    row = ledger.get_task(request["task_id"])
-    if not row or row["state"] != "succeeded" or row["attempt"] != request["attempt"] or row["integrated"]:
+    evidence = ledger.bugfix_evaluation_snapshot(
+        request["task_id"], regression_test_paths=(), expected_check_ids=(),
+        load_contract=load_project_contract,
+        resolve_checks=lambda brief, contract: merge_effective_checks(
+            brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
+            allow_frozen_path_updates=brief.allow_frozen_path_updates,
+        )[0],
+    )
+    row, run = evidence["writer_row"], evidence["run_row"]
+    if row["attempt"] != request["attempt"]:
         raise ValueError("Expected the latest successful unintegrated writer attempt")
-    brief = TaskBrief.model_validate_json(row["brief_json"])
+    brief, writer = evidence["brief"], evidence["writer"]
     if brief.role != "implement" or brief.access != "write" or normalize_task_profile(brief.task_profile) != "bugfix":
         raise ValueError("A scoped bugfix writer is required")
-    writer = TaskExecutionResult.model_validate_json(row["result_json"])
     observed = writer.observed
-    run = ledger.get_run(row["run_id"])
-    if not run or writer.task_id != row["task_id"] or writer.run_id != run["run_id"]:
+    if writer.task_id != row["task_id"] or writer.run_id != run["run_id"]:
         raise ValueError("Candidate does not belong to this run")
     root = Path(run["project_root"])
     base = run.get("base_commit")
     if base and (request["diagnosis"]["baseline"] != base or row.get("base_commit_used") not in (None, "", base)):
         raise ValueError("Revalidate the diagnosis on the candidate base commit")
-    contract = load_project_contract(root)
-    checks, _ = merge_effective_checks(
-        brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
-        allow_frozen_path_updates=brief.allow_frozen_path_updates,
-    )
-    # Use the existing acceptance rules without issuing an accept (which would commit).
-    with ledger._tx() as conn:
-        task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (writer.task_id,)).fetchone()
-        if task is None or task["revision"] != row["revision"]:
-            raise ValueError("Writer changed during evaluation")
-        ledger._assert_accept_evidence(
-            conn, task, task_id=writer.task_id, feedback="",
-            regression_test_paths=contract.verification.regression_test_paths,
-            expected_check_ids=[check.id for check in checks if check.check],
-        )
     files = sorted(set(observed.diff_files + observed.untracked_files))
     if (not files or not observed.diff_sha256 or observed.scope_violations or observed.newly_failed_cases
             or any(not _is_safe_repo_rel(name) or not path_matches_any(name, brief.write_scope) for name in files)):
         raise ValueError("Missing, out-of-scope or regressing changes")
     run_dir = paths.runs_dir / writer.run_id
     patch = run_dir / "tasks" / writer.task_id / f"a{writer.attempt}" / "diff.patch"
-    if is_reparse_or_symlink(patch) or patch != Path(str(observed.diff_artifact_ref)):
+    if patch != Path(str(observed.diff_artifact_ref)):
         raise ValueError("Unexpected candidate artifact")
-    raw = patch.read_bytes()
+    raw = _read_patch_bytes_nofollow(patch, boundary=paths.runs_dir)
     digest = hashlib.sha256(raw).hexdigest()
     if not raw or request["patch_sha256"] != digest:
         raise ValueError("Changed candidate patch. Recheck minimality, tests and review.")
     # Blind review uses normalized text chunks. Delivery also pins the original bytes.
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     reviews, rounds = _reviews(
-        ledger.list_tasks(writer.run_id), writer, digest=digest, review_digest=compute_patch_diff_sha256(text, files),
+        evidence["all_run_tasks"], writer, digest=digest, review_digest=compute_patch_diff_sha256(text, files),
+        lineage_ids=set(evidence["lineage_ids"]),
         spec_digest=compute_spec_digest([brief]),
         contract_digest=compute_contract_sha256(root) or "none",
-        policy_digest=compute_review_policy_digest(contract, ledger.list_finding_adjudications(writer.run_id)),
+        policy_digest=compute_review_policy_digest(evidence["contract"], evidence["adjudications"]),
         decisions=request.get("decisions", {}),
     )
     result = evaluate_bugfix_review(
-        candidate_id=digest, risk=ledger.get_effective_risk(writer.task_id, observed.risk_effective or brief.risk),
-        authors=extract_task_author_families(row), reviews=reviews, changes=request.get("changes", {}),
+        candidate_id=digest, risk=evidence["effective_risk"],
+        authors=sorted(collect_target_author_families([row], target=writer.task_id)),
+        reviews=reviews, changes=request.get("changes", {}),
         changed_files=files, checks_passed=bool(observed.checks) and all(check.passed for check in observed.checks),
         verification=request.get("verification", {}), round_count=rounds,
         scope_growth=request.get("scope_growth", False), stop_reason=request.get("stop_reason", ""),
@@ -168,15 +186,30 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
     if not deliver or result["action"] != "deliver":
         return result
     delivery = request["delivery"]
+    fence = dict(run_id=writer.run_id, task_id=writer.task_id, expected_revision=row["revision"],
+                 expected_intent_revision=run["intent_revision"])
+    stale = "Writer or run intent changed during bugfix delivery"
     if base:
         from oh_bros.workspace.bugfix_git import deliver_git_fix
 
         destination = Path(delivery["destination"])
         if not destination.is_absolute():
             raise ValueError("Git destination must be an absolute path")
-        directory = deliver_git_fix(root, base_commit=base, reviewed_patch=patch, reviewed_sha256=digest,
-                                    branch=delivery["branch"], destination=destination,
-                                    expected_files=files, expected_content_sha256=observed.diff_sha256)
+        # The Git helper accepts a path. Never reopen the worker-controlled artifact.
+        with TemporaryDirectory() as scratch:
+            frozen = Path(scratch) / "reviewed.patch"
+            frozen.write_bytes(raw)
+            directory = deliver_git_fix(root, base_commit=base, reviewed_patch=frozen, reviewed_sha256=digest,
+                                        branch=delivery["branch"], destination=destination,
+                                        expected_files=files, expected_content_sha256=observed.diff_sha256)
+            committed = False
+            try:
+                committed = ledger.commit_bugfix_delivery_cas(**fence)
+                if not committed:
+                    raise ValueError(stale)
+            finally:
+                if not committed:
+                    _discard_git_delivery(root, directory, delivery["branch"], base, raw)
         result["delivery"] = {"directory": str(directory), "branch": delivery["branch"], "committed": False}
     else:
         from oh_bros.workspace.bugfix_perforce import deliver_p4_bugfix
@@ -192,10 +225,16 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
             before, after = _sha256(baseline / name), _sha256(snapshot / name)
             manifest[name] = {"baseline_sha256": before, "new_sha256": after,
                               "op": "add" if before is None else "delete" if after is None else "modify"}
-        receipt = deliver_p4_bugfix(root, snapshot, manifest, client_name=delivery["client"], moves=delivery.get("moves"))
-        result["delivery"] = receipt
-        if not receipt["ok"]:
-            result.update(action="stop", reasons=[receipt["error"]])
+        # Validate content after pinning the manifest that P4 will enforce on each file.
+        if compute_workspace_diff_sha256(snapshot, files) != observed.diff_sha256:
+            raise ValueError("Candidate snapshot changed after verification")
+        with ledger._bugfix_p4_lock(root, **fence):
+            receipt = deliver_p4_bugfix(root, snapshot, manifest, client_name=delivery["client"], moves=delivery.get("moves"))
+            result["delivery"] = receipt
+            if not receipt["ok"]:
+                result.update(action="stop", reasons=[receipt["error"]])
+            elif not ledger.commit_bugfix_delivery_cas(**fence):
+                result.update(action="stop", reasons=[stale])
     return result
 
 

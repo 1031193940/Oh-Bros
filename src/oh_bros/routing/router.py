@@ -34,6 +34,7 @@ from oh_bros.sandbox_rules import (
     get_configured_agent_sandbox_mode,
 )
 from oh_bros.paths import OhBrosPaths, resolve_paths
+from oh_bros.quality.independence import normalize_family
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
     account_breaker_key,
@@ -196,12 +197,17 @@ def _matches_selectors(option: ModelOption, brief: TaskBrief) -> bool:
 
 
 def _family_rejection(option: ModelOption, brief: TaskBrief) -> str | None:
-    family = option.family.strip().lower()
-    if family in {name.strip().lower() for name in brief.exclude_families}:
-        return f"excluded family '{option.family}' (cross-family independence)"
-    if brief.exclude_families and family in ("", "unknown"):
+    family = normalize_family(option.family)
+    if brief.exclude_families and not family:
         return "unknown family (cross-family independence cannot be verified)"
+    if family in map(normalize_family, brief.exclude_families):
+        return f"excluded family '{option.family}' (cross-family independence)"
     return None
+
+
+def _review_safety_override(brief: TaskBrief) -> bool:
+    return (brief.role == TaskRole.VERIFY_REVIEW and brief.risk != RiskLevel.CRITICAL
+            and bool((brief.safety_override_reason or "").strip()))
 
 
 def _is_timeout_probe(probe: ModeProbeResult | None) -> bool:
@@ -380,14 +386,7 @@ class Router:
             return f"credential={option.credential.value}"
         if option.credential == CredentialStatus.UNKNOWN and not allow_unknown:
             return "credential=unknown (channel requires verification)"
-        # CRITICAL cross-family exclusion is a hard safety boundary: an override_reason may never
-        # waive it (fail closed instead of falling back to an excluded family).
-        reviewer_override = (
-            brief.role == TaskRole.VERIFY_REVIEW
-            and brief.risk != RiskLevel.CRITICAL
-            and bool((brief.override_reason or "").strip())
-        )
-        if (reason := _family_rejection(option, brief)) and not reviewer_override:
+        if (reason := _family_rejection(option, brief)) and not _review_safety_override(brief):
             return reason
 
         channel = option.provider_channel
@@ -620,7 +619,7 @@ class Router:
                                 )
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason
-            if brief.role == TaskRole.VERIFY_REVIEW and override and brief.risk != RiskLevel.CRITICAL:
+            if _review_safety_override(brief):
                 independent = [item for item in eligible + below_candidates if not _family_rejection(item.option, brief)]
                 if independent:
                     eligible = [item for item in eligible if item in independent]

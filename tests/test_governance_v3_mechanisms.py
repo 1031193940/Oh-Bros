@@ -551,7 +551,10 @@ def test_review_pending_after_native_self_write_until_independent_workspace_revi
     _init_git_repo(repo)
     _env(tmp_path, monkeypatch)
     reviewer = tmp_path / "reviewer.py"
-    reviewer.write_text("print('## Status\\ndone\\n## Summary\\nLGTM\\n## Findings\\n- none')\n", encoding="utf-8")
+    reviewer.write_text(
+        "print('## Status\\ndone\\n## Summary\\nInspected src/other.py:1.\\nVerdict: pass\\n## Findings\\n- none')\n",
+        encoding="utf-8",
+    )
     _add_mock_agent(tmp_path, reviewer, "mock-rev", "fam_r")
 
     assert "review_pending" not in json.loads(

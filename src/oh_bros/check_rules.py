@@ -1,4 +1,4 @@
-"""Pure write-scope matching and acceptance-check evidence rules."""
+"""Pure write-scope, acceptance evidence and reviewer independence rules."""
 
 from __future__ import annotations
 
@@ -11,13 +11,16 @@ import os
 import posixpath
 import re
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import product
-from typing import Any
+from typing import Any, NamedTuple
 
-from oh_bros.contracts import AccessMode, TaskBrief, TaskState, CheckKind, CheckMode, ObservedCheckKind, VerificationCheckResult
+from oh_bros.contracts import (
+    AccessMode, CheckKind, CheckMode, FailureKind, ObservedCheckKind, TaskBrief, TaskRole, TaskState,
+    VerificationCheckResult,
+)
 
 _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
@@ -1549,3 +1552,121 @@ def compute_spec_digest(briefs: list[TaskBrief]) -> str:
         )
     canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def normalize_family(raw: object) -> str:
+    family = raw.strip().casefold() if isinstance(raw, str) else ""
+    return "" if family in {"unknown", "none"} else family
+
+
+def _families(values: Iterable[object]) -> frozenset[str]:
+    return frozenset(filter(None, map(normalize_family, [values] if isinstance(values, str) else values)))
+
+
+def _decode(raw: Any, kind: type) -> Any:
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            return kind()
+    return raw if isinstance(raw, kind) else kind()
+
+
+def extract_task_author_families(task_row: Mapping[str, Any]) -> list[str]:
+    brief = _decode(task_row.get("brief_json"), dict)
+    parsed = _decode(task_row.get("result_json"), dict)
+    sources = [_decode(task_row.get("author_families_json"), list), brief.get("carried_author_families")]
+    authors = {normalize_family(task_row.get("family"))}
+    # A completed attempt's number stays on the prepared row until the next claim.
+    if brief.get("handoff_mode") == "carry_diff" or (
+        task_row.get("state") not in ("prepared", "queued")
+        and (task_row.get("attempt") is None or parsed.get("attempt") == task_row.get("attempt"))
+    ):
+        observed = _decode(parsed.get("observed"), dict)
+        sources.append(observed.get("author_families"))
+        authors.add(normalize_family(observed.get("family")))
+    for source in sources:
+        if isinstance(source, (list, str)):
+            authors.update(_families(source))
+    return sorted(authors - {""})
+
+
+def collect_target_author_families(
+    tasks: Iterable[Mapping[str, Any]], *, target: str, merged_log_ids: Iterable[str] = (),
+    include_accepted_unintegrated: bool = True, host_native_family: str | None = None,
+) -> frozenset[str]:
+    workspace = target == "workspace_diff"
+    authors = set(_families([host_native_family])) if workspace else set()
+    merged = set(merged_log_ids)
+    for row in tasks:
+        tid = row.get("task_id")
+        brief = _decode(row.get("brief_json"), dict)
+        if workspace or target == "integration":
+            selected = (row.get("access") == "write" or brief.get("access") == "write") and (
+                row.get("integrated") or tid in merged or (workspace and row.get("agent_id") == "native:self")
+                or (include_accepted_unintegrated and row.get("state") == "accepted")
+            )
+        elif target.startswith("competing_group:"):
+            group = target.removeprefix("competing_group:").strip()
+            selected = bool(group) and group == (row.get("competing_group") or brief.get("competing_group"))
+        else:
+            selected = tid == target
+        if selected:
+            authors.update(extract_task_author_families(row))
+    return frozenset(authors)
+
+
+class IndependenceVerdict(NamedTuple):
+    independent: bool
+    reason: str
+    normalized_family: str
+
+
+_KNOWN_REVIEW_FAMILIES = {
+    "openai", "anthropic", "google", "deepseek", "xai", "zhipu",
+    "moonshot", "mistral", "meta", "qwen", "cohere", "amazon",
+}
+
+
+def evaluate_reviewer_independence(
+    *, task_family: object, observed_family: object, author_families: Iterable[str],
+    observed_independence: object = "independent", require_non_empty_authors: bool = False,
+    strict_family_match: bool = True, allow_legacy_alias: bool = False,
+) -> IndependenceVerdict:
+    family, observed = normalize_family(task_family), normalize_family(observed_family)
+    authors = _families(author_families)
+    reason = ""
+    if observed_independence != "independent":
+        reason = "degraded"
+    elif not family or (not observed and (strict_family_match or observed_family is not None)):
+        reason = "unknown_family"
+    elif require_non_empty_authors and not authors:
+        reason = "missing_authors"
+    elif family in authors or observed in authors:
+        reason = "author_family"
+    elif observed and observed != family and (
+        strict_family_match or not allow_legacy_alias or observed in _KNOWN_REVIEW_FAMILIES
+    ):
+        reason = "family_mismatch"
+    return IndependenceVerdict(not reason, reason, family)
+
+
+class RerouteExclusionPlan(NamedTuple):
+    hard_exclude: frozenset[str]
+    soft_avoid: frozenset[str]
+    persisted_exclude_families: frozenset[str]
+
+
+def plan_reroute_exclusions(
+    *, task_row: Mapping[str, Any], brief: TaskBrief, prev_failure_kind: str,
+    live_author_families: Iterable[str], reroute_agent: str = "auto",
+) -> RerouteExclusionPlan:
+    hard = _families(brief.exclude_families)
+    review = brief.role == TaskRole.VERIFY_REVIEW
+    if review:
+        hard |= _families(live_author_families)
+    channel_failure = prev_failure_kind in (FailureKind.RATE_LIMITED, FailureKind.QUOTA_EXHAUSTED, FailureKind.AUTH_EXPIRED)
+    soft = _families([task_row.get("family")]) - hard
+    if reroute_agent != "auto" or (review and channel_failure):
+        soft = frozenset()
+    return RerouteExclusionPlan(hard, soft, hard)

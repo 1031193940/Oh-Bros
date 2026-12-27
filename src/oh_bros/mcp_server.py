@@ -212,7 +212,6 @@ from oh_bros.storage.sqlite_ledger import (
     ConflictError,
     Ledger,
     compute_task_logged_state_digest,
-    extract_task_author_families,
 )
 from oh_bros.workspace.feature_partitioner import (
     ContractStageSpec,
@@ -248,12 +247,6 @@ from oh_bros.workspace.project_contract import (
     load_project_contract,
 )
 from oh_bros.workspace.project_root import resolve_logical_workspace_root
-
-try:
-    from oh_bros.discovery.engine import resolve_host_native_family
-except ImportError:  # Available after the independent discovery upgrade.
-    def resolve_host_native_family(paths: OhBrosPaths | None = None) -> tuple[str, str]:
-        return "google", "default"
 
 _MCPServer: Any
 try:
@@ -1627,9 +1620,6 @@ def _prepare_targeted_review(
                 run_id, str(proj), objective="", base_commit=base_commit,
                 logical_workspace_root=resolve_logical_workspace_root(proj, detected_root=detected_root),
             )
-            families = _native_write_families(ledger.list_tasks(run_id))
-            families.add(resolve_host_native_family(paths)[0].strip().casefold())
-            excl.extend(sorted(families.difference(excl)))
         pack = None
         if group_name is not None:
             pack, arena_meta_path = build_competing_group_blind_pack(
@@ -1697,7 +1687,8 @@ def _prepare_targeted_review(
         return _err(_safe_review_pack_error(exc))
     blind_pack_ref = str(pack.pack_path)
     upstream_refs.append(blind_pack_ref)
-    excl.extend(f for f in pack.implementer_families if f not in excl)
+    live = runner._live_review_authors(ledger, run_id, review_target, paths)
+    excl.extend(sorted((live | set(pack.implementer_families)).difference(excl)))
     brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
     info: dict[str, Any] = {"blind_review_pack": blind_pack_ref, "review_pack_mode": review_pack_mode}
     pack_state_id = getattr(pack, "integration_state_id", "")
@@ -2022,74 +2013,13 @@ def oh_bros_prepare_dag(
 # 3. oh_bros_status
 # ─────────────────────────────────────────────────────────────────────────────
 
-_REVIEW_PENDING_TARGETS = ("workspace_diff", "integration")
 _COMPLETED_STATES = (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value)
 # Review tasks can terminalize through `acknowledge_findings` (`findings_logged`); they still count
 # as completed for convergence rounds, Delta prior-review lookup, and pending-review tracking.
 _COMPLETED_REVIEW_STATES = (*_COMPLETED_STATES, TaskState.FINDINGS_LOGGED.value)
 
 
-def _result_completed_at(task: dict[str, Any]) -> str:
-    """`completed_at` of the task's last observed result ('' when absent / unreadable)."""
-    try:
-        res = json.loads(task.get("result_json") or "{}")
-        return str(res.get("completed_at") or "") if isinstance(res, dict) else ""
-    except (TypeError, ValueError, RecursionError):
-        return ""
-
-
-def _native_write_families(tasks: list[dict[str, Any]]) -> set[str]:
-    families = set()
-    for task in tasks:
-        family = str(task.get("family") or "").strip().casefold()
-        if family and task.get("agent_id") == "native:self":
-            raw_brief = task.get("brief_json")
-            if not isinstance(raw_brief, (str, bytes, bytearray)):
-                continue
-            try:
-                if TaskBrief.model_validate_json(raw_brief).access == AccessMode.WRITE:
-                    families.add(family)
-                    families.update(extract_task_author_families(task))
-            except (ValidationError, TypeError, ValueError):
-                continue
-    return families
-
-
-def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
-    """A completed native write needs a later review by a known, independent family."""
-    excluded = _native_write_families(tasks) | {"unknown", ""}
-    latest_self_write = ""
-    reviews_done: list[str] = []
-    for t in tasks:
-        raw_brief = t.get("brief_json")
-        if not isinstance(raw_brief, (str, bytes, bytearray)):
-            continue
-        try:
-            brief = TaskBrief.model_validate_json(raw_brief)
-        except (ValidationError, TypeError, ValueError):
-            continue
-        is_review = (
-            str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
-            and brief.review_target in _REVIEW_PENDING_TARGETS
-        )
-        # `findings_logged` is a completed review outcome, but never a completed write outcome.
-        completed_states = _COMPLETED_REVIEW_STATES if is_review else _COMPLETED_STATES
-        if str(t.get("state")) not in completed_states:
-            continue
-        if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
-            done_at = _result_completed_at(t) or str(t.get("updated_at") or "")
-            latest_self_write = max(latest_self_write, done_at)
-        elif (
-            is_review
-            and str(t.get("family") or "").strip().casefold() not in excluded
-        ):
-            reviews_done.append(_result_completed_at(t) or str(t.get("updated_at") or ""))
-    if not latest_self_write:
-        return None
-    if any(done_at > latest_self_write for done_at in reviews_done):
-        return None
-    return "workspace_diff"
-
+_review_pending = integrator._has_pending_native_review
 
 
 _dep_is_write = dep_is_write
@@ -2851,6 +2781,7 @@ def oh_bros_decide(
     tool_budget_mode: str | None = None,
     integration_mode: Literal["sync", "async"] = "sync",
     idempotency_key: str | None = None,
+    superseded_by: str | None = None,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel` |
     `acknowledge_findings` | `supersede`) with revision CAS.
@@ -2864,7 +2795,8 @@ def oh_bros_decide(
       or `carry_diff`). Channel outages (quota/auth/rate) swap to another healthy channel at the SAME tier;
       quality rework (`rework_reason` or `escalate_tier=true`) escalates `fast -> workhorse -> flagship`.
     - `acknowledge_findings`: closes a completed read-only task (review/explore/design) as `findings_logged`.
-    - `supersede`: terminal `superseded` outcome for a replaced task.
+    - `supersede` closes an unintegrated task. Pass `superseded_by` to link its same-run replacement.
+      Live dependents require a replacement or an audited `override_reason`.
     - `cancel`: terminal cancellation; accepts `failure_attribution="hang"` to record a liveness strike.
     For continue/reroute, tool_budget_mode selects adaptive, strict or disabled.
     Tool-budget overrides (`continue`/`reroute` only): `max_tool_calls` pins the next attempt's budget
@@ -2881,11 +2813,11 @@ def oh_bros_decide(
     (`same_root_cause_x2`) `continue` and a verbatim same-tier `reroute` are blocked (use `rework_reason`/tier
     escalation, change the spec, or cancel).
     `adjudicate_findings` records review findings (`finding_key`, `disposition`, `rationale`, optional
-    `severity`/`decided_by`) atomically after the decision commits.
+    `severity`/`decided_by`) in the same transaction as the decision.
     """
     return task_ops.decide_task_operation(
         run_id, task_id, revision, decision, feedback=feedback, reroute_agent=reroute_agent,
-        integration_mode=integration_mode, idempotency_key=idempotency_key,
+        integration_mode=integration_mode, idempotency_key=idempotency_key, superseded_by=superseded_by,
         handoff_mode=handoff_mode, rework_reason=rework_reason, escalate_tier=escalate_tier,
         override_reason=override_reason, defer_integration_verify=defer_integration_verify,
         failure_attribution=failure_attribution, verify_scope=verify_scope,
@@ -3364,8 +3296,6 @@ def oh_bros_report_submit(
     if brief.role == TaskRole.VERIFY_REVIEW:
         review_meta: dict[str, str] = {}
         pack_ref: Path | None = None
-        if brief.exclude_families and str(task_row["family"]).casefold() in {"", "unknown", *(s.casefold() for s in brief.exclude_families)}:
-            observed.review_independence = "degraded"
         if brief.review_target:
             reviews_dir = (run_dir / "reviews").resolve()
             for ref in brief.upstream_refs:
@@ -3500,6 +3430,7 @@ def oh_bros_report_submit(
                     observed.review_verdict = "fail"
                 elif any(receipt.verdict == "inconclusive" for receipt in receipts):
                     observed.review_verdict = "unverified"
+        runner._stamp_review_independence(ledger, task_row, brief, observed, paths)
 
     if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":
         # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.

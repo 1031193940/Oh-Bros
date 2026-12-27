@@ -127,9 +127,12 @@ def _accept(task_id: str) -> dict:
 def _task_dict(*, agent_id: str, family: str, role: TaskRole, access: AccessMode, completed_at: str,
                review_target: str | None = None) -> dict:
     brief = TaskBrief(goal="x", role=role, access=access, review_target=review_target)
+    result: dict = {"completed_at": completed_at}
+    if role == TaskRole.VERIFY_REVIEW:
+        result["observed"] = {"family": family, "review_verdict": "pass"}
     return {"state": TaskState.SUCCEEDED.value, "agent_id": agent_id, "family": family,
             "role": role.value, "brief_json": brief.model_dump_json(),
-            "result_json": json.dumps({"completed_at": completed_at}), "updated_at": completed_at}
+            "result_json": json.dumps(result), "updated_at": completed_at}
 
 
 # ── AC1-1: native prepare isolation + pre-report accept gate ────────────────

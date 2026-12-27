@@ -31,6 +31,7 @@ from oh_bros.workspace.isolation import (
     WorkspaceObservation,
     WorkspaceSnapshotError,
     _CREATE_NO_WINDOW,
+    _PORTAL_EXCLUDE,
     _diff_line_counts,
     _env_int,
     _is_excluded,
@@ -41,7 +42,9 @@ from oh_bros.workspace.isolation import (
     _strip_extended_fs_prefix,
     _win32_final_path_for_fd,
     copy_tree_without_links,
+    is_portal_path,
     is_reparse_or_symlink,
+    portal_violations,
     preflight_snapshot_budget,
     scan_reparse_points,
 )
@@ -652,6 +655,8 @@ def _compute_bounded_workspace_diff_sha256(
     norm_paths = sorted({_normalize_bounded_rel(p) for p in digest_paths if _normalize_bounded_rel(p)})
     rem = remaining_bytes
     for rel in norm_paths:
+        if is_portal_path(rel):
+            continue
         parts = rel.split("/")
         if not rel or any(p in ("", ".", "..") for p in parts):
             kind, token = "invalid", "<invalid>"
@@ -781,7 +786,7 @@ def _observe_bounded_non_git_workspace(
                 obs.added_lines += add_n
                 obs.removed_lines += rem_n
     for rel in before:
-        if rel not in after:
+        if rel not in after and not is_portal_path(rel):
             obs.diff_files.append(rel)
             if eff_baseline_dir is not None:
                 before_bytes, bn = _read_regular_file_bytes_bounded(
@@ -912,8 +917,12 @@ def _resolve_non_git_integration_snapshot(
 
 
 def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
+    if portal_violations(work):
+        raise WorkspaceSnapshotError("Unsafe self-check portal")
     chunks = []
     for name in sorted(names):
+        if is_portal_path(name):
+            continue
         old, new = snapshot / name, work / name
         before = old.read_bytes() if old.is_file() else b""
         after = new.read_bytes() if new.is_file() else b""
@@ -1149,7 +1158,7 @@ def _write_git_diff(worktree: Path, patch_path: Path, *refs: str, index: Path | 
     patch_path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=patch_path.parent) as scratch:
         output = Path(scratch).resolve() / "diff"
-        _git(worktree, "diff", *_DIFF_OPTIONS, f"--output={output}", *refs, "--", index=index)
+        _git(worktree, "diff", *_DIFF_OPTIONS, f"--output={output}", *refs, "--", _PORTAL_EXCLUDE, index=index)
         output.replace(patch_path)
     return patch_path.stat().st_size > 0
 
@@ -1159,11 +1168,13 @@ def export_task_patch_git(
     exclude_paths: tuple[str, ...] = (),
 ) -> bool:
     """Atomically export a byte-exact patch, including new/deleted files. Return whether it is nonempty."""
+    if portal_violations(task_wt):
+        raise WorkspaceSnapshotError("Unsafe self-check portal")
     if _git_revision(task_wt) != base_commit:
         raise ValueError(f"Task worktree HEAD differs from run base {base_commit}: {task_wt}")
     def in_scope(name: bytes) -> bool:
         path = os.fsdecode(name)
-        return path not in exclude_paths and _matches_scope(path, write_scope or [])
+        return not is_portal_path(path) and path not in exclude_paths and _matches_scope(path, write_scope or [])
 
     # Preserve staged modes and explicitly added ignored files. All staging below uses the copy.
     with TemporaryDirectory() as scratch:
@@ -1533,17 +1544,20 @@ ENV_MANAGED_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-t
 
 def tree_fingerprint(root: Path) -> str:
     """Content fingerprint of a non-Git tree (hydration-managed dirs and links excluded)."""
+    if portal_violations(root):
+        raise WorkspaceSnapshotError("Unsafe self-check portal")
     hasher = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
         dirnames[:] = sorted(
             d for d in dirnames
             if d not in ENV_MANAGED_DIRS and d not in ("__pycache__", ".pytest_cache")
+            and not (dp == root and is_portal_path(d))
             and not is_reparse_or_symlink(dp / d)
         )
         for f in sorted(filenames):
             full = dp / f
-            if is_reparse_or_symlink(full) or f.endswith((".pyc", ".pyo")):
+            if (dp == root and is_portal_path(f)) or is_reparse_or_symlink(full) or f.endswith((".pyc", ".pyo")):
                 continue
             try:
                 digest = hashlib.sha256(full.read_bytes()).hexdigest()

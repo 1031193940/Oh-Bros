@@ -1727,9 +1727,9 @@ def _next_liveness_record(
     *,
     key: str,
     task_id: str,
-    failure_kind: FailureKind,
-    reason: str,
-    cooldown_s: float,
+    failure_kind: FailureKind = FailureKind.IDLE_TIMEOUT,
+    reason: str = "",
+    cooldown_s: float = 300.0,
 ) -> tuple[CircuitBreakerRecord, bool]:
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()

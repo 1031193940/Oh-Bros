@@ -132,6 +132,87 @@ def detect_git_repo(project_root: Path) -> tuple[bool, Path | None, str | None]:
 
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+SELFCHECK_PORTAL_DIRNAME = ".oh-bros-portal"
+_PORTAL_EXCLUDE = (":(exclude,top,icase)" if IS_WINDOWS else ":(exclude,top)") + SELFCHECK_PORTAL_DIRNAME
+
+
+def is_portal_path(rel: str) -> bool:
+    # A backslash is a literal filename character on POSIX.
+    path = rel.replace("\\", "/").casefold() if IS_WINDOWS else rel
+    while path.startswith("./"):
+        path = path[2:]
+    return path.partition("/")[0] == SELFCHECK_PORTAL_DIRNAME
+
+
+@contextmanager
+def _portal_dir_fd(path: Path, parent: int | None = None) -> Iterator[int | None]:
+    """Pin each untrusted directory for the duration of child operations."""
+    if sys.platform != "win32":
+        fd = os.open(path if parent is None else path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+        return
+    import ctypes
+
+    # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT, deny rename/deletion.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel.CreateFileW(str(path), 0, 1, None, 3, 0x02200000, None))
+    if handle.value == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if is_reparse_or_symlink(path) or not stat.S_ISDIR(path.lstat().st_mode):
+            raise OSError("Redirected portal directory")
+        yield None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def portal_violations(root: Path, *, scrub: bool = False) -> list[str]:
+    """Inspect the reserved tree, including hidden/ignored entries. Never descend through links."""
+    violations: set[str] = set()
+
+    def visit(path: Path, parent: int | None = None) -> None:
+        rel = path.relative_to(root).as_posix()
+        name = path if parent is None else Path(path.name)
+        try:
+            st = os.lstat(name, dir_fd=parent)
+        except FileNotFoundError:
+            return
+        linked = stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+        if linked:
+            violations.add(rel)
+        elif stat.S_ISDIR(st.st_mode):
+            with _portal_dir_fd(path, parent) as fd:
+                for child in os.listdir(path if fd is None else fd):
+                    visit(path / child, fd)
+        elif rel == SELFCHECK_PORTAL_DIRNAME or not stat.S_ISREG(st.st_mode):
+            violations.add(rel)
+        if scrub:
+            if stat.S_ISDIR(st.st_mode):
+                os.rmdir(name, dir_fd=parent)
+            else:
+                if sys.platform == "win32" and not linked and not st.st_mode & stat.S_IWRITE:
+                    if st.st_nlink != 1:
+                        raise OSError("Shared read-only portal file")
+                    if os.chmod in os.supports_follow_symlinks:
+                        os.chmod(path, stat.S_IWRITE, follow_symlinks=False)
+                    else:  # Python 3.12 lacks no-follow chmod on Windows.
+                        import ctypes
+
+                        if not ctypes.windll.kernel32.SetFileAttributesW(str(path), stat.FILE_ATTRIBUTE_NORMAL):
+                            raise OSError("Cannot clear portal read-only attribute")
+                os.unlink(name, dir_fd=parent)
+
+    try:
+        if is_reparse_or_symlink(root):
+            return [SELFCHECK_PORTAL_DIRNAME]
+        visit(root / SELFCHECK_PORTAL_DIRNAME)
+    except (OSError, RecursionError, NotImplementedError):
+        violations.add(SELFCHECK_PORTAL_DIRNAME)
+    return sorted(violations)
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
@@ -383,7 +464,7 @@ def scan_reparse_points(
         if allowed_identities is not None
         else None
     )
-    violations: list[str] = []
+    violations = portal_violations(root)
     try:
         os.lstat(root)
     except FileNotFoundError:
@@ -399,6 +480,8 @@ def scan_reparse_points(
             rel_parts = () if dp == root else dp.relative_to(root).parts
             keep_dirs: list[str] = []
             for d in list(dirnames):
+                if not rel_parts and is_portal_path(d):
+                    continue
                 full = dp / d
                 is_link = is_reparse_or_symlink(full)
                 if d == ".git" and not is_link:
@@ -415,6 +498,8 @@ def scan_reparse_points(
                 keep_dirs.append(d)
             dirnames[:] = keep_dirs
             for fn in filenames:
+                if not rel_parts and is_portal_path(fn):
+                    continue
                 full = dp / fn
                 if is_reparse_or_symlink(full):
                     rel = "/".join((*rel_parts, fn))
@@ -442,6 +527,8 @@ def scan_reparse_points(
         with os.scandir(dp) as scanner:
             entries = sorted(scanner, key=lambda e: e.name)
         for de in entries:
+            if not rel_parts and is_portal_path(de.name):
+                continue
             try:
                 st = de.stat(follow_symlinks=False)
             except FileNotFoundError:
@@ -641,6 +728,7 @@ def _snapshot_directory_hashes_fd(root_fd: int, *, paths: Sequence[str] | None =
             parts = tuple(p for p in base.split("/") if p)
             if (
                 not parts
+                or is_portal_path(base)
                 or any(p in (".", "..") or "\\" in p or "\0" in p for p in parts)
                 or any(p in _SNAPSHOT_SKIP_TOP for p in parts[:-1])
             ):
@@ -680,6 +768,8 @@ def _snapshot_directory_hashes_fd(root_fd: int, *, paths: Sequence[str] | None =
                     raise
                 names = []
             for name in names:
+                if not prefix and is_portal_path(name):
+                    continue
                 try:
                     st = os.lstat(name, dir_fd=dir_fd)
                 except OSError as error:
@@ -752,7 +842,7 @@ def snapshot_directory_hashes(root: Path, *, paths: Sequence[str] | None = None)
         walked: list[str] = []
         for raw in patterns:
             base, directory = _pattern_base(normalize_pattern(raw))
-            if "\0" in base:
+            if "\0" in base or is_portal_path(base):
                 continue
             actual = _ondisk_parts(root, base)
             if actual is None:
@@ -805,13 +895,15 @@ def snapshot_directory_hashes(root: Path, *, paths: Sequence[str] | None = None)
         rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
         for d in list(dirnames):
             child = d if not rel_dir else f"{rel_dir}/{d}"
-            if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d) or (
+            if is_portal_path(child) or d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d) or (
                 (not unbounded) and not _dir_could_match_paths(child, patterns)
             ):
                 dirnames.remove(d)
         for f in filenames:
             full = dp / f
             rel = full.relative_to(root).as_posix()
+            if is_portal_path(rel):
+                continue
             if not unbounded and not path_matches_any(rel, patterns):
                 continue
             if is_reparse_or_symlink(full):
@@ -921,7 +1013,7 @@ def _is_excluded(
 ) -> bool:
     name_cmp = name.casefold() if IS_WINDOWS else name
     rel_cmp = rel_posix.casefold() if IS_WINDOWS else rel_posix
-    if include_builtins and is_top and name_cmp in _SNAPSHOT_SKIP_TOP:
+    if include_builtins and is_top and (name_cmp in _SNAPSHOT_SKIP_TOP or name_cmp == SELFCHECK_PORTAL_DIRNAME):
         return True
     # Secrets stay excluded even when the caller suppresses built-in cache names.
     if is_secret_filename(name) or (include_builtins and name_cmp == "__pycache__"):
@@ -2461,6 +2553,8 @@ def compute_workspace_diff_sha256(work_dir: Path, touched_files: list[str]) -> s
     hasher = hashlib.sha256()
     norm_paths = sorted({_normalize_rel_path(p) for p in touched_files if _normalize_rel_path(p)})
     for rel in norm_paths:
+        if is_portal_path(rel):
+            continue
         kind, token = _describe_workspace_entry(work_dir, rel)
         rel_bytes = rel.encode("utf-8")
         hasher.update(f"{len(rel_bytes)}:".encode("ascii"))
@@ -2482,7 +2576,7 @@ def compute_diff_budget_stats(
     baseline_dir: Path | None = None,
 ) -> tuple[int, int, int]:
     """Compute `(non_test_lines, total_lines, total_files)` for the supplied `touched_files` list."""
-    norm_touched = sorted({_normalize_rel_path(p) for p in touched_files if _normalize_rel_path(p)})
+    norm_touched = sorted({_normalize_rel_path(p) for p in touched_files if _normalize_rel_path(p) and not is_portal_path(p)})
     if not norm_touched:
         return 0, 0, 0
 
@@ -2578,7 +2672,7 @@ def observe_workspace_changes(
             obs.head_moved = True
 
         # Tracked diff normalized for Windows CRLF; unquoted UTF-8 paths, no rename folding
-        diff_res = _run_git(ws.work_dir, [*_QUOTE_OFF, "diff", "--ignore-cr-at-eol", "--no-renames", ws.base_commit])
+        diff_res = _run_git(ws.work_dir, [*_QUOTE_OFF, "diff", "--ignore-cr-at-eol", "--no-renames", ws.base_commit, "--", _PORTAL_EXCLUDE])
         obs.diff_text = diff_res.stdout or ""
         numstat = _run_git(
             ws.work_dir,
@@ -2589,6 +2683,8 @@ def observe_workspace_changes(
             raise RuntimeError(f"git diff --numstat failed (rc={numstat.returncode}): {detail}")
         seen: set[str] = set()
         for a, r, fname in _parse_numstat_z(numstat.stdout or ""):
+            if is_portal_path(fname):
+                continue
             if fname not in seen:
                 seen.add(fname)
                 obs.diff_files.append(fname)
@@ -2603,7 +2699,7 @@ def observe_workspace_changes(
             detail = (status_res.stderr or status_res.stdout or "").strip()
             raise RuntimeError(f"git status failed (rc={status_res.returncode}): {detail}")
         for xy, path in _parse_porcelain_z(status_res.stdout or ""):
-            if xy == "??" and path:
+            if xy == "??" and path and not is_portal_path(path):
                 norm_path = path.replace("\\", "/")
                 if norm_path == ".oh-bros-cargo-target" or norm_path.startswith(".oh-bros-cargo-target/"):
                     continue
@@ -2634,7 +2730,7 @@ def observe_workspace_changes(
                     obs.added_lines += add_n
                     obs.removed_lines += rem_n
         for rel in before:
-            if rel not in after:
+            if rel not in after and not is_portal_path(rel):
                 obs.diff_files.append(rel)
                 if eff_baseline_dir is not None:
                     before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)

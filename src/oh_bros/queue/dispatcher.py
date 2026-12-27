@@ -23,6 +23,8 @@ from typing import Any
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 from oh_bros.quality.blind_review import compute_live_workspace_diff_sha256
+from oh_bros.quality.independence import collect_target_author_families, evaluate_reviewer_independence
+from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.queue.ag_bridge import (
     Binding,
     BridgeError,
@@ -54,7 +56,6 @@ from oh_bros.storage.mission_view import build_human_decisions_projection
 from oh_bros.storage.sqlite_ledger import (
     ConflictError,
     Ledger,
-    extract_task_author_families,
     normalize_project_root,
     pid_is_alive,
     validate_run_id,
@@ -1253,12 +1254,10 @@ def compute_reviewed_isolation_baseline(
 
 
 def _integrated_authors(tasks: list[Row]) -> set[str]:
-    return {
-        family
-        for task in tasks
-        if task["integrated"] and task["state"] not in {"cancelled", "superseded"} and _access(task) == "write"
-        for family in extract_task_author_families(task)
-    }
+    return set(collect_target_author_families(
+        (task for task in tasks if task["state"] not in {"cancelled", "superseded"}),
+        target="integration", include_accepted_unintegrated=False,
+    ))
 
 
 def _after_applied(task: Row, run: Row) -> bool:
@@ -1281,7 +1280,7 @@ def _workspace_review(
     receipt = _runtime(ledger, row, "workspace-review")
     saved = json.loads(receipt.read_bytes()) if receipt.exists() else {}
     snapshot = _runtime(ledger, row, "workspace-review-snapshot") if row["base_fingerprint"].startswith("p4:") else None
-    host = {"", "unknown", resolve_host_native_family(_paths(ledger))[0].casefold()}
+    host = {resolve_host_native_family(_paths(ledger))[0]}
     applied_runs = [r for r in runs if _writer(r) and r["applied_state"] == "applied"]
     applied = [r["run_id"] for r in applied_runs]
     applied_set = frozenset(applied)
@@ -1300,8 +1299,10 @@ def _workspace_review(
                 or task["state"] not in {"succeeded", "findings_logged", "accepted"}
                 or task["agent_id"].startswith("native:")
                 or task.get("executor") == "native"
-                or json.loads(task["brief_json"]).get("review_paths")
             ):
+                continue
+            brief = json.loads(task["brief_json"])
+            if brief.get("review_paths") or has_delta_pack(brief.get("upstream_refs") or []):
                 continue
             obs = _observed(task)
             if (
@@ -1319,9 +1320,19 @@ def _workspace_review(
         candidates, key=lambda c: (c[0].get("task_seq") or 0, c[0]["created_at"], c[0].get("row_seq") or 0), reverse=True,
     ):
         proof = [task["task_id"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
-        families = {task["family"].casefold(), str(obs.get("family", task["family"])).casefold()}
-        if saved.get("proof") == proof:
-            if families & pinned_excluded or not pinned <= applied_set:
+        saved_review = saved.get("proof") == proof
+        excluded = pinned_excluded if saved_review else live_excluded
+        if not saved_review and run["applied_state"] not in {"applied", "rolled_back"}:
+            excluded = excluded | _integrated_authors(run["tasks"][:index])
+        eligibility = evaluate_reviewer_independence(
+            task_family=task.get("family"),
+            observed_family=(obs["family"] or "") if "family" in obs else None,
+            author_families=excluded,
+            observed_independence=obs.get("review_independence", "independent"),
+            strict_family_match=False, allow_legacy_alias=False,
+        )
+        if saved_review:
+            if not eligibility.independent or not pinned <= applied_set:
                 return None
             exact_current = fp == saved["fp"] and pinned == applied_set
             if not (allow_previous or exact_current):
@@ -1337,10 +1348,7 @@ def _workspace_review(
                     superseded_runs=pinned, applied_runs=pinned, stop_index=int(saved.get("stop_index", 0)),
                 )
             return None
-        if families & live_excluded or (
-            run["applied_state"] not in {"applied", "rolled_back"}
-            and families & _integrated_authors(run["tasks"][:index])
-        ):
+        if not eligibility.independent:
             continue
         if not all(_after_applied(task, r) for r in applied_runs):
             return None

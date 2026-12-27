@@ -20,6 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from oh_bros.check_rules import resolve_check_mode
 from oh_bros.contracts import AcceptanceCriterion, FileDelivery, TaskBrief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import (
@@ -31,7 +32,7 @@ from oh_bros.workspace.isolation import (
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, path_matches_pattern
 
-_PACK_FORMAT_VERSION = "v3"
+_PACK_FORMAT_VERSION = "v4"
 _IGNORED_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"})
 _IGNORED_DIRS_LOWER = frozenset(d.lower() for d in _IGNORED_DIRS)
 _JS_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
@@ -784,7 +785,8 @@ def _render_sections(
             command = f"`{check.get('cmd') or ''}`"
             if omit_grading_check_ids and check["id"] in omit_grading_check_ids:
                 command = "(see Acceptance Criteria)"
-            rubric.append(f"- `{check['id']}` ({check.get('mode') or 'must_pass'}): {command}")
+            mode = resolve_check_mode(str(check["id"]), check.get("mode") or None)
+            rubric.append(f"- `{check['id']}` ({mode}): {command}")
     if baseline_excerpts:
         rubric.append("### Baseline Excerpts")
         rubric.extend(
@@ -959,7 +961,10 @@ def build_context_pack(
     """
     _ = contract
     work_resolved = work_dir.resolve()
-    grading_checks = [{"id": str(c.id), "mode": str(c.mode or ""), "cmd": str(c.check or "")} for c in (all_checks or [])]
+    grading_checks = [
+        {"id": str(c.id), "mode": resolve_check_mode(str(c.id), c.mode), "cmd": str(c.check or "")}
+        for c in (all_checks or [])
+    ]
     baseline_dict: dict[str, Any] = {str(k): dict(v) for k, v in (baseline_map or {}).items()}
     scope = list(allowed_paths or ())
 

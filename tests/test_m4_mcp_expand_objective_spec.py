@@ -454,8 +454,11 @@ def _raw_task(
     agent_id: str,
     updated_at: str,
     completed_at: str | None = None,
+    observed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    result = {"completed_at": completed_at} if completed_at is not None else {}
+    result: dict[str, Any] = {"completed_at": completed_at} if completed_at is not None else {}
+    if observed is not None:
+        result["observed"] = observed
     return {
         "task_id": task_id,
         "state": state,
@@ -498,6 +501,10 @@ def test_findings_logged_review_clears_pending_review() -> None:
         "t-review", review_brief, state=TaskState.FINDINGS_LOGGED.value,
         family="reviewer", agent_id="reviewer-a", updated_at="2024-01-02T00:00:00Z",
         completed_at="2024-01-02T00:00:00Z",
+        observed={
+            "family": "reviewer", "review_verdict": "pass",
+            "review_coverage_ok": True, "review_independence": "independent",
+        },
     )
     assert mcp._review_pending([write_row, review_row]) is None
 

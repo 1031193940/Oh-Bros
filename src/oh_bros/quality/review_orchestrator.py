@@ -32,6 +32,7 @@ from oh_bros.contracts import (
     ParsedFinding,
     RiskLevel,
 )
+from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family as _normalized_family
 from oh_bros.quality.review_pack_meta import (
     build_delta_rereview_pack as build_delta_rereview_pack,
     is_safe_criterion_id,
@@ -226,10 +227,6 @@ def should_dispatch_blind_review(observed: ObservedReport) -> tuple[bool, str]:
     return True, ""
 
 
-def _normalized_family(value: str) -> str:
-    return str(value or "").strip().casefold()
-
-
 def _health_ok(agent: AgentRecord) -> bool:
     raw: Any = getattr(agent.health, "value", agent.health)
     return str(raw or "").strip().lower() not in _BAD_HEALTH
@@ -320,14 +317,11 @@ def plan_review_dispatch(
         latency = _observed_latency(agent.agent_id, observed_latencies_s)
         for option in options:
             opt_family = _option_family(agent, option)
-            if not opt_family or opt_family == "unknown":
-                excluded.add("unknown")
-                continue
-            if opt_family in authors:
-                excluded.add(opt_family)
-                continue
-            if not agent_ok:
-                excluded.add(opt_family)
+            verdict = evaluate_reviewer_independence(
+                task_family=opt_family, observed_family=opt_family, author_families=authors,
+            )
+            if not agent_ok or not verdict.independent:
+                excluded.add(opt_family or "unknown")
                 continue
             eligible.append((agent, option, opt_family, latency))
 

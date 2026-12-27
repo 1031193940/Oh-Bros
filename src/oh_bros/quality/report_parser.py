@@ -480,12 +480,12 @@ def render_worker_prompt(
         context_pack_markdown = _evidence_pack(context_pack_markdown, brief, evidence_manifest, protected_paths, sent)
         if delivered_manifest_out is not None:
             delivered_manifest_out[:] = sent
-    if selfcheck_receipts_enabled and brief.access == AccessMode.WRITE and attempt_dir is not None:
+    if selfcheck_receipts_enabled and brief.access == AccessMode.WRITE:
         lines.append(
-            f"Optional host self-check (max 4 requests by default). Only for this handshake, create "
-            f"`{attempt_dir / 'SELFCHECK_REQUEST'}` with a monotonically increasing seq starting at 1. "
-            f"Pause writes and wait for the matching seq in `{attempt_dir / 'selfcheck_result.json'}` "
-            "before continuing. The host assigns seq in request order. Skip if the sandbox denies access."
+            "Optional host self-check (max 4 requests by default). Inside your cwd, create "
+            "`.oh-bros-portal/` if needed and touch `.oh-bros-portal/SELFCHECK_REQUEST`. "
+            "Pause writes until `.oh-bros-portal/selfcheck_latest.json` shows the next host-assigned seq "
+            "(starting at 1), then read its result_file inside `.oh-bros-portal/` before continuing."
         )
     targeted_review = brief.role == TaskRole.VERIFY_REVIEW and bool((brief.review_target or "").strip())
     finding_kind = "bug"

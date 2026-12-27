@@ -440,9 +440,11 @@ def test_router_marks_review_independence_degraded_under_override() -> None:
     )
     forced = TaskBrief(
         goal="Review despite missing family", role=TaskRole.VERIFY_REVIEW, access=AccessMode.READ_ONLY,
-        risk=RiskLevel.LOW, tier="workhorse", exclude_families=["openai"], override_reason="cross-family unavailable",
+        risk=RiskLevel.LOW, tier="workhorse", exclude_families=["openai"], safety_override_reason="cross-family unavailable",
         agent="reviewer",
     )
+    ordinary = forced.model_copy(update={"safety_override_reason": None, "override_reason": "cross-family unavailable"})
+    assert _router().route(ordinary, [reviewer]).selected_agent is None
     decision = _router().route(forced, [reviewer])
     assert decision.selected_agent is not None
     assert decision.review_independence == "degraded"
@@ -454,7 +456,7 @@ def test_router_marks_review_independence_degraded_under_override() -> None:
             "model_options": [opt.model_copy(update={"family": "deepseek"}) for opt in base_indep.model_options],
         }
     )
-    clean = forced.model_copy(update={"agent": "reviewer-2", "override_reason": None})
+    clean = forced.model_copy(update={"agent": "reviewer-2", "safety_override_reason": None})
     clean_decision = _router().route(clean, [independent])
     assert clean_decision.selected_agent is not None
     assert clean_decision.review_independence == "independent"

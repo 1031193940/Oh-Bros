@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from oh_bros.contracts import RiskLevel
+from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family
 from oh_bros.quality.review_orchestrator import evaluate_review_convergence
 from oh_bros.routing.ratchet import check_delivery_gate
 
@@ -62,17 +63,20 @@ def evaluate_bugfix_review(
     families = []
     verdicts = []
     efforts = ("xhigh", "max") if effective_risk == RiskLevel.CRITICAL else ("high", "xhigh", "max")
-    author_families = {_text(author).casefold() for author in authors}
     unresolved_finding = False
-    incomplete_review = not author_families or bool(author_families & {"", "unknown"})
+    incomplete_review = not authors or not all(map(normalize_family, authors))
     for review in reviews:
         if review.get("candidate_id") != candidate_id:
             continue
-        family = _text(review.get("family")).casefold()
-        families.append(family)
+        eligibility = evaluate_reviewer_independence(
+            task_family=review.get("task_family", review.get("family")), observed_family=review.get("family"),
+            author_families=authors, observed_independence=review.get("review_independence", "independent"),
+            require_non_empty_authors=True,
+        )
+        families.append(eligibility.normalized_family)
         verdicts.append(_text(review.get("verdict")).casefold())
         if (
-            not family or family == "unknown" or family in author_families
+            not eligibility.independent
             or review.get("coverage_ok") is not True
             or review.get("tier", "flagship") != "flagship"
             or review.get("effort", "high") not in efforts

@@ -64,6 +64,7 @@ from oh_bros.quality.baseline import (
     BASELINE_LOCKFILES,
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
+    _set_env_ci,
     baseline_cache_key,
     baseline_identity,
     compute_frozen_dir_digest,
@@ -71,8 +72,14 @@ from oh_bros.quality.baseline import (
     is_pytest_command,
     tree_fingerprint,
 )
+from oh_bros.quality.binding import (
+    build_integration_verification_binding,
+    full_digest as _full_digest,
+    hydration_extra_env as _manifest_extra_env,
+)
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
 from oh_bros.quality.check_plan import build_logical_checks
+from oh_bros.quality.independence import collect_target_author_families, evaluate_reviewer_independence
 from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
@@ -87,7 +94,7 @@ from oh_bros.quality.verifier import (
 from oh_bros.routing.ratchet import evaluate_release_gate_policy
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import (
-    _ACTIVE_JOB, ConflictError, Ledger, compute_task_logged_state_digest, extract_task_author_families,
+    _ACTIVE_JOB, ConflictError, Ledger, compute_task_logged_state_digest,
     renew_integration_job_loop as _renew, touch_integration_wake_marker as _wake,
 )
 from oh_bros.workspace.hydrate import build_isolated_env, hydrate_workspace
@@ -4671,8 +4678,8 @@ def _run_checks_with_speedup(
     return _merge_verification_summaries(summaries, expanded)
 
 
-def _full_digest(*parts: Any) -> str:
-    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+def _binding_plugins() -> list[tuple[str, str, str]]:
+    return [(p.name, p.value, p.dist.version if p.dist else "") for p in importlib.metadata.entry_points(group="pytest11")]
 
 
 def _worktree_path_pattern(work_dir: Path) -> re.Pattern[str] | None:
@@ -4841,7 +4848,8 @@ def _verify_integration(
     verify_gen = ledger.bump_integration_verify_gen(run_id)
     assert outcome.integration_worktree is not None
     int_wt_path = Path(outcome.integration_worktree)
-    contract = load_project_contract(project_root)
+    unreadable_contract = compute_contract_sha256(project_root) == "unreadable"
+    contract = ProjectContract() if unreadable_contract else load_project_contract(project_root)
     tasks = ledger.list_tasks(run_id)
     merged_log_ids = {
         str(r["task_id"]) for r in ledger.list_integrations(run_id) if r.get("status") == "merged"
@@ -4970,6 +4978,8 @@ def _verify_integration(
     # integration worktree (e.g. the live project root or integration/other).  Hydration also runs
     # here so the verified non-Git `state_id` reflects the hydrated tree that checks actually see.
     preflight_error: str | None = brief_corrupt_error or changed_files_error
+    if unreadable_contract:
+        preflight_error = "unreadable_project_contract"
     hydration_extra_env: dict[str, str] | None = None
     git_managed_files: set[str] = _hydration_manifest_copied_files(run_dir) if base else set()
     git_allowed_reparse_targets: dict[str, str] = (
@@ -5281,35 +5291,33 @@ def _verify_integration(
             tree = current_tree()
             if base:
                 diff = hashlib.sha256(_git(verify_wt, "diff", *_DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
-                full_state = state_id
             else:
                 manifest = run_dir / "integration" / "manifest.json"
                 if is_reparse_or_symlink(manifest) or not (manifest_hash := _sha256(manifest)):
                     raise ValueError("Missing or redirected integration manifest")
                 diff = manifest_hash
-                full_state = f"manifest-sha256:{diff}:tree-sha256:{tree}"
-            env = _canonical_binding_env(verify_wt, project_root, contract, extra_env)
-            spec = _full_digest([(t["task_id"], b.model_dump(mode="json")) for t, b in integrated_writers])
-            plugins = sorted((p.name, p.value, p.dist.version if p.dist else "")
-                             for p in importlib.metadata.entry_points(group="pytest11"))
-            return VerificationBinding(
-                run_id=run_id, state_id=full_state, intent_revision=run["intent_revision"], spec_digest=spec,
-                effective_spec_digest=_full_digest(spec, [c.model_dump() for c in logical], merged_frozen, allowed_updates,
-                                                   contract.verification.model_dump(mode="json")),
-                contract_sha256=compute_contract_sha256(project_root) or _full_digest(contract.model_dump(mode="json")),
-                review_policy_digest=_full_digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(run_id)),
+            return build_integration_verification_binding(
+                run_id=run_id, git_state=state_id if base else None, intent_revision=run["intent_revision"],
+                verify_gen=verify_gen, writers=integrated_writers, logical=logical,
+                frozen_paths=merged_frozen, allowed_updates=allowed_updates,
+                contract=contract, contract_sha256=compute_contract_sha256(project_root),
+                adjudications=ledger.list_finding_adjudications(run_id),
                 diff_sha256=diff, tree_fingerprint=tree, frozen_dir_digest=_binding_tree(freeze_dir),
-                environment_digest=_full_digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
-                                                _binding_lockfiles(verify_wt)),
-                verification_version=VERIFICATION_VERSION, verify_gen=verify_gen,
+                canonical_env=_canonical_binding_env(verify_wt, project_root, contract, extra_env),
+                plugins=_binding_plugins(), lockfiles=_binding_lockfiles(verify_wt),
             )
-        if planned:
-            binding = make_binding()
-        elif subset_shadow:
+
+        if planned or subset_shadow:
             try:
                 binding = make_binding()
-            except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired):
-                pass  # No sharing without a trusted binding. Still run both original commands.
+            except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, ValueError) and str(exc) == "unreadable_project_contract":
+                    outcome.verification_passed = False
+                    outcome.verification_detail = str(exc)
+                    return checks_dicts
+                if planned:
+                    raise
+                # No subset sharing without a trusted binding. Still run both original commands.
         outcome.verification_runs_count = 1
         if incremental_active and not subset_shadow:
             ver = _run_checks_with_speedup(
@@ -6136,8 +6144,9 @@ def _read_verification_failure_marker(run_dir: Path) -> tuple[str, str | None] |
 def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
     completed = (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value)
     review_completed = (*completed, TaskState.FINDINGS_LOGGED.value)
-    native_families: set[str] = set()
-    latest_self_write, reviews_done = "", []
+    authors = collect_target_author_families(tasks, target="workspace_diff")
+    latest_self_write = ""
+    reviews_done: list[str] = []
     for t in tasks:
         try:
             brief = TaskBrief.model_validate_json(t["brief_json"])
@@ -6146,24 +6155,34 @@ def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
         if (brief.role == TaskRole.VERIFY_REVIEW and brief.review_target in ("integration", "workspace_diff")
                 and t.get("state") in ("prepared", "queued", "running", "needs_decision")):
             return brief.review_target
-        fam = str(t.get("family") or "").strip().casefold()
         try:
-            done_at = str(json.loads(t.get("result_json") or "{}").get("completed_at") or t.get("updated_at") or "")
-        except (TypeError, ValueError, AttributeError):
-            done_at = str(t.get("updated_at") or "")
-        if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
-            if fam:
-                native_families.add(fam)
-            if str(t.get("state")) in completed:
+            result = json.loads(t.get("result_json") or "{}")
+        except (TypeError, ValueError, RecursionError):
+            result = {}
+        if not isinstance(result, dict):
+            result = {}
+        done_at = str(result.get("completed_at") or t.get("updated_at") or "")
+        if t.get("agent_id") == "native:self" and brief.access == AccessMode.WRITE:
+            if t.get("state") in completed:
                 latest_self_write = max(latest_self_write, done_at)
-        elif (str(t.get("state")) in review_completed and str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
-              and brief.review_target in ("workspace_diff", "integration")
-              and not brief.review_paths and not has_delta_pack(brief.upstream_refs)):
-            reviews_done.append((fam, done_at))
-    if not latest_self_write:
-        return None
-    excluded = native_families | {"", "unknown"}
-    return None if any(done > latest_self_write for fam, done in reviews_done if fam not in excluded) else "workspace_diff"
+            continue
+        obs = result.get("observed")
+        if (
+            t.get("state") in review_completed and t.get("role") == TaskRole.VERIFY_REVIEW
+            and brief.role == TaskRole.VERIFY_REVIEW and brief.review_target in ("workspace_diff", "integration")
+            and not brief.review_paths and not has_delta_pack(brief.upstream_refs)
+            and not any(Path(ref).name.startswith(f"blind-{brief.review_target}-focused-") for ref in brief.upstream_refs)
+            and isinstance(obs, dict) and obs.get("review_verdict") == "pass"
+            and obs.get("review_coverage_ok") is not False
+            and evaluate_reviewer_independence(
+                task_family=t.get("family"), observed_family=obs.get("family"), author_families=authors,
+                observed_independence=obs.get("review_independence", "independent"), require_non_empty_authors=True,
+            ).independent
+        ):
+            reviews_done.append(done_at)
+    if latest_self_write and not any(done > latest_self_write for done in reviews_done):
+        return "workspace_diff"
+    return None
 
 
 def _scoped_write_tasks(
@@ -6258,12 +6277,22 @@ def collect_integration_observations(
     if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
             or integration_checks_error(iv, checks, writers, contract, changed_files=changed) or updates):
         return {}
+    manifest = directory / "integration" / "hydration" / "hydration_manifest.json"
+    try:
+        if is_reparse_or_symlink(manifest.parent) or is_reparse_or_symlink(manifest):
+            return {}
+        if manifest.exists() and not manifest.is_file():
+            return {}
+        data = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+        extra_env = _manifest_extra_env(data, tree)
+    except (OSError, ValueError):
+        return {}
     if contract.verification.baseline_required and (base or (directory / "baseline_snapshot").is_dir()):
         originals = {(t["task_id"], i): ac for t, b in writers for i, ac in enumerate(b.acceptance_criteria)}
         originals_by_id = {ac.id: ac for ac in merge_effective_checks([], contract, scope_paths=changed or None)[0]}
         repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
         commit_key = base or baseline_identity(directory / "baseline_snapshot", None)[0]
-        eff_env = effective_allowlist_env(root, contract.verification.env_allowlist, extra_env=None)
+        eff_env = effective_allowlist_env(root, contract.verification.env_allowlist, extra_env=extra_env)
         frozen_digest = compute_frozen_dir_digest(frozen)
         baseline_map: dict[str, dict[str, object]] = {}
         for lc in logical:
@@ -6283,27 +6312,25 @@ def collect_integration_observations(
     )
     if base:
         diff = hashlib.sha256(_git(tree, "diff", *_DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
-        full_state = state
     else:
         diff = _read_non_git_manifest_pinned(directory)[0] or ""
-        full_state = f"manifest-sha256:{diff}:tree-sha256:{fingerprint}"
+        if not diff:
+            return {}
+    try:
+        binding = build_integration_verification_binding(
+            run_id=rid, git_state=state if base else None, intent_revision=run["intent_revision"],
+            verify_gen=gen, writers=writers, logical=logical, frozen_paths=patterns, allowed_updates=updates,
+            contract=contract, contract_sha256=compute_contract_sha256(root),
+            adjudications=ledger.list_finding_adjudications(rid),
+            diff_sha256=diff, tree_fingerprint=fingerprint, frozen_dir_digest=_binding_tree(frozen),
+            canonical_env=_canonical_binding_env(tree, root, contract, extra_env),
+            plugins=_binding_plugins(), lockfiles=_binding_lockfiles(tree),
+        )
+    except ValueError:
+        return {}
     raw_env = build_isolated_env(work_dir=tree, project_root=root)
-    raw_env.update(effective_allowlist_env(root, contract.verification.env_allowlist, None))
-    env = _canonical_binding_env(tree, root, contract, None)
-    plugins = sorted((p.name, p.value, p.dist.version if p.dist else "") for p in importlib.metadata.entry_points(group="pytest11"))
-    digest = _full_digest
-    original = digest([(t["task_id"], b.model_dump(mode="json")) for t, b in writers])
-    binding = VerificationBinding(
-        run_id=rid, state_id=full_state, verify_gen=gen, verification_version=VERIFICATION_VERSION,
-        intent_revision=run["intent_revision"], spec_digest=original, diff_sha256=diff,
-        effective_spec_digest=digest(original, [c.model_dump() for c in logical], patterns, updates,
-                                     contract.verification.model_dump(mode="json")),
-        tree_fingerprint=fingerprint, frozen_dir_digest=_binding_tree(frozen),
-        contract_sha256=compute_contract_sha256(root) or digest(contract.model_dump(mode="json")),
-        review_policy_digest=digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(rid)),
-        environment_digest=digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
-                                  _binding_lockfiles(tree)),
-    )
+    _set_env_ci(raw_env, effective_allowlist_env(root, contract.verification.env_allowlist))
+    _set_env_ci(raw_env, extra_env)
     _, safe = _execution_plan(logical, tree, raw_env, binding.binding_sha256, False, {}, directory)
     hits = {}
     for cid in requested:
@@ -6334,12 +6361,6 @@ def collect_integration_observations(
             hits[cid] = dict(row, binding_sha256=binding.binding_sha256, evidence_digest=evidence)
     current = ledger.get_run(rid) or {}
     return hits if current.get("integration_verify_gen") == gen and current.get("intent_revision") == run["intent_revision"] else {}
-
-
-_KNOWN_REVIEW_FAMILIES = frozenset({
-    "openai", "anthropic", "google", "deepseek", "xai", "zhipu",
-    "moonshot", "mistral", "meta", "qwen", "cohere", "amazon",
-})
 
 
 def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
@@ -6512,17 +6533,9 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             # cannot prove that every pattern in `effective_frozen` was frozen and verified at proof
             # time (e.g. non-Git `frozen_tests/manifest.json` is mutably extended by later tasks).
             proof_ok = False
-    # `carry_diff` reroutes preserve the historical authors: every known family source must count as a
-    # primary author so an inherited-family reviewer can never satisfy independence.
-    author_family_set = {
-        str(t.get("family") or "").strip().casefold()
-        for t, _ in scoped_writers
-        if str(t.get("family") or "").strip()
-    }
-    for task_row, _ in scoped_writers:
-        author_family_set.update(extract_task_author_families(task_row))
-    author_families = sorted(author_family_set)
-    writer_families = set(author_families) | {"", "unknown"}
+    author_families = sorted(collect_target_author_families(
+        tasks, target="integration", merged_log_ids=merged_log_ids,
+    ))
     latest_by_family: dict[str, tuple[str, str]] = {}
     list_findings = getattr(ledger, "list_review_findings", None)
     findings = list_findings(run_id) if callable(list_findings) else []
@@ -6594,19 +6607,14 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                 continue
             if plan_v2 and (not proof_ok or not any(Path(ref).name.startswith("blind-integration-") for ref in refs)):
                 continue
-            task_fam = str(t.get("family") or "").strip().casefold()
-            raw_obs_fam = obs.get("family")
-            obs_fam = str(raw_obs_fam or "").strip().casefold()
-            if task_fam in writer_families:
+            eligibility = evaluate_reviewer_independence(
+                task_family=t.get("family"), observed_family=obs.get("family"), author_families=author_families,
+                observed_independence=obs.get("review_independence", "independent"),
+                strict_family_match=plan_v2, allow_legacy_alias=not plan_v2,
+            )
+            if not eligibility.independent:
                 continue
-            if plan_v2:
-                if raw_obs_fam is None or obs_fam != task_fam or obs_fam in writer_families:
-                    continue
-            elif raw_obs_fam is not None:
-                # Legacy gateways sometimes reported an alias instead of the routed family.
-                if obs_fam in writer_families or (obs_fam != task_fam and obs_fam in _KNOWN_REVIEW_FAMILIES):
-                    continue
-            eff_fam = task_fam
+            eff_fam = eligibility.normalized_family
             if eff_fam in latest_by_family:
                 continue
             if verdict == "pass":
@@ -6619,8 +6627,8 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
     passing_review_id: str | None = next(
         (
             tid
-            for fam, (tid, verdict) in latest_by_family.items()
-            if fam not in writer_families and verdict == "pass"
+            for tid, verdict in latest_by_family.values()
+            if verdict == "pass"
         ),
         None,
     )

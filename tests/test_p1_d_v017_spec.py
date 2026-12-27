@@ -135,7 +135,7 @@ def test_step8_then_step9(lab, stub_worker, monkeypatch, case):
             runner.execute_task(tid, paths=lab.paths)
         return
     result = runner.execute_task(tid, paths=lab.paths)
-    assert (str(attempt / "SELFCHECK_REQUEST") in stub_worker.turns[0][1]) == (case != "diagnostic")
+    assert (".oh-bros-portal/SELFCHECK_REQUEST" in stub_worker.turns[0][1]) == (case != "diagnostic")
     receipt = lab.db.get_latest_selfcheck_receipt(tid, 1)
     published = json.loads((attempt / "selfcheck_result.json").read_text())
     assert bool(receipt) == (case not in ("aba", "restore", "diagnostic")), published

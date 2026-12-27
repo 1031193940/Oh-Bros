@@ -31,7 +31,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from oh_bros.contracts import (
     AccessMode,
@@ -42,6 +42,7 @@ from oh_bros.contracts import (
     DecisionKind,
     FailureKind,
     IntegrationObservationRecord,
+    ProjectContract,
     RiskLevel,
     SelfCheckReceipt,
     TaskBrief,
@@ -61,9 +62,11 @@ from oh_bros.check_rules import (
     parse_task_dependency_ids, unmet_transitive_dependencies,
     classify_check_kind, evaluate_refactor_behavioral_pin, normalize_pattern,
     path_matches_any, resolve_check_mode, scopes_overlap, compute_spec_digest,
+    collect_target_author_families, evaluate_reviewer_independence,
+    extract_task_author_families as extract_task_author_families, normalize_family,
 )
-
 from oh_bros.paths import OhBrosPaths
+from oh_bros.runtime_primitives import _next_liveness_record
 from oh_bros.storage import host_context
 from oh_bros.storage.host_context import (
     _UNRESOLVED_JOB_TASKS,
@@ -78,6 +81,7 @@ from oh_bros.storage.host_context import (
 SCHEMA_VERSION = 7
 FEATURE_CAPABILITIES: dict[str, tuple[int, dict[str, Any]]] = {
     "async_integration": (1, {"mode": "one_shot_drain", "pending_merge_fenced": True}),
+    "atomic_lineage_v2_1": (1, {"atomic_decisions": True, "supersede_lineage": True}),
 }
 LEASE_QUEUE_AGING_SECONDS = 120.0
 
@@ -699,6 +703,9 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("lease_queue", "priority", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "lifecycle_id", "TEXT NOT NULL DEFAULT ''"),
     ("attempt_phases", "replay_s", "REAL NOT NULL DEFAULT 0"),
+    ("tasks", "superseded_by", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "supersedes_task_id", "TEXT NOT NULL DEFAULT ''"),
+    ("decisions", "superseded_by", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -971,10 +978,8 @@ def _collect_author_families(value: Any, out: set[str]) -> None:
     if not isinstance(values, (list, tuple, set, frozenset)):
         return
     for item in values:
-        if isinstance(item, str):
-            normalized = item.strip().casefold()
-            if normalized:
-                out.add(normalized)
+        if normalized := normalize_family(item):
+            out.add(normalized)
 
 
 def _merge_author_families(existing_json: Any, *values: Any) -> list[str]:
@@ -984,45 +989,6 @@ def _merge_author_families(existing_json: Any, *values: Any) -> list[str]:
     for value in values:
         _collect_author_families(value, families)
     return sorted(families)
-
-
-def _task_is_write(task_row: Mapping[str, Any]) -> bool:
-    access = str(task_row.get("access") or "").strip().casefold()
-    if access:
-        return access == AccessMode.WRITE.value
-    brief = _brief_from_json(task_row.get("brief_json") if isinstance(task_row.get("brief_json"), str) else None)
-    return brief is not None and brief.access == AccessMode.WRITE
-
-
-def extract_task_author_families(task_row: Mapping[str, Any]) -> list[str]:
-    """Union every known author-family source for a task row into sorted, normalized names.
-
-    Sources: persisted `tasks.author_families_json`, `brief.carried_author_families`, and the
-    observed `author_families` / `family` from `result_json`, plus the row's `family` column.
-    """
-    families: set[str] = set()
-    _collect_author_families(_json_list(task_row.get("author_families_json")), families)
-
-    raw_brief = task_row.get("brief_json")
-    brief = _brief_from_json(raw_brief) if isinstance(raw_brief, str) else None
-    if brief is not None:
-        _collect_author_families(brief.carried_author_families, families)
-
-    raw_result = task_row.get("result_json")
-    if isinstance(raw_result, str) and raw_result.strip():
-        try:
-            parsed = json.loads(raw_result)
-        except (TypeError, ValueError, RecursionError):
-            parsed = None
-        if isinstance(parsed, dict):
-            observed = parsed.get("observed")
-            if isinstance(observed, dict):
-                _collect_author_families(observed.get("author_families"), families)
-                _collect_author_families(observed.get("family"), families)
-
-    _collect_author_families(task_row.get("family"), families)
-    return sorted(families)
-
 
 
 # Review findings with these (sanitized) kinds are style nits and never become recurring patterns.
@@ -1298,7 +1264,6 @@ def _autoresolve_prior_review_findings_in_tx(
         ).fetchall()
     ]
     integrated_writers: list[tuple[dict[str, Any], TaskBrief | None]] = []
-    writer_families: set[str] = {"", "unknown"}
     for row_dict in run_tasks:
         if not row_dict.get("integrated"):
             continue
@@ -1306,21 +1271,19 @@ def _autoresolve_prior_review_findings_in_tx(
         row_brief = _brief_from_json(raw_brief if isinstance(raw_brief, str) else None)
         if isinstance(raw_brief, str) and raw_brief.strip() and row_brief is None:
             return 0
-        is_write = _task_is_write(row_dict) or (
-            row_brief is not None and row_brief.access == AccessMode.WRITE
-        )
-        if not is_write:
-            continue
-        integrated_writers.append((row_dict, row_brief))
-        row_fam = str(row_dict.get("family") or "").strip().casefold()
-        if row_fam:
-            writer_families.add(row_fam)
-        writer_families.update(extract_task_author_families(row_dict))
+        if row_dict.get("access") == "write" or (row_brief and row_brief.access == AccessMode.WRITE):
+            integrated_writers.append((row_dict, row_brief))
 
-    task_fam = str(task_dict.get("family") or "").strip().casefold()
-    raw_obs_fam: Any = obs.family
-    obs_fam = str(raw_obs_fam or "").strip().casefold()
-    if raw_obs_fam is None or not obs_fam or task_fam != obs_fam or task_fam in writer_families:
+    writer_families = collect_target_author_families(
+        run_tasks, target="integration", include_accepted_unintegrated=False,
+    )
+    current = evaluate_reviewer_independence(
+        task_family=task_dict.get("family"), observed_family=obs.family,
+        author_families=writer_families, observed_independence=obs.review_independence,
+        require_non_empty_authors=True,
+    )
+    task_fam = current.normalized_family
+    if not current.independent:
         return 0
 
     # [8] Zero unresolved blocking findings on CURRENT state_id, scan review tasks in integrator order,
@@ -1405,15 +1368,12 @@ def _autoresolve_prior_review_findings_in_tx(
             break
         if not _is_full_integration_pack_brief(rev_brief):
             continue
-        rev_fam = str(rev_dict.get("family") or "").strip().casefold()
-        raw_rev_obs_fam = rev_obs.get("family")
-        rev_obs_fam = str(raw_rev_obs_fam or "").strip().casefold()
-        if (
-            rev_fam in writer_families
-            or raw_rev_obs_fam is None
-            or rev_obs_fam != rev_fam
-            or rev_obs_fam in writer_families
-        ):
+        reviewer = evaluate_reviewer_independence(
+            task_family=rev_dict.get("family"), observed_family=rev_obs.get("family"),
+            author_families=writer_families, observed_independence=rev_obs.get("review_independence", "independent"),
+        )
+        rev_fam = reviewer.normalized_family
+        if not reviewer.independent:
             continue
         if rev_fam in latest_by_family:
             continue
@@ -3109,6 +3069,103 @@ class Ledger:
             if _conn is None:
                 conn.close()
 
+    def bugfix_evaluation_snapshot(
+        self, task_id: str, *, regression_test_paths: Sequence[str], expected_check_ids: Sequence[str],
+        load_contract: Callable[[Path], Any] | None = None,
+        resolve_checks: Callable[[TaskBrief, Any], Sequence[Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Bind the writer, its review history and the acceptance gate to one read snapshot."""
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if (row is None or row["state"] != "succeeded" or row["superseded_by"] != ""
+                    or int(row["integrated"]) != 0):
+                raise ConflictError("Expected the latest successful unintegrated writer attempt")
+            run_id = row["run_id"]
+            run = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if run is None:
+                raise ConflictError("Missing bugfix run")
+            tasks = self.list_tasks(run_id, _conn=conn)
+            by_id = {task["task_id"]: task for task in tasks}
+            lineage: dict[str, None] = {}
+            current = task_id
+            while current:
+                if current in lineage or current not in by_id or len(lineage) >= len(tasks):
+                    raise ConflictError("Cyclic or missing bugfix writer lineage")
+                lineage[current] = None
+                current = by_id[current]["supersedes_task_id"]
+
+            # The project root and scope must come from these same rows, not a preliminary lookup.
+            brief = TaskBrief.model_validate_json(row["brief_json"])
+            contract = load_contract(Path(run["project_root"])) if load_contract is not None else ProjectContract()
+            checks = resolve_checks(brief, contract) if resolve_checks is not None else brief.acceptance_criteria
+            self._assert_accept_evidence(
+                conn, row, task_id=task_id, feedback="",
+                regression_test_paths=list(regression_test_paths or contract.verification.regression_test_paths),
+                expected_check_ids=[*expected_check_ids, *(check.id for check in checks if check.check)],
+            )
+            writer = TaskExecutionResult.model_validate_json(row["result_json"])
+            adjudications = conn.execute(
+                "SELECT * FROM finding_adjudications WHERE run_id=? ORDER BY finding_key", (run_id,),
+            )
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM context_changes WHERE run_id=?", (run_id,),
+            ).fetchone()[0]
+            return {
+                "run_row": dict(run), "writer_row": dict(row), "all_run_tasks": tasks,
+                "lineage_ids": tuple(lineage), "adjudications": [dict(item) for item in adjudications],
+                "effective_risk": self._effective_risk_in_tx(conn, task_id, writer.observed.risk_effective or brief.risk),
+                "context_seq": seq, "brief": brief, "writer": writer, "contract": contract,
+            }
+
+    @staticmethod
+    def _bugfix_delivery_attempt(
+        conn: sqlite3.Connection, *, run_id: str, task_id: str, expected_revision: int, expected_intent_revision: int,
+    ) -> int | None:
+        row = conn.execute(
+            """SELECT t.attempt FROM tasks t JOIN runs r ON r.run_id=t.run_id
+               WHERE t.run_id=? AND t.task_id=? AND t.revision=? AND t.state='succeeded'
+                 AND t.superseded_by='' AND t.integrated=0 AND r.intent_revision=?""",
+            (run_id, task_id, expected_revision, expected_intent_revision),
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    @contextmanager
+    def _bugfix_p4_lock(
+        self, project_root: Path, *, run_id: str, task_id: str, expected_revision: int, expected_intent_revision: int,
+    ) -> Iterator[None]:
+        # Apply locks are reentrant for the same run and pid. Give each handoff its own owner.
+        owner = f"{run_id}:bugfix:{uuid.uuid4().hex}"
+        if not self.acquire_apply_lock(project_root, owner, os.getpid()):
+            raise ConflictError("Project apply lock is busy")
+        try:
+            # Avoid touching the client for an already stale candidate. Recheck at audit time.
+            with self._tx() as conn:
+                if self._bugfix_delivery_attempt(
+                    conn, run_id=run_id, task_id=task_id, expected_revision=expected_revision,
+                    expected_intent_revision=expected_intent_revision,
+                ) is None:
+                    raise ConflictError("Writer or run intent changed before P4 delivery")
+            yield
+        finally:
+            self.release_apply_lock(project_root, owner)
+
+    def commit_bugfix_delivery_cas(
+        self, *, run_id: str, task_id: str, expected_revision: int, expected_intent_revision: int, detail: str = "",
+    ) -> bool:
+        """Audit local handoff without accepting or integrating the writer."""
+        with self._tx(immediate=True) as conn:
+            attempt = self._bugfix_delivery_attempt(
+                conn, run_id=run_id, task_id=task_id, expected_revision=expected_revision,
+                expected_intent_revision=expected_intent_revision,
+            )
+            if attempt is None:
+                return False
+            self._record_context_change(
+                conn, run_id=run_id, entity_kind="bugfix_delivery", entity_id=task_id,
+                revision=expected_revision, attempt=attempt, change_kind="bugfix_delivered",
+            )
+            return True
+
     def list_pending_tasks(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Tasks that are prepared/queued (not yet executed) or finished but undecided."""
         conn = self._connect()
@@ -4110,6 +4167,49 @@ class Ledger:
             self._record_context_change(conn, run_id=job["run_id"], entity_kind="integration_job", entity_id=job["job_id"], change_kind=state)
             return dict(row)
 
+    @staticmethod
+    def _check_supersede(
+        conn: sqlite3.Connection, task: sqlite3.Row, replacement_id: str, override: str,
+    ) -> None:
+        run_id, task_id = task["run_id"], task["task_id"]
+        if not replacement_id:
+            if not override and conn.execute(
+                """SELECT 1 FROM tasks WHERE run_id=? AND state NOT IN ('cancelled','superseded','findings_logged')
+                   AND ? IN (SELECT value FROM json_each(depends_on_json)) LIMIT 1""",
+                (run_id, task_id),
+            ).fetchone():
+                raise ConflictError("supersede_breaks_dependents")
+            return
+
+        replacement = conn.execute(
+            "SELECT * FROM tasks WHERE run_id=? AND task_id=?", (run_id, replacement_id),
+        ).fetchone()
+        if replacement is None:
+            raise ConflictError("supersede_replacement_not_found")
+        # Check the full forward chain before terminal state so A -> B -> A reports a cycle.
+        seen = {task_id}
+        link = replacement
+        while True:
+            if link["task_id"] in seen:
+                raise ConflictError("supersede_cycle_detected")
+            seen.add(link["task_id"])
+            if not link["superseded_by"]:
+                break
+            link = conn.execute(
+                "SELECT task_id, superseded_by FROM tasks WHERE run_id=? AND task_id=?",
+                (run_id, link["superseded_by"]),
+            ).fetchone()
+            if link is None:
+                raise ConflictError("supersede_replacement_not_found")
+        if replacement["state"] in ("cancelled", "superseded"):
+            raise ConflictError("supersede_replacement_terminal")
+        if (replacement["role"], replacement["access"]) != (task["role"], task["access"]):
+            raise ConflictError("supersede_replacement_mismatch")
+        if replacement["supersedes_task_id"] or conn.execute(
+            "SELECT 1 FROM tasks WHERE superseded_by=? AND task_id!=? LIMIT 1", (replacement_id, task_id),
+        ).fetchone():
+            raise ConflictError("supersede_replacement_in_use")
+
     def record_decision(
         self,
         *,
@@ -4134,7 +4234,14 @@ class Ledger:
         expected_check_ids: list[str] | None = None,
         expanded_write_scope: Sequence[str] | None = None,
         async_request: tuple[str, str, str] | None = None,
+        adjudications: Sequence[Mapping[str, Any]] | None = None,
+        risk_ratchet_events: Sequence[Mapping[str, Any]] | None = None,
+        liveness_strike: Mapping[str, Any] | None = None,
+        superseded_by: str | None = None,
     ) -> dict[str, Any]:
+        if superseded_by is not None and decision != DecisionKind.SUPERSEDE:
+            raise ValueError("superseded_by is only allowed with decision='supersede'")
+        replacement_id = (superseded_by or "").strip()
         now = utc_now_iso()
         override = (override_reason or "").strip()
         with self._tx(immediate=True) as conn:
@@ -4154,6 +4261,11 @@ class Ledger:
                 )
             state = str(task["state"])
             active = conn.execute(_ACTIVE_JOB, (run_id,)).fetchone()
+            # The unique active job must be checked before accepted-task recovery can cancel it.
+            if decision == DecisionKind.SUPERSEDE and (
+                int(task["integrated"]) == 1 or (active and json.loads(active["batch_json"])["task_id"] == task_id)
+            ):
+                raise ConflictError("cannot_supersede_integrated_task")
             if decision == DecisionKind.ACCEPT:
                 self._check_pending_writes(conn, task)
                 if active or conn.execute("SELECT 1 FROM pending_merge WHERE task_id=?", (task_id,)).fetchone():
@@ -4171,6 +4283,8 @@ class Ledger:
                 raise ConflictError(
                     f"Task '{task_id}' is in terminal state '{state}'; no further decisions are allowed."
                 )
+            if decision == DecisionKind.SUPERSEDE:
+                self._check_supersede(conn, task, replacement_id, override)
             if decision == DecisionKind.ACCEPT:
                 # Check both memberships if this decision also changes the brief.
                 for candidate_group, deps in {(task["competing_group"], task["depends_on_json"]), (group, depends_on_json)}:
@@ -4241,8 +4355,13 @@ class Ledger:
                 conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
                 conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             elif decision == DecisionKind.SUPERSEDE:
-                # A terminally replaced task: immutable, releases every lease, keeps integration proof.
                 next_state = TaskState.SUPERSEDED.value
+                if replacement_id:
+                    conn.execute(
+                        "UPDATE tasks SET supersedes_task_id=?, revision=revision+1, updated_at=? WHERE task_id=?",
+                        (task_id, now, replacement_id),
+                    )
+                    self._record_task_change(conn, replacement_id, "supersedes_task", now)
                 conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
                 conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             elif decision == DecisionKind.CANCEL:
@@ -4306,6 +4425,7 @@ class Ledger:
                     integrated = CASE WHEN ? THEN 0 ELSE integrated END,
                     integration_commit = CASE WHEN ? THEN NULL ELSE integration_commit END,
                     integrated_attempt = CASE WHEN ? THEN 0 ELSE integrated_attempt END,
+                    superseded_by = ?,
                     continue_count = ?,
                     failure_streak = CASE WHEN ? THEN 0 ELSE failure_streak END,
                     updated_at = ?
@@ -4330,6 +4450,7 @@ class Ledger:
                     1 if reset_integration else 0,
                     1 if reset_integration else 0,
                     1 if reset_integration else 0,
+                    replacement_id or task["superseded_by"],
                     continue_count,
                     1 if reset_streak else 0,
                     now,
@@ -4347,8 +4468,8 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO decisions(run_id, task_id, revision, decision, feedback, created_at,
-                                      failure_sig, override_reason, expanded_write_scope_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      failure_sig, override_reason, expanded_write_scope_json, superseded_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -4361,6 +4482,7 @@ class Ledger:
                     override,
                     json.dumps(list(expanded_write_scope))
                     if decision == DecisionKind.CONTINUE and expanded_write_scope else None,
+                    replacement_id,
                 ),
             )
             self._record_context_change(
@@ -4408,6 +4530,17 @@ class Ledger:
             if next_state == TaskState.PREPARED.value and row["agent_id"].startswith("native:"):
                 brief = new_brief or TaskBrief.model_validate_json(row["brief_json"])
                 receipt.update(self._issue_native_grant(conn, row, "prepare", max(brief.timeout_s * 2, 3600)))
+            writes = _DecisionWrites(self.db_path, conn)
+            for item in adjudications or ():
+                writes.record_finding_adjudication(run_id, **item)
+            for event in risk_ratchet_events or ():
+                writes.append_risk_ratchet(run_id, task_id, attempt=None, **event)
+            if liveness_strike is not None:
+                rec, should_save = _next_liveness_record(
+                    self._get_breaker_in_tx(conn, liveness_strike["key"]), task_id=task_id, **liveness_strike,
+                )
+                if should_save:
+                    self._save_breaker_in_tx(conn, rec)
             return receipt
 
     @staticmethod
@@ -6408,15 +6541,19 @@ class Ledger:
             conn.close()
 
     def get_effective_risk(self, task_id: str, default_risk: str | RiskLevel = "medium") -> str:
-        fallback = _normalize_risk(default_risk)
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT new_risk FROM risk_ratchet WHERE task_id = ? ORDER BY id ASC",
-                (task_id,),
-            ).fetchall()
+            return self._effective_risk_in_tx(conn, task_id, default_risk)
         finally:
             conn.close()
+
+    @staticmethod
+    def _effective_risk_in_tx(conn: sqlite3.Connection, task_id: str, default_risk: str | RiskLevel) -> str:
+        fallback = _normalize_risk(default_risk)
+        rows = conn.execute(
+            "SELECT new_risk FROM risk_ratchet WHERE task_id = ? ORDER BY id ASC",
+            (task_id,),
+        ).fetchall()
         if not rows:
             return fallback
         best_risk = fallback
@@ -6428,6 +6565,18 @@ class Ledger:
                 best_rank = rank
                 best_risk = val
         return best_risk
+
+
+class _DecisionWrites(Ledger):
+    """Borrow record_decision's transaction for existing writers without rebinding the shared ledger."""
+
+    def __init__(self, db_path: Path, conn: sqlite3.Connection) -> None:
+        self.db_path = db_path
+        self._conn = conn
+
+    @contextmanager
+    def _tx(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        yield self._conn
 
 
 host_context._capsule_ledger = Ledger

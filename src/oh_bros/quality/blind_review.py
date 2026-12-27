@@ -33,6 +33,7 @@ from oh_bros.contracts import (
     validate_replay_paths,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
+from oh_bros.quality.independence import collect_target_author_families
 from oh_bros.quality.report_parser import REVIEW_CRITERION_INSTRUCTIONS, _escape_upstream_close
 from oh_bros.quality.review_pack_meta import (
     AC_INLINE_BYTES, ApprovedCheckSpec, _reject_duplicate_json_keys, _sanitize_spec_text,
@@ -47,7 +48,7 @@ from oh_bros.queue.prescan import _GIT_OID, _p4_changes
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.host_context import read_intent_log, resolve_active_intent_amendments
 from oh_bros.storage.live_state import redact_sensitive_text
-from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, normalize_project_root, validate_run_id
+from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
@@ -3338,17 +3339,14 @@ def _git_delta_pack_payload(
     diff_sha256 = hashlib.sha256(delta.encode("utf-8")).hexdigest()
 
     integrated: list[tuple[str, TaskBrief]] = []
-    implementer_families: set[str] = set()
-    for task in ledger.list_tasks(run_id):
+    tasks = ledger.list_tasks(run_id)
+    implementer_families = collect_target_author_families(tasks, target="integration")
+    for task in tasks:
         if not task.get("integrated"):
             continue
         brief = TaskBrief.model_validate_json(task["brief_json"])
         if brief.access == AccessMode.WRITE:
             integrated.append((str(task["task_id"]), brief))
-            family = str(task.get("family") or "").strip()
-            if family:
-                implementer_families.add(family)
-            implementer_families.update(extract_task_author_families(task))
     # MUST match `review_replay._integrated_write_briefs(...)` exactly so `_staleness_reason`'s
     # integration spec check never reports a false stale binding.
     integrated_briefs = [brief for _, brief in integrated]
@@ -3674,7 +3672,9 @@ def build_competing_group_blind_pack(
     random.Random(entropy).shuffle(candidates)
 
     # Collect all identities first: a report can name a different candidate.
-    families: set[str] = set()
+    families = collect_target_author_families(
+        (dict(task, competing_group=group_name) for task in candidates), target=f"competing_group:{group_name}",
+    )
     identities: set[str] = set()
     mapping: list[dict[str, Any]] = []
     keys = ("task_id", "agent_id", "family", "model", "provider_channel")
@@ -3686,7 +3686,6 @@ def build_competing_group_blind_pack(
         report_ref = observed.get("report_artifact_ref") if isinstance(observed, dict) else None
         if not isinstance(observed, dict) or not isinstance(report_ref, str) or not report_ref.strip():
             raise ValueError("Missing candidate report_artifact_ref.")
-        families.update(extract_task_author_families(task))
         for source in (task, observed):
             identities.update(str(source.get(key) or "").strip() for key in (*keys, "provider"))
         label = chr(ord("A") + index) if index < 26 else str(index + 1)
@@ -3804,7 +3803,9 @@ def build_blind_review_pack(
 
     tasks = ledger.list_tasks(run_id)
     run_dir = paths.runs_dir / run_id
-    implementer_families: set[str] = set()
+    implementer_families = collect_target_author_families(
+        tasks, target=target, host_native_family=resolve_host_native_family(paths)[0] if target == "workspace_diff" else None,
+    )
     non_goals: dict[str, None] = {}
     task_files: dict[str, set[str]] = {}
     observed_blocks: list[str] = []
@@ -3862,7 +3863,6 @@ def build_blind_review_pack(
     elif target == "workspace_diff":
         # Player-Coach Module A: review the LIVE workspace (direct native edits + integrated changes).
         project_root = Path(run_row["project_root"])
-        implementer_families.add(resolve_host_native_family(paths)[0])
         item = ledger.get_queue_item_for_isolation(project_root)
         if item:
             context_root = project_root
@@ -3892,10 +3892,6 @@ def build_blind_review_pack(
     selected_briefs: list[TaskBrief] = []
     selected_pairs: list[tuple[str, TaskBrief]] = []
     for t in selected_tasks:
-        implementer_families.add(str(t["family"]))
-        # Carry-diff / salvaged attempts retain every historical author family, so the blind review
-        # must exclude all of them (not just the row's current `family`).
-        implementer_families.update(extract_task_author_families(t))
         brief = TaskBrief.model_validate_json(t["brief_json"])
         selected_briefs.append(brief)
         selected_pairs.append((str(t["task_id"]), brief))

@@ -17,8 +17,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from oh_bros.ports import strip_inline_comment as _strip_inline_comment
+from oh_bros.check_rules import evaluate_reviewer_independence
 from oh_bros.contracts import ObservedReport, RiskLevel, TaskBrief
+from oh_bros.ports import strip_inline_comment as _strip_inline_comment
 from oh_bros.storage.sqlite_ledger import Ledger
 
 _RISK_ORDER = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
@@ -2605,11 +2606,6 @@ def _as_str_sequence(items: Sequence[str] | str | None) -> list[str]:
     return [str(value).strip() for value in values]
 
 
-def _as_str_list(items: Sequence[str] | str | None) -> list[str]:
-    """Non-empty, case-folded values (used where positional pairing is not required)."""
-    return [text.casefold() for text in _as_str_sequence(items) if text]
-
-
 def check_delivery_gate(
     *,
     risk_effective_final: RiskLevel,
@@ -2622,11 +2618,14 @@ def check_delivery_gate(
     risk = RiskLevel(risk_effective_final)
     raw_families = _as_str_sequence(delivered_review_families)
     raw_verdicts = _as_str_sequence(review_verdicts)
-    families = [family.casefold() for family in raw_families]
-    authors = set(_as_str_list(primary_author_families))
-    independent = {
-        family for family in families if family and family != "unknown" and family not in authors
-    }
+    authors = _as_str_sequence(primary_author_families)
+    independent = set()
+    for family in raw_families:
+        verdict = evaluate_reviewer_independence(
+            task_family=family, observed_family=family, author_families=authors,
+        )
+        if verdict.independent:
+            independent.add(verdict.normalized_family)
     required = 2 if risk == RiskLevel.CRITICAL else 1
     missing: list[str] = []
 

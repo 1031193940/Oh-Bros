@@ -18,9 +18,9 @@ def build(root: Path, brief: TaskBrief, **options: Any) -> context_pack.ContextP
     )
 
 
-def test_v3_invalidates_v2_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_v4_invalidates_v2_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     brief = TaskBrief(goal="version")
-    assert context_pack._PACK_FORMAT_VERSION == "v3"
+    assert context_pack._PACK_FORMAT_VERSION == "v4"
     current = build(tmp_path, brief)
     monkeypatch.setattr(context_pack, "_PACK_FORMAT_VERSION", "v2")
     assert build(tmp_path, brief).pack_id != current.pack_id
@@ -135,5 +135,5 @@ def test_grading_command_deduplication_and_cache_key(tmp_path: Path) -> None:
     assert normal.pack_id == empty.pack_id != compact.pack_id == reordered.pack_id
     assert normal.grading_checks == compact.grading_checks
     assert "run-lint" in normal.rendered_markdown and "run-lint" not in compact.rendered_markdown
-    assert "- `lint` (must_pass): (see Acceptance Criteria)" in compact.rendered_markdown
-    assert "- `unit` (must_pass): `run-tests`" in compact.rendered_markdown
+    assert "- `lint` (no_regression): (see Acceptance Criteria)" in compact.rendered_markdown
+    assert "- `unit` (no_regression): `run-tests`" in compact.rendered_markdown

@@ -207,7 +207,7 @@ def test_cache_key_preserves_v3_and_isolates_review_scopes(lab, tmp_path):
     args = dict(work_dir=lab.repo, project_root=lab.repo, base_commit=lab.head,
                 brief=TaskBrief(goal="inspect", files=["core.py"]), contract=ProjectContract(), cache_dir=tmp_path / "packs")
     payload = {
-        "v": "v3", "repo_hash": hashlib.sha256(str(lab.repo.resolve()).encode()).hexdigest()[:16],
+        "v": "v4", "repo_hash": hashlib.sha256(str(lab.repo.resolve()).encode()).hexdigest()[:16],
         "commit_or_fp": lab.head, "write_scope": [], "files": ["core.py"], "checks": [],
         "baseline": {}, "max_chars": 20_000, "max_lines_per_file": 120, "include_callers": False,
     }

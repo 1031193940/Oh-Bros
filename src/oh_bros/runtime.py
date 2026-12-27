@@ -15,6 +15,7 @@ import math
 import os
 import queue
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -22,13 +23,15 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, wait
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from threading import Event, RLock, Thread
 from time import monotonic, perf_counter
 from typing import Any, Literal, overload
+from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -64,6 +67,7 @@ from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import (
     ConflictError,
     Ledger,
+    _now,
     _row_requires_budget_decision,
     _row_requires_context_decision,
     normalize_project_root,
@@ -90,13 +94,16 @@ from oh_bros.workspace.integrator import (
 from oh_bros.workspace.isolation import (
     _norm_link_target,
     _strip_extended_fs_prefix,
+    detect_git_repo,
     is_reparse_or_symlink,
 )
 from oh_bros.workspace.project_contract import load_project_contract
+from oh_bros.workspace.project_root import resolve_logical_workspace_root
 from oh_bros.workspace.scope_lock import path_matches_pattern, scopes_overlap
 
 OneWayDoorReason = Literal[
     "needs_decision",
+    "task_superseded",
     "uncontracted_api_or_security",
     "merge_conflict",
     "scope_or_tampering_violation",
@@ -109,6 +116,7 @@ OneWayDoorReason = Literal[
 ONE_WAY_DOOR_TRIGGERS: frozenset[str] = frozenset(
     {
         "needs_decision",
+        "task_superseded",
         "uncontracted_api_or_security",
         "merge_conflict",
         "scope_or_tampering_violation",
@@ -2487,6 +2495,91 @@ def detect_one_way_door(
     return None
 
 
+_RUN_LEASE_TTL_S = 120
+
+
+@dataclass
+class _DagLease:
+    ledger: Ledger
+    conn: sqlite3.Connection
+    owner: str
+    lost: Event
+
+    def list_tasks(self, run_id: str) -> list[dict[str, Any]]:
+        # Coordinator reads are autocommit snapshots. Ledger wrappers may
+        # expose only the public run_id argument.
+        if "_conn" in inspect.signature(self.ledger.list_tasks).parameters:
+            return self.ledger.list_tasks(run_id, _conn=self.conn)
+        return self.ledger.list_tasks(run_id)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            yield self.conn
+
+
+@contextmanager
+def _dag_lease(ledger: Ledger, run_id: str, load_plan: Callable[[], PartitionPlan]) -> Iterator[_DagLease]:
+    # Reuse one coordinator connection for short transactions. The renewal
+    # thread uses its own ledger connection and never touches this one.
+    with closing(ledger._connect()) as conn:
+        if not conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+            # The lease FK needs a run before preparation creates the first task.
+            plan = load_plan()
+            root = Path(plan.project_root).expanduser().resolve()
+            _, top, base = detect_git_repo(root)
+            ledger.ensure_run(run_id, plan.project_root, plan.objective, base,
+                              logical_workspace_root=resolve_logical_workspace_root(root, detected_root=top))
+        lease = _DagLease(ledger, conn, uuid4().hex, Event())
+        with _hold_lease(lease, run_id):
+            yield lease
+
+
+@contextmanager
+def _hold_lease(lease: _DagLease, run_id: str) -> Iterator[None]:
+    ledger, owner = lease.ledger, lease.owner
+    stop = Event()
+
+    def renew() -> None:
+        while not stop.wait(_RUN_LEASE_TTL_S / 3):
+            try:
+                ledger.renew_run_lease(run_id, owner_id=owner, ttl_s=_RUN_LEASE_TTL_S)
+            except Exception:
+                lease.lost.set()
+                return
+
+    heartbeat = Thread(target=renew, name="dag-lease", daemon=True)
+    # acquire_run_lease's kind allowlist predates dag_runtime. Use the v7 row
+    # and the same expiry parsing and context events under the ledger lock.
+    with lease.transaction() as conn:
+        now = _now()
+        prior = ledger._read_run_lease(conn, run_id, now)
+        if prior and not prior["expired"]:
+            raise ConflictError("run_lease_held")
+        conn.execute(
+            """INSERT INTO run_leases(run_id, owner_id, holder_kind, acquired_at, heartbeat_at, expires_at)
+               VALUES (?, ?, 'dag_runtime', ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET
+               owner_id=excluded.owner_id, holder_kind=excluded.holder_kind, acquired_at=excluded.acquired_at,
+               heartbeat_at=excluded.heartbeat_at, expires_at=excluded.expires_at, takeover_reason=''""",
+            (run_id, owner, now.isoformat(), now.isoformat(), (now + timedelta(seconds=_RUN_LEASE_TTL_S)).isoformat()),
+        )
+        ledger._record_context_change(conn, run_id=run_id, entity_kind="run", entity_id=run_id,
+                                      change_kind="run_lease_acquired")
+    try:
+        heartbeat.start()
+        yield
+    finally:
+        stop.set()
+        if heartbeat.ident is not None:
+            heartbeat.join()
+        with lease.transaction() as conn:
+            if conn.execute("DELETE FROM run_leases WHERE run_id=? AND owner_id=? AND holder_kind='dag_runtime'",
+                            (run_id, owner)).rowcount:
+                ledger._record_context_change(conn, run_id=run_id, entity_kind="run", entity_id=run_id,
+                                              change_kind="run_lease_released")
+
+
 class _RuntimeClock:
     """Cumulative wall-clock and active-work accounting (checkpoint/orchestration overhead is dead air)."""
 
@@ -2496,7 +2589,9 @@ class _RuntimeClock:
         prior_wall_s: float = 0.0,
         prior_active_s: float = 0.0,
         started: float | None = None,
+        lease: _DagLease | None = None,
     ) -> None:
+        self.lease = lease
         self.prior_wall_s = max(0.0, float(prior_wall_s))
         self.prior_active_s = max(0.0, min(float(prior_active_s), self.prior_wall_s))
         self.started = perf_counter() if started is None else float(started)
@@ -2742,26 +2837,19 @@ class AutonomousDagRuntime:
         # Always validate & normalize raw plans (duplicates, cycles, overlaps, Stage 0 -> Stage 1 deps).
         plan = self._validate_plan(plan)
 
-        initial_rows = ledger.list_tasks(plan.run_id)
-        task_map = self._resolve_task_map(plan, ledger, paths=paths, prefetched_rows=initial_rows)
-        state = DagRunState(run_id=plan.run_id, status="running")
-        self._sync_completed(plan, task_map, state, ledger, prefetched_rows=initial_rows)
-        self._stamp_and_save(state, plan, task_map, paths, clock, verified_checkpoint=verified_cp)
-        return self._advance(
-            plan,
-            task_map,
-            state,
-            ledger=ledger,
-            paths=paths,
-            executor_fn=executor_fn,
-            max_workers=max_workers,
-            parallel_review_hook=parallel_review_hook,
-            serial_review_hook=serial_review_hook,
-            max_review_rounds=max_review_rounds,
-            clock=clock,
-            initial_rows=initial_rows,
-            verified_checkpoint=verified_cp,
-        )
+        with _dag_lease(ledger, plan.run_id, lambda: plan) as lease:
+            clock.lease = lease
+            initial_rows = lease.list_tasks(plan.run_id)
+            task_map = self._resolve_task_map(plan, ledger, paths=paths, prefetched_rows=initial_rows, lease=lease)
+            state = DagRunState(run_id=plan.run_id, status="running")
+            self._sync_completed(plan, task_map, state, ledger, prefetched_rows=initial_rows)
+            self._stamp_and_save(state, plan, task_map, paths, clock, verified_checkpoint=verified_cp)
+            return self._advance(
+                plan, task_map, state, ledger=ledger, paths=paths, executor_fn=executor_fn,
+                max_workers=max_workers, parallel_review_hook=parallel_review_hook,
+                serial_review_hook=serial_review_hook, max_review_rounds=max_review_rounds,
+                clock=clock, initial_rows=initial_rows, verified_checkpoint=verified_cp,
+            )
 
     def resume_run(
         self,
@@ -2779,6 +2867,16 @@ class AutonomousDagRuntime:
         resume_started = perf_counter()
         paths = paths or resolve_paths()
         checkpoint = _checkpoint_path(paths, run_id)
+        with _dag_lease(ledger, run_id, lambda: self._load_resume_checkpoint(checkpoint, run_id)[1]) as lease:
+            return self._resume_leased(
+                run_id, lease, paths, resume_started, executor_fn, max_workers,
+                parallel_review_hook, serial_review_hook, max_review_rounds,
+            )
+
+    @classmethod
+    def _load_resume_checkpoint(
+        cls, checkpoint: Path, run_id: str,
+    ) -> tuple[dict[str, Any], PartitionPlan, DagRunState]:
         try:
             payload = json.loads(checkpoint.read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
@@ -2799,7 +2897,18 @@ class AutonomousDagRuntime:
                 f"got payload={payload.get('run_id')!r}, plan={plan.run_id!r}, state={state.run_id!r}"
             )
 
-        plan = self._validate_plan(plan)
+        return payload, cls._validate_plan(plan), state
+
+    def _resume_leased(
+        self, run_id: str, lease: _DagLease, paths: OhBrosPaths, resume_started: float,
+        executor_fn: Callable[[str], TaskExecutionResult] | None, max_workers: int,
+        parallel_review_hook: Callable[[Path, str, str], Any] | None,
+        serial_review_hook: Callable[[str, Path | None, list[str], int], Any] | None,
+        max_review_rounds: int,
+    ) -> DagRunState:
+        ledger = lease.ledger
+        checkpoint = _checkpoint_path(paths, run_id)
+        payload, plan, state = self._load_resume_checkpoint(checkpoint, run_id)
 
         raw_task_map = payload.get("task_map")
         persisted_task_map: dict[str, str] = (
@@ -2820,9 +2929,26 @@ class AutonomousDagRuntime:
             prior_wall_s=prior_wall_s,
             prior_active_s=prior_active_s,
             started=resume_started,
+            lease=lease,
         )
 
-        initial_rows = ledger.list_tasks(plan.run_id)
+        initial_rows = lease.list_tasks(plan.run_id)
+
+        # An operator can retire a task while the runtime is paused. Re-evaluate
+        # its slice before trusting a completed checkpoint or an old interrupt.
+        terminal_ids = {
+            row["task_id"] for row in initial_rows
+            if row["state"] == TaskState.SUPERSEDED or (
+                row["state"] == TaskState.FINDINGS_LOGGED
+                and (row["task_id"] not in state.completed_tasks or self._requires_integration(row))
+            )
+        }.intersection(persisted_task_map.values())
+        if terminal_ids and (
+            state.status == "running" or state.status.startswith("completed_")
+            or (state.interrupt and state.interrupt.task_id in terminal_ids)
+        ):
+            state = DagRunState(run_id=run_id, status="running")
+            prior_proof_meta = {}
 
         if state.status in ("completed_ready_for_apply", "completed_needs_review"):
             order = self._ordered_slices(plan)
@@ -2845,6 +2971,7 @@ class AutonomousDagRuntime:
             mapped_rows, missing_slices = self._resolve_existing_task_map(
                 plan,
                 ledger,
+                lease=lease,
                 persisted_task_map=persisted_task_map,
                 prefetched_rows=initial_rows,
             )
@@ -2965,6 +3092,7 @@ class AutonomousDagRuntime:
                 mapped_rows, missing_slices = self._resolve_existing_task_map(
                     plan,
                     ledger,
+                    lease=lease,
                     persisted_task_map=persisted_task_map,
                     prefetched_rows=initial_rows,
                 )
@@ -3004,10 +3132,11 @@ class AutonomousDagRuntime:
         verified_cp = _assert_no_checkpoint_collision(paths, run_id, checkpoint=checkpoint)
         if any(str(row.get("state") or "") == TaskState.RUNNING.value for row in initial_rows):
             ledger.recover_zombie_tasks()
-            initial_rows = ledger.list_tasks(plan.run_id)
+            initial_rows = lease.list_tasks(plan.run_id)
         task_map = self._resolve_task_map(
             plan,
             ledger,
+            lease=lease,
             paths=paths,
             persisted_task_map=persisted_task_map,
             prefetched_rows=initial_rows,
@@ -3015,6 +3144,8 @@ class AutonomousDagRuntime:
         state.status = "running"
         state.interrupt = None
         self._sync_completed(plan, task_map, state, ledger, prefetched_rows=initial_rows)
+        if terminal_ids and task_map != persisted_task_map:
+            self._stamp_and_save(state, plan, task_map, paths, clock, verified_checkpoint=verified_cp)
         return self._advance(
             plan,
             task_map,
@@ -3314,9 +3445,13 @@ class AutonomousDagRuntime:
         return result
 
     @classmethod
-    def _verify_run_project_root(cls, plan: PartitionPlan, ledger: Ledger) -> None:
+    def _verify_run_project_root(cls, plan: PartitionPlan, ledger: Ledger, lease: _DagLease | None = None) -> None:
         """Always verify an existing run's bound `project_root` matches `plan.project_root`."""
-        existing_run = ledger.get_run(plan.run_id)
+        if lease is None:
+            existing_run = ledger.get_run(plan.run_id)
+        else:
+            row = lease.conn.execute("SELECT project_root FROM runs WHERE run_id=?", (plan.run_id,)).fetchone()
+            existing_run = dict(row) if row else None
         if existing_run is None or not existing_run.get("project_root"):
             return
         try:
@@ -3330,18 +3465,37 @@ class AutonomousDagRuntime:
                 f"{existing_run['project_root']!r}, not {plan.project_root!r}"
             )
 
+    @staticmethod
+    def _replacement(
+        original: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, Any] | None:
+        seen = {original["task_id"]}
+        row = original
+        for _ in range(64):
+            tid = str(row.get("superseded_by") or "")
+            if not tid or tid in seen or tid not in rows:
+                return None
+            seen.add(tid)
+            row = rows[tid]
+            if row["run_id"] != original["run_id"] or row["state"] == TaskState.CANCELLED:
+                return None
+            if row["state"] != TaskState.SUPERSEDED:
+                return row if not row.get("superseded_by") else None
+        return None
+
     @classmethod
     def _resolve_existing_task_map(
         cls,
         plan: PartitionPlan,
         ledger: Ledger,
         *,
+        lease: _DagLease | None = None,
         persisted_task_map: Mapping[str, str] | None = None,
         prefetched_rows: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[dict[str, tuple[str, Mapping[str, Any]]], list[str]]:
         """Bind existing ledger tasks without preparing new ones; returns `(bound_rows, missing_slices)`."""
-        cls._verify_run_project_root(plan, ledger)
-        rows = list(prefetched_rows) if prefetched_rows is not None else ledger.list_tasks(plan.run_id)
+        cls._verify_run_project_root(plan, ledger, lease)
+        rows = prefetched_rows if prefetched_rows is not None else (lease or ledger).list_tasks(plan.run_id)
         by_task_id = {str(row["task_id"]): row for row in rows}
         by_request = {str(row.get("request_id") or ""): row for row in rows}
         expectations = cls._slice_expectations(plan)
@@ -3349,6 +3503,8 @@ class AutonomousDagRuntime:
 
         mapping: dict[str, str] = {}
         bound_rows: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        rebound_originals: dict[str, Mapping[str, Any]] = {}
+        retain_originals: set[str] = set()
         used_task_ids: set[str] = set()
         missing: list[str] = []
 
@@ -3372,6 +3528,13 @@ class AutonomousDagRuntime:
                 for req_key in (f"dag:{plan.run_id}:{slice_id}", slice_id):
                     found = by_request.get(req_key)
                     if found is not None:
+                        # Both request aliases can exist after supersession.
+                        # Start from the retired one so an invalid replacement
+                        # produces the same interrupt with or without a checkpoint.
+                        previous = by_request.get(slice_id)
+                        if (previous and previous.get("state") == TaskState.SUPERSEDED
+                                and previous.get("superseded_by") == found["task_id"]):
+                            found = previous
                         candidate = found
                         source_label = f"request_id {req_key!r} task {found['task_id']!r}"
                         break
@@ -3384,7 +3547,11 @@ class AutonomousDagRuntime:
                         f"cannot bind before missing dependencies {unresolved_deps!r}"
                     )
                 expected_dep_tids = [mapping[dep] for dep in spec.depends_on]
-                ok, reason = cls._bind_existing_task(
+                original = candidate
+                if original.get("state") == TaskState.SUPERSEDED:
+                    candidate = cls._replacement(original, by_task_id) or original
+                bind = partial(
+                    cls._bind_existing_task,
                     candidate,
                     ledger=ledger,
                     expanded_scopes=expanded_scopes,
@@ -3394,16 +3561,31 @@ class AutonomousDagRuntime:
                     expected_write_scope=spec.write_scope,
                     expected_goal=spec.goal,
                     expected_acceptance_criteria=spec.acceptance_criteria,
-                    expected_depends_on=expected_dep_tids,
                     expected_role=spec.role,
                     expected_risk=spec.risk,
                     expected_frozen_paths=spec.frozen_paths,
                     expected_allow_dependency_changes=spec.allow_dependency_changes,
                 )
-                if not ok:
+                ok, reason = bind(expected_depends_on=expected_dep_tids)
+                if not ok and (retired := rebound_originals.keys() & spec.depends_on):
+                    # Retry the entire contract with the pre-supersession edges.
+                    original_ids = [
+                        str(rebound_originals[dep]["task_id"]) if dep in retired else mapping[dep]
+                        for dep in spec.depends_on
+                    ]
+                    ok, _ = bind(expected_depends_on=original_ids)
+                    if ok:
+                        retain_originals.update(retired)
+                if not ok and original.get("state") == TaskState.SUPERSEDED and original.get("run_id") == plan.run_id:
+                    # Keep the retired ID for an explicit interrupt. Never
+                    # prepare or dispatch a substitute that failed binding.
+                    candidate = original
+                elif not ok:
                     raise ValueError(
                         f"task_binding_mismatch: {reason} for {source_label} for slice {slice_id!r}"
                     )
+                elif candidate is not original:
+                    rebound_originals[slice_id] = original
                 task_id = str(candidate["task_id"])
                 if task_id in used_task_ids:
                     raise ValueError(
@@ -3415,6 +3597,14 @@ class AutonomousDagRuntime:
                 continue
 
             missing.append(slice_id)
+
+        # Validate every sibling against the same live mapping before restoring
+        # retired parents for _advance's task_superseded interrupt.
+        for dep in retain_originals:
+            original = rebound_originals[dep]
+            mapping[dep] = str(original["task_id"])
+            bound_rows[dep] = (mapping[dep], original)
+            expanded_scopes.pop(dep, None)
 
         if expanded_scopes:
             # Check both sides' effective scopes, including peers without an active lease.
@@ -3486,6 +3676,7 @@ class AutonomousDagRuntime:
         plan: PartitionPlan,
         ledger: Ledger,
         *,
+        lease: _DagLease | None = None,
         paths: OhBrosPaths | None = None,
         persisted_task_map: Mapping[str, str] | None = None,
         prefetched_rows: Sequence[Mapping[str, Any]] | None = None,
@@ -3494,6 +3685,7 @@ class AutonomousDagRuntime:
         bound_rows, missing = self._resolve_existing_task_map(
             plan,
             ledger,
+            lease=lease,
             persisted_task_map=persisted_task_map,
             prefetched_rows=prefetched_rows,
         )
@@ -3503,7 +3695,7 @@ class AutonomousDagRuntime:
         if missing:
             prepared = self._prepare_plan(plan, paths=paths)
             slice_map = self._recover_slice_map_from_plan_ref(prepared, plan, paths)
-            refreshed_rows = ledger.list_tasks(plan.run_id)
+            refreshed_rows = (lease or ledger).list_tasks(plan.run_id)
             refreshed = {str(row["task_id"]): row for row in refreshed_rows}
             refreshed_by_req = {str(row.get("request_id") or ""): row for row in refreshed_rows}
             for slice_id in missing:
@@ -3632,14 +3824,43 @@ class AutonomousDagRuntime:
                 ),
             )
 
-        rows: dict[str, dict[str, Any]] = (
-            {str(row["task_id"]): dict(row) for row in initial_rows}
-            if initial_rows is not None and len(initial_rows) >= len(task_map)
-            else {str(row["task_id"]): row for row in ledger.list_tasks(run_id)}
-        )
-        planned_tids = set(task_map.values())
-
+        specs = self._slice_expectations(plan)
+        list_tasks = (clock.lease or ledger).list_tasks
         while True:
+            # A waiting slice can be retired while a prior wave executes.
+            snapshot = initial_rows if initial_rows is not None else list_tasks(run_id)
+            rows = {str(row["task_id"]): dict(row) for row in snapshot}
+            if initial_rows is not None and any(tid not in rows for tid in task_map.values()):
+                rows = {str(row["task_id"]): row for row in list_tasks(run_id)}
+            initial_rows = None
+            if any(rows.get(tid, {}).get("state") == TaskState.SUPERSEDED for tid in task_map.values()):
+                bound, missing = self._resolve_existing_task_map(
+                    plan, ledger, lease=clock.lease, persisted_task_map=task_map, prefetched_rows=list(rows.values()),
+                )
+                if not missing and any(bound[sid][0] != task_map[sid] for sid in order):
+                    task_map.update({sid: bound[sid][0] for sid in order})
+                    state = DagRunState(run_id=run_id, status="running")
+                    self._sync_completed(plan, task_map, state, ledger, prefetched_rows=list(rows.values()))
+                    self._stamp_and_save(state, plan, task_map, paths, clock, verified_checkpoint=verified_checkpoint)
+            for sid in order:
+                tid = task_map[sid]
+                task_state = rows.get(tid, {}).get("state")
+                if task_state == TaskState.SUPERSEDED:
+                    return self._interrupt(
+                        state, plan, task_map, paths, clock,
+                        OneWayDoorInterrupt(reason="task_superseded", task_id=tid),
+                    )
+                if task_state != TaskState.FINDINGS_LOGGED:
+                    continue
+                if specs[sid].access != AccessMode.READ_ONLY or self._requires_integration(rows[tid]):
+                    return self._interrupt(
+                        state, plan, task_map, paths, clock,
+                        OneWayDoorInterrupt(reason="delivery_gate_unmet", task_id=tid,
+                                            detail="Logged findings cannot complete a write slice."),
+                    )
+                if tid not in state.completed_tasks:
+                    state.completed_tasks.append(tid)
+            planned_tids = set(task_map.values())
             unfinished = [sid for sid in order if not self._is_done(rows.get(task_map[sid]))]
             if not unfinished:
                 break
@@ -4177,7 +4398,7 @@ class AutonomousDagRuntime:
                     escalation_payload={"conflicts": outcome.conflicts},
                 ),
             )
-        final_rows = {str(r["task_id"]): r for r in ledger.list_tasks(run_id)}
+        final_rows = {str(r["task_id"]): r for r in list_tasks(run_id)}
         expected_write_tids = [
             task_map[sid]
             for sid in order
@@ -4373,7 +4594,10 @@ class AutonomousDagRuntime:
 
     @staticmethod
     def _is_accepted(row: Mapping[str, Any] | None) -> bool:
-        return row is not None and str(row.get("state") or "") == TaskState.ACCEPTED.value
+        return row is not None and (
+            row.get("state") == TaskState.ACCEPTED
+            or (row.get("state") == TaskState.FINDINGS_LOGGED and dep_is_write(row) is False)
+        )
 
     @staticmethod
     def _requires_integration(row: Mapping[str, Any] | None) -> bool:
@@ -4397,7 +4621,9 @@ class AutonomousDagRuntime:
         task_map: Mapping[str, str],
     ) -> bool:
         task_id = task_map.get(slice_id)
-        if task_id is None or (row := rows.get(task_id)) is None or self._is_accepted(row):
+        if task_id is None or (row := rows.get(task_id)) is None:
+            return False
+        if str(row.get("state") or "") == TaskState.ACCEPTED.value:
             return False
         parents, _ = parse_task_dependency_ids(row)
         if parents is None:
@@ -5584,7 +5810,31 @@ class AutonomousDagRuntime:
                 payload["proof_fingerprint"] = proof_meta.get("proof_fingerprint")
             if proof_meta.get("invalidated_at"):
                 payload["invalidated_at"] = proof_meta.get("invalidated_at")
-        write_text_atomic(checkpoint, json.dumps(payload, ensure_ascii=False, indent=2))
+        lease = clock.lease
+        if lease is None or lease.lost.is_set():
+            raise ConflictError("run_lease_lost")
+        # Keep takeover serialized with the atomic file replacement, and read
+        # every fence from one ledger snapshot.
+        with lease.transaction() as conn:
+            try:
+                active = lease.ledger._read_run_lease(conn, plan.run_id, _now())
+            except ValueError as exc:
+                raise ConflictError("run_lease_lost") from exc
+            if (lease.lost.is_set() or not active or active["expired"] or active["owner_id"] != lease.owner
+                    or active["holder_kind"] != "dag_runtime"):
+                raise ConflictError("run_lease_lost")
+            payload.update(conn.execute(
+                """SELECT intent_revision, integration_verify_gen,
+                   (SELECT COALESCE(MAX(seq), 0) FROM context_changes WHERE run_id=runs.run_id) AS ledger_context_seq
+                   FROM runs WHERE run_id=?""", (plan.run_id,),
+            ).fetchone())
+            mapped = set(task_map.values())
+            payload["task_revisions"] = {
+                tid: revision for tid, revision in conn.execute(
+                    "SELECT task_id, revision FROM tasks WHERE run_id=?", (plan.run_id,),
+                ) if tid in mapped
+            }
+            write_text_atomic(checkpoint, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _interrupt(
         self,

@@ -27,9 +27,10 @@ from oh_bros import native_verify
 from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
     TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, AuthState, CredentialStatus, DecisionKind, ExecutorKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
-    TaskBrief, TaskRole, TaskState, load_perf_rollout_config_with_diagnostics,
+    TaskBrief, TaskRole, TaskState, load_perf_rollout_config_with_diagnostics, normalize_task_profile,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
+from oh_bros.host_family import resolve_host_native_family
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import parse_competing_group_target
@@ -38,10 +39,13 @@ from oh_bros.quality.handoff import (
     _has_link_in_ancestors, build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
     verify_carry_patch_binding, write_carry_patch_binding,
 )
+from oh_bros.quality.independence import (
+    collect_target_author_families, evaluate_reviewer_independence, normalize_family, plan_reroute_exclusions,
+)
 from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.routing import circuit_breaker as _cb
-from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key, project_breakers_for_display
+from oh_bros.routing.circuit_breaker import liveness_breaker_key, project_breakers_for_display
 from oh_bros.routing.lanes import select_lane
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
@@ -1704,6 +1708,19 @@ def prepare_task_operation(
     )
     contract = services.contract(contract_root)
 
+    # A matching project check can supply a missing mode during the merge.
+    if access_enum == AccessMode.WRITE and normalize_task_profile(brief.task_profile) in {"bugfix", "refactor"}:
+        missing = [ac.id for ac in brief.acceptance_criteria if (ac.check or "").strip() and ac.mode is None]
+        if missing:
+            return _err(
+                "missing_check_mode",
+                check_ids=missing,
+                detail=(
+                    f"Bugfix and refactor write tasks require an explicit mode for checks {', '.join(missing)}. "
+                    "Choose red_to_green, must_pass, expect_red, or no_regression."
+                ),
+            )
+
     # A safety override can waive required checks, but never implicitly unfreeze tests.
     try:
         lane_checks, inherited = merge_effective_checks(
@@ -2947,6 +2964,7 @@ def decide_task_operation(
     *,
     integration_mode: Literal["sync", "async"] = "sync",
     idempotency_key: str | None = None,
+    superseded_by: str | None = None,
     paths: OhBrosPaths | None = None,
     services: DecideServices = DecideServices(),
     _resolve_paths: Callable[[], OhBrosPaths] = resolve_paths,
@@ -2968,6 +2986,8 @@ def decide_task_operation(
     dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
     if dec_err:
         return _err(dec_err)
+    if superseded_by is not None and dec_kind != DecisionKind.SUPERSEDE:
+        return _err("superseded_by is only allowed with decision='supersede'")
     if tool_budget_mode is not None and tool_budget_mode not in _TOOL_BUDGET_MODES:
         return _err(_INVALID_BUDGET_MODE)
     budget_requested = (
@@ -3076,9 +3096,8 @@ def decide_task_operation(
     explicit_override = str(override_reason or "").strip()
     expanded_scope: list[str] = []
     expand_added: list[str] = []
-    expand_old_risk: RiskLevel | None = None
     expand_risk: RiskLevel | None = None
-    expand_signals: list[Any] = []
+    risk_ratchet_events: list[dict[str, str]] = []
 
     if (
         expand_write_scope is not None
@@ -3126,12 +3145,17 @@ def decide_task_operation(
                 triage = services.triage(
                     candidate_brief, project_root=triage_root, contract=contract
                 )
-                expand_old_risk = eff_risk
+                # Only the highest signal can raise the risk in descending order.
+                signal = max(triage.signals, key=lambda item: _RISK_RANK[item.risk], default=None)
+                if signal is not None and _RISK_RANK[signal.risk] > _RISK_RANK[eff_risk]:
+                    risk_ratchet_events.append({
+                        "trigger_id": signal.signal_id, "old_risk": eff_risk.value, "new_risk": signal.risk.value,
+                        "evidence_ref": signal.evidence, "detail": signal.reason,
+                    })
                 expanded_risk = triage.risk_static
                 if _RISK_RANK[expanded_risk] > _RISK_RANK[eff_risk]:
                     eff_risk = expanded_risk
                 expand_risk = eff_risk
-                expand_signals = list(triage.signals)
             else:
                 expand_risk = eff_risk
         if eff_risk == RiskLevel.CRITICAL:
@@ -3213,8 +3237,16 @@ def decide_task_operation(
         timeout_failure = prev_kind in _TIMEOUT_FAILURES
         infra_failure = prev_kind in _INFRA_FAILURES
         is_review = brief.role == TaskRole.VERIFY_REVIEW
-        prev_family = str(task_row["family"])
-        caller_excluded = set(brief.exclude_families)
+        target = brief.review_target if is_review else None
+        live_authors = collect_target_author_families(
+            ledger.list_tasks(run_id), target=target,
+            merged_log_ids=(r["task_id"] for r in ledger.list_integrations(run_id) if r["status"] == "merged"),
+            host_native_family=resolve_host_native_family(paths)[0] if target == "workspace_diff" else None,
+        ) if target else frozenset()
+        plan = plan_reroute_exclusions(
+            task_row=task_row, brief=brief, prev_failure_kind=prev_kind,
+            live_author_families=live_authors, reroute_agent=reroute_agent or "auto",
+        )
 
         verified_auto_bytes: bytes | None = None
         norm_handoff = str(handoff_mode or "clean_base").strip().lower()
@@ -3368,16 +3400,7 @@ def decide_task_operation(
             if min_effort and brief.effort in EFFORT_RANK and EFFORT_RANK[brief.effort] < EFFORT_RANK[min_effort]:
                 brief.effort = min_effort
 
-        # Family diversity: quality reroutes (and non-timeout reviews) avoid the failed family; channel outages on
-        # non-review roles may stay in-family on another healthy channel / agent; timeout/liveness interruptions
-        # NEVER permanently exclude the previous family from `brief.exclude_families`.
-        if (
-            brief.agent == "auto"
-            and not timeout_failure
-            and (is_review or not channel_failure)
-            and prev_family not in brief.exclude_families
-        ):
-            brief.exclude_families.append(prev_family)
+        brief.exclude_families = sorted(plan.persisted_exclude_families)
         _apply_reroute_context(brief, handoff.handoff_summary, rework_reason)
         brief.upstream_refs = [
             ref for ref in brief.upstream_refs if not _is_handoff_artifact_ref(ref)
@@ -3387,7 +3410,9 @@ def decide_task_operation(
         effective_reroute_risk = RiskLevel(
             ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
         )
-        reroute_brief = brief.model_copy(update={"risk": effective_reroute_risk})
+        # Reroutes must satisfy hard exclusions even if the original route used a safety waiver.
+        reroute_brief = brief.model_copy(update={"risk": effective_reroute_risk, "safety_override_reason": None})
+        probe_exclusions = sorted(plan.hard_exclude | plan.soft_avoid)
 
         if brief.agent == "auto" and timeout_failure:
             orig_tier = (
@@ -3407,10 +3432,8 @@ def decide_task_operation(
                 else reroute_brief
             )
             probe_routed = None
-            if prev_family and prev_family not in route_brief.exclude_families:
-                probe_brief = route_brief.model_copy(
-                    update={"exclude_families": [*route_brief.exclude_families, prev_family]}
-                )
+            if plan.soft_avoid:
+                probe_brief = route_brief.model_copy(update={"exclude_families": probe_exclusions})
                 probe_routed = router.route(probe_brief, agents)
             probe_tier = (
                 _normalize_tier(_route_meta(probe_routed).get("tier"))
@@ -3456,7 +3479,7 @@ def decide_task_operation(
                             f"No healthy candidate at tier '{orig_tier}' after {prev_kind}; "
                             "pass escalate_tier=True to upgrade."
                         )
-                    if sel_family == prev_family:
+                    if normalize_family(sel_family) in plan.soft_avoid:
                         reason_note = (
                             f"no alternate healthy family at tier '{orig_tier}'"
                             if orig_tier and probe_tier and probe_tier != orig_tier
@@ -3467,6 +3490,11 @@ def decide_task_operation(
                             f"retrying on remaining healthy family '{sel_family}'"
                             + (f" at tier '{sel_tier}'." if sel_tier else ".")
                         )
+        elif plan.soft_avoid:
+            routed = router.route(reroute_brief.model_copy(update={"exclude_families": probe_exclusions}), agents)
+            if routed.selected_agent is None:
+                routed = router.route(reroute_brief, agents)
+                diversity_warning = "No alternate healthy family available. Retrying the previous family."
         else:
             routed = router.route(reroute_brief, agents)
         if routed.selected_agent is not None and brief.agent == "auto" and channel_failure and not is_review:
@@ -3475,18 +3503,17 @@ def decide_task_operation(
             prev_channel = task_row.get("provider_channel")
             same_channel = prev_channel is None or meta_try["channel"] in (None, prev_channel)
             if same_agent and same_channel:
-                # Re-dispatching to the identical failed bucket is pointless -> diversify by family.
-                if prev_family not in brief.exclude_families:
-                    brief.exclude_families.append(prev_family)
-                routed = router.route(brief.model_copy(update={"risk": effective_reroute_risk}), agents)
+                discard_unpublished_handoff()
+                return _err("No alternate healthy channel available for reroute.")
 
-        if routed.selected_agent is not None and brief.agent == "auto":
+        if routed.selected_agent is not None:
             sel_family = _route_meta(routed)["family"] or routed.selected_agent.family
-            # Review independence is a HARD rule; caller-supplied exclusions are hard for every role.
-            # The failed family we appended ourselves is only a diversity preference for non-review roles.
-            if (is_review and (sel_family == "unknown" or sel_family in brief.exclude_families)) or (
-                sel_family in caller_excluded
-            ):
+            verdict = evaluate_reviewer_independence(
+                task_family=sel_family, observed_family=sel_family, author_families=plan.hard_exclude,
+                observed_independence=getattr(routed, "review_independence", "independent"),
+                require_non_empty_authors=bool(target),
+            )
+            if (is_review or plan.hard_exclude) and not verdict.independent:
                 discard_unpublished_handoff()
                 return _err(
                     f"No independent agent available for reroute (selected family '{sel_family}' is excluded).",
@@ -3561,9 +3588,7 @@ def decide_task_operation(
     if async_request:
         extra_kwargs["async_request"] = async_request
 
-    # Resolve the liveness breaker key BEFORE committing the decision: a post-commit agent-record
-    # read/deserialization error must never leave a committed cancel without its liveness strike.
-    hang_strike_lkey: str | None = None
+    liveness_strike = None
     if dec_kind == DecisionKind.CANCEL and str(failure_attribution or "").strip().casefold() == "hang":
         agent_id = str(task_row.get("agent_id") or "")
         agent_record = ledger.get_agent_record(agent_id) if agent_id else None
@@ -3572,7 +3597,11 @@ def decide_task_operation(
         if agent_record is not None:
             version = agent_record.version
             model = model or agent_record.default_model
-        hang_strike_lkey = liveness_breaker_key(agent_id, version, model, task_row.get("effort"))
+        liveness_strike = {
+            "key": liveness_breaker_key(agent_id, version, model, task_row.get("effort")),
+            "failure_kind": FailureKind.IDLE_TIMEOUT,
+            "reason": "Explicit cancel with failure_attribution='hang'.",
+        }
 
     try:
         updated = ledger.record_decision(
@@ -3586,6 +3615,10 @@ def decide_task_operation(
             new_family=new_family,
             new_model=new_model,
             new_effort=new_effort,
+            adjudications=normalized_adjudications or None,
+            risk_ratchet_events=risk_ratchet_events or None,
+            liveness_strike=liveness_strike,
+            superseded_by=superseded_by,
             **extra_kwargs,
         )
     except (ConflictError, KeyError, ValueError) as exc:
@@ -3598,69 +3631,9 @@ def decide_task_operation(
         return _err(str(exc))
     invalidate_quick_discovery_cache()
 
-    adjudications_recorded = 0
-    if normalized_adjudications:
-        try:
-            for item in normalized_adjudications:
-                ledger.record_finding_adjudication(
-                    run_id,
-                    finding_key=item["finding_key"],
-                    disposition=item["disposition"],
-                    rationale=item["rationale"],
-                    severity=item["severity"],
-                    decided_by=item["decided_by"],
-                )
-                adjudications_recorded += 1
-        except (KeyError, ValueError, sqlite3.Error) as exc:
-            return _err(
-                "finding_adjudication_failed",
-                detail=str(exc)[:400],
-                decision_committed=True,
-                task_id=task_id,
-                state=updated["state"],
-                revision=updated["revision"],
-                adjudications_recorded=adjudications_recorded,
-            )
+    adjudications_recorded = len(normalized_adjudications)
+    if adjudications_recorded:
         _clear_prepare_caches()
-
-    if hang_strike_lkey is not None:
-        CircuitBreakerManager(ledger).record_liveness_strike(
-            hang_strike_lkey,
-            task_id,
-            failure_kind=FailureKind.IDLE_TIMEOUT,
-            reason="Explicit cancel with failure_attribution='hang'.",
-        )
-
-    if dec_kind == DecisionKind.CONTINUE and expand_added and expand_signals:
-        running_risk = expand_old_risk or RiskLevel(brief.risk.value)
-        for signal in sorted(
-            expand_signals,
-            key=lambda item: _RISK_RANK[item.risk],
-            reverse=True,
-        ):
-            if _RISK_RANK[signal.risk] <= _RISK_RANK[running_risk]:
-                continue
-            try:
-                ledger.append_risk_ratchet(
-                    run_id,
-                    task_id,
-                    signal.signal_id,
-                    running_risk.value,
-                    signal.risk.value,
-                    signal.evidence,
-                    signal.reason,
-                )
-            except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
-                return _err(
-                    "risk_ratchet_failed",
-                    detail=str(exc)[:400],
-                    decision_committed=True,
-                    task_id=task_id,
-                    state=updated["state"],
-                    revision=updated["revision"],
-                )
-            if _RISK_RANK[signal.risk] > _RISK_RANK[running_risk]:
-                running_risk = signal.risk
 
     if dec_kind in (DecisionKind.ACKNOWLEDGE_FINDINGS, DecisionKind.SUPERSEDE):
         try:

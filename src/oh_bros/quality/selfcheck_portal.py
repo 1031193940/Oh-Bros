@@ -1,6 +1,6 @@
 """Host-side `SelfCheckPortal` handshake for zero-MCP-recursion worker self-checks.
 
-A worker writes a `SELFCHECK_REQUEST` marker inside its attempt directory to ask the host to run the REAL
+A worker writes a `SELFCHECK_REQUEST` marker inside its workspace portal (or legacy attempt directory) to run
 `verify_with_frozen_overlay` against the candidate tree (never bypassing anti-test-tampering or the differential
 baseline). The host polls the marker, atomically consumes it, runs the checks, and publishes
 `selfcheck_result.json` (temp file + `os.replace`). Concurrent pollers execute the check exactly once: the loser
@@ -13,12 +13,13 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import secrets
 import stat
 import sys
 import tempfile
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -34,7 +35,11 @@ from oh_bros.quality.verifier import VerificationSummary, _execution_plan, _reso
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import _create_readonly_link, _is_reparse_stat, build_isolated_env
-from oh_bros.workspace.isolation import _link_identity_matches, compute_workspace_diff_sha256, is_reparse_or_symlink
+from oh_bros.workspace.isolation import (
+    SELFCHECK_PORTAL_DIRNAME as SELFCHECK_PORTAL_DIRNAME,
+    _link_identity_matches, _portal_dir_fd, compute_workspace_diff_sha256,
+    is_portal_path, is_reparse_or_symlink, portal_violations,
+)
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.snapshot_evidence import _read_regular_file_bytes_bounded
 
@@ -52,7 +57,10 @@ def _digest(*values: object) -> str:
 def _watch_source(root: Path) -> Iterator[None]:
     # NTFS st_ctime is creation time. Restoring mtime must not hide an intervening write.
     if sys.platform != "win32":
+        before = root.lstat()
         yield
+        if root.lstat().st_ctime_ns != before.st_ctime_ns:
+            raise ValueError("Concurrent workspace mutation")
         return
     import ctypes
 
@@ -108,6 +116,10 @@ def _runtime_witness(work_dir: Path, path: Path, links: dict[str, dict[str, Any]
     return _digest(str(runtime), st.st_dev, st.st_ino, st.st_mtime_ns, witness.hexdigest(), metadata)
 
 
+class _UnsafePortal(ValueError):
+    pass
+
+
 def _manifest(
     root: Path, destination: Path | None = None, *, worktree: bool = True,
     hydration_links: dict[str, dict[str, Any]] | None = None,
@@ -120,6 +132,10 @@ def _manifest(
         path = pending.pop()
         rel = path.relative_to(root).as_posix()
         st = path.lstat()
+        if worktree and is_portal_path(rel):
+            if unsafe := portal_violations(root):
+                raise _UnsafePortal(*unsafe)
+            continue
         if worktree and rel in (".venv", "node_modules"):
             # Bind the runtime to the source receipt without copying dependencies.
             digest = _runtime_witness(root, path, hydration_links or {})
@@ -147,7 +163,10 @@ def _manifest(
                 target.chmod(stat.S_IMODE(st.st_mode))
         else:
             raise ValueError("Unsupported snapshot entry")
-        stamps.append((rel, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_mode, digest))
+        # Creating/scrubbing the portal changes only the root timestamps. Keep root identity
+        # and mode, and watch root churn separately during verification.
+        times = () if worktree and path == root else (st.st_ctime_ns, st.st_mtime_ns)
+        stamps.append((rel, st.st_dev, st.st_ino, *times, st.st_mode, digest))
         if rel not in (".", ".git"):
             entries.append((rel, st.st_mode, digest))
     return _digest(entries), _digest(stamps)
@@ -237,7 +256,7 @@ class ReceiptSession:
             f"manifest-sha256:{diff}:tree-sha256:{tree}", intent_revision=run["intent_revision"],
             spec_digest=_digest(self.spec), effective_spec_digest=digest, contract_sha256=contract or _digest(None),
             diff_sha256=diff, tree_fingerprint=tree, frozen_dir_digest=frozen, environment_digest=env,
-            review_policy_digest=_digest(inputs.contract.review.model_dump(), self.ledger.list_finding_adjudications(self.run_id)),
+            review_policy_digest=_digest(inputs.contract.review.model_dump(mode="json"), self.ledger.list_finding_adjudications(self.run_id)),
             verification_version=VERIFICATION_VERSION, verify_gen=run["integration_verify_gen"],
         )
         return dict(input_digest=digest, binding_sha256=binding.binding_sha256, candidate_fingerprint=tree)
@@ -267,9 +286,10 @@ class ReceiptSession:
                 or inputs.direct_workspace or inputs.allow_frozen_path_updates or normalize_task_profile(inputs.task_profile) == "bugfix"):
             return None
         try:
-            if (r.fence != self.fence or self.ledger.get_latest_selfcheck_receipt(self.task_id, self.attempt) != r):
+            stored = self.ledger.get_latest_selfcheck_receipt(self.task_id, self.attempt)
+            if not stored or r.fence != self.fence or stored != r:
                 return None
-            summary = _SUMMARY.validate_json(r.summary_json)
+            summary = _SUMMARY.validate_json(stored.summary_json)
             logical = build_logical_checks([(self.task_id, c) for c in inputs.checks], promote_red=False)
             if (not summary.all_passed or summary.tampered_files or not logical
                     or len(logical) != len(inputs.checks) or len(summary.checks) != len(logical)):
@@ -285,9 +305,50 @@ class ReceiptSession:
             identity = self.identity(inputs, _manifest(inputs.work_dir, hydration_links=self.hydration_links)[1])
             if all(getattr(r, k) == v for k, v in identity.items()):
                 return summary
+        except _UnsafePortal:
+            self.issued = None
         except Exception:
             return None
         return None
+
+
+def _project(work_dir: Path, result: dict[str, Any], commands: set[str]) -> None:
+    portal = work_dir / SELFCHECK_PORTAL_DIRNAME
+    with suppress(FileExistsError):
+        portal.mkdir()
+
+    # Check output and case names can echo commands, including those of other checks.
+    def clean(text: str) -> str:
+        for command in commands:
+            if command:
+                text = text.replace(command, "[command]")
+        return text
+
+    data: dict[str, Any] = {k: result[k] for k in ("seq", "all_passed", "error", "capped", "test_tampering_detected") if k in result}
+    for key in ("newly_failed_cases", "preexisting_failures", "tampered_files"):
+        data[key] = [clean(item) for item in result[key]]
+    data["checks"] = [
+        dict(id=clean(c["id"]), mode=c["mode"], kind=c["kind"], passed=c["passed"],
+             exit_code=c["exit_code"], duration_s=c["duration_s"], excerpt=clean(c["excerpt"]))
+        for c in result["checks"]
+    ]
+    seq = result["seq"]
+    filename = f"selfcheck-{seq}.result.json"
+    pointer = {"seq": seq, "all_passed": result["all_passed"], "result_file": filename}
+    with _portal_dir_fd(portal) as fd:
+        base = portal if fd is None else Path()
+        for name, payload in ((filename, data), ("selfcheck_latest.json", pointer)):
+            tmp = base / secrets.token_hex(16)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(tmp, flags, 0o600, dir_fd=fd), "wb") as stream:
+                stream.write(json.dumps(payload).encode())
+                if name == filename:
+                    with suppress(OSError, NotImplementedError):
+                        if sys.platform == "win32":
+                            os.chmod(tmp, 0o444)
+                        else:
+                            os.fchmod(stream.fileno(), 0o444)
+            os.replace(tmp, base / name, src_dir_fd=fd, dst_dir_fd=fd)
 
 
 class SelfCheckPortal:
@@ -307,6 +368,42 @@ class SelfCheckPortal:
         self.isolated = True
         self.integrity_errors: list[str] = []
         self.tampered = False
+        self.reparse_violations: set[str] = set()
+
+    def _reject(self, paths: list[str]) -> None:
+        self.tampered = True
+        self.reparse_violations.update(paths)
+        if self.session:
+            self.session.issued = None
+
+    def request_pending(self, work_dir: Path, *, consume: bool = False) -> bool:
+        if self.reparse_violations:
+            return False
+        if unsafe := portal_violations(work_dir):
+            self._reject(unsafe)
+            return False
+        portal = work_dir / SELFCHECK_PORTAL_DIRNAME
+        try:
+            try:
+                with _portal_dir_fd(portal) as fd:
+                    marker = portal / SELFCHECK_REQUEST_NAME if fd is None else Path(SELFCHECK_REQUEST_NAME)
+                    if not stat.S_ISREG(os.lstat(marker, dir_fd=fd).st_mode):
+                        raise OSError("Invalid portal marker")
+                    if consume:
+                        os.unlink(marker, dir_fd=fd)
+                    return True
+            except FileNotFoundError:
+                request = self.attempt_dir / SELFCHECK_REQUEST_NAME
+                if not stat.S_ISREG(request.lstat().st_mode):
+                    raise OSError("Invalid legacy marker")
+                if consume:
+                    request.unlink()
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            self._reject([SELFCHECK_PORTAL_DIRNAME])
+            return False
 
     @staticmethod
     def _read_seq(path: Path) -> int | None:
@@ -324,13 +421,22 @@ class SelfCheckPortal:
         state_path = self.attempt_dir / SELFCHECK_STATE_NAME
         write_text_atomic(state_path, json.dumps({"seq": seq}, indent=2, ensure_ascii=False))
 
-    def _publish_monotonic(self, output: Path, result: dict[str, Any]) -> None:
+    def _publish_monotonic(self, output: Path, result: dict[str, Any], work_dir: Path | None = None,
+                           summary: VerificationSummary | None = None) -> None:
         seq = int(result["seq"])
         disk_seq = self._read_seq(output) or 0
         if seq <= max(self._last_published_seq, disk_seq):
             return
         self._publish(output, result)
         self._last_published_seq = seq
+        if work_dir is not None:
+            if unsafe := portal_violations(work_dir):
+                self._reject(unsafe)
+                return
+            try:
+                _project(work_dir, result, {c.cmd for c in summary.checks} if summary else set())
+            except OSError:
+                self._reject([SELFCHECK_PORTAL_DIRNAME])
 
     def poll_and_run(
         self,
@@ -344,17 +450,11 @@ class SelfCheckPortal:
         extra_env: dict[str, str],
         **options: Any,
     ) -> dict[str, Any] | None:
-        request = self.attempt_dir / SELFCHECK_REQUEST_NAME
         output = self.attempt_dir / SELFCHECK_RESULT_NAME
-        if not request.exists():
-            return None
+        projection = None if options.get("direct_workspace") else work_dir
 
         with self._consume_lock:
-            if not request.exists():
-                return None
-            try:
-                request.unlink()
-            except FileNotFoundError:
+            if not self.request_pending(work_dir, consume=True):
                 return None
             self._seq += 1
             seq = self._seq
@@ -373,10 +473,11 @@ class SelfCheckPortal:
                     "test_tampering_detected": False,
                     "tampered_files": [],
                     "newly_failed_cases": [],
+                    "preexisting_failures": [],
                     "checks": [],
                     "error": "selfcheck_request_limit_exceeded",
                 }
-                self._publish_monotonic(output, result)
+                self._publish_monotonic(output, result, projection)
                 return result
 
             inputs = Step9Inputs(
@@ -415,11 +516,13 @@ class SelfCheckPortal:
                     if (_manifest(copy, worktree=False)[0] != before[0] or (copy / ".git").exists() or source_manifest() != before
                             or (session and identity != session.identity(inputs, before[1]))):
                         raise ValueError("Candidate changed")
-                if session and seq == self._seq:
+                if session and seq == self._seq and not self.reparse_violations:
                     if not session.ledger.refresh_lease(session.fence):
                         raise ValueError("Lost verification fence")
                     session.record(seq, identity, summary, log)
             except Exception as exc:
+                if isinstance(exc, _UnsafePortal):
+                    self._reject(list(exc.args))
                 diagnostic = f"selfcheck_unavailable:{type(exc).__name__}"
             result = {
                 "seq": seq,
@@ -429,18 +532,21 @@ class SelfCheckPortal:
                 "test_tampering_detected": summary.test_tampering_detected,
                 "tampered_files": [p[:240] for p in summary.tampered_files[:8]],
                 "newly_failed_cases": [p[:240] for p in summary.newly_failed_cases[:8]],
+                "preexisting_failures": [p[:240] for p in summary.preexisting_failures[:8]],
                 "checks": [
                     {
                         "id": c.id[:120],
+                        "mode": c.mode,
+                        "kind": c.kind,
                         "passed": c.passed,
                         "exit_code": c.exit_code,
                         "duration_s": c.duration_s,
                         "excerpt": c.excerpt[-500:],
                     }
-                    for c in summary.checks if not session or not c.passed
+                    for c in summary.checks
                 ][:8],
             }
-            self._publish_monotonic(output, result)
+            self._publish_monotonic(output, result, projection, summary)
             return result
 
     @staticmethod

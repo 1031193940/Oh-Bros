@@ -142,6 +142,7 @@ from oh_bros.execution.sandbox_policy import (
     snapshot_critical_host_metadata,
 )
 from oh_bros.execution.watchdog import ActivityWatchdog
+from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import (
     TIMEOUT_EXIT_CODE,
@@ -172,6 +173,9 @@ from oh_bros.quality.context_projection import (
     format_delivery_notice,
     render_epoch_card,
 )
+from oh_bros.quality.independence import (
+    collect_target_author_families, evaluate_reviewer_independence, extract_task_author_families,
+)
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
     _has_blind_pack,
@@ -192,7 +196,7 @@ from oh_bros.quality.review_pack_meta import (
 )
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks, replay_deadline
-from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, ReceiptSession, SelfCheckPortal, Step9Inputs
+from oh_bros.quality.selfcheck_portal import ReceiptSession, SelfCheckPortal, Step9Inputs
 from oh_bros.quality.verifier import (
     find_frozen_scope_conflicts, freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay,
 )
@@ -222,7 +226,7 @@ from oh_bros.storage.host_context import (
     resolve_intent_state,
 )
 from oh_bros import ports
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.storage.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import ContextPack, DeliveredInterval, _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
@@ -238,8 +242,10 @@ from oh_bros.workspace.isolation import (
     compute_workspace_diff_sha256,
     copy_tree_without_links,
     detect_git_repo,
+    is_portal_path,
     is_reparse_or_symlink,
     observe_workspace_changes,
+    portal_violations,
     preflight_snapshot_budget,
     prepare_direct_workspace,
     prepare_isolated_workspace,
@@ -3721,6 +3727,29 @@ def _wrapup_failure_reason(
     return "invalid_report"
 
 
+def _live_review_authors(ledger: Ledger, run_id: str, target: str, paths: OhBrosPaths) -> frozenset[str]:
+    return collect_target_author_families(
+        ledger.list_tasks(run_id), target=target,
+        merged_log_ids=(r["task_id"] for r in ledger.list_integrations(run_id) if r["status"] == "merged"),
+        host_native_family=resolve_host_native_family(paths)[0] if target == "workspace_diff" else None,
+    )
+
+
+def _stamp_review_independence(
+    ledger: Ledger, task_row: dict[str, Any], brief: TaskBrief, observed: ObservedReport, paths: OhBrosPaths,
+) -> None:
+    if brief.role != TaskRole.VERIFY_REVIEW:
+        return
+    target = brief.review_target
+    live = _live_review_authors(ledger, task_row["run_id"], target, paths) if target else frozenset()
+    verdict = evaluate_reviewer_independence(
+        task_family=task_row.get("family"), observed_family=observed.family,
+        author_families=live.union(brief.exclude_families), observed_independence=observed.review_independence,
+        require_non_empty_authors=bool(target),
+    )
+    observed.review_independence = "independent" if verdict.independent else "degraded"
+
+
 def _finish(
     ledger: Ledger, *, task_row: dict[str, Any], attempt: int, state: TaskState, obs: ObservedReport,
     slot_id: str, claimed: ClaimedReport | None = None, tracker: LiveActivityTracker | None = None,
@@ -3957,6 +3986,7 @@ def execute_task(
                 f"(limit {chan_limit}, global {cfg['max_global']}); task re-queueable."
             ),
         )
+        _stamp_review_independence(ledger, task_row, brief, obs, paths)
         res = TaskExecutionResult(
             run_id=task_row["run_id"],
             task_id=task_id,
@@ -4041,6 +4071,7 @@ def execute_task(
                 ),
                 phase_timings=_build_phase_timings(start_ts=start_ts),
             )
+            _stamp_review_independence(ledger, task_row, brief, obs, paths)
             result = _finish(
                 ledger,
                 task_row=task_row,
@@ -4125,6 +4156,7 @@ def execute_task(
                     failure_detail=f"Runner {'interrupted' if interrupted else 'crashed'}: {type(exc).__name__}: {exc}"[:600],
                     phase_timings=crash_timings,
                 )
+                _stamp_review_independence(ledger, task_row, brief, obs, paths)
                 _finish(
                     ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
                 )
@@ -4356,6 +4388,7 @@ def _run_claimed_attempt(
         _close_open_spans(
             ledger, phase_state, outcome="incomplete" if state == TaskState.INTERRUPTED else "error",
         )
+        _stamp_review_independence(ledger, task_row, brief, obs, paths)
         result = _finish(
             ledger,
             task_row=task_row,
@@ -4959,6 +4992,9 @@ def _run_claimed_attempt(
                 )
             return
         released = True
+        if ws is not None and ws.mode != "direct" and not is_read_only and not lease_lost.is_set():
+            if portal_violations(ws.work_dir, scrub=True):
+                poisoned_workspace = True
         if ws is not None and ws.disposable and ws.mode != "direct":
             if ws.mode == "git_worktree" and ws.base_commit:
                 pool.release(
@@ -5933,12 +5969,10 @@ def _run_claimed_attempt(
         nonlocal selfcheck_thread
         if selfcheck_portal is None or lease_lost.is_set():
             return
-        if not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
-            return
         with selfcheck_lock:
             if not accepting or (selfcheck_thread is not None and selfcheck_thread.is_alive()):
                 return
-            if lease_lost.is_set() or not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
+            if lease_lost.is_set() or not selfcheck_portal.request_pending(ws.work_dir):
                 return
             guard_key = _acquire_runner_selfcheck_guard(
                 ws.work_dir,
@@ -8003,6 +8037,11 @@ def _run_claimed_attempt(
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
         if receipts:
             _hold_candidate()
+        portal_links = set(selfcheck_portal.reparse_violations if selfcheck_portal else ())
+        if ws.mode != "direct" and not is_read_only:
+            portal_links.update(portal_violations(ws.work_dir, scrub=True))
+        if portal_links and receipts:
+            receipts.issued = None
         _cleanup_windows_ps_transcripts()
         try:
             pre_obs = _observe_workspace()
@@ -8092,6 +8131,8 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
+        portal_links.update(p for p in pre_obs.reparse_violations + ws_obs.reparse_violations if is_portal_path(p))
+        ws_obs.reparse_violations = sorted(portal_links.union(ws_obs.reparse_violations))
         ws_obs.untracked_files = [f for f in ws_obs.untracked_files if f not in copied_set]
         ws_obs.scope_violations = [f for f in ws_obs.scope_violations if f not in copied_set]
 
@@ -8135,7 +8176,7 @@ def _run_claimed_attempt(
 
         # Step 9: Frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted .env)
         ver_summary = None
-        if (failure_kind == FailureKind.NONE or timeout_salvage_eligible) and all_checks and not revert_failures:
+        if (failure_kind == FailureKind.NONE or timeout_salvage_eligible) and all_checks and not revert_failures and not portal_links:
             checks_start = time.monotonic()
             ver_span = phase_span("verify", checks_start, phase_state.get("agent_span_id"), ("agent_exec", "hydrate"))
             phase_state["verify_span_id"] = ver_span
@@ -8189,7 +8230,10 @@ def _run_claimed_attempt(
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail
-        if budget_violations:
+        if portal_links:
+            final_state = TaskState.FAILED
+            failure_detail = f"Unsafe self-check portal: {', '.join(sorted(portal_links)[:5])}"[:400]
+        elif budget_violations:
             final_state = TaskState.FAILED
             failure_detail = "diff_budget_exceeded: " + ", ".join(budget_violations)
         elif effective_tampering:
@@ -8664,9 +8708,6 @@ def _run_claimed_attempt(
             budget_violations=budget_violations,
             diff_sha256=review_meta.get("diff_sha256", diff_sha256),
             review_target=review_meta.get("review_target"),
-            review_independence=("degraded" if brief.role == TaskRole.VERIFY_REVIEW and brief.exclude_families and
-                                 str(task_row["family"]).casefold() in {"", "unknown", *(s.casefold() for s in brief.exclude_families)}
-                                 else "independent"),
             integration_state_id=review_meta.get("integration_state_id") or None,
             spec_digest=review_meta.get("spec_digest", ""),
             contract_sha256=str(review_meta.get("contract_sha256") or ""),

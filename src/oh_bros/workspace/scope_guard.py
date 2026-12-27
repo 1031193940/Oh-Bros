@@ -41,7 +41,9 @@ from oh_bros.workspace.isolation import (
     WorkspaceObservation,
     _run_git,
     _same_or_contains_root,
+    is_portal_path,
     is_reparse_or_symlink,
+    portal_violations,
 )
 from oh_bros.workspace.scope_lock import path_matches_any
 
@@ -147,7 +149,7 @@ class _Policy:
 
     def judge(self, rel: str, *, tracked: bool) -> tuple[bool, bool]:
         """`(must_revert, is_protected_violation)`."""
-        if not tracked and _is_env_managed(rel):
+        if is_portal_path(rel) or (not tracked and _is_env_managed(rel)):
             return False, False
         protected = (
             not self.read_only
@@ -557,6 +559,8 @@ def enforce_and_revert_out_of_scope(
         res.protected_violations = sorted(protected)
         res.revert_failures = sorted(candidates)
         return res
+    if violations := portal_violations(ws.work_dir):
+        obs.reparse_violations = sorted(set(obs.reparse_violations).union(violations))
     if ws.mode == "git_worktree" and ws.base_commit:
         return _enforce_git(ws, obs, attempt_dir=attempt_dir, policy=policy)
     return _enforce_snapshot(

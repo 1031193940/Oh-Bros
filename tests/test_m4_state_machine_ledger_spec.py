@@ -224,7 +224,7 @@ def test_acknowledge_findings_is_terminal_and_preserves_integration(tmp_path: Pa
     assert _task(ledger, task_id)["state"] == TaskState.FINDINGS_LOGGED.value
 
 
-def test_supersede_is_terminal_and_preserves_integration(tmp_path: Path) -> None:
+def test_supersede_is_terminal_and_rejects_integrated_tasks(tmp_path: Path) -> None:
     db = tmp_path / "supersede.db"
     ledger = Ledger(db)
     repo = tmp_path / "repo"
@@ -233,17 +233,12 @@ def test_supersede_is_terminal_and_preserves_integration(tmp_path: Path) -> None
     result = _commit(ledger, task_id)
     attempt = int(_task(ledger, task_id)["attempt"])
 
-    _sql_exec(
-        db,
-        "UPDATE tasks SET integrated = 1, integration_commit = 'def456' WHERE task_id = ?",
-        (task_id,),
-    )
     _insert_stale_lease_and_queue(db, task_id, attempt)
+    assert _sql_rows(db, "SELECT * FROM scope_leases WHERE task_id = ?", (task_id,))
 
     decided = _decide(ledger, task_id, DecisionKind.SUPERSEDE)
     assert decided["state"] == TaskState.SUPERSEDED.value
-    assert int(decided["integrated"]) == 1
-    assert decided["integration_commit"] == "def456"
+    assert int(decided["integrated"]) == 0
     assert _sql_rows(db, "SELECT * FROM leases WHERE task_id = ?", (task_id,)) == []
     assert _sql_rows(db, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) == []
     assert _sql_rows(db, "SELECT * FROM scope_leases WHERE task_id = ?", (task_id,)) == []
@@ -252,6 +247,13 @@ def test_supersede_is_terminal_and_preserves_integration(tmp_path: Path) -> None
         _decide(ledger, task_id, DecisionKind.ACKNOWLEDGE_FINDINGS)
     assert ledger.commit_attempt_result(result=result, slot_id=f"stale-{task_id}") is False
     assert _task(ledger, task_id)["state"] == TaskState.SUPERSEDED.value
+
+    integrated = _prep(ledger, repo, "integrated")["task_id"]
+    _sql_exec(db, "UPDATE tasks SET integrated=1, integration_commit='def456' WHERE task_id=?", (integrated,))
+    before = _task(ledger, integrated)
+    with pytest.raises(ConflictError, match="cannot_supersede_integrated_task"):
+        _decide(ledger, integrated, DecisionKind.SUPERSEDE)
+    assert _task(ledger, integrated) == before
 
 
 def test_terminal_native_decision_fences_late_submit_and_releases_lease(tmp_path: Path) -> None:
@@ -790,7 +792,13 @@ def test_has_pending_native_review_treats_findings_logged_review_as_completed() 
             "role": TaskRole.VERIFY_REVIEW.value,
             "state": TaskState.FINDINGS_LOGGED.value,
             "brief_json": review_brief.model_dump_json(),
-            "result_json": json.dumps({"completed_at": "2026-01-01T00:00:02+00:00"}),
+            "result_json": json.dumps({
+                "completed_at": "2026-01-01T00:00:02+00:00",
+                "observed": {
+                    "family": "anthropic", "review_verdict": "pass",
+                    "review_coverage_ok": True, "review_independence": "independent",
+                },
+            }),
             "updated_at": "2026-01-01T00:00:02+00:00",
         },
     ]
