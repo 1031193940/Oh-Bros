@@ -528,6 +528,20 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--format", choices=["default", "human"], default="default",
                              help="Use human for a concise Chinese summary.")
 
+    host_usage = sub.add_parser("host-usage", help="Account for host model calls.")
+    sync = host_usage.add_subparsers(required=True).add_parser("sync", help="Import an Antigravity transcript.")
+    sync.add_argument("--run-id", required=True)
+    sync.add_argument("--conversation", required=True)
+    sync.add_argument("--transcript", type=Path, help="Override the default transcript.jsonl path.")
+    sync.add_argument("--lifecycle-id")
+    sync.add_argument("--phase-id", default="orchestrate")
+    sync.add_argument("--after", help="Inclusive ISO timestamp.")
+    sync.add_argument("--before", help="Inclusive ISO timestamp.")
+    sync.add_argument("--min-step", type=int)
+    sync.add_argument("--max-step", type=int)
+    sync.add_argument("--attribution", default="transcript_sync")
+    sync.add_argument("--json", action="store_true", dest="as_json")
+
     p_audit = sub.add_parser("audit", help="Show task metrics and recurring findings from the ledger.")
     p_audit.add_argument("--repo", type=Path, metavar="PATH", help="Limit the report to this repository.")
     p_audit.add_argument("--run", dest="run_id", default=None, help="Include critical path and token KPIs for this run.")
@@ -902,11 +916,36 @@ def main(argv: list[str] | None = None) -> int:
             _print_doctor_table(res)
         return 0
 
-    if args.command in ("exec", "apply", "rollback", "run", "resume", "integrate", "wait"):
+    if args.command in ("exec", "apply", "rollback", "run", "resume", "integrate", "wait", "host-usage"):
         # Worker processes must never dispatch / apply / roll back Oh-Bros runs (checked BEFORE any side effect).
         blocked = _guard_or_none(task_id=getattr(args, "task_id", None))
         if blocked is not None:
             return blocked
+
+    if args.command == "host-usage":
+        import sqlite3
+
+        from oh_bros.contracts import load_perf_rollout_config
+        from oh_bros.host_usage import sync_antigravity_transcript_usage
+        from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+
+        try:
+            paths = resolve_paths()
+            usage = sync_antigravity_transcript_usage(
+                Ledger(paths.db_path), run_id=args.run_id, conversation_id=args.conversation,
+                transcript_path=args.transcript, lifecycle_id=args.lifecycle_id, phase_id=args.phase_id,
+                after=args.after, before=args.before, min_step=args.min_step, max_step=args.max_step,
+                attribution=args.attribution, record_v2=load_perf_rollout_config(paths).usage_v2,
+            )
+        except (ConflictError, ValueError, OSError, sqlite3.Error) as exc:
+            _cli_error("host-usage", exc)
+            return 2
+        if args.as_json:
+            print(json.dumps(usage, ensure_ascii=False))
+        else:
+            print(f"{args.run_id}: {usage['recorded_host_usage']} host calls, {usage['recorded_usage_events']} new "
+                  f"usage events, {usage['skipped_conflicts']} conflicts, {usage['skipped_incomplete']} incomplete.")
+        return 0
 
     if args.command in ("integrate", "wait") or (args.command == "status" and args.emit_capsule):
         import sqlite3

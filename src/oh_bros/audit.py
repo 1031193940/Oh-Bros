@@ -193,7 +193,8 @@ def compute_audit_report(
         with _audit_connection(db_path) as conn:
             if run_id is not None:
                 report.update(run_id=run_id, critical_path=compute_run_critical_path(conn, run_id),
-                              token_kpis=compute_run_token_kpis(conn, run_id))
+                              token_kpis=compute_run_token_kpis(conn, run_id),
+                              lifecycle_token_kpis=compute_lifecycle_token_kpis(conn, run_id=run_id))
             if conn is None:
                 return report
             counts, alerts = _read_snapshot(conn, norm_repo, min_occurrences)

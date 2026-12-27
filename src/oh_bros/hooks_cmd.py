@@ -4570,6 +4570,7 @@ def _poll_host_transcript(
     """Consume complete JSONL records only. Persist counters and digests, never transcript text."""
     if not conversation_id.strip() or not transcript_path or not _host_transcript_polling_enabled(paths):
         return None
+    from oh_bros.host_usage import antigravity_host_call_id, build_antigravity_host_usage_event, transcript_reasoning
     from oh_bros.storage.host_context import (
         load_conversation_cursor, record_checkpoint_invalidation, record_host_projection_bytes, save_conversation_cursor,
     )
@@ -4638,6 +4639,7 @@ def _poll_host_transcript(
 
     retry_from: tuple[int, int] | None = None
     write_usage = None
+    usage_v2 = None
     complete_bytes = 0
     records = BytesIO(chunk)
     for line in records:
@@ -4673,18 +4675,36 @@ def _poll_host_transcript(
                 elif write_usage is None:
                     # Injected writers retain the original API, which delegates to the checked write.
                     write_usage = ledger.record_host_usage
-                identity = f"{conversation_id}:{step}:{created_at}:{event_type}"
-                host_call_id = sha256(identity.encode("utf-8")).hexdigest()[:32]
+                host_call_id = antigravity_host_call_id(conversation_id, step, created_at, event_type)
                 target, attribution = _resolve_host_billing_target(
                     paths, conversation_id=conversation_id, bound_run_ids=bound_run_ids,
                     event_created_at=created_at, host_call_id=host_call_id,
                 )
                 if target is not None and attribution != "existing_unattributed":
-                    write_usage(
+                    status = write_usage(
                         target, host_call_id, attribution=attribution,
                         input_tokens=inputs, cached_input_tokens=cached, output_tokens=outputs,
                         source="antigravity_checkpoint" if event_type == "CHECKPOINT" else "antigravity_transcript",
                     )
+                    rejected = isinstance(status, dict) and (
+                        status.get("recorded") is False or status.get("conflict") is True
+                    )
+                    if (not rejected and attribution != "unattributed" and inputs is not None
+                            and cached is not None and outputs is not None
+                            and callable(getattr(ledger, "record_usage_event_with_watermark", None))):
+                        if usage_v2 is None:
+                            from oh_bros.contracts import load_perf_rollout_config
+
+                            usage_v2 = load_perf_rollout_config(paths).usage_v2
+                        if usage_v2:
+                            get_run = getattr(ledger, "get_run", None)
+                            run = get_run(target) if callable(get_run) else None
+                            ledger.record_usage_event_with_watermark(build_antigravity_host_usage_event(
+                                run_id=target, lifecycle_id=(run or {}).get("lifecycle_id") or target,
+                                conversation_id=conversation_id, step_index=step, host_call_id=host_call_id,
+                                input_tokens=inputs, cached_input_tokens=cached, output_tokens=outputs,
+                                reasoning_output_tokens=transcript_reasoning(event.get("thinking_tokens"), outputs),
+                            ))
             except sqlite3.OperationalError:
                 # Don't wait for a busy ledger on every row. Retry from this line with its original input baseline.
                 retry_from = (complete_bytes - len(line), last_input)
