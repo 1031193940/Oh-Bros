@@ -4675,16 +4675,8 @@ def _full_digest(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _canonical_binding_env(
-    work_dir: Path,
-    project_root: Path,
-    contract: ProjectContract,
-    extra_env: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Build verification env and canonicalize exact worktree path prefixes to `<WORKTREE>`."""
-    env = build_isolated_env(work_dir=work_dir, project_root=project_root)
-    env.update(effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env))
-    env.update(extra_env or {})
+def _worktree_path_pattern(work_dir: Path) -> re.Pattern[str] | None:
+    """Compile a regex matching exact worktree path prefixes for binding canonicalization."""
     raw_bases: list[str] = []
     for base_path in (work_dir.resolve(), work_dir):
         for variant in (str(base_path), os.path.normpath(str(base_path))):
@@ -4703,20 +4695,75 @@ def _canonical_binding_env(
             seen_keys.add(key)
             prefixes.append(candidate)
     if not prefixes:
-        return env
+        return None
     sep_esc = re.escape(os.pathsep)
     alt = "|".join(re.escape(p) for p in prefixes)
-    pattern = re.compile(
+    return re.compile(
         "(?:^|(?<=[" + sep_esc + r"""\s"'=]))(?:""" + alt + ")(?=$|[/\\\\" + sep_esc + r"""\s"'])""",
         re.IGNORECASE if case_insensitive else 0,
     )
+
+
+def _canonical_binding_env(
+    work_dir: Path,
+    project_root: Path,
+    contract: ProjectContract,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build verification env and canonicalize exact worktree path prefixes to `<WORKTREE>`."""
+    env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+    env.update(effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env))
+    env.update(extra_env or {})
+    pattern = _worktree_path_pattern(work_dir)
+    if pattern is None:
+        return env
     return {k: pattern.sub("<WORKTREE>", v) for k, v in env.items()}
+
+
+def _canonical_pyvenv_cfg_sha256(work_dir: Path) -> str | None:
+    """Hash `.venv/pyvenv.cfg` after canonicalizing worktree paths and worktree-derived `prompt`."""
+    cfg = work_dir / ".venv" / "pyvenv.cfg"
+    if not cfg.is_file():
+        return _sha256(cfg)
+    try:
+        text = cfg.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _sha256(cfg)
+    pattern = _worktree_path_pattern(work_dir)
+    case_insensitive = os.name == "nt" or sys.platform == "win32"
+    wt_names = {
+        (name.casefold() if case_insensitive else name)
+        for name in (work_dir.name, work_dir.resolve().name)
+        if name
+    }
+    canonical_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        if pattern is not None:
+            body = pattern.sub("<WORKTREE>", body)
+        if "=" in body:
+            key, _, val = body.partition("=")
+            if key.strip().lower() == "prompt":
+                val_stripped = val.strip()
+                unquoted = (
+                    val_stripped[1:-1]
+                    if len(val_stripped) >= 2
+                    and val_stripped[0] == val_stripped[-1]
+                    and val_stripped[0] in ("'", '"')
+                    else val_stripped
+                )
+                cmp_val = unquoted.casefold() if case_insensitive else unquoted
+                if "<WORKTREE>" in val_stripped or cmp_val in wt_names:
+                    body = "prompt = <WORKTREE_PROMPT>"
+        canonical_lines.append(body + ending)
+    return hashlib.sha256("".join(canonical_lines).encode("utf-8")).hexdigest()
 
 
 def _binding_lockfiles(work_dir: Path) -> dict[str, str | None]:
     return {
         **{name: _sha256(work_dir / name) for name in BASELINE_LOCKFILES},
-        ".venv/pyvenv.cfg": _sha256(work_dir / ".venv" / "pyvenv.cfg"),
+        ".venv/pyvenv.cfg": _canonical_pyvenv_cfg_sha256(work_dir),
     }
 
 
@@ -6211,6 +6258,22 @@ def collect_integration_observations(
     if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
             or integration_checks_error(iv, checks, writers, contract, changed_files=changed) or updates):
         return {}
+    if contract.verification.baseline_required and (base or (directory / "baseline_snapshot").is_dir()):
+        originals = {(t["task_id"], i): ac for t, b in writers for i, ac in enumerate(b.acceptance_criteria)}
+        originals_by_id = {ac.id: ac for ac in merge_effective_checks([], contract, scope_paths=changed or None)[0]}
+        repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+        commit_key = base or baseline_identity(directory / "baseline_snapshot", None)[0]
+        eff_env = effective_allowlist_env(root, contract.verification.env_allowlist, extra_env=None)
+        frozen_digest = compute_frozen_dir_digest(frozen)
+        baseline_map: dict[str, dict[str, object]] = {}
+        for lc in logical:
+            check = (originals.get((lc.task_id, lc.ordinal)) or originals_by_id[lc.original_id]).model_copy(
+                update={"id": lc.logical_id})
+            key = baseline_cache_key(check, contract, project_root=root, effective_env=eff_env, frozen_digest=frozen_digest)
+            if (cached := ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=key)) is not None:
+                baseline_map[lc.logical_id] = cached
+        logical = [lc.model_copy(update={"baseline_ref": _full_digest(baseline_map[lc.logical_id])})
+                   if lc.logical_id in baseline_map else lc for lc in logical]
     fingerprint = _binding_tree(
         tree,
         workspace=True,
@@ -6259,11 +6322,13 @@ def collect_integration_observations(
             continue
         row = json.loads(obs["result_json"])
         evidence = hashlib.sha256(obs["result_json"].encode()).hexdigest()
+        base_rc = row.get("baseline_exit_code")
         if (row["kind"] == c.kind and row["execution_id"] == obs["execution_id"] and row["logical_id"] == c.logical_id
                 and row["original_id"] == c.original_id and row["task_id"] == c.task_id and row["ordinal"] == c.ordinal
                 and row.get("passed") is True and type(row.get("exit_code")) is int and row["exit_code"] == 0
                 and isinstance(row.get("excerpt"), str) and not row.get("red_case_ids")
-                and not row.get("preexisting_failures") and row.get("baseline_exit_code") is None
+                and not row.get("preexisting_failures")
+                and (base_rc is None or (type(base_rc) is int and base_rc == 0))
                 and row["verification_version"] == binding.verification_version and obs["evidence_digest"] == evidence
                 and dict(row, evidence_digest=evidence, evidence_ref=[rid, state, spec, gen, c.logical_id]) in rows):
             hits[cid] = dict(row, binding_sha256=binding.binding_sha256, evidence_digest=evidence)

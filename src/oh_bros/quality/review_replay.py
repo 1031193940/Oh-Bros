@@ -1903,6 +1903,10 @@ def _requires_independent_replay(review_text: str, findings: Sequence[ParsedFind
     for finding in findings:
         if _INDEPENDENT.search(f"{finding.detail}\n{finding.kind}\n{finding.location}"):
             return True
+    if review_text:
+        for name, body, _ in _extract_sections(review_text):
+            if name == "findings" and _INDEPENDENT.search(body):
+                return True
     outside = _text_outside_findings(review_text, findings)
     cleaned = _READONLY_REVIEW_DISCLAIMERS.sub(" ", outside)
     return bool(

@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
@@ -64,7 +65,8 @@ def _link_identity(target: Path) -> dict[str, Any]:
 
 
 def _install_fake_hydrate(
-    monkeypatch: pytest.MonkeyPatch, *, int_wt: Path, pyvenv_cfg: str = DEFAULT_PYVENV_CFG,
+    monkeypatch: pytest.MonkeyPatch, *, int_wt: Path,
+    pyvenv_cfg: str | Callable[[Path], str] = DEFAULT_PYVENV_CFG,
     shared_node_modules: Path | None = None,
 ) -> list[Path]:
     hydrated_dirs: list[Path] = []
@@ -76,7 +78,8 @@ def _install_fake_hydrate(
     ) -> HydrationResult:
         _ = (project_root, read_only, contract)
         hydrated_dirs.append(work_dir)
-        _create_fake_venv(work_dir, pyvenv_cfg)
+        cfg_text = pyvenv_cfg(work_dir) if callable(pyvenv_cfg) else pyvenv_cfg
+        _create_fake_venv(work_dir, cfg_text)
         result = HydrationResult(ok=True, steps_run=["python:fake_venv"])
         if shared_node_modules is not None and work_dir.resolve() == int_wt_resolved:
             wt_nm = work_dir / "node_modules"
@@ -113,6 +116,7 @@ def _setup_hydrated_git_run(
     seed_baseline: dict[str, Any] | None = None, check_return: tuple[int, str, list[str]] = (0, "1 passed", []),
     red_case_ids: list[str] | None = None, shared_node_modules: Path | None = None,
     extra_files: dict[str, str] | None = None, isolate_verify_wt: bool = True,
+    pyvenv_cfg: str | Callable[[Path], str] = DEFAULT_PYVENV_CFG,
 ) -> dict[str, Any]:
     paths = resolve_paths()
     ensure_dirs(paths)
@@ -174,7 +178,9 @@ def _setup_hydrated_git_run(
     (paths.config_dir / "preferences.yaml").write_text(
         "perf_rollout:\n  exact_check_sharing: true\n  review_observation_reuse: true\n", encoding="utf-8"
     )
-    hydrated_dirs = _install_fake_hydrate(monkeypatch, int_wt=int_wt, shared_node_modules=shared_node_modules)
+    hydrated_dirs = _install_fake_hydrate(
+        monkeypatch, int_wt=int_wt, pyvenv_cfg=pyvenv_cfg, shared_node_modules=shared_node_modules
+    )
     verify_cwds: list[Path] = []
 
     def fake_run_check(check_cmd: str, **kwargs: Any) -> tuple[int, str, list[str]]:
@@ -363,6 +369,78 @@ def test_lockfile_and_tree_drift_fail_closed(
     assert all(r.source != "integration_observation" for r in receipts)
 
 
+def test_pyvenv_cfg_worktree_prompt_and_command_hit_and_real_drift_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def pyvenv_for_dir(work_dir: Path) -> str:
+        return (
+            f"{DEFAULT_PYVENV_CFG}"
+            f"command = /usr/bin/python3 -m venv {work_dir / '.venv'}\n"
+            f"prompt = {work_dir.name}\n"
+        )
+
+    ctx = _setup_hydrated_git_run(
+        tmp_path, monkeypatch, run_id="pyvenv-canon", pyvenv_cfg=pyvenv_for_dir, isolate_verify_wt=True
+    )
+    receipts, calls = _run_review_replay(ctx, monkeypatch, summary="独立盲审，本会话未重跑。")
+    assert len(receipts) == 1
+    assert (receipts[0].criterion_id, receipts[0].source, receipts[0].verdict) == (
+        "unit", "integration_observation", "contradicted"
+    )
+    assert calls == []
+
+    int_wt: Path = ctx["int_wt"]
+    cfg_path = int_wt / ".venv" / "pyvenv.cfg"
+    base_cfg = pyvenv_for_dir(int_wt)
+    for drifted in (
+        base_cfg.replace("home = /usr/bin", "home = /opt/other-python/bin"),
+        base_cfg.replace("version_info = 3.12.3", "version_info = 3.12.9"),
+        base_cfg.replace("include-system-site-packages = false", "include-system-site-packages = true"),
+        base_cfg.replace(f"prompt = {int_wt.name}", "prompt = oh-bros"),
+    ):
+        cfg_path.write_text(drifted, encoding="utf-8")
+        receipts_d, calls_d = _run_review_replay(ctx, monkeypatch, summary="独立盲审，本会话未重跑。")
+        assert receipts_d[0].source == "replay" and len(calls_d) == 1
+
+    cfg_path.write_text(base_cfg, encoding="utf-8")
+    receipts_ok, calls_ok = _run_review_replay(ctx, monkeypatch, summary="独立盲审，本会话未重跑。")
+    assert receipts_ok[0].source == "integration_observation" and calls_ok == []
+
+
+def test_baseline_required_clean_hit_and_failing_baseline_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx_hit = _setup_hydrated_git_run(
+        tmp_path, monkeypatch, run_id="baseline-clean-hit", baseline_required=True,
+        seed_baseline={"exit_code": 0, "failed_cases": [], "excerpt": "1 passed"},
+        check_return=(0, "1 passed", []),
+    )
+    gen_hit = ctx_hit["db"].get_integration_verify_gen(ctx_hit["run_id"])
+    obs_hit = ctx_hit["db"].list_integration_observations(
+        ctx_hit["run_id"], state_id=ctx_hit["state_id"], spec_digest=ctx_hit["spec_digest"], verify_gen=gen_hit
+    )[0]
+    assert json.loads(obs_hit["result_json"])["baseline_exit_code"] == 0
+    receipts_h, calls_h = _run_review_replay(ctx_hit, monkeypatch, summary="独立盲审，本会话未重跑。")
+    assert len(receipts_h) == 1
+    assert (receipts_h[0].criterion_id, receipts_h[0].source, receipts_h[0].verdict) == (
+        "unit", "integration_observation", "contradicted"
+    )
+    assert receipts_h[0].passed is True and receipts_h[0].exit_code == 0 and calls_h == []
+
+    ctx_miss = _setup_hydrated_git_run(
+        tmp_path, monkeypatch, run_id="baseline-fail-miss", baseline_required=True,
+        seed_baseline={"exit_code": 1, "failed_cases": ["tests/test_app.py::test_old"], "excerpt": "FAILED"},
+        check_return=(0, "1 passed", []),
+    )
+    gen_miss = ctx_miss["db"].get_integration_verify_gen(ctx_miss["run_id"])
+    obs_miss = ctx_miss["db"].list_integration_observations(
+        ctx_miss["run_id"], state_id=ctx_miss["state_id"], spec_digest=ctx_miss["spec_digest"], verify_gen=gen_miss
+    )[0]
+    assert json.loads(obs_miss["result_json"])["baseline_exit_code"] == 1
+    receipts_m, calls_m = _run_review_replay(ctx_miss, monkeypatch, summary="独立盲审，本会话未重跑。")
+    assert receipts_m[0].source == "replay" and len(calls_m) == 1
+
+
 def test_baseline_masked_no_regression_dirty_rows_and_red_to_green_miss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -375,7 +453,9 @@ def test_baseline_masked_no_regression_dirty_rows_and_red_to_green_miss(
     assert receipts_m[0].source == "replay" and len(calls_m) == 1
 
     for idx, mutation in enumerate([
-        {"baseline_exit_code": 0},
+        {"baseline_exit_code": 1},
+        {"baseline_exit_code": False},
+        {"baseline_exit_code": True},
         {"preexisting_failures": ["tests/test_app.py::test_old"]},
         {"exit_code": 1},
         {"passed": False},
@@ -391,6 +471,34 @@ def test_baseline_masked_no_regression_dirty_rows_and_red_to_green_miss(
     )
     receipts_r, calls_r = _run_review_replay(ctx_r2g, monkeypatch, summary="独立盲审，本会话未重跑。")
     assert receipts_r[0].source == "replay" and len(calls_r) == 1
+
+
+@pytest.mark.parametrize("prose", [
+    "Note: subtle race condition in shared state.",
+    "Note: behavior looks flaky across repeated executions.",
+])
+def test_non_list_findings_prose_nondeterminism_misses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prose: str
+) -> None:
+    ctx = _setup_hydrated_git_run(tmp_path, monkeypatch, run_id="findings-prose")
+    report = (
+        "## Status\ndone\n## Summary\nVerdict: fail\n独立盲审，本会话未重跑。\n"
+        f"## Findings\n{prose}\n\n"
+        "- [high][bug] src/app.py:2 — criterion_id=AC-0001 wrong return value\n"
+    )
+    claimed = parse_claimed_report(report)
+    assert len(claimed.findings) == 1
+    assert "race" not in claimed.findings[0].detail.lower()
+    assert "flaky" not in claimed.findings[0].detail.lower()
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(replay, "_run_replay_check", lambda **kw: (0, "1 passed", calls.append(kw) or []))
+    receipts = replay.replay_cited_frozen_checks(
+        run_id=ctx["run_id"], review_target="integration", review_text=report, findings=claimed.findings,
+        review_verdict="fail", review_meta=ctx["meta"], ledger=ctx["db"], paths=ctx["paths"],
+        project_root=ctx["repo"], review_observation_reuse=True,
+    )
+    assert len(receipts) == 1
+    assert receipts[0].source == "replay" and len(calls) == 1
 
 
 @pytest.mark.parametrize("cue", ["race condition", "flaky assertion", "存在竞态风险", "偶发失败"])
@@ -460,3 +568,32 @@ def test_canonical_binding_env_and_requires_independent_replay_helpers(
     assert replay._requires_independent_replay("## Summary\nClean\n## Findings\n- x", [ParsedFinding(severity="high", kind="bug", location="flaky.py:1", detail="x")])
     assert replay._requires_independent_replay("## Summary\n本会话未重跑，需要重跑。\n## Findings\n- wrong", clean)
     assert replay._requires_independent_replay("## Summary\nDid not re-run; must re-run.\n## Findings\n- wrong", clean)
+    assert replay._requires_independent_replay(
+        "## Summary\nIndependent blind review; did not re-run.\n## Findings\nNon-list prose about a race.\n\n- wrong",
+        clean,
+    )
+    assert replay._requires_independent_replay(
+        "## Summary\nIndependent blind review; did not re-run.\n## Findings\n- wrong\n\n## Findings\nFlaky check.",
+        clean,
+    )
+    assert replay._requires_independent_replay(
+        "## Summary\nClean.\n## Findings\nDid not re-run.\n\n- wrong",
+        clean,
+    )
+
+    wt_p1, wt_p2, wt_empty = tmp_path / "wt", tmp_path / "abc-int", tmp_path / "no-venv"
+    wt_empty.mkdir()
+    _create_fake_venv(wt_p1, f"{DEFAULT_PYVENV_CFG}command = /usr/bin/python3 -m venv {wt_p1 / '.venv'}\nprompt = wt\n")
+    _create_fake_venv(wt_p2, f"{DEFAULT_PYVENV_CFG}command = /usr/bin/python3 -m venv {wt_p2 / '.venv'}\nprompt = abc-int\n")
+    assert hub._binding_lockfiles(wt_p1) == hub._binding_lockfiles(wt_p2)
+    assert hub._binding_lockfiles(wt_empty)[".venv/pyvenv.cfg"] is None
+    if os.name == "nt" or sys.platform == "win32":
+        _create_fake_venv(wt_p1, f"{DEFAULT_PYVENV_CFG}command = /usr/bin/python3 -m venv {wt_p1 / '.venv'}\nprompt = WT\n")
+        assert hub._binding_lockfiles(wt_p1) == hub._binding_lockfiles(wt_p2)
+    _create_fake_venv(wt_p1, f"{DEFAULT_PYVENV_CFG}command = /usr/bin/python3 -m venv {wt_p1 / '.venv'}\nprompt = {wt_p1}\n")
+    assert hub._binding_lockfiles(wt_p1) == hub._binding_lockfiles(wt_p2)
+    _create_fake_venv(wt_p1, f"{DEFAULT_PYVENV_CFG}prompt = oh-bros\n")
+    assert hub._binding_lockfiles(wt_p1) != hub._binding_lockfiles(wt_p2)
+    (wt_p1 / ".venv" / "pyvenv.cfg").write_bytes(b"\xff\xfe\x00invalid")
+    assert hub._binding_lockfiles(wt_p1)[".venv/pyvenv.cfg"] == hub._sha256(wt_p1 / ".venv" / "pyvenv.cfg")
+    assert hub._binding_lockfiles(wt_p1)[".venv/pyvenv.cfg"] is not None
