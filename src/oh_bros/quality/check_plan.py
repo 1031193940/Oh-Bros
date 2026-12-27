@@ -5,11 +5,12 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -295,6 +296,13 @@ def compare_subset_shadow(
     return shadow[key]
 
 
+@dataclass
+class _BucketQueue:
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    waiters: deque[object] = field(default_factory=deque)
+    generation: int = 0
+
+
 class ResourceScheduler:
     """Use a shared lock directory across worker processes. Process death releases SQLite locks."""
     limits = {"fixed_port": 1, "exclusive_db": 1, "heavy_pytest": 2, "static": 4}
@@ -303,28 +311,78 @@ class ResourceScheduler:
         if max_parallel < 1:
             raise ValueError("max_parallel must be positive")
         self.lock_dir, self.max_parallel, self.enabled = lock_dir, max_parallel, resource_scheduler
+        self._guard = threading.Lock()
+        self._queues: dict[str, _BucketQueue] = {}
+
+    def _bucket_queue(self, bucket: str) -> _BucketQueue:
+        with self._guard:
+            queue = self._queues.get(bucket)
+            if queue is None:
+                queue = self._queues[bucket] = _BucketQueue()
+            return queue
 
     def limit(self, bucket: str) -> int:
         return min(self.max_parallel, self.limits.get(bucket, 1)) if self.enabled else self.max_parallel
 
     @contextmanager
-    def acquire(self, bucket: str, *, timeout_s: float = 600) -> Iterator[None]:
+    def acquire(self, bucket: str, *, timeout_s: float = 600, cancel: threading.Event | None = None) -> Iterator[None]:
         if not self.enabled:
             yield
             return
-        deadline = time.monotonic() + timeout_s
-        with ExitStack() as locks:
-            while True:
-                for index in range(self.limit(bucket)):
-                    path = self.lock_dir / f"{_digest(bucket)}-{index}.sqlite"
-                    try:
-                        locks.enter_context(_baseline_lock(path, timeout_s=0))
-                    except sqlite3.OperationalError as exc:
-                        if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-                            raise
-                        continue
-                    yield
-                    return
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Waiting for {bucket}")
-                time.sleep(0.02)
+        if cancel is not None and cancel.is_set():
+            raise TimeoutError(f"Cancelled while waiting for {bucket}")
+        queue, token, deadline = self._bucket_queue(bucket), object(), time.monotonic() + timeout_s
+        queued = acquired = False
+        try:
+            with ExitStack() as locks:
+                with queue.cond:
+                    queue.waiters.append(token)
+                    queued = True
+                while True:
+                    with queue.cond:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise TimeoutError(f"Cancelled while waiting for {bucket}")
+                            if queue.waiters[0] is token:
+                                gen = queue.generation
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError(f"Waiting for {bucket}")
+                            queue.cond.wait(timeout=min(remaining, 0.02) if cancel is not None else remaining)
+                    if cancel is not None and cancel.is_set():
+                        raise TimeoutError(f"Cancelled while waiting for {bucket}")
+                    for index in range(self.limit(bucket)):
+                        path = self.lock_dir / f"{_digest(bucket)}-{index}.sqlite"
+                        try:
+                            locks.enter_context(_baseline_lock(path, timeout_s=0))
+                        except sqlite3.OperationalError as exc:
+                            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                                raise
+                            continue
+                        acquired = True
+                        break
+                    if acquired:
+                        with queue.cond:
+                            queue.waiters.remove(token)
+                            queued = False
+                            queue.cond.notify_all()
+                        break
+                    with queue.cond:
+                        if cancel is not None and cancel.is_set():
+                            raise TimeoutError(f"Cancelled while waiting for {bucket}")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"Waiting for {bucket}")
+                        if queue.generation != gen:
+                            continue
+                        queue.cond.wait(timeout=min(remaining, 0.02))
+                yield
+        finally:
+            if queued or acquired:
+                with queue.cond:
+                    if queued and token in queue.waiters:
+                        queue.waiters.remove(token)
+                    if acquired:
+                        queue.generation += 1
+                    queue.cond.notify_all()

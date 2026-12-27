@@ -20,6 +20,7 @@ import ast
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -30,6 +31,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
@@ -1683,6 +1685,7 @@ def _execute_check(
     pytest_session: dict[str, Any] | None = None,
     physical: PhysicalExecution | None = None,
     scheduler: ResourceScheduler | None = None,
+    scheduler_wait_timeout_s: float | None = None,
     slot: Path | None = None,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
@@ -1695,7 +1698,10 @@ def _execute_check(
     passed_cases: set[str] | None = set() if track_cases else None
     check_start = time.monotonic()
     differential = physical.pytest_differential if physical else eff_mode == "no_regression" and is_pytest_command(ac.check)
-    lease = scheduler.acquire(_resource_bucket(ac.check), timeout_s=check_remaining(deadline, cancel, 600)) if scheduler else nullcontext()
+    base_wait_s = 600.0 if scheduler_wait_timeout_s is None else max(0.0, float(scheduler_wait_timeout_s))
+    wait_s = (check_remaining(deadline, cancel, min(600.0, base_wait_s))
+              if deadline is not None else check_remaining(None, cancel, base_wait_s))
+    lease = scheduler.acquire(_resource_bucket(ac.check), timeout_s=wait_s, cancel=cancel) if scheduler else nullcontext()
     serial = physical and slot is None and is_pytest_command(ac.check)
     options: dict[str, Any] = {"slot_cache_dir": slot} if slot else {}
     if pytest_session is not None:
@@ -2096,6 +2102,11 @@ def verify_with_frozen_overlay(
                     shareable_pytest_subsets=contract.verification.shareable_pytest_subsets, excluded=required,
                 )
                 sessions = {key: {} for child, (parent, _) in subsets.items() for key in (child, parent)}
+            bucket_wait_s: dict[str, float] = {}
+            if scheduler is not None and deadline is None:
+                for bucket, count in Counter(_resource_bucket(ac.check or "") for ac in runnable).items():
+                    waves = math.ceil(count / max(1, scheduler.limit(bucket)))
+                    bucket_wait_s[bucket] = min(7200.0, max(600.0, 600.0 * waves))
             parallel = max_parallel_checks > 1 and len(runnable) > 1
             if parallel or physical:
                 workers = max(1, min(max_parallel_checks, len(runnable)))
@@ -2129,6 +2140,7 @@ def verify_with_frozen_overlay(
                         extra_env=extra_env if planned and ac.id not in isolated else slot_env,
                         slot=slot_dir if ac.id in isolated and is_pytest_command(ac.check or "") else None,
                         physical=physical.get(ac.id), scheduler=scheduler,
+                        scheduler_wait_timeout_s=bucket_wait_s.get(_resource_bucket(ac.check or "")),
                         pytest_session=sessions.get(ac.id),
                         deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
@@ -2152,6 +2164,7 @@ def verify_with_frozen_overlay(
                         base_info=base_map.get(ac.id),
                         extra_env=extra_env,
                         scheduler=scheduler,
+                        scheduler_wait_timeout_s=bucket_wait_s.get(_resource_bucket(ac.check or "")),
                         pytest_session=sessions.get(ac.id),
                         deadline=deadline, cancel=cancel,
                         require_cases=ac.id in required,
