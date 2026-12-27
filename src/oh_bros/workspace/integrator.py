@@ -74,7 +74,6 @@ from oh_bros.quality.baseline import (
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
 from oh_bros.quality.check_plan import build_logical_checks
 from oh_bros.quality.review_pack_meta import has_delta_pack
-from oh_bros.quality.review_replay import _INDEPENDENT
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
     VerificationSummary,
@@ -4676,8 +4675,66 @@ def _full_digest(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _binding_tree(root: Path | None, *, workspace: bool = False, targets: Mapping[str, str] | None = None,
-                  identities: Mapping[str, Mapping[str, Any]] | None = None) -> str:
+def _canonical_binding_env(
+    work_dir: Path,
+    project_root: Path,
+    contract: ProjectContract,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build verification env and canonicalize exact worktree path prefixes to `<WORKTREE>`."""
+    env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+    env.update(effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env))
+    env.update(extra_env or {})
+    raw_bases: list[str] = []
+    for base_path in (work_dir.resolve(), work_dir):
+        for variant in (str(base_path), os.path.normpath(str(base_path))):
+            clean = variant.rstrip("/\\")
+            if not clean:
+                continue
+            for slash_variant in (clean, clean.replace("\\", "/")):
+                if slash_variant not in raw_bases:
+                    raw_bases.append(slash_variant)
+    case_insensitive = os.name == "nt" or sys.platform == "win32"
+    seen_keys: set[str] = set()
+    prefixes: list[str] = []
+    for candidate in sorted(raw_bases, key=len, reverse=True):
+        key = candidate.casefold() if case_insensitive else candidate
+        if key not in seen_keys:
+            seen_keys.add(key)
+            prefixes.append(candidate)
+    if not prefixes:
+        return env
+    sep_esc = re.escape(os.pathsep)
+    alt = "|".join(re.escape(p) for p in prefixes)
+    pattern = re.compile(
+        "(?:^|(?<=[" + sep_esc + r"""\s"'=]))(?:""" + alt + ")(?=$|[/\\\\" + sep_esc + r"""\s"'])""",
+        re.IGNORECASE if case_insensitive else 0,
+    )
+    return {k: pattern.sub("<WORKTREE>", v) for k, v in env.items()}
+
+
+def _binding_lockfiles(work_dir: Path) -> dict[str, str | None]:
+    return {
+        **{name: _sha256(work_dir / name) for name in BASELINE_LOCKFILES},
+        ".venv/pyvenv.cfg": _sha256(work_dir / ".venv" / "pyvenv.cfg"),
+    }
+
+
+_CHECK_NONDETERMINISTIC_RE = re.compile(
+    r"(?<![A-Za-z])(?:races?|racy|flak(?:y|iness|ed|ing)|intermittent|non[-_ ]?determin\w*|random\w*)(?![A-Za-z])"
+    r"|竞态|偶发|不稳定|随机",
+    re.I,
+)
+
+
+def _binding_tree(
+    root: Path | None,
+    *,
+    workspace: bool = False,
+    targets: Mapping[str, str] | None = None,
+    identities: Mapping[str, Mapping[str, Any]] | None = None,
+    git: bool = False,
+) -> str:
     entries = []
     if root is not None:
         if is_reparse_or_symlink(root) or not root.is_dir():
@@ -4689,9 +4746,11 @@ def _binding_tree(root: Path | None, *, workspace: bool = False, targets: Mappin
                 if is_reparse_or_symlink(path):
                     if not _is_approved_reparse_link(root, rel, targets or {}, identities):
                         raise ValueError(f"Unapproved verification link: {rel}")
-                    if name in dirs:
+                    is_dir_entry = name in dirs
+                    if is_dir_entry:
                         dirs.remove(name)
-                    entries.append((rel, 0, _readlink_or_marker(path)))
+                    if not (workspace and is_dir_entry and rel in snapshot_evidence.ENV_MANAGED_DIRS):
+                        entries.append((rel, 0, _readlink_or_marker(path)))
                 elif name in dirs:
                     if workspace and name in snapshot_evidence.ENV_MANAGED_DIRS | {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}:
                         dirs.remove(name)
@@ -4699,6 +4758,10 @@ def _binding_tree(root: Path | None, *, workspace: bool = False, targets: Mappin
                     mode = path.stat().st_mode
                     if not stat.S_ISREG(mode) or not (digest := _sha256(path)):
                         raise ValueError(f"Invalid verification input: {rel}")
+                    if workspace and git and rel == ".git":
+                        with path.open("rb") as fh:
+                            if fh.read(7) == b"gitdir:":
+                                continue
                     entries.append((rel, mode, digest))
     return _full_digest(sorted(entries))
 
@@ -5164,6 +5227,7 @@ def _verify_integration(
                 verify_wt, workspace=True,
                 targets=verify_allowed_targets if isolated else git_allowed_reparse_targets or non_git_allowed_reparse_targets,
                 identities=verify_allowed_identities if isolated else git_allowed_reparse_identities or non_git_allowed_reparse_identities,
+                git=bool(base),
             )
 
         def make_binding() -> VerificationBinding:
@@ -5177,9 +5241,7 @@ def _verify_integration(
                     raise ValueError("Missing or redirected integration manifest")
                 diff = manifest_hash
                 full_state = f"manifest-sha256:{diff}:tree-sha256:{tree}"
-            env = build_isolated_env(work_dir=verify_wt, project_root=project_root)
-            env.update(effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env))
-            env.update(extra_env or {})
+            env = _canonical_binding_env(verify_wt, project_root, contract, extra_env)
             spec = _full_digest([(t["task_id"], b.model_dump(mode="json")) for t, b in integrated_writers])
             plugins = sorted((p.name, p.value, p.dist.version if p.dist else "")
                              for p in importlib.metadata.entry_points(group="pytest11"))
@@ -5191,7 +5253,7 @@ def _verify_integration(
                 review_policy_digest=_full_digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(run_id)),
                 diff_sha256=diff, tree_fingerprint=tree, frozen_dir_digest=_binding_tree(freeze_dir),
                 environment_digest=_full_digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
-                                                {name: _sha256(verify_wt / name) for name in BASELINE_LOCKFILES}),
+                                                _binding_lockfiles(verify_wt)),
                 verification_version=VERIFICATION_VERSION, verify_gen=verify_gen,
             )
         if planned:
@@ -6149,15 +6211,22 @@ def collect_integration_observations(
     if (proof["passed"] is not True or any(proof[k] != v for k, v in expected.items())
             or integration_checks_error(iv, checks, writers, contract, changed_files=changed) or updates):
         return {}
-    fingerprint = _binding_tree(tree, workspace=True)
+    fingerprint = _binding_tree(
+        tree,
+        workspace=True,
+        targets=_hydration_manifest_allowed_reparse_targets(directory),
+        identities=_hydration_manifest_allowed_reparse_identities(directory),
+        git=bool(base),
+    )
     if base:
         diff = hashlib.sha256(_git(tree, "diff", *_DIFF_OPTIONS, base, "HEAD", "--")).hexdigest()
         full_state = state
     else:
         diff = _read_non_git_manifest_pinned(directory)[0] or ""
         full_state = f"manifest-sha256:{diff}:tree-sha256:{fingerprint}"
-    env = build_isolated_env(work_dir=tree, project_root=root)
-    env.update(effective_allowlist_env(root, contract.verification.env_allowlist, None))
+    raw_env = build_isolated_env(work_dir=tree, project_root=root)
+    raw_env.update(effective_allowlist_env(root, contract.verification.env_allowlist, None))
+    env = _canonical_binding_env(tree, root, contract, None)
     plugins = sorted((p.name, p.value, p.dist.version if p.dist else "") for p in importlib.metadata.entry_points(group="pytest11"))
     digest = _full_digest
     original = digest([(t["task_id"], b.model_dump(mode="json")) for t, b in writers])
@@ -6170,9 +6239,9 @@ def collect_integration_observations(
         contract_sha256=compute_contract_sha256(root) or digest(contract.model_dump(mode="json")),
         review_policy_digest=digest(contract.review.model_dump(mode="json"), ledger.list_finding_adjudications(rid)),
         environment_digest=digest(sys.version, sys.platform, sys.executable, env, plugins, contract.verification.model_dump(),
-                                  {name: _sha256(tree / name) for name in BASELINE_LOCKFILES}),
+                                  _binding_lockfiles(tree)),
     )
-    _, safe = _execution_plan(logical, tree, env, binding.binding_sha256, False, {}, directory)
+    _, safe = _execution_plan(logical, tree, raw_env, binding.binding_sha256, False, {}, directory)
     hits = {}
     for cid in requested:
         candidates = [c for c in logical if cid in (c.original_id, f"{c.task_id}:{c.original_id}")]
@@ -6180,9 +6249,10 @@ def collect_integration_observations(
             continue
         c, pinned = candidates[0], catalog[cid]
         if (c.logical_id not in safe or _resource_bucket(c.cmd) not in ("static", "heavy_pytest")
-                or c.cmd != pinned["cmd"] or c.original_mode != "must_pass" or pinned["mode"] != c.original_mode
+                or c.cmd != pinned["cmd"] or c.original_mode not in ("must_pass", "no_regression")
+                or pinned["mode"] != c.original_mode
                 or c.kind != classify_check_kind(c.cmd, explicit_kind=pinned.get("kind") or None)
-                or c.required_case_ids or _INDEPENDENT.search(c.cmd + " " + cid)):
+                or c.required_case_ids or _CHECK_NONDETERMINISTIC_RE.search(c.cmd + " " + cid)):
             continue
         obs = ledger.get_integration_observation(rid, state_id=state, spec_digest=spec, verify_gen=gen, logical_id=c.logical_id)
         if not obs or VerificationBinding.model_validate_json(obs["binding_json"]) != binding:
@@ -6191,7 +6261,9 @@ def collect_integration_observations(
         evidence = hashlib.sha256(obs["result_json"].encode()).hexdigest()
         if (row["kind"] == c.kind and row["execution_id"] == obs["execution_id"] and row["logical_id"] == c.logical_id
                 and row["original_id"] == c.original_id and row["task_id"] == c.task_id and row["ordinal"] == c.ordinal
-                and isinstance(row.get("excerpt"), str) and not row.get("red_case_ids") and row.get("baseline_exit_code") is None
+                and row.get("passed") is True and type(row.get("exit_code")) is int and row["exit_code"] == 0
+                and isinstance(row.get("excerpt"), str) and not row.get("red_case_ids")
+                and not row.get("preexisting_failures") and row.get("baseline_exit_code") is None
                 and row["verification_version"] == binding.verification_version and obs["evidence_digest"] == evidence
                 and dict(row, evidence_digest=evidence, evidence_ref=[rid, state, spec, gen, c.logical_id]) in rows):
             hits[cid] = dict(row, binding_sha256=binding.binding_sha256, evidence_digest=evidence)

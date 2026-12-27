@@ -67,6 +67,7 @@ from oh_bros.quality.review_pack_meta import (
     parse_approved_check_specs_state,
     parse_approved_checks_state,
 )
+from oh_bros.quality.report_parser import _SECTION_RE, _extract_sections, _mask_fenced_blocks
 from oh_bros.quality.review_orchestrator import (
     _complete_finding_parse, extract_cited_criterion_ids, extract_failing_finding_criterion_ids,
 )
@@ -1842,6 +1843,72 @@ _INDEPENDENT = re.compile(
     r"timing|timeout|latency|race|racy|flak|intermittent|non.?determin|re[- ]?run|independent|retry|"
     r"concurren|parallel|random|时序|计时|超时|竞态|竞争|偶发|不稳定|重跑|复跑|独立验证|并发", re.I,
 )
+_READONLY_REVIEW_DISCLAIMERS = re.compile(
+    r"(?:"
+    r"\b(?:did\s+not|didn't|have\s+not|haven't|has\s+not|hasn't|were\s+not|was\s+not|not|no|without|cannot|can't|could\s+not|unable\s+to)\s+re[- ]?run(?:ning)?\b"
+    r"|\bindependent\s+(?:cross[- ]?family\s+)?(?:blind\s+)?review(?:er)?\b"
+    r"|未(?:能|实际|在本地|在本会话中?)?(?:(?:独立)?(?:重跑|复跑)|独立(?:复核|验证))"
+    r"|没有(?:重跑|复跑)"
+    r"|独立(?:跨家族)?(?:全量)?盲审"
+    r"|跨家族独立盲审"
+    r"|(?<!需要)(?<!必须)(?<!应当)(?<!应该)(?<!建议)(?<!务必)(?<!请)独立复核"
+    r")",
+    re.I,
+)
+_OUTSIDE_NONDETERMINISM_RE = re.compile(
+    r"(?<![A-Za-z])(?:timing|timeouts?|latency|races?|racy|flak(?!e8\b)\w*|intermittent\w*|non[-_ ]?determin\w*|concurren\w*|random\w*)(?![A-Za-z])"
+    r"|时序|计时|超时|竞态|竞争|偶发|不稳定|并发|随机",
+    re.I,
+)
+_AFFIRMATIVE_RERUN_RE = re.compile(
+    r"\b(?:must|should|need(?:s)?(?:\s+to)?|require(?:s|d)?(?:\s+to)?|please|recommend(?:s|ed)?(?:\s+to)?)\s+"
+    r"(?:(?:be|a|an|fresh(?:ly)?|independent(?:ly)?)\s+)*"
+    r"(?:re[- ]?run(?:ning)?|rerun(?:ning)?|retried|retry)\b"
+    r"|\b(?:must|should|need(?:s)?(?:\s+to)?|require(?:s|d)?(?:\s+to)?|please|recommend(?:s|ed)?(?:\s+to)?)\s+"
+    r"(?:be\s+)?independently\s+(?:verif(?:y|ied)|replay(?:ed)?|check(?:ed)?|execut(?:e|ed))\b"
+    r"|\b(?:re[- ]?run|rerun)\s+(?:is\s+)?(?:required|needed|necessary|mandatory)\b"
+    r"|\bindependent\s+(?:verification|replay|re[- ]?run|rerun|execution)\b"
+    r"|(?:需要|必须|应当|应该|请|建议|务必)\s*(?:重新|独立)?(?:重跑|复跑|重试|独立验证|独立复核|重新运行)"
+    r"|独立验证",
+    re.I,
+)
+
+
+def _text_outside_findings(review_text: str, findings: Sequence[ParsedFinding]) -> str:
+    if not review_text:
+        return ""
+    has_finding_details = any((finding.detail or "").strip() for finding in findings)
+    if review_text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(review_text)
+        except (ValueError, TypeError, RecursionError):
+            return review_text
+        if isinstance(obj, dict):
+            payload = {k: v for k, v in obj.items() if k != "findings"} if has_finding_details else obj
+            return json.dumps(payload, ensure_ascii=False)
+        return review_text
+    if not has_finding_details:
+        return review_text
+    masked = _mask_fenced_blocks(review_text)
+    first = _SECTION_RE.search(masked)
+    preamble = review_text[:first.start()] if first else review_text
+    non_finding_bodies = [
+        body for name, body, _ in _extract_sections(review_text) if name != "findings"
+    ]
+    return "\n".join(part for part in (preamble, *non_finding_bodies) if part)
+
+
+def _requires_independent_replay(review_text: str, findings: Sequence[ParsedFinding]) -> bool:
+    """Require fresh replay when findings cite timing/race/rerun cues or non-disclaimer text demands it."""
+    for finding in findings:
+        if _INDEPENDENT.search(f"{finding.detail}\n{finding.kind}\n{finding.location}"):
+            return True
+    outside = _text_outside_findings(review_text, findings)
+    cleaned = _READONLY_REVIEW_DISCLAIMERS.sub(" ", outside)
+    return bool(
+        _OUTSIDE_NONDETERMINISM_RE.search(cleaned)
+        or _AFFIRMATIVE_RERUN_RE.search(cleaned)
+    )
 
 
 def replay_cited_frozen_checks(
@@ -2538,7 +2605,7 @@ def replay_cited_frozen_checks(
         observation_loader = ports.collect_integration_observations_port
     if (review_target == "integration" and review_observation_reuse and exec_cwd is not None
             and observation_loader is not None
-            and not _INDEPENDENT.search(review_text)):
+            and not _requires_independent_replay(review_text, findings)):
         try:
             hits = observation_loader(
                 ledger, run_row, paths.runs_dir / run_id, exec_cwd, freeze_dir,
