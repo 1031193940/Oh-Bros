@@ -447,7 +447,7 @@ class FakeLedger:
             if (row["integration_state_id"] == integration_state_id
                     and row["spec_digest"] == spec_digest
                     and row["verification_level"] == verification_level):
-                return {**row, "checks_json": json.dumps(row["checks"]),
+                return {"created_at": "", **row, "checks_json": json.dumps(row["checks"]),
                         "passed": 1 if row["passed"] else 0}
         return None
 
@@ -496,7 +496,9 @@ def _install_verify_env(
 
     for name, value in {
         "load_perf_rollout_config": lambda paths=None: (
-            real_load_rollout(paths) if paths is not None else PerfRolloutConfig(exact_check_sharing=False)
+            real_load_rollout(paths)
+            if paths is not None
+            else PerfRolloutConfig(exact_check_sharing=False, resource_scheduler=False)
         ),
         "load_project_contract": lambda root: ProjectContract.model_validate(
             {"verification": {"baseline_required": False}}),

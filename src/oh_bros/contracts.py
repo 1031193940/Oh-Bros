@@ -1172,11 +1172,11 @@ class PerfRolloutConfig(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     usage_v2: bool = True
     async_integration: bool = False
-    resource_scheduler: bool = False
+    resource_scheduler: bool = True
     exact_check_sharing: bool = True
-    review_observation_reuse: bool = False
-    review_plan_v2: bool = False
-    selfcheck_receipts: bool = False
+    review_observation_reuse: bool = True
+    review_plan_v2: bool = True
+    selfcheck_receipts: bool = True
     evidence_delivery: bool = True
     context_epoch_enforce: bool = True
 

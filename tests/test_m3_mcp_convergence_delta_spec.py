@@ -87,6 +87,14 @@ def paths():
     return resolved
 
 
+@pytest.fixture(autouse=True)
+def _pin_legacy_v1_review_plan(paths):
+    """Keep M3 Wave 2C legacy v1 tests pinned to review_plan_v2=false without affecting P1-C."""
+    (paths.config_dir / "preferences.yaml").write_text(
+        "perf_rollout:\n  review_plan_v2: false\n", encoding="utf-8"
+    )
+
+
 @pytest.fixture
 def project(tmp_path, paths, monkeypatch):
     del paths

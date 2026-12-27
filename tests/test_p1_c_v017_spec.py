@@ -22,6 +22,11 @@ def enable(paths):
     assert load_perf_rollout_config(paths).review_plan_v2
 
 
+def disable(paths):
+    (paths.config_dir / "preferences.yaml").write_text("perf_rollout:\n  review_plan_v2: false\n", encoding="utf8")
+    assert not load_perf_rollout_config(paths).review_plan_v2
+
+
 @pytest.fixture
 def release_review(project, paths):
     ledger = m3._db()
@@ -58,7 +63,8 @@ def release_review(project, paths):
 def test_release_review_coverage_and_family(release_review, paths, coverage, family, v1_ok, v2_ok):
     _, gate, review = release_review
     review("full", coverage=coverage, family=family)
-    assert not load_perf_rollout_config(paths).review_plan_v2
+    assert load_perf_rollout_config(paths).review_plan_v2
+    disable(paths)
     assert gate()["review_ok"] is v1_ok
     enable(paths)
     assert gate()["review_ok"] is v2_ok
@@ -69,6 +75,7 @@ def test_release_review_brief(release_review, paths, raw_brief, v1_ok):
     ledger, gate, review = release_review
     tid = review("full")
     m3._sql(ledger.db_path, "UPDATE tasks SET brief_json=? WHERE task_id=?", (raw_brief, tid))
+    disable(paths)
     assert gate()["review_ok"] is v1_ok
     enable(paths)
     assert not gate()["review_ok"]
@@ -84,6 +91,7 @@ def test_release_review_requires_full_signoff(release_review, paths, diagnostic)
     latest = review("diagnostic", **diagnostic)
     # Break ties when both tasks are created in the same clock tick.
     m3._sql(ledger.db_path, "UPDATE tasks SET attempt=2 WHERE task_id=?", (latest,))
+    disable(paths)
     assert gate()["review_task_id"] == full
     enable(paths)
     assert not gate()["review_ok"]
@@ -99,7 +107,9 @@ def test_complete_review_plan(project, paths, monkeypatch):
     head, _ = m3._seed_integration(ledger, project, run)
     (project / ".oh-bros.yaml").write_text("version: 1\n", encoding="utf8")
     digest = blind.compute_contract_sha256(project)
-    assert digest and not load_perf_rollout_config(paths).review_plan_v2
+    assert digest and load_perf_rollout_config(paths).review_plan_v2
+    disable(paths)
+    assert blind.compute_contract_sha256(project) == digest
     enable(paths)
     assert blind.compute_contract_sha256(project) == digest
     names = [f"domain{i}/value.py" for i in range(15)]

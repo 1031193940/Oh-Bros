@@ -58,11 +58,11 @@ def test_rollout_flags_are_independent(tmp_path):
     assert defaults == {
         "usage_v2": True,
         "async_integration": False,
-        "resource_scheduler": False,
+        "resource_scheduler": True,
         "exact_check_sharing": True,
-        "review_observation_reuse": False,
-        "review_plan_v2": False,
-        "selfcheck_receipts": False,
+        "review_observation_reuse": True,
+        "review_plan_v2": True,
+        "selfcheck_receipts": True,
         "evidence_delivery": True,
         "context_epoch_enforce": True,
     }

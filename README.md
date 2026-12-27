@@ -93,21 +93,21 @@ Schema v7 remains compatible through additive tables, indexes and columns with d
 There is no Schema v8 bump. Integration stays synchronous by default (`integration_mode="sync"`).
 Keep sync mode whenever writers have mixed capabilities. Stop old writers before enabling async integration.
 
-Four `PerfRolloutConfig` switches (`usage_v2`, `exact_check_sharing`, `evidence_delivery`,
-`context_epoch_enforce`) default to on, while the remaining five (`async_integration`,
-`resource_scheduler`, `review_observation_reuse`, `review_plan_v2`, `selfcheck_receipts`) default
-to off. Override any switch individually under `perf_rollout` in `preferences.yaml`. Invalid
-settings fall back to `PerfRolloutConfig()` defaults and produce a diagnostic.
+Eight `PerfRolloutConfig` switches (`usage_v2`, `resource_scheduler`, `exact_check_sharing`,
+`review_observation_reuse`, `review_plan_v2`, `selfcheck_receipts`, `evidence_delivery`,
+`context_epoch_enforce`) default to on, while only `async_integration` defaults to off pending
+Stage 4 validation. Override any switch individually under `perf_rollout` in `preferences.yaml`.
+Invalid settings fall back to `PerfRolloutConfig()` defaults and produce a diagnostic.
 
 ```yaml
 perf_rollout:
   usage_v2: true
   async_integration: false
-  resource_scheduler: false
+  resource_scheduler: true
   exact_check_sharing: true
-  review_observation_reuse: false
-  review_plan_v2: false
-  selfcheck_receipts: false
+  review_observation_reuse: true
+  review_plan_v2: true
+  selfcheck_receipts: true
   evidence_delivery: true
   context_epoch_enforce: true
 ```

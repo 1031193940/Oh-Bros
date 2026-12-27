@@ -61,7 +61,9 @@ def test_submit(db, tmp_path, monkeypatch, native, as_json, scenario):
     hub._verify_integration(db.get_run(spec.RUN), db, outcome, directory, batch_mode=True, paths=paths)
     assert outcome.verification_passed, outcome.verification_detail
     pack = blind_review.build_blind_review_pack(spec.RUN, target="integration", ledger=db, paths=paths, include_context_pack=False)
-    if scenario != "off":
+    if scenario == "off":
+        prefs.write_text(prefs.read_text() + "  review_observation_reuse: false\n")
+    else:
         prefs.write_text(prefs.read_text() + "  review_observation_reuse: true\n")
     assert digest == hub.compute_contract_sha256(root)
     if scenario == "generation":

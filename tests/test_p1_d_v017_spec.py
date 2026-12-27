@@ -24,7 +24,12 @@ from oh_bros.workspace.project_contract import ProjectContract
 
 def test_prompt_and_contract(lab):
     before = compute_contract_sha256(lab.repo)
-    assert before and not runner.load_perf_rollout_config(lab.paths).selfcheck_receipts
+    assert before and runner.load_perf_rollout_config(lab.paths).selfcheck_receipts is True
+    salvage._put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  selfcheck_receipts: false\n")
+    assert (
+        not runner.load_perf_rollout_config(lab.paths).selfcheck_receipts
+        and compute_contract_sha256(lab.repo) == before
+    )
     salvage._put(lab.paths.config_dir, "preferences.yaml", "perf_rollout:\n  selfcheck_receipts: true\n")
     assert runner.load_perf_rollout_config(lab.paths).selfcheck_receipts and compute_contract_sha256(lab.repo) == before
     args = dict(task_id="work", attempt=2, workspace_dir="candidate", attempt_dir=Path("work/a2"))
