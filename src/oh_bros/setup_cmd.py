@@ -22,13 +22,13 @@ from oh_bros import __version__
 from oh_bros.ports import parse_utc_iso as _parse_utc_iso
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
-    HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole,
+    HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole, load_perf_rollout_config,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, resolve_host_native_family
 from oh_bros.paths import APP_NAME, OhBrosPaths, _lexical_path, ensure_dirs, load_yaml_file, resolve_paths, resolve_state_dirs_lexical, resolve_worktree_root
 from oh_bros.routing.policy import load_routing_policy_safe
 from oh_bros.routing.router import Router
-from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, pid_is_alive
 from oh_bros.workspace.isolation import _win32_final_path_for_fd, is_reparse_or_symlink
 
 # Skills bundled into the installed plugin (single source of truth for setup, docs & tests).
@@ -965,6 +965,20 @@ def run_setup(
         }
         result["generic_mcp_config"] = snippet
     ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    try:
+        row = ledger.register_feature_capability("async_integration")
+    except ConflictError as exc:
+        result["feature_capabilities"] = {
+            "async_integration": {"registered": False, "compatible": False, "error": str(exc)}
+        }
+        result.setdefault("warnings", []).append(
+            f"Cannot register async_integration. The existing capability is incompatible ({exc})."
+        )
+    else:
+        result["feature_capabilities"] = {
+            "async_integration": {"registered": True, "compatible": True, "version": int(row["version"])}
+        }
 
     # Run doctor automatically as part of setup
     doctor_res = run_doctor(probe=probe, paths=paths)
@@ -1058,6 +1072,15 @@ def run_doctor(
     disabled_agents = prefs.get("disabled_agents")
     disabled = {str(agent_id) for agent_id in disabled_agents} if isinstance(disabled_agents, list) else set()
     warnings = []
+    async_capability = {
+        "registered": ledger.get_feature_capability("async_integration") is not None,
+        "compatible": ledger.is_feature_capability_compatible("async_integration"),
+    }
+    if not async_capability["compatible"] and load_perf_rollout_config(paths).async_integration:
+        warnings.append(
+            "perf_rollout.async_integration is enabled in preferences.yaml, "
+            "but the ledger capability is missing or incompatible."
+        )
     tiers = tuple(ModelTier)  # Highest first, as displayed by doctor.
     allowed_tiers = tiers[:tiers.index(policy.min_tier) + 1]
 
@@ -1114,6 +1137,7 @@ def run_doctor(
                 warnings.append(f"{role.value}: {decision.degraded_reason}")
     return {
         "install_health": _install_health(paths.global_plugin_dir),
+        "feature_capabilities": {"async_integration": async_capability},
         "routing_policy": policy.model_dump(mode="json"),
         "routing_policy_compact": policy.compact_dict(),
         "routing_policy_error": policy_err,
