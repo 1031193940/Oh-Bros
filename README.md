@@ -91,18 +91,17 @@ routing:
 
 Schema v7 remains compatible through additive tables, indexes and columns with defaults.
 There is no Schema v8 bump. Integration stays synchronous by default (`integration_mode="sync"`).
-Keep sync mode whenever writers have mixed capabilities. Stop old writers before enabling async integration.
+Keep sync mode whenever writers have mixed capabilities. Before requesting `integration_mode="async"`,
+stop old writers and run `oh-bros setup` to register the async integration capability.
 
-Eight `PerfRolloutConfig` switches (`usage_v2`, `resource_scheduler`, `exact_check_sharing`,
-`review_observation_reuse`, `review_plan_v2`, `selfcheck_receipts`, `evidence_delivery`,
-`context_epoch_enforce`) default to on, while only `async_integration` defaults to off pending
-Stage 4 validation. Override any switch individually under `perf_rollout` in `preferences.yaml`.
-Invalid settings fall back to `PerfRolloutConfig()` defaults and produce a diagnostic.
+All nine `PerfRolloutConfig` switches default to on. Override any switch individually under
+`perf_rollout` in `preferences.yaml`. A missing file uses the defaults. Invalid settings produce
+a diagnostic and fall back to `PerfRolloutConfig()` defaults, but block new async submissions.
 
 ```yaml
 perf_rollout:
   usage_v2: true
-  async_integration: false
+  async_integration: true
   resource_scheduler: true
   exact_check_sharing: true
   review_observation_reuse: true

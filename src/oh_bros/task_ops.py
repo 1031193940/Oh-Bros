@@ -3035,7 +3035,7 @@ def decide_task_operation(
         if integration_mode != "async" or dec_kind != DecisionKind.ACCEPT or defer_integration_verify or task_row["access"] != "write":
             return _err("invalid_async_accept")
         rollout, diag = load_perf_rollout_config_with_diagnostics(paths)
-        if not rollout.async_integration:
+        if diag or not rollout.async_integration:
             return _err("async_integration_disabled", detail=diag or "PerfRolloutConfig.async_integration is false.")
         if not ledger.is_feature_capability_compatible("async_integration"):
             return _err(

@@ -773,6 +773,7 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                                 io_state.evidence.observe(ev)
                             except sqlite3.Error as exc:
                                 io_state.event_errors.append(f"Evidence ledger unavailable: {exc}")
+                                io_state.evidence.prefix_cache_enabled = False
                                 io_state.evidence = None
                         if ev.session_id and not io_state.session_id:
                             io_state.session_id = ev.session_id

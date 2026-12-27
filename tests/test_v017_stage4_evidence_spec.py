@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import sqlite3
+from io import BytesIO
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -147,6 +150,26 @@ def test_prefix_invalidated_for_rest_of_round(lab, case):
     assert not any(r["strategy"] == "S8-C" for r in lab.db.list_evidence_deliveries("run"))
 
 
+def test_stdout_ledger_failure_invalidates_prefix_even_after_recovery(lab, tmp_path):
+    scope, event = prefix_round(lab)
+    scope.observe(NormalizedEvent(kind="message", session_id=event.session_key))
+    assert scope.cursor and scope.prefix_cache_enabled
+    adapter = Mock()
+    adapter.parse_event_line.return_value = NormalizedEvent(kind="tool_end", exit_code=0, text="result")
+    state = runner._RoundIOState(
+        mp=Mock(popen=Mock(stdout=BytesIO(b"tool result\n"))), adapter=adapter, watchdog=Mock(), tracker=Mock(),
+        events_file=tmp_path / "events.jsonl", stderr_file=tmp_path / "stderr.log",
+        append_logs=False, sandbox_mode="native", evidence=scope,
+    )
+    with patch.object(lab.db, "_tx", side_effect=sqlite3.OperationalError("busy")):
+        runner._run_stdout_reader(state)
+    assert state.event_errors == ["Evidence ledger unavailable: busy"]
+    assert state.evidence is None
+    assert not scope.prefix_cache_enabled
+    scope.close([event])
+    assert not any(r["strategy"] == "S8-C" for r in lab.db.list_evidence_deliveries("run"))
+
+
 def micro(sid, estimate, profile="micro-doc"):
     suffix = "md" if profile == "micro-doc" else "toml"
     return dict(slice_id=sid, goal=f"Edit {sid}", task_profile=profile, estimated_lines=estimate,
@@ -238,6 +261,17 @@ def test_coalescing_preserves_stage_zero_dependency(lab, monkeypatch):
     assert receipt["waves"] == [["contract"], ["a"]]
     owner, = plan.stage1_slices
     assert owner.depends_on == ["contract"]
+
+
+def test_prepare_dag_rejects_contract_id_collision_before_coalescing(lab, monkeypatch):
+    stage = dict(slice_id="b", goal="Define contract", contract_paths=["contract.md"],
+                 acceptance_criteria=[dict(id="contract", text="Check contract", check="echo contract")])
+    for enabled in (False, True):
+        slices = [micro("a", 10), micro("b", 20)]
+        receipt = prepare_receipt(lab, monkeypatch, slices, enabled=enabled, contract_stage=stage)
+        assert not receipt["ok"], receipt
+        assert receipt["error"] == "duplicate_slice_id: contract stage 'b' collides with Stage 1 slice"
+    assert not lab.db.list_tasks("stage4") and not lab.db.list_evidence_deliveries("stage4")
 
 
 def test_prepare_dag_merges_each_profile_and_records_originals(lab, monkeypatch):

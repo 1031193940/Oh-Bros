@@ -414,7 +414,9 @@ def coalesce_homogeneous_micro_slices(
         return original
     groups: dict[tuple[str, str], list[ModuleSlice]] = {}
     try:
-        _validate_slice_ids(original)
+        by_id = _validate_slice_ids(original)
+        if contract_stage is not None:
+            _validate_contract_stage(contract_stage, by_id)
         scopes = _normalize_slice_scopes(original)
         for item in original:
             profile = item.task_profile or ""

@@ -51,24 +51,32 @@ def assert_no_enqueue(db, tid):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("preferences", ["missing", "disabled", "malformed"])
-def test_rollout_fails_closed(setup, monkeypatch, preferences):
+@pytest.mark.parametrize(("preferences", "detail"), [
+    ("disabled", "PerfRolloutConfig.async_integration is false."),
+    ("malformed", "preferences.yaml perf_rollout: ParserError"),
+])
+def test_rollout_fails_closed(setup, monkeypatch, preferences, detail):
     db, tid, _, accept = setup
     monkeypatch.setattr(jobs, "spawn_integration_drain", lambda *a, **kw: pytest.fail("unexpected drain"))
     path = resolve_paths().config_dir / "preferences.yaml"
-    if preferences == "missing":
-        path.unlink()
-    elif preferences == "disabled":
+    if preferences == "disabled":
         write_rollout(False)
     else:
         path.write_text("perf_rollout: [", encoding="utf-8")
     result = json.loads(accept())
     assert result["error"] == "async_integration_disabled"
-    if preferences == "malformed":
-        assert "preferences.yaml perf_rollout:" in result["detail"]
-    else:
-        assert result["detail"] == "PerfRolloutConfig.async_integration is false."
+    assert result["detail"] == detail
     assert_no_enqueue(db, tid)
+
+
+def test_missing_preferences_defaults_to_async_with_capability(setup):
+    db, tid, _, accept = setup
+    (resolve_paths().config_dir / "preferences.yaml").unlink()
+    assert load_perf_rollout_config().async_integration is True
+    result = json.loads(accept())
+    assert result["ok"], result
+    assert db.get_integration_job(result["job_id"])["state"] == "queued"
+    assert [row["task_id"] for row in db.list_pending_merges("r")] == [tid]
 
 
 def test_explicit_capability_registration(tmp_path):

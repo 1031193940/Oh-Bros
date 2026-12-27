@@ -57,7 +57,7 @@ def test_rollout_flags_are_independent(tmp_path):
     defaults = PerfRolloutConfig().model_dump()
     assert defaults == {
         "usage_v2": True,
-        "async_integration": False,
+        "async_integration": True,
         "resource_scheduler": True,
         "exact_check_sharing": True,
         "review_observation_reuse": True,

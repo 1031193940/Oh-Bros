@@ -1171,7 +1171,7 @@ class ContextBudgetConfig(BaseModel):
 class PerfRolloutConfig(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     usage_v2: bool = True
-    async_integration: bool = False
+    async_integration: bool = True
     resource_scheduler: bool = True
     exact_check_sharing: bool = True
     review_observation_reuse: bool = True

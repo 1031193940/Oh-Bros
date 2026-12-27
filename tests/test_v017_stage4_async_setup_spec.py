@@ -26,10 +26,10 @@ def paths(monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
     return resolve_paths()
 
 
-def enable_async(paths: OhBrosPaths) -> None:
+def set_async_rollout(paths: OhBrosPaths, enabled: bool) -> None:
     paths.config_dir.mkdir(parents=True, exist_ok=True)
     (paths.config_dir / "preferences.yaml").write_text(
-        "perf_rollout:\n  async_integration: true\n", encoding="utf-8",
+        f"perf_rollout:\n  async_integration: {str(enabled).lower()}\n", encoding="utf-8",
     )
 
 
@@ -59,10 +59,13 @@ def test_doctor_only_inspects_capabilities(paths, monkeypatch):
             )
             return run_doctor(paths=paths)
 
+    set_async_rollout(paths, False)
     fresh = inspect()
     assert fresh["feature_capabilities"]["async_integration"] == {"registered": False, "compatible": False}
     assert not any("async_integration" in w for w in fresh["policy_warnings"])
-    enable_async(paths)
+    (paths.config_dir / "preferences.yaml").unlink()
+    assert any("async_integration" in w for w in inspect()["policy_warnings"])
+    set_async_rollout(paths, True)
     assert any("async_integration" in w for w in inspect()["policy_warnings"])
     with ledger._tx() as conn:
         assert conn.execute("SELECT COUNT(*) FROM feature_capabilities").fetchone()[0] == 0
@@ -79,7 +82,7 @@ def test_doctor_only_inspects_capabilities(paths, monkeypatch):
 def test_setup_preserves_incompatible_capability(paths, incompatible):
     ledger = Ledger(paths.db_path)
     original = ledger.register_feature_capability("async_integration", **incompatible)
-    enable_async(paths)
+    set_async_rollout(paths, True)
     result = run_setup(host="generic-mcp", paths=paths)
     status = result["feature_capabilities"]["async_integration"]
     assert status["registered"] is False and status["compatible"] is False
@@ -140,7 +143,7 @@ def prepare_git_writer(tmp_path: Path, ledger: Ledger, run_id: str):
 
 def test_async_git_setup_accept_drain_and_wait(paths, tmp_path, monkeypatch, capsys):
     run_setup(host="generic-mcp", paths=paths)
-    enable_async(paths)
+    set_async_rollout(paths, True)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     # Keep the queued job for the foreground drain so there is no child process race.
