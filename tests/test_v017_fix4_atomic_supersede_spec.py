@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from oh_bros.contracts import ClaimedReport, DecisionKind, ObservedReport, TaskBrief, TaskExecutionResult, TaskState
-from oh_bros.mcp_server import oh_bros_decide
+from oh_bros.mcp_server import oh_bros_decide, oh_bros_native_ack, oh_bros_prepare, oh_bros_report_submit
 from oh_bros.paths import resolve_paths
 from oh_bros.storage import sqlite_ledger
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
@@ -112,10 +112,11 @@ def test_lineage_and_context_changes_through_mcp(db):
     a, b, c = [prepare(db, name) for name in ("a", "b", "c")]
     prepare(db, "dependent", depends_on=[a])
     seq = db.latest_context_change_seq("r")
-    assert json.loads(oh_bros_decide("r", a, 1, "supersede", superseded_by=b))["ok"]
+    receipt = json.loads(oh_bros_decide("r", a, 1, "supersede", superseded_by=b))
+    assert receipt["ok"] and receipt["superseded_by"] == b
     assert db.get_task(a)["superseded_by"] == db.list_decisions("r", a)[0]["superseded_by"] == b
     assert db.get_task(b)["supersedes_task_id"] == a
-    assert db.get_task(b)["revision"] == 2
+    assert receipt["replacement_revision"] == db.get_task(b)["revision"] == 2
     changes = db.list_context_changes("r", after_seq=seq)
     assert {(row["entity_id"], row["revision"]) for row in changes} == {(a, 2), (b, 2)}
     with pytest.raises(ConflictError, match="supersede_replacement_in_use"):
@@ -127,6 +128,43 @@ def test_lineage_and_context_changes_through_mcp(db):
     assert db.get_task(c)["revision"] == 2
 
 
+def test_supersede_without_replacement_through_mcp(db):
+    old = prepare(db, "old")
+    receipt = json.loads(oh_bros_decide("r", old, 1, "supersede"))
+    assert receipt["ok"]
+    assert "superseded_by" not in receipt and "replacement_revision" not in receipt
+
+
+def credentials(row):
+    return {key: row[key] for key in ("lease_token", "expected_attempt", "expected_revision")}
+
+
+@pytest.mark.parametrize("state", ["prepared", "running"])
+def test_native_replacement_revision_through_mcp(state):
+    def prepare_native(name):
+        receipt = json.loads(oh_bros_prepare(
+            run_id="r", request_id=name, project_root=str(Path.cwd()), goal=name,
+            role="explore", access="read_only", agent="native:research",
+        ))
+        assert receipt["ok"], receipt
+        return receipt
+
+    old, task = prepare_native("old"), prepare_native("new")
+    new = task["task_id"]
+    if state == "running":
+        task = json.loads(oh_bros_native_ack("r", new, **credentials(task)))
+        assert task["ok"], task
+    receipt = json.loads(oh_bros_decide("r", old["task_id"], old["revision"], "supersede", superseded_by=new))
+    assert receipt["ok"] and receipt["superseded_by"] == new
+    assert receipt["replacement_revision"] == task["expected_revision"] + 1
+    grant = credentials(task)
+    grant["expected_revision"] = receipt["replacement_revision"]
+    ack = json.loads(oh_bros_native_ack("r", new, **grant))
+    assert ack["ok"], ack
+    report = json.loads(oh_bros_report_submit("r", new, "done", **credentials(ack)))
+    assert report["ok"] and report["state"] == "succeeded", report
+
+
 @pytest.mark.parametrize("state", ["prepared", "running"])
 def test_native_replacement_keeps_dispatch_grant(db, state):
     old = prepare(db, "old")
@@ -135,9 +173,6 @@ def test_native_replacement_keeps_dispatch_grant(db, state):
         model=None, effort=None, brief=TaskBrief(goal="new"),
     )
     new = task["task_id"]
-
-    def credentials(row):
-        return {key: row[key] for key in ("lease_token", "expected_attempt", "expected_revision")}
 
     if state == "running":
         task = db.ack_native_task("r", new, **credentials(task))

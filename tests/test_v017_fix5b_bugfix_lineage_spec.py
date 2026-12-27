@@ -90,6 +90,21 @@ def test_ineligible_or_broken_lineage_fails_closed(candidate, mutation):
         _snapshot(ledger, request)
 
 
+def test_unreadable_contract_cannot_match_recorded_review(candidate, monkeypatch):
+    ledger, request, *_ = candidate
+    with ledger._tx() as conn:
+        updated = conn.execute(
+            """UPDATE tasks SET result_json=json_set(result_json, '$.observed.contract_sha256', 'unreadable')
+               WHERE role='verify_review'"""
+        )
+        assert updated.rowcount == 1
+    monkeypatch.setattr("oh_bros.quality.blind_review.compute_contract_sha256", lambda root: "unreadable")
+    result = evaluate_request(request, deliver=False)
+    assert result["action"] == "stop"
+    assert result["resolved"] is False
+    assert "unreadable_project_contract" in result["reasons"]
+
+
 def test_evidence_and_risk_share_one_read_transaction(candidate, monkeypatch):
     ledger, request, *_ = candidate
     other = Ledger(ledger.db_path)

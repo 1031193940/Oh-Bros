@@ -166,11 +166,14 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
         raise ValueError("Changed candidate patch. Recheck minimality, tests and review.")
     # Blind review uses normalized text chunks. Delivery also pins the original bytes.
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    contract_digest = compute_contract_sha256(root) or "none"
+    if contract_digest == "unreadable":
+        raise ValueError("unreadable_project_contract")
     reviews, rounds = _reviews(
         evidence["all_run_tasks"], writer, digest=digest, review_digest=compute_patch_diff_sha256(text, files),
         lineage_ids=set(evidence["lineage_ids"]),
         spec_digest=compute_spec_digest([brief]),
-        contract_digest=compute_contract_sha256(root) or "none",
+        contract_digest=contract_digest,
         policy_digest=compute_review_policy_digest(evidence["contract"], evidence["adjudications"]),
         decisions=request.get("decisions", {}),
     )

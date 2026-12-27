@@ -3746,6 +3746,10 @@ def decide_task_operation(
         "exec_command": exec_cmd,
         "ready_tasks": services.ready_tasks(ledger.list_tasks(run_id)),
     }
+    if dec_kind == DecisionKind.SUPERSEDE and updated.get("superseded_by"):
+        response["superseded_by"] = updated["superseded_by"]
+        if updated.get("replacement_revision") is not None:
+            response["replacement_revision"] = updated["replacement_revision"]
     if adjudications_recorded:
         response["adjudications_recorded"] = adjudications_recorded
     if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
