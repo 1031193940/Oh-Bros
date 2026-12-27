@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from oh_bros.contracts import DecisionKind, TaskBrief
+from oh_bros.contracts import ClaimedReport, DecisionKind, ObservedReport, TaskBrief, TaskExecutionResult, TaskState
 from oh_bros.mcp_server import oh_bros_decide
 from oh_bros.paths import resolve_paths
 from oh_bros.storage import sqlite_ledger
@@ -125,6 +125,46 @@ def test_lineage_and_context_changes_through_mcp(db):
         supersede(db, c, a)
     assert db.get_task(c)["superseded_by"] == ""
     assert db.get_task(c)["revision"] == 2
+
+
+@pytest.mark.parametrize("state", ["prepared", "running"])
+def test_native_replacement_keeps_dispatch_grant(db, state):
+    old = prepare(db, "old")
+    task, _ = db.prepare_task(
+        run_id="r", request_id="new", project_root=str(Path.cwd()), agent_id="native:worker", family="openai",
+        model=None, effort=None, brief=TaskBrief(goal="new"),
+    )
+    new = task["task_id"]
+
+    def credentials(row):
+        return {key: row[key] for key in ("lease_token", "expected_attempt", "expected_revision")}
+
+    if state == "running":
+        task = db.ack_native_task("r", new, **credentials(task))
+    assert task["state"] == state
+    receipt = supersede(db, old, new)
+    grant = credentials(task)
+    grant["expected_revision"] += 1
+    assert db.check_native_dispatch("r", new, **grant) is None
+    assert receipt["replacement_revision"] == grant["expected_revision"]
+    claimed = db.ack_native_task("r", new, **grant)
+    result = TaskExecutionResult(
+        run_id="r", task_id=new, attempt=claimed["attempt"], state=TaskState.SUCCEEDED, claimed=ClaimedReport(),
+        observed=ObservedReport(agent_id=claimed["agent_id"], family="openai", cwd=".", exit_code=0, duration_s=1),
+    )
+    assert db.submit_native_result(result, **credentials(claimed))["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("transitive", [False, True])
+def test_replacement_cannot_depend_on_retired_task(db, transitive):
+    a = prepare(db, "a")
+    b = prepare(db, "b", depends_on=[a])
+    replacement = prepare(db, "c", depends_on=[b]) if transitive else b
+    before = db.list_tasks("r")
+    with pytest.raises(ConflictError, match="^supersede_replacement_depends_on_task$"):
+        supersede(db, a, replacement)
+    assert db.list_tasks("r") == before
+    assert not db.list_decisions("r")
 
 
 def test_replacement_validation(db):

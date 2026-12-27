@@ -204,7 +204,13 @@ def portal_violations(root: Path, *, scrub: bool = False) -> list[str]:
 
                         if not ctypes.windll.kernel32.SetFileAttributesW(str(path), stat.FILE_ATTRIBUTE_NORMAL):
                             raise OSError("Cannot clear portal read-only attribute")
-                os.unlink(name, dir_fd=parent)
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except PermissionError:
+                    if sys.platform != "win32" or not linked:
+                        raise
+                    # Windows directory symlinks can report S_IFLNK but require RemoveDirectory.
+                    os.rmdir(name, dir_fd=parent)
 
     try:
         if is_reparse_or_symlink(root):

@@ -52,11 +52,20 @@ def test_findings_are_only_completion_for_read_slices(repo, write):
     assert db.get_run_lease(RUN, include_expired=True) is None
 
 
-@pytest.mark.parametrize("replacement", ["valid", "none", "wrong_goal", "cycle"])
-def test_legacy_resume_rebinds_only_matching_live_replacements(repo, replacement):
+@pytest.mark.parametrize(("replacement", "reason"), [
+    ("valid", None), ("none", None), ("wrong_goal", None), ("cycle", None),
+    ("valid", "merge_conflict"), ("none", "merge_conflict"),
+    ("valid", "delivery_gate_unmet"), ("none", "delivery_gate_unmet"),
+])
+def test_legacy_resume_rebinds_only_matching_live_replacements(repo, replacement, reason):
     db, plan, tid, checkpoint = _seed(repo)
     old = runtime.DagRunState(run_id=RUN, status="completed_ready_for_apply", completed_tasks=[tid],
                               batch_verified=True, verification_passed=True, review_passed=True)
+    if reason:
+        old.status = "interrupted_one_way_door"
+        old.interrupt = runtime.OneWayDoorInterrupt(
+            reason=reason, task_id="", escalation_payload={"conflicts": [tid]} if reason == "merge_conflict" else {},
+        )
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     checkpoint.write_text(json.dumps({
         "run_id": RUN, "plan": plan.model_dump(mode="json"), "state": old.model_dump(),
@@ -75,7 +84,10 @@ def test_legacy_resume_rebinds_only_matching_live_replacements(repo, replacement
         with db._tx(immediate=True) as conn:
             conn.execute("UPDATE tasks SET state='superseded', superseded_by=? WHERE task_id=?", (tid, new))
 
+    dispatched = []
+
     def execute(current):
+        dispatched.append(current)
         assert current == new
         saved = json.loads(checkpoint.read_bytes())
         assert saved["task_map"] == {"one": current} and "proof_fingerprint" not in saved
@@ -88,7 +100,7 @@ def test_legacy_resume_rebinds_only_matching_live_replacements(repo, replacement
         RUN, ledger=db, executor_fn=execute if replacement == "valid" else _unexpected,
     )
     if replacement == "valid":
-        assert result.completed_tasks == [new] and result.status == "completed_ready_for_apply"
+        assert dispatched == result.completed_tasks == [new] and result.status == "completed_ready_for_apply"
     else:
         assert result.interrupt and result.interrupt.reason == "task_superseded"
         assert result.interrupt.task_id == tid and not result.completed_tasks

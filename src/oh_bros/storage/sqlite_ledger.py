@@ -4170,7 +4170,8 @@ class Ledger:
     @staticmethod
     def _check_supersede(
         conn: sqlite3.Connection, task: sqlite3.Row, replacement_id: str, override: str,
-    ) -> None:
+    ) -> int | None:
+        """Validate the decision and return the replacement's current revision, if any."""
         run_id, task_id = task["run_id"], task["task_id"]
         if not replacement_id:
             if not override and conn.execute(
@@ -4179,7 +4180,7 @@ class Ledger:
                 (run_id, task_id),
             ).fetchone():
                 raise ConflictError("supersede_breaks_dependents")
-            return
+            return None
 
         replacement = conn.execute(
             "SELECT * FROM tasks WHERE run_id=? AND task_id=?", (run_id, replacement_id),
@@ -4209,6 +4210,20 @@ class Ledger:
             "SELECT 1 FROM tasks WHERE superseded_by=? AND task_id!=? LIMIT 1", (replacement_id, task_id),
         ).fetchone():
             raise ConflictError("supersede_replacement_in_use")
+        # UNION visits each reachable ID once, even if stored dependencies contain cycles.
+        if conn.execute(
+            """WITH RECURSIVE deps(task_id) AS (
+                   SELECT ?
+                   UNION
+                   SELECT dep.value FROM deps
+                   JOIN tasks t ON t.task_id = deps.task_id AND t.run_id = ?
+                   JOIN json_each(t.depends_on_json) dep
+               )
+               SELECT 1 FROM deps WHERE task_id = ? LIMIT 1""",
+            (replacement_id, run_id, task_id),
+        ).fetchone():
+            raise ConflictError("supersede_replacement_depends_on_task")
+        return int(replacement["revision"])
 
     def record_decision(
         self,
@@ -4283,8 +4298,9 @@ class Ledger:
                 raise ConflictError(
                     f"Task '{task_id}' is in terminal state '{state}'; no further decisions are allowed."
                 )
+            prior_replacement_revision = None
             if decision == DecisionKind.SUPERSEDE:
-                self._check_supersede(conn, task, replacement_id, override)
+                prior_replacement_revision = self._check_supersede(conn, task, replacement_id, override)
             if decision == DecisionKind.ACCEPT:
                 # Check both memberships if this decision also changes the brief.
                 for candidate_group, deps in {(task["competing_group"], task["depends_on_json"]), (group, depends_on_json)}:
@@ -4356,10 +4372,16 @@ class Ledger:
                 conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             elif decision == DecisionKind.SUPERSEDE:
                 next_state = TaskState.SUPERSEDED.value
-                if replacement_id:
+                if prior_replacement_revision is not None:
                     conn.execute(
                         "UPDATE tasks SET supersedes_task_id=?, revision=revision+1, updated_at=? WHERE task_id=?",
                         (task_id, now, replacement_id),
+                    )
+                    conn.execute(
+                        """UPDATE native_dispatch_grants SET expected_revision = expected_revision + 1
+                           WHERE run_id = ? AND task_id = ? AND invalidated_at IS NULL
+                             AND consumed_at IS NULL AND expected_revision = ?""",
+                        (run_id, replacement_id, prior_replacement_revision),
                     )
                     self._record_task_change(conn, replacement_id, "supersedes_task", now)
                 conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
@@ -4525,6 +4547,8 @@ class Ledger:
                 (now, task_id),
             )
             receipt = dict(row)
+            if prior_replacement_revision is not None:
+                receipt["replacement_revision"] = prior_replacement_revision + 1
             if async_request:
                 receipt["async_receipt"] = self._enqueue_integration(conn, row, *async_request)
             if next_state == TaskState.PREPARED.value and row["agent_id"].startswith("native:"):

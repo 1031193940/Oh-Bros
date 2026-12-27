@@ -2945,7 +2945,7 @@ class AutonomousDagRuntime:
         }.intersection(persisted_task_map.values())
         if terminal_ids and (
             state.status == "running" or state.status.startswith("completed_")
-            or (state.interrupt and state.interrupt.task_id in terminal_ids)
+            or (state.interrupt and (state.interrupt.task_id in terminal_ids or not state.interrupt.task_id))
         ):
             state = DagRunState(run_id=run_id, status="running")
             prior_proof_meta = {}

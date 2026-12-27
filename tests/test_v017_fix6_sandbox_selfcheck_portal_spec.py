@@ -1,8 +1,10 @@
 """Worker-visible self-check files never become candidate data or verification evidence."""
 import json
 import os
+import stat
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import test_m2_salvage_timeout_spec as salvage
@@ -12,6 +14,7 @@ from oh_bros import runner
 from oh_bros.contracts import TaskState
 from oh_bros.quality import verifier
 from oh_bros.quality.selfcheck_portal import SELFCHECK_PORTAL_DIRNAME as PORTAL, SelfCheckPortal, _manifest
+from oh_bros.workspace import isolation
 from oh_bros.workspace.hydrate import _create_readonly_link
 from oh_bros.workspace.isolation import PreparedWorkspace, observe_workspace_changes, portal_violations
 from oh_bros.workspace.snapshot_evidence import _snapshot_diff, export_task_patch_git
@@ -94,6 +97,23 @@ def test_portal_link_fails_closed(lab, stub_worker, monkeypatch, tmp_path, suffi
     assert PORTAL + suffix in result.observed.reparse_violations
     assert marker.read_text() == "keep" and list(target.iterdir()) == [marker]
     assert not os.path.lexists(Path(result.observed.cwd) / PORTAL)
+
+
+def test_windows_directory_symlink_scrub_reports_and_removes_link(tmp_path, monkeypatch):
+    portal = tmp_path / PORTAL
+    portal.mkdir()
+    win_os = Mock(wraps=os)
+    win_os.lstat.side_effect = lambda path, **kw: (
+        os.stat_result((stat.S_IFLNK,) + (0,) * 9) if path == portal else os.lstat(path, **kw)
+    )
+    win_os.unlink.side_effect = PermissionError
+    monkeypatch.setattr(isolation, "os", win_os)
+    monkeypatch.setattr(isolation, "sys", Mock(platform="win32"))
+
+    assert portal_violations(tmp_path, scrub=True) == [PORTAL]
+    win_os.unlink.assert_called_once_with(portal, dir_fd=None)
+    win_os.rmdir.assert_called_once_with(portal, dir_fd=None)
+    assert not portal.exists()
 
 
 def test_portal_excluded_even_before_scrub(lab, tmp_path):
