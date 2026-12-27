@@ -57,16 +57,23 @@ def test_doctor_only_inspects_capabilities(paths, monkeypatch):
             patch.setattr(
                 Ledger, "register_feature_capability", lambda *a, **kw: pytest.fail("doctor registered a feature"),
             )
-            return run_doctor(paths=paths)
+            doctor = run_doctor(paths=paths)
+            assert doctor["rollout_diagnostic"] is None
+            assert not any("async_integration" in w for w in doctor["policy_warnings"])
+            return doctor
 
     set_async_rollout(paths, False)
     fresh = inspect()
     assert fresh["feature_capabilities"]["async_integration"] == {"registered": False, "compatible": False}
-    assert not any("async_integration" in w for w in fresh["policy_warnings"])
+    assert fresh["feature_warnings"] == []
     (paths.config_dir / "preferences.yaml").unlink()
-    assert any("async_integration" in w for w in inspect()["policy_warnings"])
+    expected = [
+        "perf_rollout.async_integration is enabled, but the ledger capability is missing or "
+        "incompatible; run 'oh-bros setup'."
+    ]
+    assert inspect()["feature_warnings"] == expected
     set_async_rollout(paths, True)
-    assert any("async_integration" in w for w in inspect()["policy_warnings"])
+    assert inspect()["feature_warnings"] == expected
     with ledger._tx() as conn:
         assert conn.execute("SELECT COUNT(*) FROM feature_capabilities").fetchone()[0] == 0
 
@@ -74,8 +81,31 @@ def test_doctor_only_inspects_capabilities(paths, monkeypatch):
     row = ledger.get_feature_capability("async_integration")
     ready = inspect()
     assert ready["feature_capabilities"]["async_integration"] == {"registered": True, "compatible": True}
-    assert not any("async_integration" in w for w in ready["policy_warnings"])
+    assert ready["feature_warnings"] == []
     assert ledger.get_feature_capability("async_integration") == row
+
+
+@pytest.mark.parametrize(
+    ("preferences", "registered"),
+    [
+        ('perf_rollout: {async_integration: "false"}', False),
+        ("perf_rollout: {typo: true}", True),
+        ("perf_rollout: [", False),
+    ],
+)
+def test_doctor_reports_invalid_rollout_without_claiming_async_enabled(paths, preferences, registered):
+    if registered:
+        run_setup(host="generic-mcp", paths=paths)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    (paths.config_dir / "preferences.yaml").write_text(preferences, encoding="utf-8")
+
+    doctor = run_doctor(paths=paths)
+    assert doctor["feature_capabilities"]["async_integration"]["registered"] is registered
+    diagnostic = doctor["rollout_diagnostic"]
+    assert diagnostic and "perf_rollout" in diagnostic
+    assert any(diagnostic in w and "async_integration fails closed" in w for w in doctor["feature_warnings"])
+    assert not any("async_integration is enabled" in w for w in doctor["feature_warnings"])
+    assert doctor["policy_warnings"] == []
 
 
 @pytest.mark.parametrize("incompatible", [{"version": 2}, {"capabilities": {}}], ids=["version", "payload"])
@@ -90,7 +120,8 @@ def test_setup_preserves_incompatible_capability(paths, incompatible):
     assert any("async_integration" in w for w in result["warnings"])
     doctor = result["doctor"]
     assert doctor["feature_capabilities"]["async_integration"] == {"registered": True, "compatible": False}
-    assert any("async_integration" in w for w in doctor["policy_warnings"])
+    assert any("async_integration is enabled" in w for w in doctor["feature_warnings"])
+    assert not any("async_integration" in w for w in doctor["policy_warnings"])
     assert ledger.get_feature_capability("async_integration") == original
 
 

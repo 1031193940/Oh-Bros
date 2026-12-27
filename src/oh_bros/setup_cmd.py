@@ -22,7 +22,7 @@ from oh_bros import __version__
 from oh_bros.ports import parse_utc_iso as _parse_utc_iso
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
-    HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole, load_perf_rollout_config,
+    HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole, load_perf_rollout_config_with_diagnostics,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, resolve_host_native_family
 from oh_bros.paths import APP_NAME, OhBrosPaths, _lexical_path, ensure_dirs, load_yaml_file, resolve_paths, resolve_state_dirs_lexical, resolve_worktree_root
@@ -1071,16 +1071,20 @@ def run_doctor(
     policy, prefs, policy_err = load_routing_policy_safe(paths)
     disabled_agents = prefs.get("disabled_agents")
     disabled = {str(agent_id) for agent_id in disabled_agents} if isinstance(disabled_agents, list) else set()
-    warnings = []
+    rollout, rollout_diag = load_perf_rollout_config_with_diagnostics(paths)
+    feature_warnings = []
     async_capability = {
         "registered": ledger.get_feature_capability("async_integration") is not None,
         "compatible": ledger.is_feature_capability_compatible("async_integration"),
     }
-    if not async_capability["compatible"] and load_perf_rollout_config(paths).async_integration:
-        warnings.append(
-            "perf_rollout.async_integration is enabled in preferences.yaml, "
-            "but the ledger capability is missing or incompatible."
+    if rollout_diag:
+        feature_warnings.append(f"{rollout_diag}. async_integration fails closed.")
+    elif rollout.async_integration and not async_capability["compatible"]:
+        feature_warnings.append(
+            "perf_rollout.async_integration is enabled, but the ledger capability is missing or "
+            "incompatible; run 'oh-bros setup'."
         )
+    warnings = []
     tiers = tuple(ModelTier)  # Highest first, as displayed by doctor.
     allowed_tiers = tiers[:tiers.index(policy.min_tier) + 1]
 
@@ -1138,6 +1142,8 @@ def run_doctor(
     return {
         "install_health": _install_health(paths.global_plugin_dir),
         "feature_capabilities": {"async_integration": async_capability},
+        "feature_warnings": feature_warnings,
+        "rollout_diagnostic": rollout_diag,
         "routing_policy": policy.model_dump(mode="json"),
         "routing_policy_compact": policy.compact_dict(),
         "routing_policy_error": policy_err,
