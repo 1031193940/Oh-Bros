@@ -9,6 +9,7 @@ import pytest
 from oh_bros.contracts import ClaimedReport, DecisionKind, ObservedReport, TaskBrief, TaskExecutionResult, TaskState
 from oh_bros.mcp_server import oh_bros_decide, oh_bros_native_ack, oh_bros_prepare, oh_bros_report_submit
 from oh_bros.paths import resolve_paths
+from oh_bros.routing.circuit_breaker import CircuitBreakerManager
 from oh_bros.storage import sqlite_ledger
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 
@@ -56,6 +57,68 @@ def test_side_effects_use_one_immediate_transaction(db, monkeypatch):
     assert db.list_finding_adjudications("r")[0]["finding_key"] == "x"
     assert db.get_risk_ratchet(task_id)[0]["new_risk"] == "high"
     assert db.get_breaker("liveness:test").distinct_task_ids == [task_id]
+
+
+@pytest.mark.parametrize("fail_insert", [False, True])
+def test_cancel_hang_strike_is_atomic_through_mcp(db, monkeypatch, fail_insert):
+    task_id = prepare(db, "hang", access="write", write_scope=["a.py"])
+    before = db.get_task(task_id)
+    seq = db.latest_context_change_seq("r")
+    if fail_insert:
+        with db._tx() as conn:
+            conn.execute("""CREATE TRIGGER fail_strike AFTER INSERT ON circuit_breakers
+                            BEGIN SELECT RAISE(ABORT, 'strike failed'); END""")
+
+    traces, strikes = [], []
+    connect = Ledger._connect
+    record = CircuitBreakerManager.record_liveness_strike
+
+    def trace(ledger):
+        conn = connect(ledger)
+        statements = []
+        traces.append(statements)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    def spy(manager, key, struck_task, /, **kwargs):
+        strikes.append((key, struck_task))
+        return record(manager, key, struck_task, **kwargs)
+
+    def cancel():
+        return oh_bros_decide("r", task_id, 1, decision="cancel", failure_attribution="hang")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Ledger, "_connect", trace)
+        patch.setattr(CircuitBreakerManager, "record_liveness_strike", spy)
+        if fail_insert:
+            with pytest.raises(sqlite3.IntegrityError, match="strike failed"):
+                cancel()
+        else:
+            assert json.loads(cancel())["ok"]
+
+    # Exclude unrelated connections used for telemetry and schema checks.
+    def insert_trace(table):
+        matches = [sql for sql in traces if any(f"INSERT INTO {table}" in s for s in sql)]
+        assert len(matches) == 1
+        return matches[0]
+
+    writes = insert_trace("decisions")
+    assert insert_trace("circuit_breakers") is writes
+    assert [s for s in writes if s.startswith(("BEGIN", "COMMIT", "ROLLBACK"))] == [
+        "BEGIN IMMEDIATE", "ROLLBACK" if fail_insert else "COMMIT",
+    ]
+    assert len(strikes) == 1
+    key, struck_task = strikes[0]
+    assert struck_task == task_id
+    if fail_insert:
+        assert db.get_task(task_id) == before
+        assert db.latest_context_change_seq("r") == seq
+        assert not db.list_decisions("r") and not db.list_breakers()
+        with db._tx() as conn:
+            assert conn.execute("SELECT 1 FROM scope_leases WHERE task_id=?", (task_id,)).fetchone()
+    else:
+        assert db.get_task(task_id)["state"] == "cancelled"
+        assert db.get_breaker(key).distinct_task_ids == [task_id]
 
 
 @pytest.mark.parametrize("table", ["finding_adjudications", "risk_ratchet", "circuit_breakers"])

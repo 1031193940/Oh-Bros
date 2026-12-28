@@ -347,7 +347,8 @@ def test_compute_audit_report_keys_are_preserved(tmp_path: Path) -> None:
     path = tmp_path / "missing.db"
     scoped = audit.compute_audit_report(path, run_id=RUN)
     assert scoped == {**report, "run_id": RUN, "critical_path": audit.compute_run_critical_path(path, RUN),
-                      "token_kpis": audit.compute_run_token_kpis(str(path), RUN)}
+                      "token_kpis": audit.compute_run_token_kpis(str(path), RUN),
+                      "lifecycle_token_kpis": audit.compute_lifecycle_token_kpis(path, run_id=RUN)}
     assert not scoped["critical_path"]["end_to_end_determinable"]
     assert not scoped["token_kpis"]["end_to_end_determinable"]
     assert audit._telemetry_rows(path, RUN) == []

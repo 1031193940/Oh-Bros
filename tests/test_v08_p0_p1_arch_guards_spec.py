@@ -20,7 +20,7 @@ LAYERS = {
     "E": "mcp_server cli hooks_cmd setup_cmd ui assets.plugin.hook_shim",
     "B": "bench",
     "G": "runtime workspace.feature_partitioner queue.dispatcher queue.delivery",
-    "T": "storage.mission_view audit task_ops",
+    "T": "storage.mission_view audit task_ops host_usage",
     "X": "runner execution",
     "V": "native_verify",
     "I": "workspace.integrator",
@@ -155,6 +155,7 @@ def test_module_import_graph_admits_topological_sort() -> None:
     ("queue", ("queue.prescan", "queue.conflict", "queue.dispatcher", "queue.delivery")),
     ("adapters.registry", ("discovery.engine", "execution.sandbox_policy", "routing.policy")),
     ("task_ops", ("runtime", "mcp_server", "cli", "ui.service", "hooks_cmd", "setup_cmd")),
+    ("host_usage", ("cli", "hooks_cmd", "mcp_server", "runtime", "ui.service")),
     ("storage.sqlite_ledger", ("quality.verifier", "ui.service", "ui.live_state", "mcp_server", "cli")),
     ("bench", ("cli", "hooks_cmd", "mcp_server", "ui.live_state")),
     ("runner", ("ui.live_state", "ui.service", "mcp_server", "storage.mission_view")),
@@ -184,7 +185,7 @@ def test_public_surface_baseline() -> None:
     assert {kind.value for kind in DecisionKind} == set("accept continue reroute cancel acknowledge_findings supersede".split())
     subcommands, = (a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == set(
-        "setup doctor discover exec status run resume audit apply rollback calibrate hook clean bench uninstall queue integrate wait evidence".split()
+        "setup doctor discover exec status run resume audit host-usage apply rollback calibrate hook clean bench uninstall queue integrate wait evidence".split()
     )
     tools = asyncio.run(mcp.list_tools())
     app_only = {t.name for t in tools if ((t.meta or {}).get("ui") or {}).get("visibility") == ["app"]}

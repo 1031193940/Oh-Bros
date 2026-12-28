@@ -4252,6 +4252,7 @@ class Ledger:
         adjudications: Sequence[Mapping[str, Any]] | None = None,
         risk_ratchet_events: Sequence[Mapping[str, Any]] | None = None,
         liveness_strike: Mapping[str, Any] | None = None,
+        liveness_strike_recorder: Callable[..., Any] | None = None,
         superseded_by: str | None = None,
     ) -> dict[str, Any]:
         if superseded_by is not None and decision != DecisionKind.SUPERSEDE:
@@ -4560,11 +4561,14 @@ class Ledger:
             for event in risk_ratchet_events or ():
                 writes.append_risk_ratchet(run_id, task_id, attempt=None, **event)
             if liveness_strike is not None:
-                rec, should_save = _next_liveness_record(
-                    self._get_breaker_in_tx(conn, liveness_strike["key"]), task_id=task_id, **liveness_strike,
-                )
-                if should_save:
-                    self._save_breaker_in_tx(conn, rec)
+                if liveness_strike_recorder is not None:
+                    liveness_strike_recorder(writes, task_id=task_id, **liveness_strike)
+                else:
+                    rec, should_save = _next_liveness_record(
+                        self._get_breaker_in_tx(conn, liveness_strike["key"]), task_id=task_id, **liveness_strike,
+                    )
+                    if should_save:
+                        self._save_breaker_in_tx(conn, rec)
             return receipt
 
     @staticmethod

@@ -45,7 +45,7 @@ from oh_bros.quality.independence import (
 from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.routing import circuit_breaker as _cb
-from oh_bros.routing.circuit_breaker import liveness_breaker_key, project_breakers_for_display
+from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key, project_breakers_for_display
 from oh_bros.routing.lanes import select_lane
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
@@ -2924,6 +2924,12 @@ def record_intent_amendment_operation(
     return {**result, "recovery_ref": str(recovery_view_path(run_dir))}
 
 
+def _record_decision_liveness_strike(
+    tx_ledger: Ledger, *, key: str, task_id: str, failure_kind: FailureKind, reason: str,
+) -> None:
+    CircuitBreakerManager(tx_ledger).record_liveness_strike(key, task_id, failure_kind=failure_kind, reason=reason)
+
+
 def _refresh_decision_recovery(ledger: Ledger, paths: OhBrosPaths, run_id: str) -> None:
     try:
         run = ledger.get_run(run_id)
@@ -3602,6 +3608,9 @@ def decide_task_operation(
             "failure_kind": FailureKind.IDLE_TIMEOUT,
             "reason": "Explicit cancel with failure_attribution='hang'.",
         }
+        extra_kwargs.update(_supported_kwargs(
+            ledger.record_decision, liveness_strike_recorder=_record_decision_liveness_strike,
+        ))
 
     try:
         updated = ledger.record_decision(
