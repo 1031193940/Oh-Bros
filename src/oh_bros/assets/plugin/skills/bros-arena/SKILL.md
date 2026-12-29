@@ -36,6 +36,10 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   `role="implement", access="write"` for code, or `role="design",
   access="read_only"` for architecture/specs. Instruct each candidate to include a
   short Rationale naming alternatives considered and rejected.
+- For read-only design reports, aim for 15,000–25,000 characters (about 3,500 words).
+  Structure each report around the strongest evidence. This soft target helps the
+  full pack fit inline. For longer reports, the server delivers anonymous chunked
+  sidecars losslessly, without truncating the tail.
 - Execute every prepared candidate: if `executor == "cli"`, run all
   `oh-bros exec <task_id>` in parallel in the background and stop calling tools until
   woken; if `executor == "native"`, pass the latest prepare or continue/reroute receipt’s
@@ -47,13 +51,21 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   and note the dropout.
 
 ## Phase C — Cross-judge
-- For read-only design arenas, pass `review_target="competing_group:<group_name>"` to build
-  the anonymous `Candidate A/B/C` pack server-side without relaying reports through `background`.
-  The server saves the mapping and rubric in `runs/<run_id>/arena/<group_name>.meta.json`
-  and returns its path as `arena_meta_ref`.
-- Read candidate diffs/reports via `oh_bros_status(run_id)` and
-  `oh_bros_artifact(ref, offset, limit)`, strip model/agent identity into anonymous
-  labels (`Candidate A/B/C`), and dispatch ONE independent read-only cross-family
+- For read-only design arenas, pass `review_target="competing_group:<group_name>"`
+  when preparing the judge. Keep candidate reports out of `background`.
+  Arena Pack v2.1 publishes an immutable anonymous snapshot (`Candidate A/B/C`) under
+  `runs/<run_id>/arena/snapshots/<binding_sha256>/`. The prepare receipt's
+  `arena_meta_ref` identifies that snapshot's `meta.json`. The group pointer
+  `runs/<run_id>/arena/<group_name>.meta.json` tracks the latest binding.
+  Identity mappings stay host-sealed and inaccessible via `oh_bros_artifact`.
+- The server selects delivery automatically. Mode I (`full_inline`) includes every
+  report inline. Mode P (`chunks`) gives the judge a read-only anonymous workspace
+  view. Have the judge read every chunk so the server can verify coverage.
+  Mode B (`unavailable`) fails closed when delivery degrades and cannot yield a pass.
+- For code arenas, read candidate diffs via `oh_bros_status(run_id)` and
+  `oh_bros_artifact(ref, offset, limit)` and replace model and agent identities
+  with anonymous labels (`Candidate A/B/C`).
+- Dispatch ONE independent read-only cross-family
   flagship judge via `oh_bros_prepare(role="verify_review", access="read_only",
   exclude_families=[...])` — never the host family, preferring a family outside the
   candidate pool when healthy — to score criterion-by-criterion on the Rubric and
@@ -65,6 +77,17 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   `oh_bros_report_submit`. Invoke the built-in subagent with
   `[oh-bros task=<task_id>]` (and the allocated `worktree_path` when present), then
   submit its verdict via `oh_bros_report_submit(...)`.
+- For design packs, check `oh_bros_status(run_id, view="focus")` for full
+  `arena_cov` and a trusted `arena_verdict="pass"`. In `result_json.observed`,
+  check `arena_delivery_mode` and compare `arena_candidates_covered` with
+  `arena_candidates_total`. Require both `review_verdict="pass"` and
+  `review_coverage_ok=true`. Never accept raw worker prose or an `unverified`
+  verdict as a pass.
+- For design packs, wait until all judges in the competing group reach a released
+  state. Unblind labels only via `oh_bros_arena_result(run_id, competing_group)`,
+  passing the group name as `group_name`. The tool returns the latest snapshot by
+  default. Pin a review with optional `binding_sha256` or judge `task_id`.
+  If `sealed=true`, wait for the pending judges.
 
 ## Phase D — Pick a base
 - Read every candidate end-to-end, score criterion-by-criterion on the Rubric, and
