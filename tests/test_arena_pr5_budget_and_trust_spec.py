@@ -1,6 +1,7 @@
 """Arena preflight, candidate publication, trust, and compact status regressions."""
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,14 +12,15 @@ import test_v05_phase1_fpy_pool_spec as phase1
 from test_v08_f01_native_dispatch_fencing_spec import credentials
 from oh_bros import mcp_server as mcp, runner
 from oh_bros.contracts import (
-    ContextBudgetConfig, NormalizedEvent, TaskBrief, WorkerContextBudgetConfig, resolve_effective_context_policy,
+    ContextBudgetConfig, DecisionKind, NormalizedEvent, TaskBrief, TaskExecutionResult, WorkerContextBudgetConfig,
+    resolve_effective_context_policy,
 )
 from oh_bros.execution.tool_budget import (
     ToolBudgetContext, ToolBudgetSimStep, ToolBudgetTracker, resolve_tool_budget, simulate_tool_budget_sequence,
 )
 from oh_bros.quality import arena_delivery as delivery
 from oh_bros.quality.review_orchestrator import review_evidence_trusted
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, proven_successful_closure
 
 isolated = phase1.isolated
 lab = phase1.lab
@@ -182,17 +184,32 @@ def test_native_commit_tightening_keeps_digest_bounded(lab):
     receipt = json.loads(mcp.oh_bros_report_submit("phase1", row["task_id"], text, **credentials(row)))
     assert receipt["state"] == "needs_decision", receipt
     assert len(receipt["digest"].encode()) <= 512 and "review before accepting" in receipt["digest"]
+    tid = row["task_id"]
+    assert any(e["change_kind"] == "native_needs_decision" for e in lab.db.list_context_changes("phase1"))
+    _decide(lab, tid, "acknowledge_findings")
+    closure = lab.db.arena_closure_snapshot("phase1", competing_group="arch")
+    assert closure["proven_closures"][tid] == (False, "arena_task_not_succeeded")
 
 
-def test_native_judge_digest_focus_and_attempt_fence(group, lab):
+@pytest.mark.parametrize("tighten", [False, True])
+def test_native_judge_digest_focus_and_attempt_fence(group, lab, tighten):
     pack, _ = pr2._build(lab)
     row = native_task(lab, role="verify_review", review_target=pr2.TARGET, background="Cost",
                       upstream_refs=[str(pack.pack_path)])
     tid = row["task_id"]
     text = ("## Status\ndone\n## Summary\nCandidate A ranks above Candidate B on Cost.\n"
             "Rubric coverage: free-text acknowledged\nVerdict: pass\n## Findings\n- none\n## Open Questions\n- none")
+    if tighten:
+        with lab.db._tx(immediate=True) as conn:
+            conn.execute("UPDATE runs SET intent_revision=2, last_stopping_intent_revision=2 WHERE run_id='phase1'")
     receipt = json.loads(mcp.oh_bros_report_submit("phase1", tid, text, **credentials(row)))
     assert receipt["ok"], receipt
+    if tighten:
+        assert receipt["state"] == "needs_decision"
+        _decide(lab, tid, "accept", override_reason="manual")
+        assert _trust(lab, tid) == (False, "arena_task_not_succeeded")
+        assert _focus(tid)["tasks"][0]["arena_verdict"] == "unverified"
+        return
     assert "arena=2/2 cov=true verdict=pass" in receipt["digest"][:150]
     focus = json.loads(mcp.oh_bros_status("phase1", view="focus", task_id=tid))
     entry = next(item for item in focus["tasks"] if item["id"] == tid)
@@ -200,6 +217,8 @@ def test_native_judge_digest_focus_and_attempt_fence(group, lab):
     assert entry["digest"].startswith("[oh-bros] arena=2/2") and len(entry["digest"].encode()) <= 160
     index = mcp._focus_task_index(dict(entry, digest="文" * 160))
     assert index["arena_cov"] == "2/2" and index["arena_verdict"] == "pass" and index["digest"] == "文" * 53
+    _decide(lab, tid, "acknowledge_findings")
+    assert _trust(lab, tid)[0] and _focus(tid)["tasks"][0]["arena_verdict"] == "pass"
     with lab.db._tx(immediate=True) as conn:
         conn.execute("UPDATE tasks SET attempt=attempt+1 WHERE task_id=?", (tid,))
         task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (tid,)).fetchone()
@@ -246,3 +265,177 @@ def test_trust_live_binding_and_continue(group, lab):
         marker = json.loads((path.parent / "superseded.json").read_bytes())
         assert marker["superseded_by_task_id"] == tid and marker["at"]
     assert trust(allow_historical_binding=True) == (False, "arena_snapshot_superseded")
+
+
+def _commit(lab, name, *, pack=None, state="succeeded"):
+    if pack:
+        tid = phase1.task(lab, name, role="verify_review", review_target=pr2.TARGET, background="Cost",
+                          upstream_refs=[str(pack.pack_path)])
+        obs = dict(arena_coverage_version=2, arena_binding_sha256=pack.arena_binding_sha256,
+                   review_coverage_ok=True, review_verdict="pass", review_independence="independent",
+                   arena_candidates_covered=2, arena_candidates_total=2)
+    else:
+        tid = phase1.task(lab, name, agent=name, role="design", competing_group="arch")
+        ref = phase1.put(lab.paths.runs_dir / "phase1", name + ".md", "A design proposal")
+        obs = dict(report_artifact_ref=str(ref))
+    attempt, slot = lab.db.claim_task_attempt(task_id=tid, account_key=name, pid=os.getpid())
+    result = TaskExecutionResult(
+        run_id="phase1", task_id=tid, attempt=attempt, state=state, claimed={"status": "done"},
+        observed=dict(agent_id=name, family=name, cwd=str(lab.repo), exit_code=0, duration_s=1, **obs),
+        digest="[oh-bros] arena=2/2 cov=true verdict=pass " + "文" * 100 if pack else "design",
+    )
+    assert lab.db.commit_attempt_result(result=result, slot_id=slot)
+    return tid
+
+
+def _decide(lab, tid, action, **kw):
+    return lab.db.record_decision(run_id="phase1", task_id=tid, decision=DecisionKind(action),
+                                  expected_revision=lab.db.get_task(tid)["revision"], **kw)
+
+
+def _trust(lab, tid, **kw):
+    task = lab.db.get_task(tid)
+    args = dict(brief=TaskBrief.model_validate_json(task["brief_json"]), task_row=task,
+                observed=json.loads(task["result_json"])["observed"], run_row=lab.db.get_run("phase1"),
+                ledger=lab.db, run_dir=lab.paths.runs_dir / "phase1")
+    return review_evidence_trusted(**{**args, **kw})
+
+
+def _focus(tid, cursor=None):
+    return json.loads(mcp.oh_bros_status("phase1", view="focus", task_id=tid, cursor=cursor))
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_judge_closure_chain(group, lab, accept):
+    tid = _commit(lab, "judge", pack=pr2._build(lab)[0])
+    if accept:
+        _decide(lab, tid, "accept")
+        lab.db.mark_task_integrated(run_id="phase1", task_id=tid, status="merged")
+        assert lab.db.append_risk_ratchet("phase1", tid, "A1", "medium", "high")
+        other = phase1.task(lab, "other", role="verify_review", review_target=pr2.TARGET)
+        _decide(lab, other, "supersede", superseded_by=tid)
+        assert _trust(lab, tid)[0] and _focus(tid)["tasks"][0]["arena_verdict"] == "pass"
+    _decide(lab, tid, "acknowledge_findings")
+    assert _trust(lab, tid)[0] and _focus(tid)["tasks"][0]["arena_verdict"] == "pass"
+    assert _trust(lab, tid, ledger=None, run_dir=None) == (False, "arena_closure_unverified")
+    assert _trust(lab, tid, ledger=None) == _trust(lab, tid, run_dir=None) == (False, "arena_snapshot_invalid")
+
+
+def test_closure_reads_unbounded_history_once(group, lab, monkeypatch):
+    tid = _commit(lab, "judge", pack=pr2._build(lab)[0])
+    with lab.db._tx(immediate=True) as conn:
+        conn.executemany(
+            """INSERT INTO context_changes(run_id, entity_kind, entity_id, revision, attempt, change_kind, created_at)
+               SELECT run_id, 'task', task_id, revision, attempt, 'task_intent_synced', updated_at FROM tasks
+               WHERE task_id=?""", [(tid,)] * 2001,
+        )
+    _decide(lab, tid, "acknowledge_findings")
+    calls = []
+    snapshot = lab.db.arena_closure_snapshot
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(lab.db, "arena_closure_snapshot", capture)
+    assert _trust(lab, tid)[0]
+    assert calls == [dict(task_ids=[tid], competing_group="arch")]
+
+
+def test_archived_membership(lab):
+    a, b = _commit(lab, "alpha"), _commit(lab, "bravo")
+    pack, meta = pr2._build(lab)
+    tid = _commit(lab, "judge", pack=pack)
+    _decide(lab, a, "accept")
+    _decide(lab, b, "acknowledge_findings")
+    assert _trust(lab, tid)[0]
+    snap = json.loads(meta.read_bytes())
+    assert pr2.blind.live_candidate_set_sha256(lab.db, meta.parents[3], snap) == snap["candidate_set_sha256"]
+    with pytest.raises(ValueError, match="at least 2 succeeded"):
+        pr2._build(lab)
+    _decide(lab, _commit(lab, "charlie"), "acknowledge_findings")
+    assert _trust(lab, tid) == (False, "arena_candidate_set_changed")
+
+
+def test_failed_judge_continue_preserves_latest(group, lab):
+    pack, _ = pr2._build(lab, rubric="Original")
+    tid = _commit(lab, "judge", pack=pack)
+    closed = _decide(lab, tid, "acknowledge_findings")
+    pointer = group / "arena/arch.meta.json"
+    saved = pointer.read_bytes()
+    receipt = json.loads(mcp.oh_bros_decide("phase1", tid, closed["revision"], "continue"))
+    assert not receipt["ok"] and "terminal state" in receipt["error"]
+    assert pointer.read_bytes() == saved and _trust(lab, tid)[0]
+
+
+@pytest.mark.parametrize("state,decision", [
+    ("failed", "acknowledge_findings"), ("needs_decision", "acknowledge_findings"), ("needs_decision", "accept"),
+])
+def test_non_success_cannot_be_archived_as_pass(group, lab, state, decision):
+    tid = _commit(lab, "judge", pack=pr2._build(lab)[0], state=state)
+    _decide(lab, tid, decision, override_reason="manual")
+    assert _trust(lab, tid) == (False, "arena_task_not_succeeded")
+    assert _focus(tid)["tasks"][0]["arena_verdict"] == "unverified"
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_frozen_evidence_and_stale_rows(group, lab, archive):
+    tid = _commit(lab, "judge", pack=pr2._build(lab)[0])
+    if archive:
+        _decide(lab, tid, "accept")
+    old = lab.db.get_task(tid)
+    frozen = json.loads(old["result_json"])
+    assert _trust(lab, tid, task_row=dict(old, result_json=frozen))[0]
+    assert not _trust(lab, tid, observed=dict(frozen["observed"], review_coverage_ok=1))[0]
+    failed = dict(frozen, observed=dict(frozen["observed"], failure_kind="cancelled"))
+    assert not _trust(lab, tid, task_row=dict(old, result_json=failed))[0]
+    frozen["observed"]["review_independence"] = "degraded"
+    assert not _trust(lab, tid, task_row=dict(old, result_json=frozen))[0]
+    for change in (dict(state="failed"), dict(task_id="other"), dict(run_id="other"), dict(attempt=2),
+                   dict(claimed={"status": "partial"})):
+        forged = dict(json.loads(old["result_json"]), **change)
+        assert not _trust(lab, tid, task_row=dict(old, result_json=json.dumps(forged)))[0]
+    assert not _trust(lab, tid, task_row=dict(old, result_json="{"))[0]
+    _decide(lab, tid, "continue")
+    assert _trust(lab, tid, task_row=old) == (False, "arena_attempt_reopened")
+    _decide(lab, tid, "acknowledge_findings")
+    assert _trust(lab, tid) == (False, "arena_attempt_reopened")
+
+
+def test_revision_gap_and_reopening():
+    task = dict(state="accepted", revision=5, attempt=1)
+    success = dict(change_kind="attempt_succeeded", revision=3, attempt=1)
+    accept = dict(change_kind="decision_accept", revision=5, attempt=1)
+    for kind in ("", "claimed", "task_queued", "queue_timeout", "decision_reroute", "native_needs_decision", "unknown"):
+        middle = [dict(change_kind=kind, revision=4, attempt=1)] if kind else []
+        assert proven_successful_closure(task, [success, *middle, accept]) == (False, "arena_attempt_reopened")
+
+
+def test_candidate_reroute_supersedes_snapshot(group, lab):
+    _, meta = pr2._build(lab)
+    tid = json.loads(meta.read_bytes())["candidates"][0]["task_id"]
+    receipt = json.loads(mcp.oh_bros_decide("phase1", tid, lab.db.get_task(tid)["revision"], "reroute",
+                                            reroute_agent="codex"))
+    assert receipt["ok"], receipt
+    assert json.loads((meta.parent / "superseded.json").read_bytes())["superseded_by_task_id"] == tid
+
+
+@pytest.mark.parametrize("edit", ["report", "marker", "pointer"])
+def test_focus_external_invalidation(group, lab, edit):
+    pack, meta = pr2._build(lab)
+    tid = _commit(lab, "judge", pack=pack)
+    _decide(lab, tid, "acknowledge_findings")
+    cursor = _focus(tid)["cursor"]
+    assert _focus(tid, cursor)["changed"] is False
+    if edit == "report":
+        (group / "alpha.md").write_bytes(b"changed")
+    elif edit == "marker":
+        (meta.parent / "superseded.json").write_bytes(b"{}")
+    else:
+        pr2._build(lab, rubric="New")
+    updated = _focus(tid, cursor)
+    assert updated["reset"] and updated["cursor"] != cursor
+    entry = updated["tasks"][0]
+    assert entry["arena_verdict"] == "unverified" and "verdict=unverified" in entry["digest"]
+    assert "verdict=pass" not in entry["digest"] and len(entry["digest"].encode()) <= 160
+    assert "verdict=pass" in lab.db.get_task(tid)["digest"]

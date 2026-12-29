@@ -36,6 +36,7 @@ from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_path
 from oh_bros.quality.arena_delivery import is_arena_review, resolve_bound_arena_pack
 from oh_bros.quality.blind_review import (
     _arena_rubric, build_competing_group_blind_pack, mark_arena_snapshots_superseded, parse_competing_group_target,
+    publish_latest_arena_binding,
 )
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
@@ -3575,6 +3576,7 @@ def decide_task_operation(
         new_model = routed.selected_model
         new_effort = routed.selected_effort
 
+    rebind: tuple[str, str] | None = None
     if new_brief is not None and dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
         # Apply the P5 tool-budget overrides to the persisted brief. These fields are deliberately
         # OUTSIDE `_spec_view()`: a budget-only reroute is not a revised spec attempt.
@@ -3597,7 +3599,9 @@ def decide_task_operation(
             try:
                 pack, _ = build_competing_group_blind_pack(
                     run_id, group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(new_brief),
+                    update_latest_pointer=False,
                 )
+                rebind = group_name, pack.arena_binding_sha256
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error, SubprocessError):
                 discard_unpublished_handoff()
                 return _err("arena_rebind_failed")
@@ -3689,7 +3693,14 @@ def decide_task_operation(
     invalidate_quick_discovery_cache()
 
     marker_error = None
-    if dec_kind == DecisionKind.CONTINUE and brief.competing_group:
+    if rebind is not None:
+        try:
+            publish_latest_arena_binding(paths.runs_dir / run_id, *rebind)
+        except (OSError, ValueError) as exc:
+            marker_error = str(exc)[:200]
+    if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE) and (
+        task_row.get("competing_group") or brief.competing_group or ""
+    ).strip():
         try:
             mark_arena_snapshots_superseded(
                 paths.runs_dir / run_id, task_id, attempt=int(task_row["attempt"]), at=utc_now_iso(),

@@ -25,6 +25,7 @@ from oh_bros.check_rules import _is_build_or_dependency_path
 from oh_bros.contracts import (
     AgentRecord,
     CredentialStatus,
+    FailureKind,
     LanePlan,
     ProcessLane,
     ModelOption,
@@ -33,6 +34,8 @@ from oh_bros.contracts import (
     ParsedFinding,
     RiskLevel,
     TaskBrief,
+    TaskExecutionResult,
+    TaskState,
 )
 from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family as _normalized_family
 from oh_bros.quality.review_pack_meta import (
@@ -48,6 +51,22 @@ from oh_bros.workspace.isolation import _run_git
 from oh_bros.workspace.scope_lock import path_matches_any
 
 
+def _arena_frozen_observed(
+    raw: Any, task_id: str, run_id: str, attempt: Any,
+) -> dict[str, Any] | None:
+    try:
+        parsed = (TaskExecutionResult.model_validate_json(raw) if isinstance(raw, (str, bytes, bytearray))
+                  else TaskExecutionResult.model_validate(raw))
+        if (parsed.state != TaskState.SUCCEEDED or not task_id or parsed.task_id != task_id
+                or not run_id or parsed.run_id != run_id or parsed.attempt < 1
+                or parsed.attempt != int(attempt or 0)
+                or parsed.claimed.status != "done" or parsed.observed.failure_kind != FailureKind.NONE):
+            return None
+        return parsed.observed.model_dump()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def review_evidence_trusted(
     *, brief: TaskBrief, task_row: Mapping[str, Any], observed: Mapping[str, Any],
     run_row: Mapping[str, Any], ledger: Any = None, run_dir: Path | None = None,
@@ -61,14 +80,56 @@ def review_evidence_trusted(
     group = parse_competing_group_target(brief.review_target)
     if group is None:
         return observed.get("review_coverage_ok") is True, "coverage"
+    if (ledger is None) != (run_dir is None):
+        return False, "arena_snapshot_invalid"
+    state = task_row.get("state")
+    if state not in ("succeeded", "accepted", "findings_logged"):
+        return False, "arena_task_not_succeeded"
+    archived = state != "succeeded"
+    if archived and ledger is None:
+        return False, "arena_closure_unverified"
+    judge_tid = str(task_row.get("task_id") or "")
+    run_id = str(run_row.get("run_id") or (run_dir.name if run_dir else ""))
+    results = [task_row.get("result_json")]
+    if ledger is not None and run_dir is not None:
+        try:
+            closure = ledger.arena_closure_snapshot(
+                run_dir.name, task_ids=[judge_tid] if judge_tid else (), competing_group=group,
+            )
+            live = closure["tasks_by_id"].get(judge_tid)
+            if run_id != run_dir.name or (archived and live is None):
+                return False, "arena_closure_unverified"
+            if live is not None:
+                if any(live[key] != task_row.get(key) for key in ("state", "revision", "attempt")):
+                    return False, "arena_attempt_reopened"
+                # A caller may supply a decoded result. Check both copies if they differ.
+                if live.get("result_json") != results[0]:
+                    results.append(live.get("result_json"))
+            if archived:
+                proven, reason = closure["proven_closures"].get(judge_tid, (False, "arena_closure_unverified"))
+                if proven is not True:
+                    return False, reason
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError, OverflowError, sqlite3.Error):
+            return False, "arena_snapshot_invalid"
+    for raw in results:
+        if not archived and raw in (None, "", b""):
+            continue
+        frozen = _arena_frozen_observed(raw, judge_tid, run_id, task_row.get("attempt"))
+        if frozen is None:
+            return False, "arena_task_not_succeeded"
+        if any(type(observed.get(key)) is not type(frozen[key]) or observed.get(key) != frozen[key] for key in (
+            "arena_coverage_version", "arena_binding_sha256", "review_coverage_ok", "review_verdict", "review_independence",
+        )):
+            return False, "arena_snapshot_invalid"
+        observed = frozen
+        if not is_arena_binding(observed["arena_binding_sha256"]):
+            return False, "arena_invalid_binding"
     try:
         version = int(observed.get("arena_coverage_version") or 0)
     except (ValueError, TypeError, OverflowError):
         version = 0
     if version < 2:
         return False, "arena_legacy_v1"
-    if task_row.get("state") != "succeeded":
-        return False, "arena_task_not_succeeded"
     try:
         reviewed = int(task_row.get("last_intent_revision") or 0)
         current = int(run_row.get("intent_revision") or 0)
@@ -86,7 +147,9 @@ def review_evidence_trusted(
             if os.path.lexists(marker):
                 return False, "arena_snapshot_superseded"
             snapshot = read_arena_snapshot(run_dir, group, binding)
-            if live_candidate_set_sha256(ledger, run_dir, snapshot) != snapshot["candidate_set_sha256"]:
+            if live_candidate_set_sha256(
+                ledger, run_dir, snapshot, group_tasks=closure["group_tasks"], proven_closures=closure["proven_closures"],
+            ) != snapshot["candidate_set_sha256"]:
                 return False, "arena_candidate_set_changed"
             if not allow_historical_binding and binding != resolve_latest_arena_binding(run_dir, group):
                 return False, "arena_binding_stale"

@@ -3958,12 +3958,24 @@ def _candidate_report(task: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     return observed, report_ref
 
 
-def live_candidate_set_sha256(ledger: Ledger, run_dir: Path, snapshot: Mapping[str, Any]) -> str:
+def live_candidate_set_sha256(
+    ledger: Ledger, run_dir: Path, snapshot: Mapping[str, Any], *,
+    group_tasks: Sequence[Mapping[str, Any]] | None = None,
+    proven_closures: Mapping[str, tuple[bool, str]] | None = None,
+) -> str:
     """Hash current reports in the sealed label order, including membership and attempt changes."""
-    tasks = _arena_candidates(ledger, run_dir.name, snapshot["competing_group"])
-    live = {task["task_id"]: task for task in tasks}
+    if group_tasks is None or proven_closures is None:
+        closure = ledger.arena_closure_snapshot(run_dir.name, competing_group=snapshot["competing_group"])
+        group_tasks, proven_closures = closure["group_tasks"], closure["proven_closures"]
+    live = {
+        task["task_id"]: task for task in group_tasks
+        if task.get("state") == "succeeded" or (
+            task.get("state") in ("accepted", "findings_logged")
+            and proven_closures.get(task["task_id"], (False, ""))[0] is True
+        )
+    }
     order = [row["task_id"] for row in snapshot["candidates"]]
-    if set(order) != live.keys() or len(order) != len(tasks):
+    if set(order) != live.keys() or len(order) != len(live):
         return ""
     limit = load_context_budget_config().worker.pack_stream_hard_bytes
     rows = []
@@ -3977,7 +3989,7 @@ def live_candidate_set_sha256(ledger: Ledger, run_dir: Path, snapshot: Mapping[s
 
 
 def mark_arena_snapshots_superseded(run_dir: Path, task_id: str, *, attempt: int, at: str) -> None:
-    """After a successful continue CAS, invalidate only snapshots of the previous attempts."""
+    """After a successful retry decision, invalidate only snapshots of the previous attempts."""
     root = run_dir / "arena" / "snapshots"
     if any(_is_link_fail_closed(path) for path in (run_dir, root.parent, root)) or not root.is_dir():
         return
@@ -4002,9 +4014,22 @@ def mark_arena_snapshots_superseded(run_dir: Path, task_id: str, *, attempt: int
                 pass  # A concurrent continue already published the immutable marker.
 
 
+def publish_latest_arena_binding(run_dir: Path, group_name: str, binding: str) -> None:
+    validate_competing_group_name(group_name)
+    if not is_arena_binding(binding):
+        raise ValueError("arena_invalid_binding")
+    pointer = run_dir / "arena" / f"{group_name}.meta.json"
+    if any(_is_link_fail_closed(path) for path in (run_dir, pointer.parent, pointer)):
+        raise ValueError("Unsafe competing_group artifact path.")
+    write_text_atomic(pointer, _arena_json({
+        "schema_version": "v2", "run_id": run_dir.name, "competing_group": group_name, "latest_binding_sha256": binding,
+    }))
+
+
 def build_competing_group_blind_pack(
     run_id: str, *, group_name: str, ledger: Ledger, paths: OhBrosPaths | None = None,
     rubric: str = "", seed: str | None = None, max_total_chars: int | None = None,
+    update_latest_pointer: bool = True,
 ) -> tuple[BlindReviewPack, Path]:
     """Publish anonymous read-only reports, keeping the label mapping in host-only arena metadata."""
     group_name = validate_competing_group_name(group_name.strip())
@@ -4154,9 +4179,8 @@ def build_competing_group_blind_pack(
     })
     write_text_atomic(pack_path, content)
     write_text_atomic(manifest_path, manifest_json)
-    write_text_atomic(pointer, _arena_json({
-        "schema_version": "v2", "run_id": run_id, "competing_group": group_name, "latest_binding_sha256": binding,
-    }))
+    if update_latest_pointer:
+        publish_latest_arena_binding(run_dir, group_name, binding)
     return BlindReviewPack(
         pack_path=pack_path, implementer_families=sorted(families), truncated=truncated,
         diff_sha256=diff_sha256, spec_digest=spec_digest, manifest_path=manifest_path,

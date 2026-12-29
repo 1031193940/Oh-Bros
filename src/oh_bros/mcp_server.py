@@ -2482,6 +2482,7 @@ def oh_bros_status(
     pending_changes: list[dict[str, Any]] = []
     changed_task_first_seq: dict[str, int] = {}
     prev_seq = latest_seq
+    arena_trust_by_task: dict[str, tuple[bool, str]] = {}
     if view != "legacy":
         epoch = get_run_checkpoint_epoch(paths, run_id)
         intent_rev = int(run_row.get("intent_revision") or 0)
@@ -2491,6 +2492,13 @@ def oh_bros_status(
         task_versions = []
         unlogged_tasks = []
         for task in tasks:
+            if view == "focus" and task["role"] == "verify_review":
+                judge = _task_brief_or_none(task.get("brief_json"))
+                if judge and parse_competing_group_target(judge.review_target) is not None:
+                    judge_obs, _, _ = parse_current_result(task)
+                    arena_trust_by_task[task["task_id"]] = review_evidence_trusted(
+                        brief=judge, task_row=task, observed=judge_obs, run_row=run_row, ledger=ledger, run_dir=run_dir,
+                    )
             version = (
                 task["task_id"], task["revision"], task["attempt"], task["state"], bool(task.get("integrated")),
                 risk_meta_map[task["task_id"]]["risk_effective"],
@@ -2503,6 +2511,7 @@ def oh_bros_status(
         ext_digest = _snapshot_digest((
             run_id, epoch, intent_rev, eff_obj_sha, checkpoint_stamp, breaker_digest, len(active_breakers),
             sorted(unlogged_tasks), count_delta, missing_task_ids, run_row.get("status"), run_row.get("applied_state"),
+            sorted((tid, trusted, reason) for tid, (trusted, reason) in arena_trust_by_task.items()),
         ))[:12]
         data_digest = _snapshot_digest((
             sorted(task_versions), pending, run_row.get("status"), run_row.get("applied_state"),
@@ -2635,21 +2644,17 @@ def oh_bros_status(
         if t.get("result_json"):
             obs, claimed, _ = parse_current_result(t)
             if obs:
-                if view == "focus" and t["role"] == "verify_review":
-                    try:
-                        judge = TaskBrief.model_validate_json(t["brief_json"])
-                    except (KeyError, ValueError, TypeError):
-                        judge = None
-                    if judge and parse_competing_group_target(judge.review_target) is not None:
-                        trusted, _ = review_evidence_trusted(
-                            brief=judge, task_row=t, observed=obs, run_row=run_row, ledger=ledger, run_dir=run_dir,
-                        )
-                        verdict = obs.get("review_verdict") or "unverified"
-                        entry.update(
-                            digest=_truncate_utf8(entry["digest"], 160),
-                            arena_cov=f"{obs.get('arena_candidates_covered', 0)}/{obs.get('arena_candidates_total', 0)}",
-                            arena_verdict="unverified" if verdict == "pass" and not trusted else verdict,
-                        )
+                if t["task_id"] in arena_trust_by_task:
+                    trusted, _ = arena_trust_by_task[t["task_id"]]
+                    verdict = obs.get("review_verdict") or "unverified"
+                    if verdict == "pass" and not trusted:
+                        verdict = "unverified"
+                        entry["digest"] = re.sub(r"\bverdict=pass\b", "verdict=unverified", entry["digest"])
+                    entry.update(
+                        digest=_truncate_utf8(entry["digest"], 160),
+                        arena_cov=f"{obs.get('arena_candidates_covered', 0)}/{obs.get('arena_candidates_total', 0)}",
+                        arena_verdict=verdict,
+                    )
                 entry["refs"] = {
                     "report": obs.get("report_artifact_ref"),
                     "diff": obs.get("diff_artifact_ref"),

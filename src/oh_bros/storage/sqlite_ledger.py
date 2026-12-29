@@ -1890,6 +1890,50 @@ def renew_integration_job_loop(ledger: Ledger, job: dict[str, Any], stop: thread
             return
 
 
+def proven_successful_closure(
+    task_row: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
+) -> tuple[bool, str]:
+    """Prove a continuous revision chain from the last success to the current archive state."""
+    missing = (False, "arena_task_not_succeeded")
+    reopened = (False, "arena_attempt_reopened")
+    close = {"accepted": "decision_accept", "findings_logged": "decision_acknowledge_findings"}
+    state = str(task_row.get("state"))
+    try:
+        attempt = int(task_row.get("attempt") or 0)
+        revision = int(task_row.get("revision") or 0)
+        if state not in close or attempt < 1 or revision < 1:
+            return missing
+        for index in reversed(range(len(events))):
+            event = events[index]
+            if (event.get("change_kind") in ("attempt_succeeded", "native_succeeded")
+                    and int(event.get("attempt") or 0) == attempt):
+                expected = int(event.get("revision") or 0)
+                if expected < 1:
+                    return missing
+                break
+        else:
+            return missing
+        last_close: str | None = None
+        for event in events[index + 1:]:
+            kind = event.get("change_kind")
+            if kind in ("risk_ratchet", "task_integrated", "task_intent_stale", "task_intent_synced"):
+                if int(event.get("revision") or 0) != expected:
+                    return reopened
+                continue
+            if kind != "supersedes_task" and kind not in close.values():
+                return reopened
+            expected += 1
+            if int(event.get("attempt") or 0) != attempt or int(event.get("revision") or 0) != expected:
+                return reopened
+            if kind != "supersedes_task":
+                last_close = kind
+        if expected != revision:
+            return reopened
+        return (True, "") if last_close == close[state] else missing
+    except (TypeError, ValueError, OverflowError):
+        return missing
+
+
 class Ledger:
     _integration_job: dict[str, Any] | None = None  # Bound only on a drain's private ledger.
 
@@ -2165,6 +2209,30 @@ class Ledger:
                 (run_id, run_id),
             )
             return dict(run) if run else None, int(latest), tasks, [row[0] for row in missing]
+
+    def arena_closure_snapshot(
+        self, run_id: str, *, task_ids: Sequence[str] = (), competing_group: str | None = None,
+    ) -> dict[str, Any]:
+        """Read judge rows, group membership and complete task histories at one SQLite snapshot."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT * FROM tasks WHERE run_id=? AND
+                   (task_id IN (SELECT value FROM json_each(?)) OR trim(competing_group)=?)""",
+                (run_id, json.dumps(list(task_ids)), competing_group),
+            )
+            tasks = {row["task_id"]: dict(row) for row in rows}
+            group = [row for row in tasks.values() if (row["competing_group"] or "").strip() == competing_group]
+            events: dict[str, list[dict[str, Any]]] = {tid: [] for tid in tasks}
+            for event in conn.execute(
+                """SELECT * FROM context_changes WHERE run_id=? AND entity_kind='task'
+                   AND entity_id IN (SELECT value FROM json_each(?)) ORDER BY seq ASC""",
+                (run_id, json.dumps(list(tasks))),
+            ):
+                events[event["entity_id"]].append(dict(event))
+            return {
+                "tasks_by_id": tasks, "group_tasks": group,
+                "proven_closures": {tid: proven_successful_closure(row, events[tid]) for tid, row in tasks.items()},
+            }
 
     def list_context_changes(self, run_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
         with self._tx() as conn:
