@@ -88,6 +88,14 @@ def is_sensitive_artifact(target: Path) -> bool:
 _SECRET_SNAPSHOT_DIRS = ("baseline_snapshot", "rollback_backup")
 
 
+def is_arena_unblind_artifact(target: Path, runs_root: Path) -> bool:
+    try:
+        parts = target.relative_to(runs_root).parts
+    except ValueError:
+        return True
+    return ".." in parts or any(part.casefold() == "arena" for part in parts[:-1])
+
+
 def is_secret_bearing_artifact(target: Path, runs_root: Path) -> bool:
     """Project-copy directories may hold raw user files; `.env*`/`.envrc` are never readable anywhere."""
     if target.name.lower().startswith(".env"):

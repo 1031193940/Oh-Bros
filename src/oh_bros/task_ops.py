@@ -33,7 +33,9 @@ from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_dig
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
-from oh_bros.quality.blind_review import parse_competing_group_target
+from oh_bros.quality.blind_review import (
+    _arena_file, _arena_rubric, build_competing_group_blind_pack, pack_manifest_path, parse_competing_group_target,
+)
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
     _has_link_in_ancestors, build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
@@ -538,6 +540,8 @@ def _spec_view(brief: TaskBrief) -> dict[str, Any]:
             "safety_override_reason", "allow_frozen_path_updates", "network_policy", "stage_round",
         },
     )
+    if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
+        view["background"] = brief.background
     for key in ("network_policy", "stage_round"):
         if view[key] is None:
             del view[key]
@@ -1649,9 +1653,23 @@ def prepare_task_operation(
                 None,
             ) if group_name is not None else None
             if arena_pack is not None:
+                run_dir = paths.runs_dir / run_id
+                meta_path = run_dir / "arena" / f"{group_name}.meta.json"
+                sidecar = pack_manifest_path(Path(arena_pack))
+                try:
+                    sidecar.lstat()
+                    manifest = json.loads(_arena_file(run_dir, sidecar, 16 << 20))
+                    binding = manifest["arena_binding_sha256"]
+                    if not re.fullmatch(r"[0-9a-f]{64}", binding):
+                        raise ValueError
+                    meta_path = run_dir / "arena" / "snapshots" / binding / "meta.json"
+                except FileNotFoundError:
+                    pass  # Pre-snapshot receipt without a manifest.
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    return _err("arena_binding_lost")
                 existing_receipt.update(
                     review_pack_mode="arena", blind_review_pack=arena_pack,
-                    arena_meta_ref=str(paths.runs_dir / run_id / "arena" / f"{group_name}.meta.json"),
+                    arena_meta_ref=str(meta_path),
                 )
             else:
                 existing_receipt["review_pack_mode"] = (
@@ -2797,7 +2815,10 @@ def _replace_handoff_background(background: str, summary: str) -> str:
 
 
 def _apply_reroute_context(brief: TaskBrief, summary: str, rework_reason: str) -> None:
-    brief.background = _replace_handoff_background(brief.background, summary)
+    if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
+        brief.extra_instructions = _replace_handoff_background(brief.extra_instructions, summary)
+    else:
+        brief.background = _replace_handoff_background(brief.background, summary)
     if rework_reason.strip():
         brief.extra_instructions = replace_rework_reason_block(brief.extra_instructions, rework_reason)
 
@@ -3558,6 +3579,20 @@ def decide_task_operation(
             new_brief = TaskBrief.model_validate(
                 {**new_brief.model_dump(mode="python"), **budget_update}
             )
+        group_name = parse_competing_group_target(new_brief.review_target)
+        if new_brief.role == TaskRole.VERIFY_REVIEW and group_name is not None:
+            try:
+                pack, _ = build_competing_group_blind_pack(
+                    run_id, group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(new_brief),
+                )
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error, SubprocessError):
+                discard_unpublished_handoff()
+                return _err("arena_rebind_failed")
+            new_brief.upstream_refs = [
+                ref for ref in new_brief.upstream_refs
+                if not Path(ref).name.startswith(f"blind-arena-{group_name}-")
+            ] + [str(pack.pack_path)]
+            new_brief.exclude_families = sorted(set(new_brief.exclude_families) | set(pack.implementer_families))
 
     extra_kwargs: dict[str, Any] = {}
     if dec_kind == DecisionKind.REROUTE:

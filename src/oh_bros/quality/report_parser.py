@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,14 @@ from oh_bros.storage.live_state import redact_sensitive_text
 
 if TYPE_CHECKING:
     from oh_bros.workspace.context_pack import DeliveredInterval
+
+ARENA_REVIEW_INSTRUCTIONS = (
+    "Compare every anonymous candidate by label against the evaluation rubric. "
+    "Do not infer authorship. In Summary give a ranking with evidence and cover each supplied "
+    "criterion with [ac:ID] outside Findings and code fences. For a free-text rubric include "
+    "'Rubric coverage: free-text acknowledged' after evaluating it. End Summary with exactly one Verdict line. "
+    "Use unverified if reports are truncated or evidence is insufficient."
+)
 
 REVIEW_CRITERION_INSTRUCTIONS = (
     "Keep coverage outside Findings and code fences. In Summary put each criterion: AC-NNNN "
@@ -413,8 +421,16 @@ def render_worker_prompt(
     evidence_manifest: Sequence[DeliveredInterval] = (),
     protected_paths: Sequence[str] = (),
     delivered_manifest_out: list[DeliveredInterval] | None = None,
+    is_blind_review: bool | None = None,
+    identity_redactor: Callable[[str], str] | None = None,
 ) -> str:
     """Render a deterministic, self-contained prompt delivered strictly via UTF-8 stdin."""
+    has_blind_pack = _has_blind_pack(brief) if is_blind_review is None else is_blind_review
+    arena = has_blind_pack and (brief.review_target or "").startswith("competing_group:")
+    original_workspace, original_run = workspace_dir, run_id
+    if identity_redactor is not None:
+        workspace_dir = "<workspace>"
+        run_id = "<run_id>"
     mode_rule = (
         "READ-ONLY MODE: Do NOT create, edit, or delete repository files. Do NOT run write commands."
         if brief.access == AccessMode.READ_ONLY
@@ -494,6 +510,8 @@ def render_worker_prompt(
             "For factual/design claims, tag [supported|refuted|undetermined] with concrete evidence "
             f"(path:line, command output, or {evidence_source}); mark unverified figures [estimate]."
         )
+    elif arena:
+        lines.append(ARENA_REVIEW_INSTRUCTIONS)
     elif brief.role == TaskRole.VERIFY_REVIEW:
         lines.append(
             f"Review risk: {brief.risk.value}. Use finding kinds [bug], [counterexample], [gate], or [missing_evidence] "
@@ -522,6 +540,7 @@ def render_worker_prompt(
     if budget_guidance.strip():
         lines.append(f"\n## Execution Budget\n{budget_guidance.strip()}")
 
+    dynamic_start = len(lines)
     lines.append(f"\n## Goal\n{brief.goal}")
     if active_amendments:
         lines.append(f"\n## Active Intent Amendments (intent_revision={intent_revision})")
@@ -557,7 +576,6 @@ def render_worker_prompt(
             f"{context_pack_markdown.strip()}"
         )
 
-    has_blind_pack = _has_blind_pack(brief)
     if not has_blind_pack and brief.background.strip():
         background = _escape_upstream_close(brief.background.strip())
         lines.append(f"\n## Background\n<upstream untrusted>\n{background}\n</upstream>")
@@ -571,7 +589,7 @@ def render_worker_prompt(
             chk = f" (Check: `{ac.check}`)" if ac.check else ""
             ac_lines.append(f"- **{ac.id}**: {ac.text}{chk}")
         lines.append("\n## Acceptance Criteria\n" + "\n".join(ac_lines))
-    elif has_blind_pack:
+    elif has_blind_pack and not arena:
         checklist = review_declarative_criteria(brief, pack_has_ac_catalog=pack_has_ac_catalog)
         if checklist:
             rows = [
@@ -597,7 +615,19 @@ def render_worker_prompt(
     if brief.extra_instructions.strip():
         lines.append(f"\n## Additional Instructions\n{brief.extra_instructions.strip()}")
 
-    if targeted_review:
+    if identity_redactor is not None:
+        for index in range(dynamic_start, len(lines)):
+            line = lines[index]
+            if len(original_workspace) > 3:
+                line = line.replace(original_workspace, "<workspace>")
+            if original_run and original_run != "<run_id>":
+                line = re.sub(rf"(?<!\w){re.escape(original_run)}(?!\w)", "<run_id>", line)
+            lines[index] = identity_redactor(line)
+
+    if arena:
+        summary_template = "<Ranking, rubric coverage and evidence by candidate label>\nVerdict: <pass|fail|unverified>"
+        finding_template = "<One - [severity][kind] Candidate label — evidence per finding, or '- none'>"
+    elif targeted_review:
         summary_template = "<Inspected changed path:line, invariants and gaps>\nVerdict: <pass|fail|unverified>"
         finding_template = "<One - [severity][kind] path:line — criterion_id=AC-NNNN evidence per finding, or '- none'>"
     else:

@@ -82,7 +82,11 @@ class TestArena(TestCase):
         self.outputs = {}
         self.enterContext(patch.object(blind_review, "write_text_atomic", self.outputs.__setitem__))
         self.enterContext(patch.object(
-            blind_review, "_read_file_bytes_safe", side_effect=lambda root, resolved, rel: self.reports.get(rel),
+            blind_review, "_publish_arena_snapshot",
+            side_effect=lambda root, snapshot, files: self.outputs.update({snapshot / k: v for k, v in files.items()}),
+        ))
+        self.enterContext(patch.object(
+            blind_review, "_read_file_bytes_safe", side_effect=lambda root, resolved, rel, **kw: self.reports.get(rel),
         ))
 
     def build(self, group="arch", **kwargs):
@@ -93,7 +97,7 @@ class TestArena(TestCase):
     def test_anonymous_mapping(self):
         rubric = "Prefer simplicity over BOT-TWO"
         pack, meta_path = self.build(" arch ", rubric=rubric)
-        self.assertEqual(meta_path, self.run_dir / "arena" / "arch.meta.json")
+        self.assertEqual(meta_path, self.run_dir / "arena" / "snapshots" / pack.arena_binding_sha256 / "meta.json")
         meta = json.loads(self.outputs[meta_path])
         text = self.outputs[pack.pack_path]
         self.assertEqual(pack.implementer_families, ["familyone", "familythree", "familytwo"])
@@ -188,6 +192,8 @@ def test_arena_pack_round_trip(tmp_path: Path):
     manifest = json.loads(pack.manifest_path.read_text(encoding="utf-8"))
     assert headers["review_target"] == manifest["review_target"] == target
     assert headers["diff_sha256"] == manifest["diff_sha256"] == pack.diff_sha256
-    meta = json.loads((run_dir / "arena" / "arch.meta.json").read_text(encoding="utf-8"))
+    pointer = json.loads((run_dir / "arena" / "arch.meta.json").read_text(encoding="utf-8"))
+    assert "candidates" not in pointer and pointer["latest_binding_sha256"] == pack.arena_binding_sha256
+    meta = json.loads((run_dir / "arena" / "snapshots" / pack.arena_binding_sha256 / "meta.json").read_bytes())
     assert meta["pack_path"] == str(pack.pack_path)
     assert meta["pack_sha256"] == hashlib.sha256(pack.pack_path.read_bytes()).hexdigest()

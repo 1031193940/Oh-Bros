@@ -133,6 +133,7 @@ from oh_bros.contracts import (
     TaskState,
     load_context_budget_config,
     utc_now_iso,
+    validate_competing_group_name,
 )
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.hooks_cmd import load_host_read_files
@@ -153,6 +154,7 @@ from oh_bros.quality.blind_review import (
     parse_blind_review_pack_metadata,
     parse_competing_group_target,
     plan_review_shards,
+    read_arena_snapshot,
 )
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
@@ -190,6 +192,7 @@ from oh_bros.storage.artifacts import (
     MCP_MAX_BYTES,
     cap_mcp_json,
     index_artifact_file,
+    is_arena_unblind_artifact,
     is_sensitive_artifact as _is_sensitive_artifact,
     is_secret_bearing_artifact as _is_secret_bearing_artifact,
     read_artifact_section,
@@ -2843,6 +2846,34 @@ def oh_bros_decide(
 
 
 @mcp.tool()
+def oh_bros_arena_result(run_id: str, group_name: str) -> str:
+    """Reveal the latest host snapshot's candidate mapping once all group judges have finished."""
+    paths = resolve_paths()
+    try:
+        run_id = _validated_run_id(run_id, paths)
+        group_name = validate_competing_group_name(group_name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _err(str(exc))
+    terminal = {"succeeded", "needs_decision", "accepted", "cancelled", "failed", "findings_logged", "interrupted"}
+    pending = []
+    try:
+        for task in Ledger(paths.db_path).list_tasks(run_id):
+            if task["role"] != "verify_review" or task["state"] in terminal:
+                continue
+            brief = json.loads(task["brief_json"])
+            if brief.get("review_target") == f"competing_group:{group_name}":
+                pending.append(task["task_id"])
+        if pending:
+            return json.dumps({"ok": True, "sealed": True, "pending": pending})
+        meta = read_arena_snapshot(paths.runs_dir / run_id, group_name)
+        return json.dumps({
+            "ok": True, "sealed": False, "binding_sha256": meta["binding_sha256"], "candidates": meta["candidates"],
+        }, ensure_ascii=False)
+    except (OSError, RuntimeError, KeyError, ValueError, TypeError, AttributeError, sqlite3.Error):
+        return _err("arena_result_unavailable")
+
+
+@mcp.tool()
 def oh_bros_artifact(
     ref: str,
     offset: int = 0,
@@ -2878,6 +2909,8 @@ def oh_bros_artifact(
             "`.env*` / `.envrc` secret files are not readable artifacts."
         )
 
+    if is_arena_unblind_artifact(target, runs_root):
+        return _err("Access denied: artifact is host-sealed.")
     norm_view = (view or "raw").strip().lower()
     if norm_view not in ("raw", "index", "section"):
         return _err("view must be one of: raw, index, section.")

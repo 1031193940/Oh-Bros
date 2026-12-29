@@ -254,19 +254,21 @@ def _resolve_patterns(
     return sorted(matched), walk_cache
 
 
-def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+def _read_fd_bounded(fd: int, max_bytes: int, *, reject_overflow: bool = False) -> bytes:
     limit = max(0, int(max_bytes))
     want = limit + 1
     chunks: list[bytes] = []
     remaining = want
     while remaining > 0:
-        chunk = os.read(fd, remaining)
+        chunk = os.read(fd, min(65536, remaining))
         if not chunk:
             break
         chunks.append(chunk)
         remaining -= len(chunk)
     data = b"".join(chunks)
     if len(data) > limit:
+        if reject_overflow:
+            raise ValueError("arena_input_too_large")
         return data[:limit]
     return data
 
@@ -311,7 +313,9 @@ def _win32_final_path_for_fd(fd: int) -> str | None:
 
 
 @contextmanager
-def _open_file_fd_safe(work_dir: Path, work_resolved: Path, rel: str) -> Iterator[int | None]:
+def _open_file_fd_safe(
+    work_dir: Path, work_resolved: Path, rel: str, *, require_single_link: bool = False,
+) -> Iterator[int | None]:
     """Open `rel` with descriptor-bound containment proof, refusing symlinks/reparse points.
 
     - POSIX: walks every directory component from `work_resolved` using `dir_fd` + `O_DIRECTORY | O_NOFOLLOW`,
@@ -349,7 +353,7 @@ def _open_file_fd_safe(work_dir: Path, work_resolved: Path, rel: str) -> Iterato
                 os.close(cur_fd)
                 cur_fd = None
                 st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
+                if not stat.S_ISREG(st.st_mode) or (require_single_link and st.st_nlink != 1):
                     os.close(fd)
                     fd = None
             except OSError:
@@ -384,7 +388,7 @@ def _open_file_fd_safe(work_dir: Path, work_resolved: Path, rel: str) -> Iterato
         try:
             fd = os.open(validated, flags)
             st = os.fstat(fd)
-            valid = stat.S_ISREG(st.st_mode)
+            valid = stat.S_ISREG(st.st_mode) and (not require_single_link or st.st_nlink == 1)
             if valid:
                 handle_final_path = _win32_final_path_for_fd(fd)
                 if not handle_final_path:
@@ -429,14 +433,16 @@ def _open_file_fd_safe(work_dir: Path, work_resolved: Path, rel: str) -> Iterato
 
 
 def _read_file_bytes_safe(
-    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
+    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int | None = None,
+    require_single_link: bool = False,
 ) -> bytes | None:
     """Open + read `rel` with descriptor-bound containment proof, refusing symlinks/reparse points."""
-    with _open_file_fd_safe(work_dir, work_resolved, rel) as fd:
+    with _open_file_fd_safe(work_dir, work_resolved, rel, require_single_link=require_single_link) as fd:
         if fd is None:
             return None
         try:
-            return _read_fd_bounded(fd, max_bytes)
+            limit = _MAX_FILE_BYTES if max_bytes is None else max_bytes
+            return _read_fd_bounded(fd, limit, reject_overflow=require_single_link)
         except OSError:
             return None
 

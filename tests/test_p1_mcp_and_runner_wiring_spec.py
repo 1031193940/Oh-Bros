@@ -24,7 +24,7 @@ worker = phase1.worker
 
 def test_artifact_views_and_projection(tmp_path):
     paths = resolve_paths()
-    report = paths.runs_dir / "arena" / "report.md"
+    report = paths.runs_dir / "fixture" / "report.md"
     report.parent.mkdir(parents=True)
     report.write_bytes("# Part One\n内容\n# Part Two\nend\n".encode())
     size = 0
@@ -34,7 +34,7 @@ def test_artifact_views_and_projection(tmp_path):
         raw = mcp.oh_bros_artifact(str(report), view=view, section=section, **kwargs)
         assert len(raw.encode()) <= ARTIFACT_MAX_BYTES
         size += len(raw.encode())
-        assert get_host_projection_bytes(paths, "arena")["artifact"] == size
+        assert get_host_projection_bytes(paths, "fixture")["artifact"] == size
         return json.loads(raw)
 
     index = read(" INDEX ")
@@ -103,7 +103,8 @@ def test_arena_prepare_select_and_judge(lab, worker, monkeypatch, covered, trunc
     assert receipt["review_pack_mode"] == "arena"
     pack = Path(receipt["blind_review_pack"])
     meta = Path(receipt["arena_meta_ref"])
-    assert meta == run_dir / "arena" / "arch.meta.json"
+    binding = json.loads(pack_manifest_path(pack).read_bytes())["arena_binding_sha256"]
+    assert meta == run_dir / "arena" / "snapshots" / binding / "meta.json"
     assert json.loads(meta.read_bytes())["rubric"] == "Score designs\n\n- R1: Low latency"
     brief = TaskBrief.model_validate_json(lab.db.get_task(receipt["task_id"])["brief_json"])
     assert {"alpha", "bravo"} <= set(brief.exclude_families)
@@ -134,12 +135,15 @@ def test_arena_prepare_select_and_judge(lab, worker, monkeypatch, covered, trunc
     assert judged.state.value == "succeeded", judged.observed.failure_detail
     observed = judged.observed
     assert observed.arena_coverage_version == 2 and observed.arena_raw_verdict == "pass"
+    assert observed.arena_binding_sha256 == binding and observed.arena_candidates_total == 2
     assert observed.arena_rubric_complete is covered
     assert observed.arena_rubric_missing == ([] if covered else ["R1"])
     assert observed.review_coverage_ok is (covered and not truncated)
     assert observed.review_verdict == ("pass" if covered and not truncated else "unverified")
     assert bool(observed.arena_coverage_reasons) is (not covered or truncated)
     prompt = worker.turns[-1][1]
+    assert "competing_group:" not in prompt and "phase1" not in prompt and "<workspace>" in prompt
+    assert receipt["task_id"] in prompt and "Anonymous reports: Candidate A" in prompt
     assert "## Candidate A" in prompt and "## Candidate B" in prompt and "- R1: Low latency" in prompt
     assert "Proposal from alpha" not in prompt and "Proposal from bravo" not in prompt
     manifest = pack_manifest_path(pack)

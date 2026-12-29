@@ -153,9 +153,13 @@ from oh_bros.quality.baseline import (
 )
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
+    _arena_file,
     _arena_rubric,
     _contract_spec_digest,
     _run_intent_binding,
+    arena_prompt_source,
+    arena_identity_redactor,
+    arena_judge_view,
     build_blind_review_pack,
     build_competing_group_blind_pack,
     compute_contract_sha256,
@@ -163,6 +167,7 @@ from oh_bros.quality.blind_review import (
     pack_manifest_path,
     parse_blind_review_pack_metadata,
     parse_competing_group_target,
+    read_arena_snapshot,
     render_blind_pack_for_prompt,
     sanitize_blind_review_text,
 )
@@ -190,6 +195,7 @@ from oh_bros.quality.handoff import (
     consume_carry_patch_bytes, is_carry_patch_applied_to_worktree, mark_carry_patch_applied,
 )
 from oh_bros.quality.review_pack_meta import (
+    _reject_duplicate_json_keys,
     AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_ac_catalog_flag, pack_arena_truncated, pack_diff_truncated,
     remove_staged_ac, review_declarative_criteria, stage_ac_sidecar, verified_ac_body,
 )
@@ -3371,45 +3377,59 @@ def _prior_integration_pack_state_mismatched(
 def _select_arena_pack(
     refs: Sequence[Path], run_dir: Path, target: str, group_name: str,
     *, intent_revision: int = 0, effective_objective_sha256: str = "",
+    live_rubric_sha256: str | None = None,
 ) -> tuple[Path | None, dict[str, str]]:
     # The prepared pack pins the judge's rubric and anonymous ordering, not a Git state.
     reviews = run_dir / "reviews"
-    bindings = ("review_target", "diff_sha256", "spec_digest", "contract_spec_digest",
-                "contract_sha256")
-    for ref in reversed(refs):
-        if ref.parent != reviews or not ref.name.startswith(f"blind-arena-{group_name}-"):
-            continue
-        try:
-            if is_reparse_or_symlink(run_dir) or is_reparse_or_symlink(reviews):
-                return None, {}
-            manifest = json.loads(_read_bounded_manifest_bytes(pack_manifest_path(ref)))
-            if not isinstance(manifest, dict) or manifest.get("review_target") != target:
-                continue
-            digest = hashlib.sha256(_read_bounded_manifest_bytes(ref)).hexdigest()
-            if ref.name != f"blind-arena-{group_name}-{digest[:16]}.md":
-                continue
-            meta = parse_blind_review_pack_metadata(ref)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if any(not meta.get(key) or manifest.get(key) != meta[key] for key in bindings):
-            continue
-        if not (
-            isinstance(manifest.get("review_policy_digest"), str)
-            and manifest.get("review_policy_digest") == meta.get("review_policy_digest")
+    ref = next((p for p in reversed(refs) if p.name.startswith(f"blind-arena-{group_name}-")), None)
+    if ref is None or ref.parent != reviews:
+        return None, {}
+    try:
+        sidecar = pack_manifest_path(ref)
+        if any(is_reparse_or_symlink(path) for path in (run_dir, reviews, ref, sidecar)):
+            return None, {}
+        manifest = json.loads(_arena_file(run_dir, sidecar, _DEFAULT_MAX_MANIFEST_BYTES),
+                              object_pairs_hook=_reject_duplicate_json_keys)
+        binding = manifest["arena_binding_sha256"]
+        if not isinstance(binding, str) or not re.fullmatch("[a-f0-9]{64}", binding):
+            return None, {}
+        if live_rubric_sha256 is not None and live_rubric_sha256 != manifest["rubric_sha256"]:
+            return None, {}
+        snapshot = run_dir / "arena" / "snapshots" / binding
+        if any(is_reparse_or_symlink(path) for path in (
+            snapshot.parent.parent, snapshot.parent, snapshot, snapshot / "meta.json",
+        )):
+            return None, {}
+        frozen = read_arena_snapshot(run_dir, group_name, binding, expected_manifest=manifest)
+        data = _arena_file(run_dir, ref, _DEFAULT_MAX_MANIFEST_BYTES)
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != frozen["pack_sha256"] or ref.name != f"blind-arena-{group_name}-{digest[:16]}.md":
+            return None, {}
+        meta = parse_blind_review_pack_metadata(ref, arena_source=(data, manifest))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return None, {}
+    bindings = (
+        "review_target", "diff_sha256", "spec_digest", "contract_spec_digest", "contract_sha256",
+        "arena_binding_sha256", "rubric_sha256", "candidate_set_sha256", "arena_snapshot_sha256",
+    )
+    if meta.get("review_target") != target or any(not meta.get(k) or manifest.get(k) != meta[k] for k in bindings):
+        return None, {}
+    if not isinstance(manifest.get("review_policy_digest"), str) or manifest["review_policy_digest"] != meta.get(
+        "review_policy_digest"
+    ):
+        return None, {}
+    if intent_revision > 0 or effective_objective_sha256:
+        if meta["contract_spec_digest"] != _contract_spec_digest(
+            meta["spec_digest"], meta["contract_sha256"], meta["review_policy_digest"],
+            intent_revision=intent_revision, effective_objective_sha256=effective_objective_sha256,
         ):
-            continue
-        if intent_revision > 0 or effective_objective_sha256:
-            if meta["contract_spec_digest"] != _contract_spec_digest(
-                meta["spec_digest"], meta["contract_sha256"], meta["review_policy_digest"],
-                intent_revision=intent_revision, effective_objective_sha256=effective_objective_sha256,
-            ):
-                continue
-        if any(manifest.get(key) != [] for key in ("target_diff_files", "omitted_files", "p0_p1_omitted_files")):
-            continue
-        if any(manifest.get(key) != {} for key in ("approved_checks", "approved_check_specs")):
-            continue
-        if manifest.get("integration_state_id") == meta.get("integration_state_id") == "":
-            return ref, meta
+            return None, {}
+    if any(manifest.get(key) != [] for key in ("target_diff_files", "omitted_files", "p0_p1_omitted_files")):
+        return None, {}
+    if any(manifest.get(key) != {} for key in ("approved_checks", "approved_check_specs")):
+        return None, {}
+    if manifest.get("integration_state_id") == meta.get("integration_state_id") == "":
+        return ref, meta
     return None, {}
 
 
@@ -3435,6 +3455,7 @@ def _select_blind_review_pack(
             return _select_arena_pack(
                 refs, run_dir, target, group_name,
                 intent_revision=intent_revision, effective_objective_sha256=effective_hash,
+                live_rubric_sha256=hashlib.sha256(_arena_rubric(brief).encode()).hexdigest(),
             )
         expected_state, expected_spec = _live_review_target_state(
             run_id=run_id, target=target, ledger=ledger, paths=paths
@@ -3748,6 +3769,8 @@ def _stamp_arena_review(
     observed.review_verdict = receipt.verdict
     observed.review_coverage_ok = receipt.coverage_ok
     observed.arena_coverage_version = 2
+    observed.arena_binding_sha256 = review_meta.get("arena_binding_sha256", "")
+    observed.arena_candidates_total = len(json.loads(review_meta.get("arena_candidates", "[]")))
     observed.arena_raw_verdict = receipt.raw_verdict
     observed.arena_rubric_complete = receipt.rubric_complete
     observed.arena_rubric_missing = receipt.missing_ids
@@ -5369,6 +5392,7 @@ def _run_claimed_attempt(
         refs = [Path(ref) for ref in brief.upstream_refs]
         review_meta: dict[str, str] = {}
         pack_ref = None
+        arena_source = None
         staged_ac = None
         ac_body: str | None = None
         if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
@@ -5382,11 +5406,25 @@ def _run_claimed_attempt(
             )
             group_name = parse_competing_group_target(brief.review_target)
             if pack_ref is None and group_name is not None:
+                if any(ref.name.startswith(f"blind-arena-{group_name}-") for ref in refs):
+                    obs = _observed(
+                        agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=1,
+                        duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.TOOL_DEGRADED,
+                        failure_detail="arena_binding_lost: use continue to re-bind the review pack.", **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.FAILED, obs=obs)
                 arena_pack, _ = build_competing_group_blind_pack(
                     task_row["run_id"], group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(brief),
                 )
                 pack_ref = arena_pack.pack_path
                 review_meta = parse_blind_review_pack_metadata(pack_ref)
+            if group_name is not None:
+                arena_source, frozen = arena_prompt_source(run_dir, review_meta["arena_binding_sha256"])
+                renderer = partial(
+                    renderer, is_blind_review=True, run_id=run_id,
+                    identity_redactor=arena_identity_redactor(frozen["tokens"], frozen["literals"]),
+                )
+                use_resume_delta = False
             if pack_ref is None:
                 expected_state_id = ""
                 if (
@@ -5603,7 +5641,7 @@ def _run_claimed_attempt(
         if refs and not use_resume_delta:
             ref_texts: list[str] = []
             for rp in refs[:3]:
-                if rp.is_file():
+                if arena_source is not None or rp.is_file():
                     if rp == pack_ref:
                         # Prompt view only: the on-disk pack + manifest stay byte-identical for replay.
                         if review_meta.get("spec_truncated") == "true":
@@ -5612,8 +5650,11 @@ def _run_claimed_attempt(
                                     and not isinstance(adapter, GenericCLIAdapter)):
                                 staged_ac = stage_ac_sidecar(ws.work_dir, ac_body)
                                 preparation.callback(remove_staged_ac, staged_ac)
-                        content = render_blind_pack_for_prompt(rp, ac_read_path=staged_ac,
-                                                              run_id=str(task_row["run_id"]))
+                        if arena_source is not None:
+                            content = arena_judge_view(render_blind_pack_for_prompt(rp, arena_source=arena_source))
+                        else:
+                            content = render_blind_pack_for_prompt(rp, ac_read_path=staged_ac,
+                                                                  run_id=str(task_row["run_id"]))
                     else:
                         with rp.open(encoding="utf-8", errors="replace") as stream:
                             # A host-built pack contains a capped diff plus the full specification and metadata.

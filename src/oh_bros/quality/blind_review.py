@@ -14,11 +14,13 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -46,11 +48,11 @@ from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.queue.ag_bridge import validate_snapshot_pin
 from oh_bros.queue.prescan import _GIT_OID, _p4_changes
-from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.storage.artifacts import is_arena_unblind_artifact, write_text_atomic
 from oh_bros.storage.host_context import read_intent_log, resolve_active_intent_amendments
 from oh_bros.storage.live_state import redact_sensitive_text
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root, validate_run_id
-from oh_bros.workspace.context_pack import _open_file_fd_safe
+from oh_bros.workspace.context_pack import _open_file_fd_safe, _read_file_bytes_safe as _read_bounded_file
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
     _dir_could_match_paths,
@@ -358,6 +360,8 @@ class BlindReviewPack:
     file_patch_bytes: dict[str, int] = field(default_factory=dict)
     renames: dict[str, str] = field(default_factory=dict)
     ac_check_map: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    arena_binding_sha256: str = ""
+    arena_snapshot_sha256: str = ""
 
 
 @dataclass
@@ -385,6 +389,8 @@ def pack_manifest_path(pack_path: Path) -> Path:
 
 # Machine-only header keys that may be hydrated from the sidecar manifest when a pack omits them.
 _MANIFEST_HYDRATED_KEYS = (
+    "arena_binding_sha256", "arena_snapshot_sha256", "rubric_sha256", "candidate_set_sha256",
+    "arena_coverage_version", "arena_candidates",
     "spec_truncated", "ac_catalog", "ac_check_map", "ac_delivery_digest", "diff_truncated",
     "approved_checks",
     "approved_check_specs",
@@ -398,6 +404,7 @@ _MANIFEST_HYDRATED_KEYS = (
 # Prompt-only stripping: these bulky machine JSON header lines never need to reach the LLM.
 _PROMPT_STRIPPED_HEADER_KEYS = frozenset(
     {
+        "arena_candidates",
         "ac_catalog",
         "ac_check_map",
         "approved_checks",
@@ -494,7 +501,12 @@ def _header_line(stream: BinaryIO, chunk: bytes, budget: int) -> bytearray | Non
     return data
 
 
-def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, str], list[tuple[str, str]], str]:
+_ArenaSource = tuple[bytes, Mapping[str, Any]]
+
+
+def _scan_pack(
+    pack_path: Path, limit: int, *, prompt: bool, arena_source: _ArenaSource | None = None,
+) -> tuple[dict[str, str], list[tuple[str, str]], str]:
     """Drain oversized physical lines without interpreting their tails as new headers."""
     if limit <= 0:
         raise ValueError("max_stream_bytes must be positive")
@@ -504,7 +516,7 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
     unavailable: set[str] = set()
     remaining = limit  # Bound the aggregate visible header as well as each machine field.
     title = True
-    with pack_path.open("rb") as stream:
+    with (BytesIO(arena_source[0]) if arena_source else pack_path.open("rb")) as stream:
         # A small fixed prefix identifies machine keys even with a tiny body budget.
         while chunk := stream.readline(min(_PACK_CHUNK_BYTES, max(64, limit))):
             key_bytes, separator, _ = chunk.partition(b": ")
@@ -540,11 +552,15 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
 
     preview = fields.get("p0_p1_omitted_truncated") == "true"
     needed = {"approved_checks", _OMITTED_KEY, "spec_truncated", "ac_check_map"}
+    if fields.get("review_target", "").startswith("competing_group:"):
+        needed.add("arena_candidates")
     if fields.get("spec_truncated") != "false":
         needed.update(("ac_catalog", "ac_delivery_digest"))
     # A complete inline prompt needs no machine-only lists from the JSON sidecar.
     need_manifest = not prompt or preview or bool(needed.difference(fields, unavailable))
-    manifest = _read_pack_manifest(pack_path, limit) if need_manifest else None
+    manifest = arena_source[1] if arena_source else None
+    if need_manifest and manifest is None:
+        manifest = _read_pack_manifest(pack_path, limit)
     if need_manifest and manifest is None and not prompt:
         # A present-but-unreadable sidecar must never masquerade as an inline-complete pack.
         try:
@@ -598,16 +614,19 @@ def _scan_pack(pack_path: Path, limit: int, *, prompt: bool) -> tuple[dict[str, 
     return fields, header, body
 
 
-def parse_blind_review_pack_metadata(pack_path: Path, *, max_stream_bytes: int | None = None) -> dict[str, str]:
+def parse_blind_review_pack_metadata(
+    pack_path: Path, *, max_stream_bytes: int | None = None, arena_source: _ArenaSource | None = None,
+) -> dict[str, str]:
     """Read bounded header fields. Inline values win over the manifest except for marked previews."""
     if max_stream_bytes is None:
         max_stream_bytes = load_context_budget_config().worker.pack_stream_hard_bytes
-    return _scan_pack(pack_path, max_stream_bytes, prompt=False)[0]
+    return _scan_pack(pack_path, max_stream_bytes, prompt=False, arena_source=arena_source)[0]
 
 
 def render_blind_pack_for_prompt(
     pack_path: Path, *, ac_read_path: Path | None = None, inline_budget: int = AC_INLINE_BYTES,
     run_id: str | None = None, max_stream_bytes: int | None = None, p0_p1_omitted_cap: int | None = None,
+    arena_source: _ArenaSource | None = None,
 ) -> str:
     """Render a pack for LLM prompt injection with bulky machine-only header lines stripped.
 
@@ -622,7 +641,7 @@ def render_blind_pack_for_prompt(
         if p0_p1_omitted_cap is None:
             p0_p1_omitted_cap = worker.p0_p1_omitted_prompt_cap
     cap = max(0, p0_p1_omitted_cap)
-    metadata, header, body = _scan_pack(pack_path, max_stream_bytes, prompt=True)
+    metadata, header, body = _scan_pack(pack_path, max_stream_bytes, prompt=True, arena_source=arena_source)
     try:
         decoded_checks = json.loads(metadata.get("approved_checks") or "{}")
     except (TypeError, ValueError, RecursionError):
@@ -697,6 +716,13 @@ def render_blind_pack_for_prompt(
         header.append(("approved_checks", ""))
     summaries = {"approved_checks": approved_summary, _OMITTED_KEY: omitted_summary}
     rendered = [summaries.get(key, line) for key, line in header]
+    if "arena_candidates" in metadata:
+        try:
+            catalog = json.loads(metadata["arena_candidates"])
+            sizes = ", ".join(f"{row['label']} ({row['full_bytes']} bytes)" for row in catalog)
+            rendered.append(f"Anonymous reports: {sizes}\n")
+        except (ValueError, KeyError, TypeError, RecursionError):
+            rendered.append("Anonymous report catalog unavailable.\n")
     if metadata.get("spec_truncated") == "true":
         full_ac = verified_ac_body(pack_path, metadata, run_id=run_id or pack_path.parent.parent.name)
         if full_ac is None:
@@ -1408,8 +1434,12 @@ def _fd_sha256(fd: int) -> str:
     return digest.hexdigest()
 
 
-def _read_file_bytes_safe(root: Path, root_resolved: Path, rel: str) -> bytes | None:
+def _read_file_bytes_safe(
+    root: Path, root_resolved: Path, rel: str, *, require_single_link: bool = False, max_bytes: int | None = None,
+) -> bytes | None:
     """Descriptor-bound read used by snapshot diffs (never a path check-then-open race)."""
+    if max_bytes is not None or require_single_link:
+        return _read_bounded_file(root, root_resolved, rel, require_single_link=require_single_link, max_bytes=max_bytes)
     with _open_file_fd_safe(root, root_resolved, rel) as fd:
         if fd is None:
             return None
@@ -3630,21 +3660,168 @@ def _arena_rubric(brief: TaskBrief) -> str:
     return "\n\n".join(filter(None, (brief.background.strip(), criteria)))
 
 
-def _read_arena_report(run_dir: Path, report_ref: str) -> bytes:
+def _read_arena_report(run_dir: Path, report_ref: str, *, max_bytes: int | None = None) -> bytes:
     # Keep the logical components intact so the descriptor-bound reader can reject links.
     try:
         relative = Path(report_ref).absolute().relative_to(run_dir.absolute())
-        data = _read_file_bytes_safe(run_dir, run_dir.resolve(), relative.as_posix())
+        normalized = Path(relative.as_posix().replace("\\", "/").strip())
+        if _is_link_fail_closed(run_dir) or is_arena_unblind_artifact(normalized, Path(".")):
+            raise ValueError
     except (OSError, ValueError, RuntimeError) as exc:
         raise ValueError("Invalid candidate report_artifact_ref under the run directory.") from exc
+    if max_bytes is None:
+        max_bytes = load_context_budget_config().worker.pack_stream_hard_bytes
+    data = _read_file_bytes_safe(
+        run_dir, run_dir.resolve(), relative.as_posix(), require_single_link=True, max_bytes=max_bytes,
+    )
     if data is None:
         raise ValueError("Missing, unreadable or unsafe candidate report_artifact_ref.")
     return data
 
 
+def arena_judge_view(pack_content: str) -> str:
+    title, newline, rest = pack_content.partition("\n")
+    if title.startswith("# Blind Review Pack ("):
+        title = "# Blind Review Pack"
+    header, blank, body = rest.partition("\n\n")
+    header = "\n".join(line for line in header.split("\n") if not line.startswith("review_target:"))
+    return title + newline + header + blank + body
+
+
+def _arena_pattern(tokens: Sequence[str], literals: Sequence[str]) -> re.Pattern[str]:
+    values = sorted(set(tokens) | set(literals), key=lambda s: (-len(s), s))
+    patterns = [
+        rf"\b{re.escape(value)}\b" if value.isalnum() else re.escape(value)
+        for value in values if value and (len(value) >= 2 or not value.isalnum())
+    ]
+    return re.compile("|".join([*patterns, r"t-[0-9a-f]{10}"]), re.IGNORECASE)
+
+
+def _assert_arena_anonymized(content: str, *, tokens: Sequence[str], literals: Sequence[str], label: str) -> None:
+    hits = {m.group().casefold() for m in _arena_pattern(tokens, literals).finditer(content)}
+    if hits:
+        raise ValueError(f"arena_anonymization_incomplete: {label} residual={len(hits)}")
+
+
+def arena_identity_redactor(tokens: Sequence[str], literals: Sequence[str]) -> Callable[[str], str]:
+    pattern = _arena_pattern(tokens, literals)
+
+    def redact(text: str) -> str:
+        return pattern.sub("[redacted-identity]", text)
+
+    return redact
+
+
+def _arena_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _arena_digest(value: Any) -> str:
+    return hashlib.sha256(_arena_json(value).encode()).hexdigest()
+
+
+def _arena_file(run_dir: Path, path: Path, limit: int) -> bytes:
+    if _is_link_fail_closed(run_dir):
+        raise ValueError("unsafe_arena_directory")
+    data = _read_bounded_file(run_dir, run_dir.resolve(), path.relative_to(run_dir).as_posix(),
+                              require_single_link=True, max_bytes=limit)
+    if data is None:
+        raise ValueError("unsafe_arena_file")
+    return data
+
+
+def _publish_arena_snapshot(run_dir: Path, snapshot: Path, files: Mapping[str, str]) -> None:
+    """Publish the complete tree in one rename. A concurrent winner must be identical."""
+    if not snapshot.exists():
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=snapshot.parent) as staging:
+            for name, content in files.items():
+                write_text_atomic(Path(staging) / name, content)
+            try:
+                Path(staging).rename(snapshot)
+                return
+            except OSError:
+                if not snapshot.exists():
+                    raise
+    try:
+        for name, content in files.items():
+            expected = content.encode()
+            if _arena_file(run_dir, snapshot / name, len(expected)) != expected:
+                raise ValueError
+    except (OSError, ValueError) as exc:
+        raise ValueError("arena_snapshot_conflict") from exc
+
+
+def arena_prompt_source(run_dir: Path, binding: str) -> tuple[_ArenaSource, dict[str, Any]]:
+    """Return only verified in-memory bytes for rendering, even if a review ref is replaced after selection."""
+    if not isinstance(binding, str) or not re.fullmatch("[0-9a-f]{64}", binding):
+        raise ValueError("arena_invalid_binding")
+    root = run_dir / "arena" / "snapshots" / binding
+
+    def read_json(name: str) -> dict[str, Any]:
+        value = json.loads(_arena_file(run_dir, root / name, 16 << 20), object_pairs_hook=_reject_duplicate_json_keys)
+        if not isinstance(value, dict):
+            raise ValueError("arena_invalid_snapshot")
+        return value
+
+    manifest = read_json("manifest.json")
+    meta = read_json("meta.json")
+    data = _arena_file(run_dir, root / "pack.md", 16 << 20)
+    core = {k: v for k, v in manifest.items() if k != "arena_binding_sha256"}
+    frozen = {key: meta[key] for key in ("run_id", "competing_group", "candidates", "tokens", "literals",
+                                          "candidate_set_sha256", "rubric_sha256", "arena_candidates")}
+    rows = meta["candidates"]
+    candidate_set = [{k: row[k] for k in ("task_id", "attempt", "report_sha256")} for row in rows]
+    if (
+        _arena_digest(core) != binding or manifest["arena_binding_sha256"] != binding
+        or meta["binding_sha256"] != binding or meta["arena_binding_sha256"] != binding
+        or meta["run_id"] != run_dir.name or manifest["arena_coverage_version"] != 2
+        or manifest["review_target"] != f"competing_group:{meta['competing_group']}"
+        or _arena_digest(frozen) != manifest["arena_snapshot_sha256"]
+        or hashlib.sha256(meta["rubric"].encode()).hexdigest() != manifest["rubric_sha256"]
+        or _arena_digest(candidate_set) != manifest["candidate_set_sha256"]
+        or hashlib.sha256(data).hexdigest() != manifest["pack_sha256"]
+        or any(meta[key] != manifest[key] for key in (
+            "arena_snapshot_sha256", "rubric_sha256", "candidate_set_sha256", "pack_sha256", "arena_candidates",
+        ))
+    ):
+        raise ValueError("arena_snapshot_mismatch")
+    return (data, manifest), meta
+
+
+def read_arena_snapshot(
+    run_dir: Path, group_name: str, binding: str | None = None, *, expected_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify the host mapping and anonymous reports against the pinned manifest."""
+    arena = run_dir / "arena"
+    validate_competing_group_name(group_name)
+    if binding is None:
+        pointer = json.loads(_arena_file(run_dir, arena / f"{group_name}.meta.json", 4096),
+                             object_pairs_hook=_reject_duplicate_json_keys)
+        binding = pointer["latest_binding_sha256"]
+        if pointer["run_id"] != run_dir.name or pointer["competing_group"] != group_name:
+            raise ValueError("arena_pointer_mismatch")
+    if not isinstance(binding, str):
+        raise ValueError("arena_invalid_binding")
+    (_, manifest), meta = arena_prompt_source(run_dir, binding)
+    if meta["competing_group"] != group_name or (
+        expected_manifest is not None and _arena_json(manifest) != _arena_json(expected_manifest)
+    ):
+        raise ValueError("arena_snapshot_mismatch")
+    root = arena / "snapshots" / binding
+    for row, item in zip(meta["candidates"], manifest["arena_candidates"], strict=True):
+        slug = item["label_slug"]
+        if not re.fullmatch(r"[a-z0-9-]+", slug) or item["label"] != row["label"]:
+            raise ValueError("arena_invalid_label")
+        body = _arena_file(run_dir, root / "bodies" / f"{slug}.bin", item["full_bytes"])
+        if len(body) != item["full_bytes"] or hashlib.sha256(body).hexdigest() != item["full_sha256"]:
+            raise ValueError("arena_body_mismatch")
+    return meta
+
+
 def build_competing_group_blind_pack(
     run_id: str, *, group_name: str, ledger: Ledger, paths: OhBrosPaths | None = None,
-    rubric: str = "", seed: str | None = None, max_total_chars: int = BLIND_REVIEW_MAX_DIFF_CHARS,
+    rubric: str = "", seed: str | None = None, max_total_chars: int | None = None,
 ) -> tuple[BlindReviewPack, Path]:
     """Publish anonymous read-only reports, keeping the label mapping in host-only arena metadata."""
     group_name = validate_competing_group_name(group_name.strip())
@@ -3664,7 +3841,8 @@ def build_competing_group_blind_pack(
     if any(str(task.get("access") or "").strip() != "read_only" for task in candidates):
         raise ValueError("competing_group blind packs are only supported for read_only design/explore candidates.")
     run_dir = (paths or resolve_paths()).runs_dir / run_id
-    if any(_is_link_fail_closed(path) for path in (run_dir, run_dir / "reviews", run_dir / "arena")):
+    arena = run_dir / "arena"
+    if any(_is_link_fail_closed(path) for path in (run_dir, run_dir / "reviews", arena, arena / "snapshots")):
         raise ValueError("Unsafe competing_group artifact directory.")
     task_ids = ",".join(task["task_id"] for task in candidates)
     entropy = hashlib.sha256(f"{run_id}:{group_name}:{task_ids}:{seed or ''}".encode()).digest()
@@ -3689,43 +3867,65 @@ def build_competing_group_blind_pack(
             identities.update(str(source.get(key) or "").strip() for key in (*keys, "provider"))
         label = chr(ord("A") + index) if index < 26 else str(index + 1)
         mapping.append({
-            "label": f"Candidate {label}", "report_ref": report_ref,
+            "label": f"Candidate {label}", "report_ref": report_ref, "attempt": int(task.get("attempt") or 0),
             **{key: task.get(key) or observed.get(key) for key in keys},
         })
     tokens = sorted(
         (value for value in (identities | families) - {""} if len(value) >= 2 or not value.isalnum()),
         key=lambda value: (-len(value), value),
     )
-    identity_pattern = re.compile("|".join(
-        rf"\b{re.escape(value)}\b" if value.isalnum() else re.escape(value) for value in tokens
-    ), re.IGNORECASE) if tokens else None
+    host_paths = [run.get("project_root"), run_dir.parent, *(task.get("worktree_path") for task in candidates)]
+    literals = sorted({run_id, group_name} | {
+        variant for path in host_paths if path and len(str(path).strip()) > 3
+        for variant in (str(path), str(path).replace("\\", "/"), str(path).replace("/", "\\"))
+    })
+    redact = arena_identity_redactor(tokens, literals)
 
-    def anonymize(text: str) -> str:
-        clean = sanitize_blind_review_text(text)
-        if identity_pattern is not None:
-            clean = identity_pattern.sub("[redacted-identity]", clean)
-        return _escape_upstream_close(clean)
+    def anonymize(text: str, label: str) -> str:
+        clean = _escape_upstream_close(sanitize_blind_review_text(redact(text)))
+        clean = clean.replace("\r\n", "\n").replace("\r", "\n")
+        _assert_arena_anonymized(clean, tokens=tokens, literals=literals, label=label)
+        return clean
 
-    per_candidate_cap = max(2000, max_total_chars // len(candidates))
+    budget = load_context_budget_config().worker
+    preview_limit = min(BLIND_REVIEW_MAX_DIFF_CHARS, budget.prompt_bytes_by_role.get("verify_review", 131072))
+    per_candidate_cap = max(2000, (preview_limit if max_total_chars is None else max_total_chars) // len(candidates))
     marker = "\n... [truncated]"
     bodies: list[str] = []
+    full_bodies: dict[str, str] = {}
+    catalog: list[dict[str, Any]] = []
     for entry in mapping:
-        data = _read_arena_report(run_dir, entry["report_ref"])
-        body = anonymize(data.decode("utf-8", errors="replace"))
+        data = _read_arena_report(run_dir, entry["report_ref"], max_bytes=budget.pack_stream_hard_bytes)
+        body = anonymize(data.decode("utf-8", errors="replace"), entry["label"])
+        full = body.encode()
+        slug = entry["label"].lower().replace(" ", "-")
+        full_bodies[f"bodies/{slug}.bin"] = body
         entry["report_sha256"] = hashlib.sha256(data).hexdigest()
-        entry["truncated"] = len(body) > per_candidate_cap
+        entry["truncated"] = (len(full) if max_total_chars is None else len(body)) > per_candidate_cap
         if entry["truncated"]:
-            body = body[:per_candidate_cap - len(marker)] + marker
+            end = per_candidate_cap - len(marker)
+            body = (full[:end].decode("utf-8", errors="ignore") if max_total_chars is None else body[:end]) + marker
+        catalog.append({
+            "label": entry["label"], "label_slug": slug, "full_bytes": len(full),
+            "full_sha256": hashlib.sha256(full).hexdigest(), "truncated": entry["truncated"],
+        })
         bodies.append(body)
+    candidate_set = [{k: row[k] for k in ("task_id", "attempt", "report_sha256")} for row in mapping]
+    frozen = {
+        "run_id": run_id, "competing_group": group_name, "candidates": mapping, "tokens": tokens, "literals": literals,
+        "candidate_set_sha256": _arena_digest(candidate_set), "rubric_sha256": hashlib.sha256(rubric.encode()).hexdigest(),
+        "arena_candidates": catalog,
+    }
+    snapshot_sha256 = _arena_digest(frozen)
     truncated = any(entry["truncated"] for entry in mapping)
     target = f"competing_group:{group_name}"
-    spec = "## Objective\n" + anonymize(str(run.get("objective") or "").strip())
+    spec = "## Objective\n" + anonymize(str(run.get("objective") or "").strip(), "objective")
     if rubric.strip():
-        spec += "\n\n## Evaluation Rubric\n" + anonymize(rubric.strip())
+        spec += "\n\n## Evaluation Rubric\n" + anonymize(rubric.strip(), "rubric")
     intent_rev, effective_hash = _run_intent_binding(run)
     amendments = _run_active_amendments_lines(run_dir, intent_rev)
     if amendments:
-        spec += "\n\n## Active Intent Amendments\n" + anonymize("\n".join(amendments))
+        spec += "\n\n## Active Intent Amendments\n" + anonymize("\n".join(amendments), "amendments")
     spec_digest = hashlib.sha256(spec.encode()).hexdigest()[:12]
     diff_sha256 = hashlib.sha256("\n\n".join(bodies).encode()).hexdigest()
     root = Path(run["project_root"]) if run.get("project_root") else None
@@ -3740,6 +3940,7 @@ def build_competing_group_blind_pack(
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
         f"review_target: {target}", f"diff_sha256: {diff_sha256}", f"spec_digest: {spec_digest}",
+        f"arena_snapshot_sha256: {snapshot_sha256}",
         "integration_state_id: ", f"truncated: {json.dumps(truncated)}", "diff_truncated: false",
         "spec_truncated: false", "omitted_files: []", "target_diff_files: []", "p0_p1_omitted_files: []",
         "approved_checks: {}", "approved_check_specs: {}", f"contract_sha256: {contract_sha256}",
@@ -3749,25 +3950,45 @@ def build_competing_group_blind_pack(
     for entry, body in zip(mapping, bodies, strict=True):
         sections.extend([f"## {entry['label']}", body, ""])
     content = "\n".join(sections)
+    _assert_arena_anonymized(arena_judge_view(content), tokens=tokens, literals=literals, label="pack")
     pack_sha256 = hashlib.sha256(content.encode()).hexdigest()
     pack_path = run_dir / "reviews" / f"blind-arena-{group_name}-{pack_sha256[:16]}.md"
+    manifest_path = pack_manifest_path(pack_path)
+    manifest: dict[str, Any] = {
+        "review_target": target, "diff_sha256": diff_sha256, "spec_digest": spec_digest,
+        "contract_spec_digest": contract_spec_digest, "review_policy_digest": review_policy_digest,
+        "integration_state_id": "", "contract_sha256": contract_sha256, "target_diff_files": [],
+        "omitted_files": [], "p0_p1_omitted_files": [], "approved_checks": {}, "approved_check_specs": {},
+        "pack_sha256": pack_sha256, "arena_coverage_version": 2, "arena_snapshot_sha256": snapshot_sha256,
+        "rubric_sha256": frozen["rubric_sha256"], "candidate_set_sha256": frozen["candidate_set_sha256"],
+        "arena_candidates": catalog,
+    }
+    binding = _arena_digest(manifest)
+    manifest["arena_binding_sha256"] = binding
+    snapshot = arena / "snapshots" / binding
+    meta_path = snapshot / "meta.json"
+    pointer = arena / f"{group_name}.meta.json"
+    if any(_is_link_fail_closed(path) for path in (snapshot, snapshot / "bodies", pack_path, manifest_path, pointer)):
+        raise ValueError("Unsafe competing_group artifact path.")
+    meta = {
+        **frozen, "schema_version": "v2", "pack_path": str(pack_path), "rubric": rubric,
+        "pack_sha256": pack_sha256, "arena_snapshot_sha256": snapshot_sha256,
+        "binding_sha256": binding, "arena_binding_sha256": binding,
+    }
+    manifest_json = _arena_json(manifest)
+    _publish_arena_snapshot(run_dir, snapshot, {
+        "pack.md": content, "manifest.json": manifest_json, "meta.json": _arena_json(meta), **full_bodies,
+    })
     write_text_atomic(pack_path, content)
-    manifest_path = _write_pack_manifest(
-        pack_path, review_target=target, diff_sha256=diff_sha256, spec_digest=spec_digest,
-        contract_spec_digest=contract_spec_digest, review_policy_digest=review_policy_digest,
-        integration_state_id=None, contract_sha256=contract_sha256, target_diff_files=[],
-        omitted_files=[], p0_p1_omitted_files=[], approved_checks={}, approved_check_specs={},
-    )
-    meta_path = run_dir / "arena" / f"{group_name}.meta.json"
-    write_text_atomic(meta_path, json.dumps({
-        "schema_version": "v1", "run_id": run_id, "competing_group": group_name, "pack_path": str(pack_path),
-        "pack_sha256": pack_sha256, "rubric": rubric, "candidates": mapping,
-    }, ensure_ascii=False, indent=2))
+    write_text_atomic(manifest_path, manifest_json)
+    write_text_atomic(pointer, _arena_json({
+        "schema_version": "v2", "run_id": run_id, "competing_group": group_name, "latest_binding_sha256": binding,
+    }))
     return BlindReviewPack(
         pack_path=pack_path, implementer_families=sorted(families), truncated=truncated,
         diff_sha256=diff_sha256, spec_digest=spec_digest, manifest_path=manifest_path,
         contract_sha256=contract_sha256, contract_spec_digest=contract_spec_digest,
-        review_policy_digest=review_policy_digest,
+        review_policy_digest=review_policy_digest, arena_binding_sha256=binding, arena_snapshot_sha256=snapshot_sha256,
     ), meta_path
 
 
