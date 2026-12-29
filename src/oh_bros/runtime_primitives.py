@@ -10,6 +10,7 @@ signals the entire process group via `os.killpg(SIGTERM -> SIGKILL)`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, Protocol
 
@@ -540,6 +541,17 @@ class Win32JobHandle:
 
 
 @dataclass
+class StdinWriteReceipt:
+    expected_bytes: int
+    written_bytes: int
+    payload_sha256: str
+    completed: bool = False
+    flush_ok: bool = False
+    close_ok: bool = False
+    error_kind: str = ""
+
+
+@dataclass
 class ManagedProcess:
     popen: subprocess.Popen[bytes]
     job: Win32JobHandle | None = None
@@ -547,6 +559,16 @@ class ManagedProcess:
     stdin_thread: threading.Thread | None = None
     root_ctime: tuple[int, int] | None = None
     escaped_accounting: Win32EscapedAccounting = field(default_factory=Win32EscapedAccounting)
+    stdin_receipt: StdinWriteReceipt | None = None
+    stdin_done: threading.Event = field(default_factory=threading.Event)
+
+    def collect_stdin_receipt(self, timeout_s: float = 0.5) -> StdinWriteReceipt | None:
+        """Collect after reaping and draining. A late writer cannot mutate the returned snapshot."""
+        if self.stdin_receipt is None:
+            return None
+        if not self.stdin_done.wait(timeout_s):
+            return replace(self.stdin_receipt, completed=False, error_kind="write_unconfirmed")
+        return replace(self.stdin_receipt)
 
     @property
     def pid(self) -> int:
@@ -662,15 +684,34 @@ class ManagedProcess:
             self.popen.stdin = None
 
 
-def _write_stdin(stdin_pipe: BinaryIO, payload: bytes) -> None:
+def _write_stdin(
+    stdin_pipe: BinaryIO, payload: bytes, receipt: StdinWriteReceipt | None = None,
+    done: threading.Event | None = None,
+) -> StdinWriteReceipt:
+    receipt = receipt or StdinWriteReceipt(len(payload), 0, hashlib.sha256(payload).hexdigest())
     try:
-        stdin_pipe.write(payload)
+        remaining = memoryview(payload)
+        while remaining:
+            n = stdin_pipe.write(remaining)
+            if not n or not 0 < n <= len(remaining):
+                raise OSError("invalid stdin write count")
+            receipt.written_bytes += n
+            remaining = remaining[n:]
         stdin_pipe.flush()
-    except (BrokenPipeError, OSError, ValueError):
-        pass
+        receipt.flush_ok = True
+    except Exception as exc:
+        receipt.error_kind = type(exc).__name__
     finally:
-        with suppress(OSError, ValueError):
+        try:
             stdin_pipe.close()
+            receipt.close_ok = True
+        except Exception as exc:
+            receipt.error_kind = receipt.error_kind or type(exc).__name__
+        finally:
+            receipt.completed = True
+            if done is not None:
+                done.set()
+    return receipt
 
 
 def spawn_managed_process(
@@ -748,8 +789,9 @@ def spawn_managed_process(
                     proc.stdin.flush()
             else:
                 stdin_pipe = proc.stdin
+                managed.stdin_receipt = StdinWriteReceipt(len(stdin_bytes), 0, hashlib.sha256(stdin_bytes).hexdigest())
                 managed.stdin_thread = threading.Thread(
-                    target=_write_stdin, args=(stdin_pipe, stdin_bytes), daemon=True
+                    target=_write_stdin, args=(stdin_pipe, stdin_bytes, managed.stdin_receipt, managed.stdin_done), daemon=True
                 )
                 proc.stdin = None
                 try:

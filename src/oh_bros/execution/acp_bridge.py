@@ -944,6 +944,30 @@ def _build_permission_result(allowed: bool, options: Any, *, cancelled: bool = F
     return {"outcome": {"outcome": "cancelled"}}
 
 
+def _packet_bytes(packet: dict[str, Any]) -> bytes:
+    return (json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _prompt_packet(request_id: int, session_id: str, text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}}
+
+
+@dataclass
+class AcpWriteReceipt:
+    request_id: int
+    session_id: str
+    payload_sha256: str
+    flushed: bool = False
+    error_kind: str = ""
+
+    def confirms(self, session_id: str | None, text: str) -> bool:
+        if not session_id or self.session_id != session_id or not self.flushed or self.error_kind:
+            return False
+        packet = _prompt_packet(self.request_id, session_id, text)
+        return hashlib.sha256(_packet_bytes(packet)).hexdigest() == self.payload_sha256
+
+
 @dataclass
 class ACPTurnResult:
     """Observed outcome of a single `kimi acp` turn (or a pre-turn CLI fallback signal)."""
@@ -971,6 +995,7 @@ class ACPTurnResult:
     tool_budget_aborted: bool = False
     tool_budget_reason: str | None = None
     tool_budget_detail: str = ""
+    prompt_receipt: AcpWriteReceipt | None = None
 
 
 class ACPClientSession:
@@ -1024,7 +1049,9 @@ class ACPClientSession:
         self._delivery_lock = self._io_lock
         self._stop_delivery = threading.Event()
         self._msg_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
-        self._stdin_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._stdin_queue: queue.Queue[tuple[bytes, AcpWriteReceipt | None, threading.Event | None] | None] = queue.Queue()
+        self.last_prompt_receipt: AcpWriteReceipt | None = None
+        self._prompt_done = threading.Event()
         self._stdin_closed = threading.Event()
         self._stdin_state_lock = threading.Lock()
         self._stdin_writing_since: float | None = None
@@ -1238,20 +1265,32 @@ class ACPClientSession:
         pipe = self._stdin_pipe
         try:
             while True:
-                payload = self._stdin_queue.get()
-                if payload is None:
+                item = self._stdin_queue.get()
+                if item is None:
                     break
-                if pipe is None or self._stdin_closed.is_set():
-                    break
+                payload, receipt, done = item
                 with self._stdin_state_lock:
                     self._stdin_writing_since = time.monotonic()
                 try:
-                    pipe.write(payload)
+                    if pipe is None or self._stdin_closed.is_set():
+                        raise BrokenPipeError
+                    remaining = memoryview(payload)
+                    while remaining:
+                        n = pipe.write(remaining)
+                        if not n or not 0 < n <= len(remaining):
+                            raise OSError("invalid ACP write count")
+                        remaining = remaining[n:]
                     pipe.flush()
-                except (BrokenPipeError, OSError, ValueError):
+                    if receipt:
+                        receipt.flushed = True
+                except Exception as exc:
+                    if receipt:
+                        receipt.error_kind = type(exc).__name__
                     self._stdin_closed.set()
                     break
                 finally:
+                    if done:
+                        done.set()
                     with self._stdin_state_lock:
                         self._stdin_writing_since = None
         finally:
@@ -1267,9 +1306,22 @@ class ACPClientSession:
     def _send_packet(self, packet: dict[str, Any]) -> bool:
         if self._mp is None or self._stdin_closed.is_set():
             return False
-        payload = (json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        self._stdin_queue.put(payload)
+        payload = _packet_bytes(packet)
+        receipt = done = None
+        if packet.get("method") == "session/prompt":
+            receipt = AcpWriteReceipt(packet["id"], packet["params"]["sessionId"], hashlib.sha256(payload).hexdigest())
+            self.last_prompt_receipt = receipt
+            self._prompt_done = done = threading.Event()
+        self._stdin_queue.put((payload, receipt, done))
         return True
+
+    def _collect_prompt_receipt(self, request_id: int) -> AcpWriteReceipt | None:
+        receipt = self.last_prompt_receipt
+        if receipt is None or receipt.request_id != request_id:
+            return None
+        if not self._prompt_done.wait(0.5):
+            return AcpWriteReceipt(request_id, receipt.session_id, receipt.payload_sha256, error_kind="write_unconfirmed")
+        return receipt
 
     def _request_close_stdin(self) -> None:
         self._stdin_queue.put(None)
@@ -1914,6 +1966,7 @@ class ACPClientSession:
         )
 
     def _reset_turn_state(self) -> None:
+        self.last_prompt_receipt = None
         self._turn_active = False
         self._turn_dispatched = False
         if self._dispatched_state is not None:
@@ -2406,15 +2459,7 @@ class ACPClientSession:
 
         # 4. session/prompt (full prompt over async JSON-RPC stdin; zero argv length limit)
         prompt_req_id = self._next_request_id()
-        sent = self._send_packet({
-            "jsonrpc": "2.0",
-            "id": prompt_req_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": self._session_id,
-                "prompt": [{"type": "text", "text": prompt_text}],
-            },
-        })
+        sent = self._send_packet(_prompt_packet(prompt_req_id, self._session_id, prompt_text))
         if not sent:
             self._transport_dirty = True
             return self._fallback_result("Failed to enqueue session/prompt to ACP stdin before dispatch")
@@ -2511,6 +2556,7 @@ class ACPClientSession:
                 return ACPTurnResult(
                     fallback_to_cli=False,
                     session_id=result_sid,
+                    prompt_receipt=self._collect_prompt_receipt(prompt_req_id),
                     final_text="".join(self._message_chunks).strip(),
                     events=list(self._events),
                     event_errors=list(self._event_errors),
@@ -2622,6 +2668,7 @@ class ACPClientSession:
         return ACPTurnResult(
             fallback_to_cli=False,
             session_id=self._session_id,
+            prompt_receipt=self._collect_prompt_receipt(prompt_req_id),
             final_text="".join(self._message_chunks).strip(),
             events=list(self._events),
             event_errors=list(self._event_errors),
@@ -3696,6 +3743,7 @@ __all__ = [
     "ACPTransportKey",
     "ACPTransportPool",
     "ACPTurnResult",
+    "AcpWriteReceipt",
     "close_default_acp_transport_pool",
     "evaluate_acp_permission",
     "get_default_acp_transport_pool",

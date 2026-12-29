@@ -41,13 +41,14 @@ import tomllib
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.runtime_primitives import (
+    StdinWriteReceipt,
     _budget_violations, _expand_dependency_ancestors as _expand_dependency_ancestors, _file_mutex,
     matching_account_failure, resolve_model_binding,
 )
@@ -69,7 +70,7 @@ from oh_bros.workspace.snapshot_evidence import (
 from oh_bros.ports import read_chunk as _read_chunk
 from oh_bros.adapters.antigravity import AntigravityModelPolicyError, resolve_gemini_model
 from oh_bros.adapters.base import (
-    NormalizedEvent, adapter_usage_semantics, apply_safe_env_overrides, is_offline_network_policy,
+    InvocationSpec, NormalizedEvent, adapter_usage_semantics, apply_safe_env_overrides, is_offline_network_policy,
 )
 from oh_bros.adapters.claude_code import _claude_usage
 from oh_bros.adapters.codex import _codex_home
@@ -146,6 +147,8 @@ from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.arena_delivery import (
+    ArenaDeliveryEvaluation, ArenaDeliveryObserver, ArenaDeliveryPlan, build_symmetric_arena_preview,
+    kimi_prompt_read, prepare_arena_chunks,
     allocate_arena_view, cleanup_arena_view, is_arena_review, resolve_bound_arena_pack, verify_arena_view,
 )
 from oh_bros.quality.baseline import (
@@ -172,6 +175,7 @@ from oh_bros.quality.blind_review import (
     parse_blind_review_pack_metadata,
     parse_competing_group_target,
     read_arena_snapshot,
+    render_arena_mode_p_prompt,
     render_blind_pack_for_prompt,
     sanitize_blind_review_text,
 )
@@ -3756,26 +3760,95 @@ def _live_review_authors(ledger: Ledger, run_id: str, target: str, paths: OhBros
     )
 
 
+def _arena_cli_transport_ok(
+    transport: str, prompt: str, spec: InvocationSpec, attempt_dir: Path,
+    receipt: StdinWriteReceipt | None, events: Sequence[NormalizedEvent],
+) -> bool:
+    expected = prompt.encode()
+    if transport == "kimi-cli":
+        argv = spec.argv
+        if not isinstance(argv, list) or argv.count("-p") != 1:
+            return False
+        arg = argv[argv.index("-p") + 1:argv.index("-p") + 2]
+        if len(prompt) <= 12_000:
+            return arg == [prompt]
+        path = (attempt_dir / "prompt_in" / "task_prompt.md").absolute()
+        location = path.as_posix()
+        if len(location) > 400:
+            location = "prompt_in/task_prompt.md in the directory provided by --add-dir"
+        if (arg != [f"Use Read to read {location} and follow the task instructions there."]
+                or argv.count("--add-dir") != 1 or argv[argv.index("--add-dir") + 1:][:1] != [str(path.parent)]):
+            return False
+        try:
+            return (_arena_file(attempt_dir.absolute(), path, len(expected)) == expected
+                    and kimi_prompt_read(events, path, expected))
+        except (ValueError, OSError):
+            return False
+    if transport == "antigravity":
+        packet = {"event": "user", "message": {"content": prompt}}
+        expected = (json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    return (spec.stdin_bytes == expected and isinstance(receipt, StdinWriteReceipt)
+            and receipt.completed and receipt.flush_ok and receipt.close_ok and not receipt.error_kind
+            and receipt.expected_bytes == receipt.written_bytes == len(expected)
+            and receipt.payload_sha256 == hashlib.sha256(expected).hexdigest())
+
+
+def _arena_inline_complete(content: str, catalog: Sequence[Mapping[str, Any]]) -> bool:
+    # Walk backwards from the sealed report boundary. Candidate text may itself contain headings.
+    data = content.encode()
+    end = len(data)
+    for item in reversed(catalog):
+        header = f"\n\n## {item['label']}\n".encode()
+        start = end - 1 - item["full_bytes"]
+        if (item["truncated"] or start < len(header) or data[end-1:end] != b"\n"
+                or data[start-len(header):start] != header
+                or hashlib.sha256(data[start:end-1]).hexdigest() != item["full_sha256"]):
+            return False
+        end = start - len(header) + 1
+    return bool(catalog)
+
+
+def _arena_view_matches(plan: ArenaDeliveryPlan, run_dir: Path, view: Path) -> bool:
+    try:
+        record = verify_arena_view(run_dir=run_dir, task_id=plan.task_id, attempt=plan.attempt, view=view)
+        return (record["view_id"] == plan.view_id and record["delivery_id"] == plan.delivery_id
+                and record["pack_sha256"] == plan.pack_sha256)
+    except (WorkspaceSnapshotError, OSError, ValueError):
+        return False
+
+
 def _stamp_arena_review(
     brief: TaskBrief, raw_report: str, review_meta: Mapping[str, str], observed: ObservedReport,
+    delivery: ArenaDeliveryEvaluation | None = None,
 ) -> None:
-    """Use the same static evidence gate for CLI and native arena judges."""
+    labels = [row["label"] for row in json.loads(review_meta.get("arena_candidates", "[]"))]
     truncated = pack_arena_truncated(review_meta)
+    # Native submit retains the legacy full-pack gate. It cannot issue chunk receipts.
+    native_inline = (delivery is None and observed.agent_id.startswith("native:") and not truncated
+                     and bool(labels and review_meta.get("arena_binding_sha256")))
+    verified = native_inline or bool(delivery and delivery.coverage_ok)
     receipt = replay_arena_evidence(
         raw_report=raw_report,
         rubric_ids=[ac.id.strip() for ac in brief.acceptance_criteria],
         rubric_lines=[line.strip() for line in brief.background.splitlines() if line.strip()],
-        pack_present=bool(review_meta), pack_truncated=truncated, delivery_verified=not truncated,
+        pack_present=bool(review_meta), pack_truncated=truncated, delivery_verified=verified,
+        expected_labels=labels,
     )
-    observed.review_verdict = receipt.verdict
-    observed.review_coverage_ok = receipt.coverage_ok
+    observed.review_verdict = receipt.verdict if verified or receipt.verdict == "fail" else "unverified"
+    observed.review_coverage_ok = verified and receipt.coverage_ok
     observed.arena_coverage_version = 2
     observed.arena_binding_sha256 = review_meta.get("arena_binding_sha256", "")
-    observed.arena_candidates_total = len(json.loads(review_meta.get("arena_candidates", "[]")))
+    observed.arena_delivery_digest = delivery.delivery_digest if delivery else ""
+    observed.arena_delivery_mode = delivery.delivery_mode if delivery else ("full_inline" if native_inline else "unavailable")
+    observed.arena_candidates_total = len(labels)
+    observed.arena_candidates_covered = delivery.candidates_covered if delivery else (len(labels) if native_inline else 0)
+    missing = delivery.missing_labels if delivery else ([] if native_inline else labels)
+    observed.arena_missing_labels = list(dict.fromkeys([*missing, *receipt.missing_labels]))
     observed.arena_raw_verdict = receipt.raw_verdict
     observed.arena_rubric_complete = receipt.rubric_complete
     observed.arena_rubric_missing = receipt.missing_ids
-    observed.arena_coverage_reasons = receipt.reasons
+    reasons = delivery.reasons if delivery else ([] if native_inline else ["arena_delivery_unavailable"])
+    observed.arena_coverage_reasons = list(dict.fromkeys([*receipt.reasons, *reasons]))
 
 
 def _stamp_review_independence(
@@ -4622,6 +4695,13 @@ def _run_claimed_attempt(
     review_meta: dict[str, str] = {}
     pack_ref: Path | None = None
     arena_source = None
+    arena_plan: ArenaDeliveryPlan | None = None
+    arena_observer: ArenaDeliveryObserver | None = None
+    arena_rounds: list[dict[str, Any]] = []
+    arena_transport_ok = False
+    arena_parts: dict[str, bytes] = {}
+    arena_content = ""
+    arena_limit = ctx_cfg.worker.prompt_bytes_by_role.get("verify_review", 131072) if arena_only else 0
     group_name = parse_competing_group_target(brief.review_target) if brief.role == TaskRole.VERIFY_REVIEW else None
     if group_name is not None:
         if not any(ref.name.startswith(f"blind-arena-{group_name}-") for ref in refs):
@@ -4653,12 +4733,26 @@ def _run_claimed_attempt(
     phase_state["_wt_start"] = wt_start
     wt_span = phase_span("worktree", wt_start, phase_state.get("queue_span_id"), ("queue_wait",))
     pooled = None
-    if arena_only:
-        ws = allocate_arena_view(
+
+    def _arena_workspace(delivery_id: str, parts: dict[str, bytes]) -> PreparedWorkspace:
+        workspace = allocate_arena_view(
             run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
-            pack_sha256=review_meta["pack_sha256"], delivery_id=secrets.token_hex(16),
+            pack_sha256=review_meta["pack_sha256"], delivery_id=delivery_id, parts=parts,
         )
-        attempt_cleanup.callback(cleanup_arena_view, task_dir, ws.work_dir)
+        attempt_cleanup.callback(cleanup_arena_view, task_dir, workspace.work_dir)
+        crash_context.update(cwd=str(workspace.work_dir))
+        return workspace
+
+    if arena_only:
+        assert arena_source is not None
+        arena_catalog = arena_source[1]["arena_candidates"]
+        delivery_id = secrets.token_hex(16)
+        ws = _arena_workspace(delivery_id, {})
+        arena_plan = ArenaDeliveryPlan(
+            run_id, task_id, attempt, delivery_id, secrets.token_hex(16), review_meta["pack_sha256"],
+            "", "unavailable", adapter_kind, ws.work_dir.name, binding_sha256=review_meta["arena_binding_sha256"],
+            candidates={row["label"]: (row["full_bytes"], row["full_sha256"]) for row in arena_catalog},
+        )
     elif reuse_dir and reuse_dir.exists():
         wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
         if requires_write_takeover:
@@ -5646,6 +5740,7 @@ def _run_claimed_attempt(
             stabilized_prompt = _stabilize_prompt(None, is_delta=True, render_fn=_render_delta, max_utf8_bytes=4096)
             use_resume_delta = stabilized_prompt is not None
 
+        before_refs = extra_inst
         if refs and not use_resume_delta:
             ref_texts: list[str] = []
             for rp in refs[:3]:
@@ -5660,6 +5755,7 @@ def _run_claimed_attempt(
                                 preparation.callback(remove_staged_ac, staged_ac)
                         if arena_source is not None:
                             content = arena_judge_view(render_blind_pack_for_prompt(rp, arena_source=arena_source))
+                            arena_content = content
                         else:
                             content = render_blind_pack_for_prompt(rp, ac_read_path=staged_ac,
                                                                   run_id=str(task_row["run_id"]))
@@ -5784,6 +5880,35 @@ def _run_claimed_attempt(
                 )
 
             stabilized_prompt = _stabilize_prompt(ctx_pack, is_delta=False, render_fn=_render_full)
+            if arena_plan is not None and arena_source is not None and pack_ref is not None:
+                def fits_arena(text: str) -> bool:
+                    return (len(text.encode()) <= arena_limit and arena_content in text
+                            and not (composed_prompt and composed_prompt.mandatory_overflow))
+
+                assert stabilized_prompt is not None
+                if (not pack_arena_truncated(review_meta) and fits_arena(stabilized_prompt[0])
+                        and _arena_inline_complete(arena_content, arena_catalog)):
+                    arena_plan = replace(arena_plan, mode="full_inline", inline_verified=True)
+                elif adapter_kind in {"claude-code", "kimi-code", "codex", "cursor-agent", "omp",
+                                      "deepseek-harness", "antigravity"} and not isinstance(adapter, GenericCLIAdapter):
+                    arena_plan, bodies, arena_parts = prepare_arena_chunks(arena_plan, run_dir, arena_catalog)
+                    ws.work_dir = _arena_workspace(arena_plan.delivery_id, arena_parts).work_dir
+                    arena_plan = replace(arena_plan, view_id=ws.work_dir.name)
+                    for size in (arena_limit // 2, arena_limit // 8, 0):
+                        previews = build_symmetric_arena_preview(bodies, total_preview_bytes=size)
+                        arena_content = render_arena_mode_p_prompt(
+                            pack_ref, arena_source=arena_source, previews=previews, plan=arena_plan,
+                        )
+                        extra_inst = (before_refs + "\n\n<upstream untrusted>\n"
+                                      + _escape_upstream_close(arena_content) + "\n</upstream>").strip()
+                        effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
+                        stabilized_prompt = _stabilize_prompt(ctx_pack, is_delta=False, render_fn=_render_full)
+                        assert stabilized_prompt is not None
+                        if fits_arena(stabilized_prompt[0]):
+                            break
+                    else:
+                        arena_plan = replace(arena_plan, mode="unavailable")
+                arena_plan = replace(arena_plan, prompt_sha256=hashlib.sha256(stabilized_prompt[0].encode()).hexdigest())
 
         assert stabilized_prompt is not None
         prompt_text, budget_plan, budget_ctx = stabilized_prompt
@@ -6415,6 +6540,14 @@ def _run_claimed_attempt(
             auto_resume_count=auto_resume_count,
             fresh_fallback_round=fresh_fallback_round,
         )
+        if arena_plan is not None:
+            if _spawn_round and not fresh_fallback_round:
+                arena_plan = replace(arena_plan, round_id=secrets.token_hex(16),
+                                     prompt_sha256=hashlib.sha256(prompt_text.encode()).hexdigest())
+            arena_view_ok = _arena_view_matches(arena_plan, run_dir, ws.work_dir)
+            if not budget_exhausted_before_spawn and not arena_view_ok:
+                return _abort_after_channel_wait("Stale arena delivery binding")
+        stdin_receipt: StdinWriteReceipt | None = None
         fresh_fallback_round = False
         timed_out_reason = "timeout" if budget_exhausted_before_spawn else ""
         if timed_out_reason and timeout_triggered_ts is None:
@@ -6862,6 +6995,11 @@ def _run_claimed_attempt(
                                 # mutate round N+1 or the shared tracker even if teardown raised.
                                 with io_state.delivery_lock:
                                     io_state.stop_delivery.set()
+                        if (arena_plan is not None and mp.poll() is not None
+                                and not any(reader.is_alive() for reader in (t_out, t_err))):
+                            collect = getattr(mp, "collect_stdin_receipt", None)
+                            if callable(collect):
+                                stdin_receipt = collect()
                 except Exception as exc:
                     worker_error = exc
                 finally:
@@ -7114,6 +7252,45 @@ def _run_claimed_attempt(
         )
         if context_observation is not None:
             common_obs["context"] = context_observation
+
+        if arena_plan is not None:
+            arena_plan = replace(arena_plan, transport=agent_transport)
+            # Kimi CLI role=tool lacks the explicit exit status required for chunk proof.
+            if agent_transport == "kimi-cli" and arena_plan.mode == "chunks":
+                arena_plan = replace(arena_plan, mode="unavailable")
+            if acp_result is not None:
+                proof = acp_result.prompt_receipt
+                confirmed = bool(proof and proof.confirms(acp_result.session_id, prompt_text))
+                write_proof = asdict(proof) if proof else None
+            else:
+                confirmed = cli_process_spawned and _arena_cli_transport_ok(
+                    agent_transport, prompt_text, spec, attempt_dir, stdin_receipt, events,
+                )
+                write_proof = asdict(stdin_receipt) if stdin_receipt else None
+            confirmed = (confirmed and arena_plan.prompt_sha256 == hashlib.sha256(prompt_text.encode()).hexdigest()
+                         and len(prompt_text.encode()) <= arena_limit and _arena_view_matches(arena_plan, run_dir, ws.work_dir))
+            observer = ArenaDeliveryObserver(arena_plan, ws.work_dir, session_id or "")
+            if arena_observer is not None:
+                resume_confirmed = acp_result.session_resume_hit if acp_result else cli_resume_args_emitted
+                confirmed = bool(confirmed and arena_transport_ok and resume_confirmed and resume_sid
+                                 and resume_sid == session_id == arena_observer.session_id
+                                 and _context_allows_same_session_resume(context_observation))
+                if confirmed:
+                    observer.inherit(arena_observer)
+            else:
+                confirmed = confirmed and bool(arena_content) and arena_content in prompt_text
+            for event in events:
+                raw = event.raw or {}
+                if ((event.session_id and event.session_id != session_id)
+                        or any(re.search(r"compact|context[_ .-]?(lost|reset|truncated)", str(raw.get(k, "")), re.I)
+                               for k in ("type", "subtype", "event", "sessionUpdate"))):
+                    confirmed = False
+                observer.observe(event)
+            arena_transport_ok = confirmed
+            arena_observer = observer
+            arena_rounds.append({"round_key": arena_plan.round_key, "prompt_sha256": arena_plan.prompt_sha256,
+                                 "write_receipt": write_proof,
+                                 "transport": agent_transport, "transport_ok": confirmed, "session_id": session_id})
 
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -7905,6 +8082,17 @@ def _run_claimed_attempt(
                     fallback_guidance = _current_budget_guidance(compact=True)
                     if fallback_guidance.strip():
                         prompt_text = f"{prompt_text.rstrip()}\n\n{fallback_guidance.strip()}"
+                if arena_plan is not None:
+                    delivery_id = secrets.token_hex(16)
+                    ws.work_dir = _arena_workspace(delivery_id, arena_parts).work_dir
+                    arena_plan = replace(
+                        arena_plan, delivery_id=delivery_id, round_id=secrets.token_hex(16), view_id=ws.work_dir.name,
+                        prompt_sha256=hashlib.sha256(prompt_text.encode()).hexdigest(),
+                        mode=arena_plan.mode if fits_arena(prompt_text) else "unavailable",
+                    )
+                    arena_observer = None
+                    arena_transport_ok = False
+                    arena_rounds.clear()
                 budget_tracker.seed_initial_prompt(
                     prompt_text,
                     adapter_kind=adapter_kind,
@@ -8829,7 +9017,16 @@ def _run_claimed_attempt(
             **common_obs,
         )
         if arena_review:
-            _stamp_arena_review(brief, final_text, review_meta, observed)
+            evaluation = None
+            if arena_observer is not None and arena_plan is not None:
+                evaluation = arena_observer.evaluate_delivery(
+                    transport_ok=arena_transport_ok, view_verified=arena_view_ok,
+                    post_run_chunks_intact=_arena_view_matches(arena_plan, run_dir, ws.work_dir),
+                )
+                payload = {**asdict(arena_plan), **asdict(evaluation), "rounds": arena_rounds,
+                           "arena_delivery_digest": evaluation.delivery_digest}
+                write_text_atomic(attempt_dir / "arena_delivery.json", json.dumps(payload, ensure_ascii=False))
+            _stamp_arena_review(brief, final_text, review_meta, observed, evaluation)
         result = finish_attempt(
             state=final_state,
             obs=observed,

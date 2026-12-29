@@ -240,11 +240,8 @@ class ClaudeCodeAdapter:
             msg = obj.get("message", {})
             content = msg.get("content", []) if isinstance(msg, dict) else []
             if isinstance(content, list):
-                result_block = next(
-                    (b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"), None
-                )
-                if result_block is not None:
-                    return NormalizedEvent(
+                results = [
+                    NormalizedEvent(
                         kind="tool_end",
                         session_id=str(sid) if sid else None,
                         text=_tool_result_text(result_block.get("content")),
@@ -252,6 +249,11 @@ class ClaudeCodeAdapter:
                         call_id=str(result_block.get("tool_use_id") or "") or None,
                         exit_code=1 if result_block.get("is_error") is True else 0,
                     )
+                    for result_block in content
+                    if isinstance(result_block, dict) and result_block.get("type") == "tool_result"
+                ]
+                if results:
+                    return results[0] if len(results) == 1 else results
 
         return NormalizedEvent(
             kind="other",
