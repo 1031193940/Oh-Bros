@@ -57,7 +57,8 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   `runs/<run_id>/arena/snapshots/<binding_sha256>/`. The prepare receipt's
   `arena_meta_ref` identifies that snapshot's `meta.json`. The group pointer
   `runs/<run_id>/arena/<group_name>.meta.json` tracks the latest binding.
-  Identity mappings stay host-sealed and inaccessible via `oh_bros_artifact`.
+  Identity mappings and anonymous `reviews/blind-arena-*` copies are host-sealed
+  and inaccessible via `oh_bros_artifact`.
 - The server selects delivery automatically. Mode I (`full_inline`) includes every
   report inline. Mode P (`chunks`) gives the judge a read-only anonymous workspace
   view. Have the judge read every chunk so the server can verify coverage.
@@ -83,8 +84,10 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   `arena_candidates_total`. Require both `review_verdict="pass"` and
   `review_coverage_ok=true`. Never accept raw worker prose or an `unverified`
   verdict as a pass.
-- For design packs, wait until all judges in the competing group reach a released
-  state. Unblind labels only via `oh_bros_arena_result(run_id, competing_group)`,
+- For design packs, wait until all judges in the competing group reach an immutable
+  closed state (`findings_logged`, `cancelled`, or `superseded`). Judges in
+  `needs_decision`, `succeeded`, or `accepted` can reopen and keep the group sealed.
+  Unblind labels only via `oh_bros_arena_result(run_id, competing_group)`,
   passing the group name as `group_name`. The tool returns the latest snapshot by
   default. Pin a review with optional `binding_sha256` or judge `task_id`.
   If `sealed=true`, wait for the pending judges.

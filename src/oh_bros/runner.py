@@ -3774,6 +3774,17 @@ def _live_review_authors(ledger: Ledger, run_id: str, target: str, paths: OhBros
     )
 
 
+def _kimi_acp_eligible(adapter_kind: str, selected_binary: str | None, acp_disabled: bool) -> bool:
+    return adapter_kind == "kimi-code" and bool(selected_binary) and not acp_disabled
+
+
+def _arena_chunks_supported(adapter: Any, adapter_kind: str, *, kimi_acp_eligible: bool) -> bool:
+    return not isinstance(adapter, GenericCLIAdapter) and (
+        adapter_kind in {"claude-code", "codex", "cursor-agent", "omp", "deepseek-harness", "antigravity"}
+        or kimi_acp_eligible
+    )
+
+
 def _arena_cli_transport_ok(
     transport: str, prompt: str, spec: InvocationSpec, attempt_dir: Path,
     receipt: StdinWriteReceipt | None, events: Sequence[NormalizedEvent],
@@ -4716,6 +4727,7 @@ def _run_claimed_attempt(
     review_meta: dict[str, str] = {}
     pack_ref: Path | None = None
     arena_source = None
+    acp_disabled_for_attempt = False
     arena_plan: ArenaDeliveryPlan | None = None
     arena_observer: ArenaDeliveryObserver | None = None
     arena_rounds: list[dict[str, Any]] = []
@@ -5925,10 +5937,10 @@ def _run_claimed_attempt(
                 if (inline.mode == "full_inline" and not pack_arena_truncated(review_meta)
                         and _arena_inline_complete(arena_content, arena_catalog)):
                     arena_plan = replace(inline, inline_verified=True)
-                elif (inline.window_source != "byte_fallback"
-                      and adapter_kind in {"claude-code", "kimi-code", "codex", "cursor-agent", "omp",
-                                           "deepseek-harness", "antigravity"}
-                      and not isinstance(adapter, GenericCLIAdapter)):
+                elif inline.window_source != "byte_fallback" and _arena_chunks_supported(
+                    adapter, adapter_kind,
+                    kimi_acp_eligible=_kimi_acp_eligible(adapter_kind, agent.selected_binary, acp_disabled_for_attempt),
+                ):
                     arena_plan, bodies, arena_parts = prepare_arena_chunks(
                         arena_plan, run_dir, arena_catalog, chunk_bytes=ctx_cfg.worker.arena_chunk_bytes,
                         chunk_lines=ctx_cfg.worker.arena_chunk_lines,
@@ -5949,9 +5961,8 @@ def _run_claimed_attempt(
                         if arena_plan.mode == "chunks":
                             break
                 else:
-                    rejection = inline.admission_reason or (
-                        "arena_unknown_window" if inline.window_source == "byte_fallback" else "arena_delivery_unavailable"
-                    )
+                    rejection = ("arena_unknown_window" if inline.window_source == "byte_fallback"
+                                 else "arena_chunk_transport_unavailable")
                     arena_plan = replace(inline, mode="unavailable", admission_reason=rejection)
                 if arena_plan.mode == "unavailable":
                     # Do not dispatch rejected reports or leave a readable chunk view for Mode B.
@@ -6086,7 +6097,6 @@ def _run_claimed_attempt(
     budget_wrapup_count = 0
     wrapup_completed = False
     cold_audit_failed = False
-    acp_disabled_for_attempt = False
     acp_attempted = False
     cli_attempted = False
     prompt_dispatched = False
@@ -6641,11 +6651,14 @@ def _run_claimed_attempt(
 
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
         acp_remaining_s = 0.0
-        if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary and not budget_exhausted_before_spawn:
+        pre_turn_fallback_reason: str | None = None
+        acp_eligible = _kimi_acp_eligible(adapter_kind, agent.selected_binary, acp_disabled_for_attempt)
+        if acp_eligible and not budget_exhausted_before_spawn:
             rem_pre_acp = _remaining_exec_budget_s()
             if rem_pre_acp is not None and rem_pre_acp <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
-        if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary and not budget_exhausted_before_spawn:
+        if acp_eligible and not budget_exhausted_before_spawn:
+            assert agent.selected_binary
             build_env_fn = getattr(adapter, "build_env", None)
             if callable(build_env_fn):
                 acp_env = build_env_fn(agent=agent, effort=task_row.get("effort"), env_overrides=env_overrides)
@@ -6675,7 +6688,6 @@ def _run_claimed_attempt(
             )
             if acp_remaining_s <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
-            pre_turn_fallback_reason: str | None = None
             acp_dispatched_state: dict[str, bool] = {"dispatched": False}
             tracker.acp_tool_times = {}
             acp_spawn_ts = time.monotonic()
@@ -6768,28 +6780,39 @@ def _run_claimed_attempt(
                     pre_turn_fallback_reason = acp_result.fallback_reason or "pre-turn ACP failure"
                     acp_result = None
 
-            if pre_turn_fallback_reason is not None and not lease_lost.is_set():
-                if is_read_only and resume_sid:
-                    return reject_invocation(
-                        FailureKind.PERMISSION_BLOCKED,
-                        "Refusing to downgrade read-only Kimi ACP session resume to CLI -S without --agent-file "
-                        f"({pre_turn_fallback_reason}).",
-                    )
-                acp_disabled_for_attempt = True
-                if selfcheck_portal:
-                    selfcheck_portal.isolated = False
-                    if receipts:
-                        receipts.issued = None
-                acp_fallback_reason = pre_turn_fallback_reason
-                append_logs = True
+        # Kimi CLI cannot prove chunk reads. Keep the failed round for normal evidence publication.
+        cli_pending = acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn
+        arena_chunk_cli_blocked = (
+            cli_pending and adapter_kind == "kimi-code" and arena_plan is not None and arena_plan.mode == "chunks"
+        )
+        if arena_chunk_cli_blocked:
+            assert arena_plan is not None
+            arena_plan = replace(arena_plan, mode="unavailable", transport="kimi-cli",
+                                 admission_reason="arena_chunk_transport_unavailable")
+            arena_observer = None  # Never inherit receipts from an earlier ACP round.
+            arena_transport_ok = arena_view_ok = False
+        elif pre_turn_fallback_reason is not None and not lease_lost.is_set():
+            if is_read_only and resume_sid:
+                return reject_invocation(
+                    FailureKind.PERMISSION_BLOCKED,
+                    "Refusing to downgrade read-only Kimi ACP session resume to CLI -S without --agent-file "
+                    f"({pre_turn_fallback_reason}).",
+                )
+            acp_disabled_for_attempt = True
+            if selfcheck_portal:
+                selfcheck_portal.isolated = False
+                if receipts:
+                    receipts.issued = None
+            acp_fallback_reason = pre_turn_fallback_reason
+            append_logs = True
 
         # Step 7b: Standard CLI child inside OS Process-Tree Job Object + Event Activity Watchdog
         cli_remaining_s = 0.0
-        if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
+        if cli_pending and not arena_chunk_cli_blocked:
             rem_pre_cli = _remaining_exec_budget_s()
             if rem_pre_cli is not None and rem_pre_cli <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
-        if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
+        if cli_pending and not arena_chunk_cli_blocked and not lease_lost.is_set() and not budget_exhausted_before_spawn:
             budget_now = time.monotonic()
             if exec_budget_start is None:
                 exec_budget_start = budget_now
@@ -7317,7 +7340,8 @@ def _run_claimed_attempt(
             common_obs["context"] = context_observation
 
         if arena_plan is not None:
-            arena_plan = replace(arena_plan, transport=agent_transport)
+            if not arena_chunk_cli_blocked:
+                arena_plan = replace(arena_plan, transport=agent_transport)
             # Kimi CLI role=tool lacks the explicit exit status required for chunk proof.
             if agent_transport == "kimi-cli" and arena_plan.mode == "chunks":
                 arena_plan = replace(arena_plan, mode="unavailable")
@@ -7353,7 +7377,7 @@ def _run_claimed_attempt(
             arena_observer = observer
             arena_rounds.append({"round_key": arena_plan.round_key, "prompt_sha256": arena_plan.prompt_sha256,
                                  "write_receipt": write_proof,
-                                 "transport": agent_transport, "transport_ok": confirmed, "session_id": session_id})
+                                 "transport": arena_plan.transport, "transport_ok": confirmed, "session_id": session_id})
 
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -7963,7 +7987,10 @@ def _run_claimed_attempt(
             )
         write_text_atomic(report_file, report_text)
         report_text_written = report_text
-        if (sandbox_fast_fail or (not timed_out_reason and sandbox_aborted)) and not tool_budget_aborted:
+        if arena_chunk_cli_blocked:
+            failure_kind = FailureKind.TOOL_DEGRADED
+            failure_detail = "Kimi CLI cannot verify arena chunk reads. Retry with Kimi ACP or reroute the judge."
+        elif (sandbox_fast_fail or (not timed_out_reason and sandbox_aborted)) and not tool_budget_aborted:
             # Streaming sandbox fail-fast: the managed process tree was terminated for a runaway
             # sandbox spawn error before it could burn further tool calls / tokens.
             tool_degraded = False
@@ -8637,7 +8664,7 @@ def _run_claimed_attempt(
             and _is_model_catalog_error(f"{breaker_reason}\n{stderr_text[-4000:]}\n" + "\n".join(event_errors))
         )
 
-        if failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
+        if arena_chunk_cli_blocked or failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
             pass
         elif tool_budget_aborted and not sandbox_fast_fail and not sandbox_aborted:
             # A caller-configured tool budget is not an agent defect; it must never open the

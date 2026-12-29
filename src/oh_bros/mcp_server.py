@@ -2953,6 +2953,7 @@ def oh_bros_artifact(
     """Paginate an artifact file (`report.md`, `diff.patch`, `blind-*.md`, `MISSION.md`, `_roster_full.json`)
     within the 16 KiB artifact envelope. Only files under the Oh-Bros runs directory are readable
     (ledger DB / overlays are blocked). The default 12 KB page fits most reports in one host turn.
+    The readable `blind-*.md` packs exclude host-sealed `reviews/blind-arena-*` copies.
     Supply expected_sha256 to reject stale pages when the whole file digest has changed.
     Use view="index" for an outline or view="section" with a section ID or title for scoped pages.
     """
@@ -3306,24 +3307,18 @@ def oh_bros_report_submit(
         )
 
     arena_meta: dict[str, str] = {}
-    if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
+    arena_judge = brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None
+    if arena_judge:
         _, arena_meta = resolve_bound_arena_pack(
             brief.upstream_refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths,
         )
-    # Older direct ledger submissions have no workspace grant. Preserve their static
-    # evidence path only when there is no trace of a managed preparation.
-    legacy_arena = (
-        is_arena_review(brief) and task_row["state"] == "prepared" and not brief.depends_on
-        and not task_row.get("worktree_path") and not task_row.get("prompt_path")
-        and not (report_file.parent.parent / "native_workspace.json").exists()
-        and not (report_file.parent.parent / "triage.json").exists()
-        and not (report_file.parent / "arena_view.json").exists()
-    )
     pre_submit_seq: int | None = None
     try:
-        read_binding = {} if legacy_arena else native_verify.verify_native_read_workspace(
+        read_binding = native_verify.verify_native_read_workspace(
             task_row, run_row, brief, ledger=ledger, paths=paths, arena_meta=arena_meta,
         )
+        if arena_judge and (not is_arena_review(brief) or read_binding.get("view_kind") != "arena"):
+            raise ValueError("Competing-group judges require a managed read-only arena view without files")
     except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
         return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=task_id, reprepare_required=True)
     integration_read = read_binding.get("view_kind", "integration") == "integration" and "integration_seq" in read_binding

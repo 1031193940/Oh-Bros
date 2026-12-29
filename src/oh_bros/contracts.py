@@ -500,7 +500,12 @@ class TaskBrief(BaseModel):
     @field_validator("competing_group")
     @classmethod
     def _validate_competing_group(cls, value: str | None) -> str | None:
-        return validate_competing_group_name(value) if value is not None else None
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        return validate_competing_group_name(normalized)
 
     @field_validator("summary", mode="before")
     @classmethod

@@ -13,10 +13,10 @@ import pytest
 
 import test_arena_pr2_dag_and_seal_spec as pr2
 import test_v05_phase1_fpy_pool_spec as phase1
-from oh_bros import runner
+from oh_bros import bench, runner
 from oh_bros.adapters.claude_code import ClaudeCodeAdapter
 from oh_bros.contracts import AccessMode, NormalizedEvent, ObservedReport, TaskBrief
-from oh_bros.execution.acp_bridge import ACPClientSession, _prompt_packet
+from oh_bros.execution.acp_bridge import ACPClientSession, AcpWriteReceipt, _packet_bytes, _prompt_packet
 from oh_bros.quality import arena_delivery as delivery
 from oh_bros.runtime_primitives import ManagedProcess, _write_stdin, spawn_managed_process
 
@@ -245,6 +245,72 @@ def known_window(lab, monkeypatch):
     })
     monkeypatch.setattr(runner, "load_context_budget_config", lambda *a, **k: config)
     return config
+
+
+@pytest.mark.parametrize("case", ["fresh", "resume", "inline_cli", "acp_chunks"])
+def test_kimi_chunk_fallback_and_controls(group, lab, monkeypatch, known_window, case):
+    agent = bench._seed_agent(lab.db, "kimi-code")
+    known_window.agents[agent.agent_id] = known_window.agents["codex"]
+    inline = case == "inline_cli"
+    if inline:
+        for name in ("alpha.md", "bravo.md"):
+            phase1.put(group, name, "Short proposal")
+    pack, _ = pr2._build(lab, max_total_chars=None if inline else 300)
+    sid = "previous" if case == "resume" else None
+    tid = phase1.task(lab, "judge", agent=agent.agent_id, role="verify_review", review_target=pr2.TARGET,
+                      background="Cost", upstream_refs=[str(pack.pack_path)], resume_session_id=sid,
+                      session_mode="resume" if sid else "fresh")
+    if sid:
+        with lab.db._tx(immediate=True) as conn:
+            conn.execute("UPDATE tasks SET session_id=? WHERE task_id=?", (sid, tid))
+    report = ("## Status\ndone\n## Summary\nCandidate A ranks above Candidate B on Cost.\n"
+              "Rubric coverage: free-text acknowledged\nVerdict: pass\n## Findings\n- none\n## Open Questions\n- none")
+    calls, invocations = [], []
+
+    def acp(*, work_dir, prompt_text, resume_session_id, **kwargs):
+        calls.append(resume_session_id)
+        if case != "acp_chunks":
+            return runner.ACPTurnResult(fallback_to_cli=True, fallback_reason="pre-turn failure")
+        events = []
+        for path in (work_dir / "parts").glob("*.md"):
+            events.extend(read_events("parts/" + path.name, path.read_bytes().decode(), path.name))
+        packet = _packet_bytes(_prompt_packet(1, "s", prompt_text))
+        return runner.ACPTurnResult(exit_code=0, session_id="s", events=events, final_text=report,
+                                    prompt_receipt=AcpWriteReceipt(1, "s", sha(packet), flushed=True))
+
+    def invocation(*, cwd, prompt_text, **kwargs):
+        invocations.append(prompt_text)
+        return SimpleNamespace(argv=[sys.executable, "-I", "-c", f"print({report!r})", "-p", prompt_text],
+                               env=os.environ.copy(), cwd=cwd, stdin_bytes=b"", last_message_file=None)
+
+    adapter = runner.get_adapter(agent.agent_id, paths=lab.paths)
+    monkeypatch.setattr(adapter, "build_invocation", invocation)
+    monkeypatch.setattr(runner, "get_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(runner, "run_acp_turn", acp)
+    result = runner.execute_task(tid, paths=lab.paths)
+    obs = result.observed
+    assert calls == [sid] and len(invocations) == int(inline), obs.failure_detail
+    doc = json.loads((group / "tasks" / tid / "a1" / "arena_delivery.json").read_bytes())
+    assert doc["arena_delivery_digest"] == obs.arena_delivery_digest
+    if inline or case == "acp_chunks":
+        assert result.state == "succeeded" and obs.review_coverage_ok and obs.review_verdict == "pass", doc
+        assert obs.arena_delivery_mode == ("full_inline" if inline else "chunks")
+        return
+
+    assert result.state == "failed" and "reroute" in obs.failure_detail and "ACP" in obs.failure_detail
+    assert obs.review_target == pr2.TARGET and obs.arena_coverage_version == 2
+    assert obs.arena_binding_sha256 == pack.arena_binding_sha256
+    assert obs.arena_delivery_mode == doc["mode"] == "unavailable"
+    assert doc["transport"] == doc["rounds"][-1]["transport"] == "kimi-cli"
+    assert not doc["receipts"] and not doc["rounds"][-1]["transport_ok"]
+    assert obs.arena_candidates_covered == 0 and obs.arena_candidates_total == 2
+    assert sorted(obs.arena_missing_labels) == ["Candidate A", "Candidate B"]
+    assert "arena_chunk_transport_unavailable" in obs.arena_coverage_reasons
+    assert not obs.review_coverage_ok and obs.review_verdict == "unverified"
+    assert result.digest.startswith("[oh-bros] arena=0/2 cov=false verdict=unverified")
+    key = runner.mode_breaker_key(agent.agent_id, agent.version, "read_only", obs.sandbox_mode_used)
+    breaker = lab.db.get_breaker(key)
+    assert breaker is None or breaker.state == "closed"
 
 
 def test_codex_arena_fills_empty_stdin_before_dispatch(group, lab, worker, known_window):

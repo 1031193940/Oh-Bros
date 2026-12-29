@@ -94,7 +94,12 @@ def is_arena_unblind_artifact(target: Path, runs_root: Path) -> bool:
         parts = target.relative_to(runs_root).parts
     except ValueError:
         return True
-    return ".." in parts or any(part.casefold() == "arena" for part in parts[:-1])
+    if ".." in parts or any(part.casefold() == "arena" for part in parts[:-1]):
+        return True
+    if len(parts) < 2 or parts[-2].casefold() != "reviews":
+        return False
+    name = parts[-1].casefold()
+    return name.startswith("blind-arena-") and name.endswith((".md", ".manifest.json", ".tmp"))
 
 
 def is_secret_bearing_artifact(target: Path, runs_root: Path) -> bool:

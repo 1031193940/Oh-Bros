@@ -30,7 +30,6 @@ from oh_bros.contracts import (
     CheckKind,
     CheckMode,
     TaskBrief,
-    TaskState,
     load_context_budget_config,
     load_perf_rollout_config,
     validate_competing_group_name,
@@ -52,7 +51,7 @@ from oh_bros.queue.prescan import _GIT_OID, _p4_changes
 from oh_bros.storage.artifacts import is_arena_unblind_artifact, write_text_atomic
 from oh_bros.storage.host_context import read_intent_log, resolve_active_intent_amendments
 from oh_bros.storage.live_state import redact_sensitive_text
-from oh_bros.storage.sqlite_ledger import TERMINAL_TASK_STATES, Ledger, normalize_project_root, validate_run_id
+from oh_bros.storage.sqlite_ledger import DECISION_IMMUTABLE_STATES, Ledger, normalize_project_root, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe, _read_file_bytes_safe as _read_bounded_file
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
@@ -3663,9 +3662,7 @@ def parse_competing_group_target(target: str | None) -> str | None:
     return None
 
 
-ARENA_RELEASED_STATES: frozenset[str] = frozenset({
-    TaskState.SUCCEEDED.value, TaskState.NEEDS_DECISION.value, *TERMINAL_TASK_STATES,
-})
+ARENA_RELEASED_STATES: frozenset[str] = frozenset(DECISION_IMMUTABLE_STATES)
 
 
 def arena_group_brief(task: Mapping[str, Any], group_name: str) -> dict[str, Any] | None:

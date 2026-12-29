@@ -1788,6 +1788,8 @@ def prepare_task_operation(
     detected_root = (git_toplevel if is_git else client_root if is_p4 else None) or proj
     review_info: dict[str, Any] = {}
     if role_enum == TaskRole.VERIFY_REVIEW and review_target:
+        if parse_competing_group_target(review_target) is not None and brief.files:
+            return _err("Competing-group judges require an anonymous arena view. Omit files and prepare again.")
         if services.review is None:
             return _err("Targeted review preparation requires a review pack provider.")
         reviewed = services.review(run_id, review_target, brief, contract_root, contract, ledger, paths,
@@ -3596,6 +3598,9 @@ def decide_task_operation(
             )
         group_name = parse_competing_group_target(new_brief.review_target)
         if new_brief.role == TaskRole.VERIFY_REVIEW and group_name is not None:
+            if new_brief.files:
+                discard_unpublished_handoff()
+                return _err("Competing-group judges require an anonymous arena view. Omit files and prepare again.")
             try:
                 pack, _ = build_competing_group_blind_pack(
                     run_id, group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(new_brief),

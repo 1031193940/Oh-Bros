@@ -53,7 +53,9 @@ from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesL
 from oh_bros.routing.router import Router
 from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable, run_doctor
-from oh_bros.storage.artifacts import is_secret_bearing_artifact, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
+from oh_bros.storage.artifacts import (
+    is_arena_unblind_artifact, is_secret_bearing_artifact, is_sensitive_artifact, write_bytes_atomic, write_text_atomic,
+)
 from oh_bros.storage.mission_view import compact_ratchet_events, compute_task_risk_meta
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, normalize_project_root
 from oh_bros.storage.live_state import read_live_events, read_live_state
@@ -2032,6 +2034,8 @@ def read_page(ref: Any, runs_dir: Path, offset: int, limit: int) -> dict[str, An
         return {**page, "error": "Access denied: invalid artifact path."}
     if runs_root not in target.parents:
         return {**page, "error": "Access denied: artifact path must reside inside the Oh-Bros runs directory."}
+    if is_arena_unblind_artifact(target, runs_root):
+        return {**page, "error": "Access denied: artifact is host-sealed."}
     if is_sensitive_artifact(target) or is_secret_bearing_artifact(target, runs_root):
         return {**page, "error": "Access denied: ledger databases, overlays, snapshots and secrets are not readable."}
     try:

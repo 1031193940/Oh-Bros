@@ -214,8 +214,76 @@ def test_native_prepare_dispatch_ack_read_submit_cleanup(native, lab, project, c
     result = json.loads(mcp.oh_bros_report_submit("phase1", tid, REPORT, **_grant(ack)))
     assert result["ok"], result
     assert not view.exists()
+    replay = json.loads(mcp.oh_bros_report_submit("phase1", tid, REPORT, **_grant(ack)))
+    assert replay["idempotent_replay"] and replay["digest"] == result["digest"]
     observed = json.loads(lab.db.get_task(tid)["result_json"])["observed"]
     assert observed["arena_binding_sha256"] == Path(prep["arena_meta_ref"]).parent.name
+
+
+def _assert_stale_submit(lab, receipt):
+    tid = receipt["task_id"]
+    before = lab.db.get_task(tid)
+    response = json.loads(mcp.oh_bros_report_submit("phase1", tid, REPORT, **_grant(receipt)))
+    assert not response["ok"] and "stale_readonly_view" in response["error"] and response["reprepare_required"]
+    assert lab.db.get_task(tid) == before
+    assert not list((lab.paths.runs_dir / "phase1" / "tasks" / tid).rglob("report*.md"))
+
+
+@pytest.mark.parametrize("files", [[], ["core.py"]])
+def test_unmanaged_native_judge_rejected(group, lab, files):
+    pack, _ = pr2._build(lab)
+    brief = TaskBrief(goal="Pick", role="verify_review", review_target=pr2.TARGET, background="Cost",
+                      files=files, upstream_refs=[str(pack.pack_path)])
+    row, _ = lab.db.prepare_task(run_id="phase1", request_id="judge", project_root=str(lab.repo), brief=brief,
+                                 agent_id="native:research", family="judge", model=None, effort=None)
+    _assert_stale_submit(lab, row)
+
+
+@pytest.mark.parametrize("missing", ["native_workspace.json", "arena_view.json", "parts"])
+def test_native_submit_requires_intact_view_before_and_after_ack(native, lab, missing):
+    with patch.object(native_verify, "allocate_arena_view", side_effect=lambda **kw: delivery.allocate_arena_view(
+        parts={PART: BODY}, **kw,
+    )):
+        prep = native()
+    view = Path(prep["worktree_path"])
+    path = {"native_workspace.json": view.parent.parent / missing, "arena_view.json": view.parent / missing,
+            "parts": view / missing}[missing]
+    backup = view.parent / "removed"
+    for receipt in (prep, None):
+        if receipt is None:
+            receipt = json.loads(mcp.oh_bros_native_ack("phase1", prep["task_id"], **_grant(prep)))
+            assert receipt["ok"], receipt
+        view.chmod(0o700)
+        path.rename(backup)
+        view.chmod(0o500)
+        _assert_stale_submit(lab, receipt)
+        view.chmod(0o700)
+        backup.rename(path)
+        view.chmod(0o500)
+    assert json.loads(mcp.oh_bros_report_submit("phase1", prep["task_id"], REPORT, **_grant(receipt)))["ok"]
+
+
+def test_judge_with_files_cannot_publish_or_rebind(native, project, lab):
+    prep = native()
+    pointer = project / "arena" / "arch.meta.json"
+    original = pr2._json(pointer)["latest_binding_sha256"]
+    phase1.put(project, "alpha.md", "Changed proposal")
+    invalid = json.loads(mcp.oh_bros_prepare(
+        "phase1", "invalid", str(lab.repo), "Pick", role="verify_review", review_target=pr2.TARGET,
+        files=["core.py"], agent="native:research",
+    ))
+    assert not invalid["ok"] and "files" in invalid["error"]
+    assert pr2._json(pointer)["latest_binding_sha256"] == original
+    tid = prep["task_id"]
+    brief = TaskBrief.model_validate_json(lab.db.get_task(tid)["brief_json"])
+    brief.files = ["core.py"]
+    with lab.db._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET brief_json=?, state='failed' WHERE task_id=?", (brief.model_dump_json(), tid))
+    before = lab.db.get_task(tid)
+    decision = json.loads(mcp.oh_bros_decide("phase1", tid, before["revision"], "continue"))
+    assert not decision["ok"] and "files" in decision["error"]
+    assert lab.db.get_task(tid) == before
+    assert pr2._json(pointer)["latest_binding_sha256"] == original
 
 
 def test_native_rejects_stale_metadata_and_pack(native, lab, project):

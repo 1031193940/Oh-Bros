@@ -2,15 +2,17 @@
 
 import json
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import test_arena_pr2_dag_and_seal_spec as pr2
 import test_v05_phase1_fpy_pool_spec as phase1
 from test_v08_f01_native_dispatch_fencing_spec import credentials
-from oh_bros import mcp_server as mcp, runner
+from oh_bros import mcp_server as mcp, native_verify, runner
 from oh_bros.contracts import (
     ContextBudgetConfig, DecisionKind, NormalizedEvent, TaskBrief, TaskExecutionResult, WorkerContextBudgetConfig,
     resolve_effective_context_policy,
@@ -143,6 +145,43 @@ def test_runner_does_not_send_inadmissible_chunks(group, lab, worker, monkeypatc
     assert "arena=0/2 cov=false verdict=unverified" in result.digest[:150] and "gap=" in result.digest[:150]
 
 
+@pytest.mark.parametrize("kind", ["kimi-code", "generic_cli"])
+def test_unsupported_transport_never_stages_chunks(group, lab, monkeypatch, kind):
+    config = ContextBudgetConfig.model_validate({
+        "agents": {"codex": {"models": {"flagship-model": {"context_window_tokens": 262144}}}},
+    })
+    monkeypatch.setattr(runner, "load_context_budget_config", lambda *a, **kw: config)
+    pack, _ = pr2._build(lab, max_total_chars=300)
+    tid = phase1.task(lab, "judge", role="verify_review", review_target=pr2.TARGET, background="Cost",
+                      upstream_refs=[str(pack.pack_path)])
+    if kind == "generic_cli":
+        adapter = runner.GenericCLIAdapter("codex", {"read_only_args": ["--readonly"]})
+    else:
+        adapter = runner.get_adapter(kind, paths=lab.paths)
+
+        def lose_binary(agent, *args):
+            # Simulate loss after the runner's initial installed-agent check.
+            agent.selected_binary = None
+            return False
+
+        monkeypatch.setattr(runner, "_native_dsh_file_only", lose_binary)
+    monkeypatch.setattr(runner, "get_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(runner, "prepare_arena_chunks", lambda *a, **k: pytest.fail("staged chunks"))
+    monkeypatch.setattr(runner, "run_acp_turn", lambda **k: pytest.fail("ACP without binary"))
+
+    def invocation(*, cwd, prompt_text, **kw):
+        assert not list(cwd.iterdir()) and "parts/" not in prompt_text
+        return SimpleNamespace(argv=[sys.executable, "-I", "-c", "print('no coverage')"], env=os.environ.copy(),
+                               cwd=cwd, stdin_bytes=b"", last_message_file=None)
+
+    monkeypatch.setattr(adapter, "build_invocation", invocation)
+    obs = runner.execute_task(tid, paths=lab.paths).observed
+    assert obs.arena_delivery_mode == "unavailable", obs.failure_detail
+    assert "arena_chunk_transport_unavailable" in obs.arena_coverage_reasons
+    doc = pr2._json(group / "tasks" / tid / "a1" / "arena_delivery.json")
+    assert not doc["chunks"] and not doc["receipts"]
+
+
 def native_task(lab, **kw):
     return lab.db.prepare_task(
         run_id="phase1", request_id="native", project_root=str(lab.repo), brief=TaskBrief(goal="native", **kw),
@@ -191,18 +230,37 @@ def test_native_commit_tightening_keeps_digest_bounded(lab):
     assert closure["proven_closures"][tid] == (False, "arena_task_not_succeeded")
 
 
-@pytest.mark.parametrize("tighten", [False, True])
-def test_native_judge_digest_focus_and_attempt_fence(group, lab, tighten):
+@pytest.mark.parametrize("tighten", [False, True, "before_submit"])
+def test_native_judge_digest_focus_and_attempt_fence(group, lab, tighten, monkeypatch):
     pack, _ = pr2._build(lab)
     row = native_task(lab, role="verify_review", review_target=pr2.TARGET, background="Cost",
                       upstream_refs=[str(pack.pack_path)])
     tid = row["task_id"]
     text = ("## Status\ndone\n## Summary\nCandidate A ranks above Candidate B on Cost.\n"
             "Rubric coverage: free-text acknowledged\nVerdict: pass\n## Findings\n- none\n## Open Questions\n- none")
-    if tighten:
+    brief = TaskBrief.model_validate_json(row["brief_json"])
+    native_verify.prepare_native_read_workspace(row, lab.db.get_run("phase1"), brief, ledger=lab.db, paths=lab.paths)
+    ack = json.loads(mcp.oh_bros_native_ack("phase1", tid, **credentials(row)))
+    assert ack["ok"], ack
+    original = Ledger.submit_native_result
+
+    def stop_intent():
         with lab.db._tx(immediate=True) as conn:
             conn.execute("UPDATE runs SET intent_revision=2, last_stopping_intent_revision=2 WHERE run_id='phase1'")
-    receipt = json.loads(mcp.oh_bros_report_submit("phase1", tid, text, **credentials(row)))
+
+    def tighten_at_commit(self, result, **kwargs):
+        stop_intent()
+        return original(self, result, **kwargs)
+
+    if tighten == "before_submit":
+        stop_intent()
+    elif tighten:
+        monkeypatch.setattr(Ledger, "submit_native_result", tighten_at_commit)
+    receipt = json.loads(mcp.oh_bros_report_submit("phase1", tid, text, **credentials(ack)))
+    if tighten == "before_submit":
+        assert not receipt["ok"] and "stale_readonly_view" in receipt["error"] and receipt["reprepare_required"]
+        assert lab.db.get_task(tid)["state"] == "running"
+        return
     assert receipt["ok"], receipt
     if tighten:
         assert receipt["state"] == "needs_decision"

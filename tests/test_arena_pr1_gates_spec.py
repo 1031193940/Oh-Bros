@@ -9,7 +9,7 @@ import pytest
 
 import test_v05_phase1_fpy_pool_spec as phase1
 from oh_bros import mcp_server as mcp
-from oh_bros import runner
+from oh_bros import native_verify, runner
 from oh_bros.contracts import ObservedReport, TaskBrief, validate_competing_group_name
 from oh_bros.quality.blind_review import build_competing_group_blind_pack
 from oh_bros.quality.review_orchestrator import (
@@ -27,7 +27,7 @@ COVERAGE = "## Coverage\n- [ac:R1] Candidate A is cheaper.\n- criterion_id=AC-00
 
 
 @pytest.mark.parametrize("name", [
-    "", " arch", "arch ", "arch.", "../arch", "_arch", "a" * 65,
+    "ar ch", "arch.", "../arch", "_arch", "a" * 65,
     "NUL", "nul.meta", "CON", "prn", "Aux.txt", "COM1", "com9.meta.json", "LPT1", "lpt9.log",
 ])
 def test_invalid_group_names(name):
@@ -35,6 +35,18 @@ def test_invalid_group_names(name):
         validate_competing_group_name(name)
     with pytest.raises(ValueError, match="Invalid competing_group name"):
         TaskBrief(goal="design", competing_group=name)
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("", None), (" arch", "arch"), ("arch ", "arch"), (" \t\n", None), ("\t arch \n", "arch"),
+])
+def test_legacy_brief_normalizes_group_only(name, expected):
+    with pytest.raises(ValueError, match="Invalid competing_group name"):
+        validate_competing_group_name(name)
+    brief = TaskBrief(goal="design", competing_group=name)
+    assert brief.competing_group == expected
+    stored = json.dumps({"goal": "design", "competing_group": name})
+    assert TaskBrief.model_validate_json(stored) == TaskBrief.model_validate_json(brief.model_dump_json()) == brief
 
 
 def test_group_stems_and_legacy_observations():
@@ -128,6 +140,8 @@ def test_native_arena_submit_is_static_and_bound(lab, case):
     )
     row, _ = lab.db.prepare_task(run_id="phase1", request_id="judge", project_root=str(lab.repo), brief=brief,
                                  agent_id="native:reviewer", family="judge", model=None, effort=None)
+    if case not in ("missing", "mismatch"):
+        native_verify.prepare_native_read_workspace(row, lab.db.get_run("phase1"), brief, ledger=lab.db, paths=lab.paths)
     raw = PASS if case == "no_coverage" else PASS + COVERAGE
     with (
         patch.object(mcp, "replay_cited_frozen_checks") as replay,
@@ -136,17 +150,21 @@ def test_native_arena_submit_is_static_and_bound(lab, case):
         patch.object(runner, "_stamp_review_independence", wraps=runner._stamp_review_independence) as stamp,
     ):
         response = json.loads(mcp.oh_bros_report_submit("phase1", row["task_id"], raw, lease_token=row["lease_token"]))
+        if case in ("missing", "mismatch"):
+            assert not response["ok"] and "stale_readonly_view" in response["error"] and response["reprepare_required"]
+            assert lab.db.get_task(row["task_id"])["state"] == "prepared"
+            stamp.assert_not_called()
+            return
         assert response["ok"], response
         replay.assert_not_called()
         evaluate.assert_not_called()
         bounded.assert_not_called()
         stamp.assert_called_once()
     obs = json.loads(lab.db.get_task(row["task_id"])["result_json"])["observed"]
-    bound = case not in ("missing", "mismatch")
     assert obs["review_target"] == brief.review_target
     for key in ("spec_digest", "diff_sha256", "contract_sha256", "review_policy_digest"):
-        assert obs[key] == (getattr(pack, key) if bound else "")
-    assert obs["liveness_diagnostics"]["review_replay_status"] == ("static_arena" if bound else "arena_binding_lost")
+        assert obs[key] == getattr(pack, key)
+    assert obs["liveness_diagnostics"]["review_replay_status"] == "static_arena"
     assert obs["review_coverage_ok"] is (case == "full")
     assert obs["review_verdict"] == ("pass" if case == "full" else "unverified")
     assert obs["arena_coverage_version"] == 2 and obs["arena_raw_verdict"] == "pass"

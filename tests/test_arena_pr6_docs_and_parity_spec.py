@@ -50,6 +50,8 @@ def test_arena_skill_documents_report_size_and_verified_review() -> None:
         'review_target="competing_group:<group_name>"',
         "immutable", "runs/<run_id>/arena/snapshots/<binding_sha256>/",
         "runs/<run_id>/arena/<group_name>.meta.json", "arena_meta_ref", "host-sealed",
+        "reviews/blind-arena-*", "inaccessible via `oh_bros_artifact`", "immutable closed state",
+        "`findings_logged`", "`cancelled`", "`superseded`", "can reopen and keep the group sealed",
         "Mode I", "Mode P", "Mode B", "arena_delivery_mode",
         "arena_candidates_covered", "arena_candidates_total",
         'oh_bros_status(run_id, view="focus")', "arena_cov", 'arena_verdict="pass"',
