@@ -627,6 +627,11 @@ def parse_blind_review_pack_metadata(
     return _scan_pack(pack_path, max_stream_bytes, prompt=False, arena_source=arena_source)[0]
 
 
+def _anonymous_reports_header(catalog: Sequence[Mapping[str, Any]]) -> str:
+    sizes = ", ".join(f"{row['label']} ({row['full_bytes']} bytes)" for row in catalog)
+    return f"Anonymous reports: {sizes}"
+
+
 def render_blind_pack_for_prompt(
     pack_path: Path, *, ac_read_path: Path | None = None, inline_budget: int = AC_INLINE_BYTES,
     run_id: str | None = None, max_stream_bytes: int | None = None, p0_p1_omitted_cap: int | None = None,
@@ -723,8 +728,7 @@ def render_blind_pack_for_prompt(
     if "arena_candidates" in metadata:
         try:
             catalog = json.loads(metadata["arena_candidates"])
-            sizes = ", ".join(f"{row['label']} ({row['full_bytes']} bytes)" for row in catalog)
-            rendered.append(f"Anonymous reports: {sizes}\n")
+            rendered.append(_anonymous_reports_header(catalog) + "\n")
         except (ValueError, KeyError, TypeError, RecursionError):
             rendered.append("Anonymous report catalog unavailable.\n")
     if metadata.get("spec_truncated") == "true":
@@ -3730,7 +3734,8 @@ def render_arena_mode_p_prompt(
 ) -> str:
     """Only the sealed source supplies the spec. Headings in untrusted prose cannot shorten it."""
     data, manifest = arena_source
-    labels = [item["label"] for item in manifest["arena_candidates"]]
+    catalog = manifest["arena_candidates"]
+    labels = [item["label"] for item in catalog]
     body = data.partition(b"\n\n")[2]
     delimiter = f"\n\n## {labels[0]}\n".encode()
     digest = hashlib.sha256()
@@ -3744,7 +3749,7 @@ def render_arena_mode_p_prompt(
             break
         digest.update(body[end:end+1])
         start = end + 1
-    lines = ["# Blind Review Pack", "", body[:end].decode(), "", "## Anonymous previews"]
+    lines = ["# Blind Review Pack", _anonymous_reports_header(catalog), "", body[:end].decode(), "", "## Anonymous previews"]
     for label in labels:
         lines.extend([f"### {label}", previews[label], ""])
     lines.extend(["## Full reports", "Read each file in order with Read, using only its path. "

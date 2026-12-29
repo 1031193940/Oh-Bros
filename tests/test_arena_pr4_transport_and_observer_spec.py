@@ -15,13 +15,14 @@ import test_arena_pr2_dag_and_seal_spec as pr2
 import test_v05_phase1_fpy_pool_spec as phase1
 from oh_bros import runner
 from oh_bros.adapters.claude_code import ClaudeCodeAdapter
-from oh_bros.contracts import AccessMode, NormalizedEvent
+from oh_bros.contracts import AccessMode, NormalizedEvent, ObservedReport, TaskBrief
 from oh_bros.execution.acp_bridge import ACPClientSession, _prompt_packet
 from oh_bros.quality import arena_delivery as delivery
 from oh_bros.runtime_primitives import ManagedProcess, _write_stdin, spawn_managed_process
 
 isolated = phase1.isolated
 lab = phase1.lab
+worker = phase1.worker
 group = pr2.group
 
 
@@ -70,6 +71,8 @@ def test_round_robin_keeps_rubric_and_hides_snapshot(group, lab):
     plan, bodies, parts = delivery.prepare_arena_chunks(plan, group, catalog)
     previews = delivery.build_symmetric_arena_preview(bodies, total_preview_bytes=300)
     prompt = pr2.blind.render_arena_mode_p_prompt(pack.pack_path, arena_source=source, previews=previews, plan=plan)
+    sizes = ", ".join(f"{label} ({len(bodies[label])} bytes)" for label in ("Candidate A", "Candidate B"))
+    assert f"Anonymous reports: {sizes}" in prompt.splitlines()
     paths = [plan.chunks[i - 1].relative_path for i in plan.round_robin_order]
     assert len(parts) == len(paths) == 5 and len(set(paths)) == 5
     assert [prompt.index(path) for path in paths] == sorted(prompt.index(path) for path in paths)
@@ -93,7 +96,7 @@ class ShortPipe(io.BytesIO):
         return super().write(data[:3])
 
 
-def test_short_write_broken_pipe_and_timeout():
+def test_short_write_broken_pipe_and_timeout(tmp_path):
     raw = b"abcdefgh"
     done = threading.Event()
     r = _write_stdin(ShortPipe(), raw, done=done)
@@ -109,6 +112,9 @@ def test_short_write_broken_pipe_and_timeout():
     failure = _write_stdin(Broken(), raw)
     assert failure.completed and failure.close_ok and failure.written_bytes == 3
     assert not failure.flush_ok and failure.error_kind == "BrokenPipeError"
+    spec = SimpleNamespace(stdin_bytes=raw)
+    for invalid in (failure, replace(r, written_bytes=7), _write_stdin(io.BytesIO(), b"")):
+        assert not runner._arena_cli_transport_ok("codex", raw.decode(), spec, tmp_path, invalid, [])
     proc = ManagedProcess(popen=None, stdin_receipt=r)
     snapshot = proc.collect_stdin_receipt(0)
     assert not snapshot.completed and snapshot.error_kind == "write_unconfirmed" and not r.error_kind
@@ -227,6 +233,43 @@ def test_kimi_file_pointer_and_jsonl(tmp_path):
     receipt = _write_stdin(io.BytesIO(), spec.stdin_bytes)
     assert check("antigravity", "ok", spec, tmp_path, receipt, [])
     assert not check("antigravity", "bad", spec, tmp_path, receipt, [])
+
+
+def test_codex_arena_fills_empty_stdin_before_dispatch(group, lab, worker):
+    pack, _ = pr2._build(lab)
+    tid = phase1.task(lab, "judge", role="verify_review", review_target=pr2.TARGET,
+                      background="Cost", upstream_refs=[str(pack.pack_path)])
+    worker.scripts["judge"] = "(attempt / 'received').write_bytes(sys.stdin.buffer.read())"
+    runner.execute_task(tid, paths=lab.paths)
+    _, prompt, attempt = worker.turns[-1]
+    payload = prompt.encode()
+    assert payload and (attempt / "received").read_bytes() == payload
+    doc = json.loads((attempt / "arena_delivery.json").read_bytes())
+    dispatch = doc["rounds"][-1]
+    assert doc["mode"] == "full_inline" and dispatch["transport_ok"]
+    assert dispatch["write_receipt"]["written_bytes"] == len(payload)
+    assert dispatch["write_receipt"]["payload_sha256"] == doc["prompt_sha256"] == sha(payload)
+
+
+@pytest.mark.parametrize("labels,evidence,ok", [
+    ("AB", "[ac:R1] Candidate A costs less.", True),
+    ("AB", "[ac:R1] Costs less.", False),
+    ("AB", "Candidate A costs less.", False),
+    ("ABC", "[ac:R1] Candidate A costs less than Candidate B.", False),
+])
+def test_inline_pairwise_comparison_requires_named_candidate_and_criterion(labels, evidence, ok):
+    brief = TaskBrief(goal="Compare", role="verify_review", review_target=pr2.TARGET,
+                      acceptance_criteria=[{"id": "R1", "text": "Cost"}])
+    meta = {"arena_candidates": json.dumps([{"label": f"Candidate {label}"} for label in labels])}
+    obs = ObservedReport(agent_id="codex", family="codex", cwd=".", exit_code=0, duration_s=0)
+    evaluation = delivery.ArenaDeliveryEvaluation(
+        coverage_ok=True, delivery_mode="full_inline", delivery_digest="digest", candidates_total=len(labels),
+        candidates_covered=len(labels), missing_labels=[], reasons=[], receipts=[], delivered_sha256="delivered",
+    )
+    report = f"## Status\ndone\n## Summary\nVerdict: pass\n## Coverage\n- {evidence}"
+    runner._stamp_arena_review(brief, report, meta, obs, evaluation)
+    assert obs.review_coverage_ok is ok
+    assert obs.review_verdict == ("pass" if ok else "unverified")
 
 
 @pytest.mark.parametrize("mode", ["full_inline", "chunks", "fallback", "unavailable", "overflow"])

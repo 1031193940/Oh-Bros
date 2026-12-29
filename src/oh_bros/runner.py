@@ -3827,13 +3827,20 @@ def _stamp_arena_review(
     native_inline = (delivery is None and observed.agent_id.startswith("native:") and not truncated
                      and bool(labels and review_meta.get("arena_binding_sha256")))
     verified = native_inline or bool(delivery and delivery.coverage_ok)
-    receipt = replay_arena_evidence(
+    replay = partial(
+        replay_arena_evidence,
         raw_report=raw_report,
         rubric_ids=[ac.id.strip() for ac in brief.acceptance_criteria],
         rubric_lines=[line.strip() for line in brief.background.splitlines() if line.strip()],
         pack_present=bool(review_meta), pack_truncated=truncated, delivery_verified=verified,
-        expected_labels=labels,
     )
+    receipt = replay(expected_labels=labels)
+    # A two-way comparison can name just the preferred candidate per criterion.
+    # Only allow the implicit counterpart when both full reports were delivered.
+    if (delivery is not None and delivery.delivery_mode == "full_inline" and delivery.coverage_ok
+            and brief.acceptance_criteria and len(labels) == 2 and len(receipt.missing_labels) == 1
+            and receipt.reasons == ["arena_candidates_missing"]):
+        receipt = replay(expected_labels=())
     observed.review_verdict = receipt.verdict if verified or receipt.verdict == "fail" else "unverified"
     observed.review_coverage_ok = verified and receipt.coverage_ok
     observed.arena_coverage_version = 2
@@ -6754,6 +6761,10 @@ def _run_claimed_attempt(
                 )
             except ValueError as exc:
                 return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
+            # Codex reads the raw prompt from stdin. Fill an omitted payload before
+            # dispatch so the writer must still prove delivery of this round's bytes.
+            if arena_plan is not None and adapter_kind == "codex" and spec.stdin_bytes == b"":
+                spec.stdin_bytes = prompt_text.encode("utf-8")
             spec.env.update(hydration.extra_env)
             if evidence_enabled:
                 evidence_round = _EvidenceRound(
