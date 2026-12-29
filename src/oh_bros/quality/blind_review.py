@@ -22,7 +22,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeGuard
 
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -30,6 +30,7 @@ from oh_bros.contracts import (
     CheckKind,
     CheckMode,
     TaskBrief,
+    TaskState,
     load_context_budget_config,
     load_perf_rollout_config,
     validate_competing_group_name,
@@ -51,7 +52,7 @@ from oh_bros.queue.prescan import _GIT_OID, _p4_changes
 from oh_bros.storage.artifacts import is_arena_unblind_artifact, write_text_atomic
 from oh_bros.storage.host_context import read_intent_log, resolve_active_intent_amendments
 from oh_bros.storage.live_state import redact_sensitive_text
-from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root, validate_run_id
+from oh_bros.storage.sqlite_ledger import TERMINAL_TASK_STATES, Ledger, normalize_project_root, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe, _read_file_bytes_safe as _read_bounded_file
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
@@ -3655,6 +3656,39 @@ def parse_competing_group_target(target: str | None) -> str | None:
     return None
 
 
+ARENA_RELEASED_STATES: frozenset[str] = frozenset({
+    TaskState.SUCCEEDED.value, TaskState.NEEDS_DECISION.value, *TERMINAL_TASK_STATES,
+})
+
+
+def arena_group_brief(task: Mapping[str, Any], group_name: str) -> dict[str, Any] | None:
+    """Return a matching judge brief, raising if the judge's group cannot be determined."""
+    if task.get("role") != "verify_review":
+        return None
+    brief = json.loads(task.get("brief_json", ""), object_pairs_hook=_reject_duplicate_json_keys)
+    if not isinstance(brief, dict) or "review_target" not in brief:
+        raise ValueError("invalid_judge_brief")
+    target = brief["review_target"]
+    if target is not None and not isinstance(target, str):
+        raise ValueError("invalid_judge_target")
+    return brief if parse_competing_group_target(target) == group_name else None
+
+
+def arena_pending_judges(tasks: Sequence[Mapping[str, Any]], group_name: str) -> list[str]:
+    pending = []
+    for task in tasks:
+        if str(task.get("state") or "") in ARENA_RELEASED_STATES:
+            continue
+        try:
+            if arena_group_brief(task, group_name) is None:
+                continue
+        except (TypeError, ValueError, RecursionError):
+            # A corrupt judge brief cannot rule out membership in this group.
+            pass
+        pending.append(task["task_id"])
+    return pending
+
+
 def _arena_rubric(brief: TaskBrief) -> str:
     criteria = "\n".join(f"- {ac.id}: {ac.text}" for ac in brief.acceptance_criteria)
     return "\n\n".join(filter(None, (brief.background.strip(), criteria)))
@@ -3752,9 +3786,35 @@ def _publish_arena_snapshot(run_dir: Path, snapshot: Path, files: Mapping[str, s
         raise ValueError("arena_snapshot_conflict") from exc
 
 
+def is_arena_binding(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def arena_pack_ref(refs: Sequence[str], group_name: str) -> str | None:
+    prefix = f"blind-arena-{group_name}-"
+    return next((ref for ref in reversed(refs) if Path(ref).name.startswith(prefix)), None)
+
+
+def arena_ref_binding(run_dir: Path, ref: str | Path) -> str | None:
+    """Only a missing sidecar is compatible with a pre-snapshot receipt."""
+    sidecar = pack_manifest_path(Path(ref))
+    try:
+        sidecar.lstat()
+    except FileNotFoundError:
+        return None
+    try:
+        manifest = json.loads(_arena_file(run_dir, sidecar, 16 << 20), object_pairs_hook=_reject_duplicate_json_keys)
+        binding = manifest["arena_binding_sha256"]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("arena_binding_lost") from exc
+    if not is_arena_binding(binding):
+        raise ValueError("arena_binding_lost")
+    return binding
+
+
 def arena_prompt_source(run_dir: Path, binding: str) -> tuple[_ArenaSource, dict[str, Any]]:
     """Return only verified in-memory bytes for rendering, even if a review ref is replaced after selection."""
-    if not isinstance(binding, str) or not re.fullmatch("[0-9a-f]{64}", binding):
+    if not is_arena_binding(binding):
         raise ValueError("arena_invalid_binding")
     root = run_dir / "arena" / "snapshots" / binding
 
@@ -3789,6 +3849,19 @@ def arena_prompt_source(run_dir: Path, binding: str) -> tuple[_ArenaSource, dict
     return (data, manifest), meta
 
 
+def resolve_latest_arena_binding(run_dir: Path, group_name: str) -> str:
+    validate_competing_group_name(group_name)
+    pointer = json.loads(_arena_file(run_dir, run_dir / "arena" / f"{group_name}.meta.json", 4096),
+                         object_pairs_hook=_reject_duplicate_json_keys)
+    if (not isinstance(pointer, dict) or pointer.get("run_id") != run_dir.name
+            or pointer.get("competing_group") != group_name):
+        raise ValueError("arena_pointer_mismatch")
+    binding = pointer.get("latest_binding_sha256")
+    if not is_arena_binding(binding):
+        raise ValueError("arena_invalid_binding")
+    return binding
+
+
 def read_arena_snapshot(
     run_dir: Path, group_name: str, binding: str | None = None, *, expected_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -3796,13 +3869,7 @@ def read_arena_snapshot(
     arena = run_dir / "arena"
     validate_competing_group_name(group_name)
     if binding is None:
-        pointer = json.loads(_arena_file(run_dir, arena / f"{group_name}.meta.json", 4096),
-                             object_pairs_hook=_reject_duplicate_json_keys)
-        binding = pointer["latest_binding_sha256"]
-        if pointer["run_id"] != run_dir.name or pointer["competing_group"] != group_name:
-            raise ValueError("arena_pointer_mismatch")
-    if not isinstance(binding, str):
-        raise ValueError("arena_invalid_binding")
+        binding = resolve_latest_arena_binding(run_dir, group_name)
     (_, manifest), meta = arena_prompt_source(run_dir, binding)
     if meta["competing_group"] != group_name or (
         expected_manifest is not None and _arena_json(manifest) != _arena_json(expected_manifest)

@@ -146,15 +146,21 @@ from oh_bros.quality.blind_review import (
     _contract_spec_digest,
     _resolve_git_state_ref,
     _workspace_diff_git,
+    arena_group_brief,
+    arena_pack_ref,
+    arena_pending_judges,
+    arena_ref_binding,
     build_blind_review_pack,
     build_competing_group_blind_pack,
     build_git_delta_review_pack_bundle,
     compute_contract_sha256,
     compute_spec_digest,
+    is_arena_binding,
     parse_blind_review_pack_metadata,
     parse_competing_group_target,
     plan_review_shards,
     read_arena_snapshot,
+    resolve_latest_arena_binding,
 )
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
@@ -2845,27 +2851,62 @@ def oh_bros_decide(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _arena_judge_binding(
+    run_dir: Path, group_name: str, task: dict[str, Any], brief: dict[str, Any],
+) -> str | None:
+    observed = _task_result_parts(task)[1].get("arena_binding_sha256")
+    if is_arena_binding(observed):
+        return observed
+    refs = brief.get("upstream_refs")
+    if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+        return None
+    pack = arena_pack_ref(refs, group_name)
+    try:
+        return arena_ref_binding(run_dir, pack) if pack is not None else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 @mcp.tool()
-def oh_bros_arena_result(run_id: str, group_name: str) -> str:
-    """Reveal the latest host snapshot's candidate mapping once all group judges have finished."""
+def oh_bros_arena_result(
+    run_id: str, group_name: str, binding_sha256: str | None = None, task_id: str | None = None,
+) -> str:
+    """Reveal a group's latest snapshot or a pinned binding or judge task after all judges are released.
+
+    If both selectors are supplied, they must identify the same snapshot.
+    """
     paths = resolve_paths()
     try:
         run_id = _validated_run_id(run_id, paths)
         group_name = validate_competing_group_name(group_name)
     except (OSError, RuntimeError, ValueError) as exc:
         return _err(str(exc))
-    terminal = {"succeeded", "needs_decision", "accepted", "cancelled", "failed", "findings_logged", "interrupted"}
-    pending = []
+    if binding_sha256 is not None and not is_arena_binding(binding_sha256):
+        return _err("arena_invalid_selector")
+    if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+        return _err("arena_invalid_selector")
     try:
-        for task in Ledger(paths.db_path).list_tasks(run_id):
-            if task["role"] != "verify_review" or task["state"] in terminal:
-                continue
-            brief = json.loads(task["brief_json"])
-            if brief.get("review_target") == f"competing_group:{group_name}":
-                pending.append(task["task_id"])
+        tasks = Ledger(paths.db_path).list_tasks(run_id)
+        pending = arena_pending_judges(tasks, group_name)
         if pending:
             return json.dumps({"ok": True, "sealed": True, "pending": pending})
-        meta = read_arena_snapshot(paths.runs_dir / run_id, group_name)
+        run_dir = paths.runs_dir / run_id
+        if task_id is not None:
+            task = next((row for row in tasks if row["task_id"] == task_id), None)
+            if task is None or (brief := arena_group_brief(task, group_name)) is None:
+                return _err("arena_result_unavailable")
+            resolved_binding = _arena_judge_binding(run_dir, group_name, task, brief)
+            if resolved_binding is None:
+                return _err("arena_binding_lost")
+            if binding_sha256 is not None and binding_sha256 != resolved_binding:
+                return _err("arena_invalid_selector")
+        elif binding_sha256 is not None:
+            resolved_binding = binding_sha256
+        else:
+            resolved_binding = resolve_latest_arena_binding(run_dir, group_name)
+        meta = read_arena_snapshot(run_dir, group_name, resolved_binding)
+        if meta["binding_sha256"] != resolved_binding:
+            return _err("arena_result_unavailable")
         return json.dumps({
             "ok": True, "sealed": False, "binding_sha256": meta["binding_sha256"], "candidates": meta["candidates"],
         }, ensure_ascii=False)

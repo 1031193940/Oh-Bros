@@ -34,7 +34,7 @@ from oh_bros.host_family import resolve_host_native_family
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import (
-    _arena_file, _arena_rubric, build_competing_group_blind_pack, pack_manifest_path, parse_competing_group_target,
+    _arena_rubric, arena_pack_ref, arena_ref_binding, build_competing_group_blind_pack, parse_competing_group_target,
 )
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
@@ -1648,25 +1648,16 @@ def prepare_task_operation(
         existing_receipt = _prepare_receipt(existing, created=False)
         if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
             group_name = parse_competing_group_target(stored.review_target)
-            arena_pack = next(
-                (ref for ref in reversed(stored.upstream_refs) if Path(ref).name.startswith(f"blind-arena-{group_name}-")),
-                None,
-            ) if group_name is not None else None
+            arena_pack = arena_pack_ref(stored.upstream_refs, group_name) if group_name is not None else None
             if arena_pack is not None:
                 run_dir = paths.runs_dir / run_id
                 meta_path = run_dir / "arena" / f"{group_name}.meta.json"
-                sidecar = pack_manifest_path(Path(arena_pack))
                 try:
-                    sidecar.lstat()
-                    manifest = json.loads(_arena_file(run_dir, sidecar, 16 << 20))
-                    binding = manifest["arena_binding_sha256"]
-                    if not re.fullmatch(r"[0-9a-f]{64}", binding):
-                        raise ValueError
-                    meta_path = run_dir / "arena" / "snapshots" / binding / "meta.json"
-                except FileNotFoundError:
-                    pass  # Pre-snapshot receipt without a manifest.
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    binding = arena_ref_binding(run_dir, arena_pack)
+                except (OSError, ValueError, RuntimeError):
                     return _err("arena_binding_lost")
+                if binding is not None:
+                    meta_path = run_dir / "arena" / "snapshots" / binding / "meta.json"
                 existing_receipt.update(
                     review_pack_mode="arena", blind_review_pack=arena_pack,
                     arena_meta_ref=str(meta_path),

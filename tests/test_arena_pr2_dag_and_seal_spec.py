@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,10 +12,11 @@ import pytest
 import test_v05_phase1_fpy_pool_spec as phase1
 from oh_bros import mcp_server as mcp
 from oh_bros import runner, task_ops
-from oh_bros.contracts import CredentialStatus, TaskBrief
+from oh_bros.contracts import CredentialStatus, TaskBrief, TaskState
 from oh_bros.quality import blind_review as blind
 from oh_bros.quality.report_parser import ARENA_REVIEW_INSTRUCTIONS, render_worker_prompt
 from oh_bros.storage.artifacts import is_arena_unblind_artifact
+from oh_bros.storage.sqlite_ledger import CLAIMABLE_STATES, TERMINAL_TASK_STATES
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 
 isolated = phase1.isolated
@@ -237,3 +239,132 @@ def test_invalid_existing_pack_never_rebuilt_during_execution(group, lab, worker
     assert result.state.value == "failed" and "continue" in result.observed.failure_detail
     assert not worker.turns
     rebuild.assert_not_called()
+
+
+def _result(run="phase1", name="arch", **selectors):
+    return json.loads(mcp.oh_bros_arena_result(run, name, **selectors))
+
+
+@pytest.mark.parametrize("state", [*TaskState, "unknown", None])
+def test_judge_release_allowlist(state):
+    released = {"succeeded", "needs_decision", "accepted", "cancelled", "findings_logged", "superseded"}
+    assert blind.ARENA_RELEASED_STATES == released
+    assert released.isdisjoint(CLAIMABLE_STATES)
+    assert set(TERMINAL_TASK_STATES) <= released
+    row = {"role": "verify_review", "state": state, "task_id": "j1",
+           "brief_json": json.dumps({"review_target": "competing_group: arch "})}
+    assert blind.arena_pending_judges([row], "arch") == ([] if state in released else ["j1"])
+
+
+def test_unreadable_judge_briefs_preserve_seal_and_order():
+    rows = [
+        {"task_id": str(i), "state": "running", "role": "verify_review", "brief_json": raw}
+        for i, raw in enumerate(("{", "null", '["invalid"]', '{"review_target":42}', "{}",
+                                 '{"review_target":null}', '{"review_target":"integration"}'))
+    ]
+    rows.append(dict(rows[0], task_id="non-judge", role="design"))
+    assert blind.arena_pending_judges(rows, "arch") == ["0", "1", "2", "3", "4"]
+
+
+@pytest.mark.parametrize("state", ["failed", "interrupted"])
+@pytest.mark.parametrize("decision", ["cancel", "supersede"])
+def test_retryable_judge_seals_until_terminal_decision(group, lab, state, decision):
+    pack, _ = _build(lab)
+    tid = phase1.task(lab, "judge", role="verify_review", review_target="competing_group: arch",
+                      upstream_refs=[str(pack.pack_path)])
+    _state(lab, tid, state)
+    assert _result() == {"ok": True, "sealed": True, "pending": [tid]}
+    receipt = json.loads(mcp.oh_bros_decide("phase1", tid, lab.db.get_task(tid)["revision"], decision))
+    assert receipt["ok"], receipt
+    assert _result()["sealed"] is False
+    assert _result(task_id=tid)["binding_sha256"] == pack.arena_binding_sha256
+
+
+def test_historical_results_are_pinned_and_group_sealed(group, lab):
+    def prepare(request):
+        receipt = json.loads(mcp.oh_bros_prepare(
+            "phase1", request, str(lab.repo), "Pick", role="verify_review", review_target=TARGET, background="Cost",
+        ))
+        assert receipt["ok"], receipt
+        meta = _json(Path(receipt["arena_meta_ref"]))
+        return receipt["task_id"], {
+            "ok": True, "sealed": False, "binding_sha256": meta["binding_sha256"], "candidates": meta["candidates"],
+        }
+
+    first, a = prepare("j1")
+    binding = a["binding_sha256"]
+    scored = json.dumps({"observed": {"arena_binding_sha256": binding}})
+    with lab.db._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?", (scored, first))
+    assert _result() == a
+    third = phase1.task(lab, "charlie", agent="charlie", role="design", competing_group="arch")
+    report = phase1.put(group, "charlie.md", "New design")
+    with lab.db._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?",
+                     (json.dumps({"observed": {"report_artifact_ref": str(report)}}), third))
+    second, b = prepare("j2")
+    assert len(a["candidates"]) == 2 and len(b["candidates"]) == 3
+    assert {row["task_id"] for row in b["candidates"]} - {row["task_id"] for row in a["candidates"]} == {third}
+    for selectors in ({}, {"binding_sha256": binding}, {"task_id": first}, {"task_id": "unknown"},
+                      {"binding_sha256": b["binding_sha256"], "task_id": first}):
+        assert _result(**selectors) == {"ok": True, "sealed": True, "pending": [second]}
+    _state(lab, second, "findings_logged")
+    assert _result() == b
+    assert _result(binding_sha256=binding) == _result(task_id=first) == a
+    assert _result(task_id=second) == b
+    assert _result(task_id=first, binding_sha256=binding) == a
+    assert _result(task_id=first, binding_sha256=b["binding_sha256"])["error"] == "arena_invalid_selector"
+
+    bad = {"ok": False, "error": "arena_result_unavailable"}
+    assert _result(binding_sha256="0" * 64) == _result(task_id=third) == bad
+    foreign = group.parent / "foreign" / "arena" / "snapshots" / binding
+    snapshot = group / "arena" / "snapshots" / binding
+    shutil.copytree(snapshot, foreign)
+    for scope in ({"name": "other"}, {"run": "foreign"}):
+        assert _result(**scope, task_id=first) == _result(**scope, binding_sha256=binding) == bad
+
+    # A scored binding wins even if the judge's current refs point at a newer pack.
+    with lab.db._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET brief_json=(SELECT brief_json FROM tasks WHERE task_id=?) WHERE task_id=?",
+                     (second, first))
+    pointer = group / "arena" / "arch.meta.json"
+    original = pointer.read_bytes()
+    pointer.write_bytes(b"{}")
+    assert _result() == bad
+    assert _result(task_id=first) == _result(binding_sha256=binding) == a
+    pointer.write_bytes(original)
+    next((snapshot / "bodies").glob("*.bin")).write_bytes(b"tampered")
+    assert _result(binding_sha256=binding) == _result(task_id=first) == bad
+    assert _result() == b
+
+
+def test_invalid_selectors_precede_seal(group, lab):
+    phase1.task(lab, "pending", role="verify_review", review_target=TARGET)
+    for key, values in (
+        ("binding_sha256", ["", 123, "a" * 63, "A" * 64, "g" * 64, "a" * 64 + "\n"]),
+        ("task_id", ["", " ", 123]),
+    ):
+        for value in values:
+            assert _result(**{key: value}) == {"ok": False, "error": "arena_invalid_selector"}
+
+
+def test_judge_ref_uses_last_matching_manifest_or_fails_closed(group, lab):
+    pack, _ = _build(lab)
+    other, _ = _build(lab, "new")
+    tid = phase1.task(lab, "judge", role="verify_review", review_target=TARGET, upstream_refs=[
+        str(other.pack_path), str(pack.pack_path), str(group / "reviews" / "blind-arena-other-1.md"),
+    ])
+    _state(lab, tid, "succeeded")
+    assert _result(task_id=tid)["binding_sha256"] == pack.arena_binding_sha256
+    legacy = group / "reviews" / "blind-arena-arch-legacy.md"
+    assert blind.arena_ref_binding(group, legacy) is None
+    old = phase1.task(lab, "old", role="verify_review", review_target=TARGET, upstream_refs=[str(legacy)])
+    _state(lab, old, "succeeded")
+    assert _result(task_id=old) == {"ok": False, "error": "arena_binding_lost"}
+    entry = f'"arena_binding_sha256":"{pack.arena_binding_sha256}"'
+    for content in ("{}", '{"arena_binding_sha256":42}', '{"arena_binding_sha256":"bad"}', f"{{{entry},{entry}}}"):
+        pack.manifest_path.write_bytes(content.encode())
+        with pytest.raises(ValueError, match="^arena_binding_lost$"):
+            blind.arena_ref_binding(group, pack.pack_path)
+        assert _result(task_id=tid) == {"ok": False, "error": "arena_binding_lost"}
+    assert _result()["binding_sha256"] == other.arena_binding_sha256
