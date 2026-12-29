@@ -8,6 +8,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -957,7 +958,7 @@ def _exclusive_publish_lock(lock_path: Path, *, timeout_s: float = 2.0) -> Itera
 
 @dataclass
 class PreparedWorkspace:
-    mode: str  # git_worktree | dir_snapshot | direct
+    mode: str  # git_worktree | dir_snapshot | direct | arena_view
     work_dir: Path
     project_root: Path
     base_commit: str | None = None
@@ -2658,6 +2659,14 @@ def observe_workspace_changes(
 ) -> WorkspaceObservation:
     """Compute observed diff, untracked files, HEAD tampering, reparse escapes, and scope violations."""
     obs = WorkspaceObservation()
+    if ws.mode == "arena_view":
+        from oh_bros.quality.arena_delivery import verify_arena_view
+
+        root = ws.work_dir.parent
+        if ws.readonly_manifest != root / "arena_view.json" or not re.fullmatch(r"a[1-9][0-9]*", root.name):
+            raise WorkspaceSnapshotError("Invalid arena workspace")
+        verify_arena_view(run_dir=root.parents[2], task_id=root.parent.name, attempt=int(root.name[1:]), view=ws.work_dir)
+        return obs
     if ws.mode == "direct":
         # Direct read-only workspaces point at the live project_root: never walk or hash the entire tree.
         return obs
@@ -2875,6 +2884,12 @@ def verify_readonly_integration_view(
 def cleanup_workspace(ws: PreparedWorkspace) -> None:
     """Safely remove disposable worktrees or snapshots (never deletes a `direct` or live project root)."""
     if ws.mode == "direct" or _same_or_contains_root(ws.work_dir, ws.project_root):
+        return
+    if ws.mode == "arena_view":
+        from oh_bros.quality.arena_delivery import cleanup_arena_view
+
+        if ws.disposable and ws.readonly_manifest is not None:
+            cleanup_arena_view(ws.readonly_manifest.parent.parent, ws.work_dir)
         return
     if ws.readonly_manifest is not None:
         if (ws.work_dir.parent == ws.readonly_manifest.parent and ws.work_dir.name.startswith("readonly-")

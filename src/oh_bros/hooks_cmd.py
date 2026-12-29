@@ -3632,6 +3632,7 @@ def _prompt_mentions_worktree(prompt: str, worktree_path: str) -> bool:
 def _check_readonly_dispatch(
     row: dict[str, Any], *, args: dict[str, Any], target: dict[str, Any], prompt: str, runs_dir: Path,
 ) -> str | None:
+    from oh_bros.quality.arena_delivery import read_workspace_record, verify_arena_view
     from oh_bros.workspace.isolation import verify_readonly_integration_view
 
     work = str(row.get("worktree_path") or "")
@@ -3650,17 +3651,21 @@ def _check_readonly_dispatch(
                 if not isinstance(value, str) or ".." in Path(value).parts or Path(value) != Path(work):
                     return f"Read-only dispatch {key} differs from the bound view."
     try:
-        binding = verify_readonly_integration_view(
-            run_dir=runs_dir / row["run_id"], task_id=row["task_id"],
-            attempt=int(row["attempt"]) + int(row["state"] == "prepared"), project_root=Path(row["project_root"]),
-            source=Path(row["integration_worktree"] or ""), integration_seq=int(row["integration_seq"]), view=Path(work),
-        )
-        meta = runs_dir / row["run_id"] / "tasks" / row["task_id"] / "native_workspace.json"
+        run_dir = runs_dir / row["run_id"]
+        meta = run_dir / "tasks" / row["task_id"] / "native_workspace.json"
         attempt = int(row["attempt"]) + int(row["state"] == "prepared")
-        if _is_symlink_or_reparse(meta) or json.loads(meta.read_bytes()) != dict(binding, attempt=attempt, readonly=True):
+        record = read_workspace_record(run_dir, meta)
+        if record.get("view_kind") == "arena" or row.get("arena_review"):
+            binding = verify_arena_view(run_dir=run_dir, task_id=row["task_id"], attempt=attempt, view=Path(work))
+        else:
+            binding = verify_readonly_integration_view(
+                run_dir=run_dir, task_id=row["task_id"], attempt=attempt, project_root=Path(row["project_root"]),
+                source=Path(row["integration_worktree"] or ""), integration_seq=int(row["integration_seq"]), view=Path(work),
+            )
+        if record != dict(binding, attempt=attempt, readonly=True):
             return "Native read-only workspace metadata changed; re-prepare the task."
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-        return f"Stale or unavailable read-only integration view; re-prepare the task: {exc}"
+        return f"Stale or unavailable read-only view; re-prepare the task: {exc}"
     return None
 
 
@@ -3723,7 +3728,16 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
             where, params = _run_filter(conn, workspace_root, purpose="bind")
             for row in conn.execute(query + f" AND {where}", (*all_tids, *params)):
                 info = dict(row)
-                if info.get("integration_worktree") and (info.get("task_access") == "read_only" or not has_access):
+                if info.get("brief_json"):
+                    with suppress(TypeError, ValueError):
+                        data = json.loads(info["brief_json"])
+                        info["arena_review"] = (
+                            isinstance(data, dict) and data.get("role") == "verify_review" and not data.get("files")
+                            and str(data.get("review_target")).startswith("competing_group:")
+                        )
+                if info.get("arena_review"):
+                    info["needs_read_view"] = True
+                elif info.get("integration_worktree") and (info.get("task_access") == "read_only" or not has_access):
                     info["integration_seq"] = conn.execute(
                         "SELECT COALESCE(MAX(seq), 0) FROM integration_log WHERE run_id = ? AND status = 'merged'",
                         (info["run_id"],),
@@ -4250,12 +4264,21 @@ def _active_native_review_tasks(
             conditions.append("tasks.task_id = ?")
             parameters.append(task_id)
         where, params = _run_filter(conn, workspace_root, purpose="bind")
+        if (workspace_root and not _scope.get().card and Path(workspace_root).name.startswith("arena-view-")
+                and {"worktree_path", "brief_json"} <= task_cols):
+            # A judge may report its private cwd as the workspace root. Retain the
+            # owner predicate and require this exact task view instead of the project.
+            where, params = _run_filter(conn, None, purpose="bind", exact=True)
+            conditions.extend(["normalize_root(COALESCE(tasks.worktree_path,'')) = ?", "review_target LIKE 'competing_group:%'"])
+            parameters.append(workspace_root)
         conditions.append(where)
         parameters.extend(params)
-        extra = ""
+        extra = ", tasks.worktree_path" if "worktree_path" in task_cols else ", NULL AS worktree_path"
+        extra += (", CASE WHEN json_valid(tasks.brief_json) THEN json_extract(tasks.brief_json, '$.review_target') END AS review_target"
+                  if "brief_json" in task_cols else ", NULL AS review_target")
         if _scope.get().card:
             # A review can only name a target task from its own Run.
-            extra = """, runs.integration_worktree,
+            extra += """, runs.integration_worktree,
                 (SELECT target.worktree_path FROM tasks target
                  WHERE target.run_id = tasks.run_id
                    AND target.task_id = json_extract(tasks.brief_json, '$.review_target')) AS target_worktree"""
@@ -4310,7 +4333,16 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
             or _TASK_ID_RE.fullmatch(task_id) is None
         ):
             continue
-        if _scope.get().card:
+        attempt_num = attempt if state == "running" else attempt + 1
+        work = Path(row.get("worktree_path") or "")
+        if work.name.startswith("arena-view-") or str(row.get("review_target")).startswith("competing_group:"):
+            from oh_bros.quality.arena_delivery import arena_read_path
+
+            entry = arena_read_path(run_dir=paths.runs_dir / run_id, task_id=task_id, attempt=attempt_num, view=work, raw=raw_path)
+            if entry is None:
+                continue
+            recorded_path = str(entry)
+        elif _scope.get().card:
             cwd = Path(row["project_root"])
             roots = (row["project_root"], row["integration_worktree"], row["target_worktree"],
                      str(paths.runs_dir / run_id / "reviews"))
@@ -4327,7 +4359,6 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
         line = json.dumps(
             {"ts": _utc_now_iso(), "tool": tool_name, "path": recorded_path}, ensure_ascii=False
         ) + "\n"
-        attempt_num = attempt if state == "running" else attempt + 1
         log_dir = paths.runs_dir / run_id / "tasks" / task_id / f"a{attempt_num}"
         log_path = log_dir / HOST_READ_FILES_NAME
         if _has_reparse_or_symlink_ancestor(log_path, stop_at=paths.runs_dir):

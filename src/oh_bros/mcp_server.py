@@ -140,6 +140,7 @@ from oh_bros.hooks_cmd import load_host_read_files
 from oh_bros.native_verify import prepare_native_write_workspace, verify_native_write_submission
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
+from oh_bros.quality.arena_delivery import is_arena_review, resolve_bound_arena_pack
 from oh_bros.quality.blind_review import (
     ReviewPlan,
     _arena_rubric,
@@ -3278,12 +3279,29 @@ def oh_bros_report_submit(
             revision=task_row["revision"],
         )
 
+    arena_meta: dict[str, str] = {}
+    if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
+        _, arena_meta = resolve_bound_arena_pack(
+            brief.upstream_refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths,
+        )
+    # Older direct ledger submissions have no workspace grant. Preserve their static
+    # evidence path only when there is no trace of a managed preparation.
+    legacy_arena = (
+        is_arena_review(brief) and task_row["state"] == "prepared" and not brief.depends_on
+        and not task_row.get("worktree_path") and not task_row.get("prompt_path")
+        and not (report_file.parent.parent / "native_workspace.json").exists()
+        and not (report_file.parent.parent / "triage.json").exists()
+        and not (report_file.parent / "arena_view.json").exists()
+    )
     pre_submit_seq: int | None = None
     try:
-        read_binding = native_verify.verify_native_read_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
+        read_binding = {} if legacy_arena else native_verify.verify_native_read_workspace(
+            task_row, run_row, brief, ledger=ledger, paths=paths, arena_meta=arena_meta,
+        )
     except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
         return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=task_id, reprepare_required=True)
-    if read_binding:
+    integration_read = read_binding.get("view_kind", "integration") == "integration" and "integration_seq" in read_binding
+    if integration_read:
         pre_submit_seq = read_binding["integration_seq"]
     fresh_base = ""
     # A direct `prepared -> succeeded` submit on a write task whose upstream write dependency has
@@ -3370,11 +3388,6 @@ def oh_bros_report_submit(
     if brief.role == TaskRole.VERIFY_REVIEW:
         group_name = parse_competing_group_target(brief.review_target)
         if group_name is not None:
-            # Bind only to the prepared anonymous pack. A rebuild could change the candidates or order.
-            _, arena_meta = runner._select_blind_review_pack(
-                [Path(ref) for ref in brief.upstream_refs], run_id=run_id, run_dir=run_dir,
-                brief=brief, ledger=ledger, paths=paths,
-            )
             observed.review_target = brief.review_target
             observed.spec_digest = arena_meta.get("spec_digest", "")
             observed.diff_sha256 = arena_meta.get("diff_sha256", "")
@@ -3601,7 +3614,7 @@ def oh_bros_report_submit(
                 expected_integration_seq=pre_submit_seq,
             )
         )
-    if read_binding:
+    if integration_read:
         submit_kwargs["expected_integration_seq"] = pre_submit_seq
     phase_timings_persisted = "phase_timings" in submit_kwargs
     try:
@@ -4299,7 +4312,8 @@ def oh_bros_native_ack(
             run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers,
             lease_ttl_s=max(int(brief.timeout_s * 2), 3600) if brief is not None else 3600,
             lease_token=lease_token, expected_attempt=expected_attempt, expected_revision=expected_revision,
-            **({"expected_integration_seq": read_binding["integration_seq"]} if read_binding else {}),
+            **({"expected_integration_seq": read_binding["integration_seq"]}
+               if read_binding.get("view_kind", "integration") == "integration" and "integration_seq" in read_binding else {}),
         )
     except (ConflictError, KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))

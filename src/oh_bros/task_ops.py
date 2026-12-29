@@ -33,9 +33,8 @@ from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_dig
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
-from oh_bros.quality.blind_review import (
-    _arena_rubric, arena_pack_ref, arena_ref_binding, build_competing_group_blind_pack, parse_competing_group_target,
-)
+from oh_bros.quality.arena_delivery import is_arena_review, resolve_bound_arena_pack
+from oh_bros.quality.blind_review import _arena_rubric, build_competing_group_blind_pack, parse_competing_group_target
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
     _has_link_in_ancestors, build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
@@ -287,7 +286,9 @@ def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {"exec_command": None, "native_invocation_hint": f"[oh-bros task={tid}]"}
     if row.get("worktree_path"):
         fields["worktree_path"] = row["worktree_path"]
-    fields.update({key: row[key] for key in ("integration_seq", "state_digest") if key in row})
+    fields.update({key: row[key] for key in (
+        "integration_seq", "state_digest", "view_kind", "view_id", "delivery_id", "pack_sha256",
+    ) if key in row})
     return fields
 
 
@@ -304,6 +305,43 @@ def _prepare_receipt(row: dict[str, Any], *, created: bool) -> dict[str, Any]:
                       "credentials to `oh_bros_report_submit`, or ack first and submit with the ack credentials." if native else
                       f"Run `{dispatch['exec_command']}` via background run_command."),
     }
+
+
+def _replay_dispatch_receipt(
+    existing: dict[str, Any], stored: TaskBrief, bound_run: dict[str, Any] | None, *, ledger: Ledger, paths: OhBrosPaths,
+) -> dict[str, Any] | str:
+    """Validate a stored grant both on lookup and after a concurrent prepare won the insert."""
+    run_id = existing["run_id"]
+    arena_meta = None
+    arena_pack = None
+    if stored.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(stored.review_target) is not None:
+        arena_pack, arena_meta = resolve_bound_arena_pack(
+            stored.upstream_refs, run_id=run_id, run_dir=paths.runs_dir / run_id, brief=stored, ledger=ledger, paths=paths,
+        )
+        if arena_pack is None:
+            return _err("arena_binding_lost")
+    if (existing["agent_id"].startswith("native:") and existing["state"] in ("prepared", "running")
+            and bound_run and stored.access == AccessMode.READ_ONLY):
+        try:
+            existing.update(verify_native_read_workspace(
+                existing, bound_run, stored, ledger=ledger, paths=paths, arena_meta=arena_meta,
+            ))
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=existing["task_id"])
+    existing_receipt = _prepare_receipt(existing, created=False)
+    if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
+        if arena_pack is not None and arena_meta:
+            binding = arena_meta["arena_binding_sha256"]
+            meta_path = paths.runs_dir / run_id / "arena" / "snapshots" / binding / "meta.json"
+            existing_receipt.update(
+                review_pack_mode="arena", blind_review_pack=str(arena_pack),
+                arena_meta_ref=str(meta_path),
+            )
+        else:
+            existing_receipt["review_pack_mode"] = (
+                "delta" if any("blind-delta-" in str(ref) for ref in stored.upstream_refs) else "full"
+            )
+    return existing_receipt
 
 
 def _tool_budget_source(row: dict[str, Any]) -> str:
@@ -1146,7 +1184,7 @@ def _cap_dispatch_receipt(
         return cap({k: v for k, v in response.items() if k in (
             "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
             "exec_command", "worktree_path", "integration_seq", "state_digest", "native_invocation_hint", "lease_token", "expected_attempt",
-            "expected_revision", "stale_base_warning",
+            "expected_revision", "stale_base_warning", "view_kind", "view_id", "delivery_id", "pack_sha256",
         )})
     return serialized
 
@@ -1639,33 +1677,9 @@ def prepare_task_operation(
                 task_id=existing["task_id"],
                 revision=existing["revision"],
             )
-        if (existing["agent_id"].startswith("native:") and existing["state"] in ("prepared", "running")
-                and bound_run and stored.access == AccessMode.READ_ONLY):
-            try:
-                existing.update(verify_native_read_workspace(existing, bound_run, stored, ledger=ledger, paths=paths))
-            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-                return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=existing["task_id"])
-        existing_receipt = _prepare_receipt(existing, created=False)
-        if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
-            group_name = parse_competing_group_target(stored.review_target)
-            arena_pack = arena_pack_ref(stored.upstream_refs, group_name) if group_name is not None else None
-            if arena_pack is not None:
-                run_dir = paths.runs_dir / run_id
-                meta_path = run_dir / "arena" / f"{group_name}.meta.json"
-                try:
-                    binding = arena_ref_binding(run_dir, arena_pack)
-                except (OSError, ValueError, RuntimeError):
-                    return _err("arena_binding_lost")
-                if binding is not None:
-                    meta_path = run_dir / "arena" / "snapshots" / binding / "meta.json"
-                existing_receipt.update(
-                    review_pack_mode="arena", blind_review_pack=arena_pack,
-                    arena_meta_ref=str(meta_path),
-                )
-            else:
-                existing_receipt["review_pack_mode"] = (
-                    "delta" if any("blind-delta-" in str(ref) for ref in stored.upstream_refs) else "full"
-                )
+        existing_receipt = _replay_dispatch_receipt(existing, stored, bound_run, ledger=ledger, paths=paths)
+        if isinstance(existing_receipt, str):
+            return existing_receipt
         existing_receipt.update(
             compute_task_risk_meta(
                 existing,
@@ -1937,8 +1951,10 @@ def prepare_task_operation(
                 provider_channel=meta["channel"],
                 account_fingerprint=meta["account"],
                 tier=meta["tier"],
-                _native_tasks_dir=(paths.runs_dir / run_id / "tasks"
-                                   if chosen.agent_id == "native:self" and access_enum == AccessMode.WRITE else None),
+                _native_tasks_dir=(paths.runs_dir / run_id / "tasks" if (
+                    (chosen.agent_id == "native:self" and access_enum == AccessMode.WRITE)
+                    or (chosen.agent_id.startswith("native:") and is_arena_review(brief))
+                ) else None),
             ),
         )
     except ScopeConflictError as exc:
@@ -1980,7 +1996,11 @@ def prepare_task_operation(
                 task_id=task_row["task_id"],
                 revision=task_row["revision"],
             )
-        replay_receipt = _prepare_receipt(task_row, created=False)
+        replay_receipt = _replay_dispatch_receipt(
+            task_row, TaskBrief.model_validate_json(task_row["brief_json"]), ledger.get_run(run_id), ledger=ledger, paths=paths,
+        )
+        if isinstance(replay_receipt, str):
+            return replay_receipt
         replay_receipt.update(
             compute_task_risk_meta(
                 task_row,
@@ -2070,7 +2090,7 @@ def prepare_task_operation(
     credentials = _native_credentials(task_row)
     if task_row["agent_id"].startswith("native:") and (
         (task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE)
-        or (brief.access == AccessMode.READ_ONLY and brief.depends_on)
+        or (brief.access == AccessMode.READ_ONLY and (brief.depends_on or is_arena_review(brief)))
     ):
         try:
             run_row = ledger.get_run(run_id)
@@ -3808,7 +3828,9 @@ def decide_task_operation(
                     return _err(f"Native workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
         elif brief.access == AccessMode.READ_ONLY and run_row is not None:
             try:
-                updated = native_verify.prepare_native_read_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
+                updated = native_verify.prepare_native_read_workspace(
+                    updated, run_row, new_brief or brief, ledger=ledger, paths=paths,
+                )
             except (sqlite3.Error, ValueError, OSError, RuntimeError) as exc:
                 return _err(f"Native read workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
         response.update(_dispatch_fields(updated))

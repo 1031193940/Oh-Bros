@@ -28,6 +28,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -144,6 +145,9 @@ from oh_bros.execution.sandbox_policy import (
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.quality.arena_delivery import (
+    allocate_arena_view, cleanup_arena_view, is_arena_review, resolve_bound_arena_pack, verify_arena_view,
+)
 from oh_bros.quality.baseline import (
     TIMEOUT_EXIT_CODE,
     compute_frozen_dir_digest,
@@ -3429,6 +3433,7 @@ def _select_arena_pack(
     if any(manifest.get(key) != {} for key in ("approved_checks", "approved_check_specs")):
         return None, {}
     if manifest.get("integration_state_id") == meta.get("integration_state_id") == "":
+        meta["pack_sha256"] = digest
         return ref, meta
     return None, {}
 
@@ -3447,16 +3452,12 @@ def _select_blind_review_pack(
         return None, {}
     target = str(brief.review_target)
     group_name = parse_competing_group_target(target)
+    if group_name is not None:
+        return resolve_bound_arena_pack(refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths)
     try:
         get_run = getattr(ledger, "get_run", None)
         run_row = get_run(run_id) if callable(get_run) else None
         intent_revision, effective_hash = _run_intent_binding(run_row if isinstance(run_row, Mapping) else None)
-        if group_name is not None:
-            return _select_arena_pack(
-                refs, run_dir, target, group_name,
-                intent_revision=intent_revision, effective_objective_sha256=effective_hash,
-                live_rubric_sha256=hashlib.sha256(_arena_rubric(brief).encode()).hexdigest(),
-            )
         expected_state, expected_spec = _live_review_target_state(
             run_id=run_id, target=target, ledger=ledger, paths=paths
         )
@@ -4616,7 +4617,31 @@ def _run_claimed_attempt(
     elif reuse_dir is not None and (not reuse_dir.exists() or _is_selfcheck_worktree_active(reuse_dir, paths=paths)):
         # A new workspace must still go through carry verification even if a stale path was recorded.
         reuse_dir = None
-    is_git, toplevel, head_commit = detect_git_repo(project_root)
+    arena_only = is_arena_review(brief)
+    refs = [Path(ref) for ref in brief.upstream_refs]
+    review_meta: dict[str, str] = {}
+    pack_ref: Path | None = None
+    arena_source = None
+    group_name = parse_competing_group_target(brief.review_target) if brief.role == TaskRole.VERIFY_REVIEW else None
+    if group_name is not None:
+        if not any(ref.name.startswith(f"blind-arena-{group_name}-") for ref in refs):
+            # Legacy CLI tasks without a prepared reference may create their first pack.
+            arena_pack, _ = build_competing_group_blind_pack(
+                run_id, group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(brief),
+            )
+            refs.append(arena_pack.pack_path)
+        pack_ref, review_meta = resolve_bound_arena_pack(
+            refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths,
+        )
+        if pack_ref is None:
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(project_root), exit_code=1,
+                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.TOOL_DEGRADED,
+                failure_detail="arena_binding_lost: use continue to re-bind the review pack.", **common_obs,
+            )
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
+        arena_source, frozen = arena_prompt_source(run_dir, review_meta["arena_binding_sha256"])
+    is_git, toplevel, head_commit = (False, None, None) if arena_only else detect_git_repo(project_root)
     host_root = toplevel or project_root
     base_commit = run_row.get("base_commit") or head_commit
 
@@ -4628,7 +4653,13 @@ def _run_claimed_attempt(
     phase_state["_wt_start"] = wt_start
     wt_span = phase_span("worktree", wt_start, phase_state.get("queue_span_id"), ("queue_wait",))
     pooled = None
-    if reuse_dir and reuse_dir.exists():
+    if arena_only:
+        ws = allocate_arena_view(
+            run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
+            pack_sha256=review_meta["pack_sha256"], delivery_id=secrets.token_hex(16),
+        )
+        attempt_cleanup.callback(cleanup_arena_view, task_dir, ws.work_dir)
+    elif reuse_dir and reuse_dir.exists():
         wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
         if requires_write_takeover:
             pooled = _resolve_pool_bucket_for_slot(reuse_dir, paths=paths)
@@ -4988,7 +5019,7 @@ def _run_claimed_attempt(
     staged_ac: Path | None = None
 
     def _observe_workspace() -> WorkspaceObservation:
-        if ws.readonly_manifest is not None:
+        if ws.mode != "arena_view" and ws.readonly_manifest is not None:
             fresh = ledger.get_run(task_row["run_id"]) or {}
             seq = ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
             try:
@@ -5037,7 +5068,7 @@ def _run_claimed_attempt(
         if ws is not None and ws.mode != "direct" and not is_read_only and not lease_lost.is_set():
             if portal_violations(ws.work_dir, scrub=True):
                 poisoned_workspace = True
-        if ws is not None and ws.disposable and ws.mode != "direct":
+        if ws is not None and ws.disposable and ws.mode not in ("direct", "arena_view"):
             if ws.mode == "git_worktree" and ws.base_commit:
                 pool.release(
                     repo_root=ws.project_root,
@@ -5256,7 +5287,7 @@ def _run_claimed_attempt(
 
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
         freeze_dir: Path | None = None
-        if ws.mode != "direct":
+        if ws.mode not in ("direct", "arena_view"):
             with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{task_row['run_id']}.sqlite"):
                 freeze_dir = freeze_test_paths(
                     source_root=ws.work_dir,
@@ -5389,37 +5420,14 @@ def _run_claimed_attempt(
                 f"{extra_inst}\n\nNote: Shell tools are disabled in this native sandbox; complete edits using file tools "
                 "directly — Oh-Bros Hub will run verification checks independently."
             ).strip()
-        refs = [Path(ref) for ref in brief.upstream_refs]
-        review_meta: dict[str, str] = {}
-        pack_ref = None
-        arena_source = None
         staged_ac = None
         ac_body: str | None = None
         if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
-            pack_ref, review_meta = _select_blind_review_pack(
-                refs,
-                run_id=task_row["run_id"],
-                run_dir=run_dir,
-                brief=brief,
-                ledger=ledger,
-                paths=paths,
-            )
-            group_name = parse_competing_group_target(brief.review_target)
-            if pack_ref is None and group_name is not None:
-                if any(ref.name.startswith(f"blind-arena-{group_name}-") for ref in refs):
-                    obs = _observed(
-                        agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=1,
-                        duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.TOOL_DEGRADED,
-                        failure_detail="arena_binding_lost: use continue to re-bind the review pack.", **common_obs,
-                    )
-                    return finish_attempt(state=TaskState.FAILED, obs=obs)
-                arena_pack, _ = build_competing_group_blind_pack(
-                    task_row["run_id"], group_name=group_name, ledger=ledger, paths=paths, rubric=_arena_rubric(brief),
+            if group_name is None:
+                pack_ref, review_meta = _select_blind_review_pack(
+                    refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths,
                 )
-                pack_ref = arena_pack.pack_path
-                review_meta = parse_blind_review_pack_metadata(pack_ref)
-            if group_name is not None:
-                arena_source, frozen = arena_prompt_source(run_dir, review_meta["arena_binding_sha256"])
+            else:
                 renderer = partial(
                     renderer, is_blind_review=True, run_id=run_id,
                     identity_redactor=arena_identity_redactor(frozen["tokens"], frozen["literals"]),
@@ -5644,7 +5652,7 @@ def _run_claimed_attempt(
                 if arena_source is not None or rp.is_file():
                     if rp == pack_ref:
                         # Prompt view only: the on-disk pack + manifest stay byte-identical for replay.
-                        if review_meta.get("spec_truncated") == "true":
+                        if arena_source is None and review_meta.get("spec_truncated") == "true":
                             ac_body = verified_ac_body(rp, review_meta, run_id=str(task_row["run_id"]))
                             if (ac_body is not None and ws.disposable and "code_read" in agent.capabilities
                                     and not isinstance(adapter, GenericCLIAdapter)):
@@ -6336,7 +6344,12 @@ def _run_claimed_attempt(
                     f"Task '{task_id}' aborted after channel lease wait; unmet dependencies "
                     f"(must be accepted and integrated first): {post_chan_unmet}"
                 )
-            if brief.depends_on:
+            if ws.mode == "arena_view":
+                try:
+                    verify_arena_view(run_dir=run_dir, task_id=task_id, attempt=attempt, view=ws.work_dir)
+                except WorkspaceSnapshotError as exc:
+                    return _abort_after_channel_wait(f"Stale arena view: {exc}")
+            elif brief.depends_on:
                 fresh_run_row = ledger.get_run(task_row["run_id"]) or run_row
                 if ws.mode == "git_worktree":
                     git_root = toplevel or ws.project_root
