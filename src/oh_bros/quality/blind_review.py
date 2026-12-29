@@ -3716,6 +3716,13 @@ def _read_arena_report(run_dir: Path, report_ref: str, *, max_bytes: int | None 
         run_dir, run_dir.resolve(), relative.as_posix(), require_single_link=True, max_bytes=max_bytes,
     )
     if data is None:
+        if relative.name == "report.md" and ".." not in relative.parts:
+            try:
+                (run_dir / relative).lstat()
+            except FileNotFoundError:
+                raise ValueError("candidate_report_pending") from None
+            except OSError:
+                pass
         raise ValueError("Missing, unreadable or unsafe candidate report_artifact_ref.")
     return data
 
@@ -3749,7 +3756,12 @@ def render_arena_mode_p_prompt(
             break
         digest.update(body[end:end+1])
         start = end + 1
-    lines = ["# Blind Review Pack", _anonymous_reports_header(catalog), "", body[:end].decode(), "", "## Anonymous previews"]
+    lines = ["# Blind Review Pack", _anonymous_reports_header(catalog), "", body[:end].decode(), ""]
+    if plan.mode == "unavailable":
+        for label in labels:
+            lines.extend([f"## {label}", "Report unavailable.", ""])
+        return "\n".join([*lines, "Return an unverified verdict."])
+    lines.append("## Anonymous previews")
     for label in labels:
         lines.extend([f"### {label}", previews[label], ""])
     lines.extend(["## Full reports", "Read each file in order with Read, using only its path. "
@@ -3927,6 +3939,69 @@ def read_arena_snapshot(
     return meta
 
 
+def _arena_candidates(ledger: Ledger, run_id: str, group_name: str) -> list[dict[str, Any]]:
+    return sorted(
+        (task for task in ledger.list_tasks(run_id)
+         if str(task.get("competing_group") or "").strip() == group_name and task.get("state") == "succeeded"),
+        key=lambda task: task["task_id"],
+    )
+
+
+def _candidate_report(task: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    result = task.get("result_json")
+    if isinstance(result, str):
+        result = json.loads(result)
+    observed = result.get("observed") if isinstance(result, dict) else None
+    report_ref = observed.get("report_artifact_ref") if isinstance(observed, dict) else None
+    if not isinstance(observed, dict) or not isinstance(report_ref, str) or not report_ref.strip():
+        raise ValueError("Missing candidate report_artifact_ref.")
+    return observed, report_ref
+
+
+def live_candidate_set_sha256(ledger: Ledger, run_dir: Path, snapshot: Mapping[str, Any]) -> str:
+    """Hash current reports in the sealed label order, including membership and attempt changes."""
+    tasks = _arena_candidates(ledger, run_dir.name, snapshot["competing_group"])
+    live = {task["task_id"]: task for task in tasks}
+    order = [row["task_id"] for row in snapshot["candidates"]]
+    if set(order) != live.keys() or len(order) != len(tasks):
+        return ""
+    limit = load_context_budget_config().worker.pack_stream_hard_bytes
+    rows = []
+    for tid in order:
+        task = live[tid]
+        _, ref = _candidate_report(task)
+        data = _read_arena_report(run_dir, ref, max_bytes=limit)
+        rows.append({"task_id": tid, "attempt": int(task.get("attempt") or 0),
+                     "report_sha256": hashlib.sha256(data).hexdigest()})
+    return _arena_digest(rows)
+
+
+def mark_arena_snapshots_superseded(run_dir: Path, task_id: str, *, attempt: int, at: str) -> None:
+    """After a successful continue CAS, invalidate only snapshots of the previous attempts."""
+    root = run_dir / "arena" / "snapshots"
+    if any(_is_link_fail_closed(path) for path in (run_dir, root.parent, root)) or not root.is_dir():
+        return
+    for directory in root.iterdir():
+        if not is_arena_binding(directory.name) or _is_link_fail_closed(directory):
+            continue
+        marker = directory / "superseded.json"
+        if marker.exists():
+            continue
+        try:
+            (_, _manifest), meta = arena_prompt_source(run_dir, directory.name)
+            if not any(row["task_id"] == task_id and int(row["attempt"]) <= attempt for row in meta["candidates"]):
+                continue
+        except (KeyError, TypeError, ValueError, OSError):
+            continue  # An unreadable or invalid snapshot already fails the evidence gate.
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            staged = Path(staging) / marker.name
+            write_text_atomic(staged, _arena_json({"superseded_by_task_id": task_id, "at": at}))
+            try:
+                os.link(staged, marker)
+            except FileExistsError:
+                pass  # A concurrent continue already published the immutable marker.
+
+
 def build_competing_group_blind_pack(
     run_id: str, *, group_name: str, ledger: Ledger, paths: OhBrosPaths | None = None,
     rubric: str = "", seed: str | None = None, max_total_chars: int | None = None,
@@ -3937,11 +4012,7 @@ def build_competing_group_blind_pack(
     run = ledger.get_run(run_id)
     if run is None:
         raise KeyError(f"Run '{run_id}' not found.")
-    candidates = sorted(
-        (task for task in ledger.list_tasks(run_id)
-         if str(task.get("competing_group") or "").strip() == group_name and task.get("state") == "succeeded"),
-        key=lambda task: task["task_id"],
-    )
+    candidates = _arena_candidates(ledger, run_id, group_name)
     if len(candidates) < 2:
         raise ValueError(
             f"Competing group '{group_name}' requires at least 2 succeeded candidates (found {len(candidates)})."
@@ -3964,13 +4035,7 @@ def build_competing_group_blind_pack(
     mapping: list[dict[str, Any]] = []
     keys = ("task_id", "agent_id", "family", "model", "provider_channel")
     for index, task in enumerate(candidates):
-        result = task.get("result_json")
-        if isinstance(result, str):
-            result = json.loads(result)
-        observed = result.get("observed") if isinstance(result, dict) else None
-        report_ref = observed.get("report_artifact_ref") if isinstance(observed, dict) else None
-        if not isinstance(observed, dict) or not isinstance(report_ref, str) or not report_ref.strip():
-            raise ValueError("Missing candidate report_artifact_ref.")
+        observed, report_ref = _candidate_report(task)
         for source in (task, observed):
             identities.update(str(source.get(key) or "").strip() for key in (*keys, "provider"))
         label = chr(ord("A") + index) if index < 26 else str(index + 1)

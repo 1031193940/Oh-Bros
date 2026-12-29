@@ -13,7 +13,10 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from oh_bros.contracts import AccessMode, NormalizedEvent, TaskBrief, TaskRole
+from oh_bros.contracts import (
+    AccessMode, EffectiveContextPolicy, NormalizedEvent, TaskBrief, TaskRole, WorkerContextBudgetConfig,
+)
+from oh_bros.execution.tool_budget import ToolBudgetPlan, ToolBudgetSimStep, simulate_tool_budget_sequence
 from oh_bros.paths import OhBrosPaths
 from oh_bros.quality.blind_review import _arena_file, _arena_rubric, _run_intent_binding, parse_competing_group_target
 from oh_bros.quality.review_pack_meta import _reject_duplicate_json_keys
@@ -256,6 +259,8 @@ class ArenaDeliveryPlan:
     binding_sha256: str = ""
     candidates: Mapping[str, tuple[int, str]] = field(default_factory=dict)
     inline_verified: bool = False
+    admission_reason: str = ""
+    window_source: str = ""
 
     @property
     def attempt_key(self) -> tuple[str, str, int]:
@@ -386,8 +391,59 @@ def build_symmetric_arena_preview(bodies: Mapping[str, bytes], *, total_preview_
     return result
 
 
+@dataclass(frozen=True)
+class ArenaAdmission:
+    allowed: bool
+    window_source: str
+    reason: str = ""
+
+
+def admit_arena_context_and_budget(
+    plan: ArenaDeliveryPlan, *, prompt_text: str, policy: EffectiveContextPolicy,
+    worker: WorkerContextBudgetConfig, tool_budget: ToolBudgetPlan, fresh_session: bool,
+    mandatory_overflow: bool, history_bytes: int = 0,
+) -> ArenaAdmission:
+    """Use UTF-8 bytes as a conservative text token bound. Never infer a missing window."""
+    prompt_bytes = len(prompt_text.encode("utf-8"))
+    window = policy.context_window_tokens
+    known = policy.window_source in ("reported", "configured") and window is not None and window > 0
+    source = policy.window_source if known else "byte_fallback"
+    if mandatory_overflow or prompt_bytes > min(
+        worker.arena_inline_prompt_bytes, worker.prompt_bytes_by_role.get("verify_review", 131_072),
+    ):
+        return ArenaAdmission(False, source, "arena_prompt_overflow")
+    if not known:
+        if (plan.mode != "full_inline" or not fresh_session or history_bytes
+                or prompt_bytes > worker.arena_unknown_window_inline_bytes):
+            return ArenaAdmission(False, source, "arena_unknown_window")
+        return ArenaAdmission(True, source)
+    if plan.mode == "unavailable" or history_bytes < 0:
+        return ArenaAdmission(False, source, "arena_delivery_unavailable")
+
+    steps: list[ToolBudgetSimStep] = []
+    if "kimi" in plan.transport.lower() and len(prompt_text) > 12_000:
+        steps.append(ToolBudgetSimStep(prompt_bytes, kimi_prompt_read=True))
+    if plan.mode == "chunks":
+        steps.extend(ToolBudgetSimStep(plan.chunks[i - 1].utf8_bytes) for i in plan.round_robin_order)
+        # Reserve two serial verification calls with small result bodies.
+        steps.extend([ToolBudgetSimStep(1024)] * 2)
+        simulation = simulate_tool_budget_sequence(
+            tool_budget, prompt_text=prompt_text, steps=steps, adapter_kind=plan.transport,
+        )
+        if not simulation.feasible:
+            reason = ("arena_replay_budget_exceeded" if simulation.reason == "adaptive_replay_limit"
+                      else "arena_tool_budget_insufficient")
+            return ArenaAdmission(False, source, reason)
+    # Allow 4096 tokens each for system instructions and generated output.
+    required_tokens = prompt_bytes + history_bytes + sum(step.result_bytes for step in steps) + 8192
+    if window is None or required_tokens > int(window * policy.pressure_ratio.high):
+        return ArenaAdmission(False, source, "arena_context_window_exceeded")
+    return ArenaAdmission(True, source)
+
+
 def prepare_arena_chunks(
-    plan: ArenaDeliveryPlan, run_dir: Path, catalog: Sequence[Mapping[str, Any]],
+    plan: ArenaDeliveryPlan, run_dir: Path, catalog: Sequence[Mapping[str, Any]], *,
+    chunk_bytes: int = 65_536, chunk_lines: int = 512,
 ) -> tuple[ArenaDeliveryPlan, dict[str, bytes], dict[str, bytes]]:
     bodies, parts = {}, {}
     chunks: list[ArenaChunk] = []
@@ -401,7 +457,7 @@ def prepare_arena_chunks(
         if (len(body), _sha(body)) != plan.candidates[label]:
             raise ValueError("arena_body_mismatch")
         bodies[label] = body
-        local_chunks, files = chunk_arena_body(body, label=label)
+        local_chunks, files = chunk_arena_body(body, label=label, chunk_bytes=chunk_bytes, chunk_lines=chunk_lines)
         by_label.append([])
         for chunk in local_chunks:
             n = len(chunks) + 1
@@ -595,7 +651,7 @@ class ArenaDeliveryObserver:
         self, *, transport_ok: bool, view_verified: bool, post_run_chunks_intact: bool,
     ) -> ArenaDeliveryEvaluation:
         plan = self.plan
-        reasons = []
+        reasons = [plan.admission_reason] if plan.admission_reason else []
         if not transport_ok or self.round_id != plan.round_id:
             reasons.append("arena_transport_unconfirmed")
         mode = plan.mode

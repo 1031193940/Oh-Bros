@@ -27,14 +27,16 @@ from oh_bros import native_verify
 from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
     TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, AuthState, CredentialStatus, DecisionKind, ExecutorKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
-    TaskBrief, TaskRole, TaskState, load_perf_rollout_config_with_diagnostics, normalize_task_profile,
+    TaskBrief, TaskRole, TaskState, load_perf_rollout_config_with_diagnostics, normalize_task_profile, utc_now_iso,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.arena_delivery import is_arena_review, resolve_bound_arena_pack
-from oh_bros.quality.blind_review import _arena_rubric, build_competing_group_blind_pack, parse_competing_group_target
+from oh_bros.quality.blind_review import (
+    _arena_rubric, build_competing_group_blind_pack, mark_arena_snapshots_superseded, parse_competing_group_target,
+)
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
     _has_link_in_ancestors, build_reroute_handoff, carry_patch_consumed_path, carry_patch_meta_path,
@@ -3686,6 +3688,16 @@ def decide_task_operation(
         return _err(str(exc))
     invalidate_quick_discovery_cache()
 
+    marker_error = None
+    if dec_kind == DecisionKind.CONTINUE and brief.competing_group:
+        try:
+            mark_arena_snapshots_superseded(
+                paths.runs_dir / run_id, task_id, attempt=int(task_row["attempt"]), at=utc_now_iso(),
+            )
+        except OSError as exc:
+            # The decision is committed. Live membership/attempt checks still fence the old binding.
+            marker_error = str(exc)[:200]
+
     adjudications_recorded = len(normalized_adjudications)
     if adjudications_recorded:
         _clear_prepare_caches()
@@ -3811,6 +3823,8 @@ def decide_task_operation(
         budget = _run_retry_budget(ledger, run_id)
         if budget and int(budget.get("max_run_retries") or 0) > 0:
             response["run_retry_budget"] = budget
+    if marker_error:
+        response["arena_marker_error"] = marker_error
     tool_budget_hint = _decision_tool_budget_hint(task_row)
     if tool_budget_hint is not None:
         response["tool_budget_hint"] = tool_budget_hint

@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -455,6 +455,84 @@ def evaluate_context_pressure(
     return state, "resume_full" if is_resume_full else "none"
 
 
+@dataclass(frozen=True)
+class ToolBudgetSimStep:
+    result_bytes: int = 0
+    quarters: int = 4
+    kimi_prompt_read: bool = False
+
+
+@dataclass(frozen=True)
+class ToolBudgetSimState:
+    """Replay history excludes tool arguments, unlike the visible context counter."""
+
+    history_bytes: int = 0
+    raw_calls: int = 0
+    work_quarters: int = 0
+    extra_replay_quarter_bytes: int = 0
+    kimi_prompt_read_exempted: bool = False
+
+    def start(self, plan: ToolBudgetPlan, quarters: int, *, kimi_prompt_read: bool = False) -> ToolBudgetSimState:
+        if kimi_prompt_read and not self.kimi_prompt_read_exempted:
+            return replace(self, kimi_prompt_read_exempted=True)
+        calls = _add_saturated(self.raw_calls, 1)
+        replay = quarters * self.history_bytes if calls > plan.base_limit else 0
+        return ToolBudgetSimState(
+            self.history_bytes, calls, _add_saturated(self.work_quarters, quarters),
+            _add_saturated(self.extra_replay_quarter_bytes, replay), self.kimi_prompt_read_exempted,
+        )
+
+    def append(self, size: int) -> ToolBudgetSimState:
+        return replace(self, history_bytes=_add_saturated(self.history_bytes, size))
+
+    def limits(self, plan: ToolBudgetPlan) -> tuple[str | None, str | None]:
+        """Return the enforced boundary and the shadow-only warning at this instant."""
+        if not plan.enabled or plan.mode == "disabled":
+            return None, None
+        strict = "strict_raw_limit" if self.raw_calls >= plan.strict_limit else None
+        if plan.mode in ("strict", "legacy"):
+            return strict, None
+        adaptive = None
+        if self.raw_calls >= plan.raw_limit:
+            adaptive = "adaptive_raw_limit"
+        elif 0 < plan.replay_limit_quarter_bytes <= self.extra_replay_quarter_bytes:
+            adaptive = "adaptive_replay_limit"
+        elif 0 < plan.work_limit_quarters <= self.work_quarters:
+            adaptive = "adaptive_work_limit"
+        return (strict, adaptive) if plan.mode == "shadow" else (adaptive, None)
+
+
+@dataclass(frozen=True)
+class ToolBudgetSimResult:
+    state: ToolBudgetSimState
+    reason: str | None = None
+    blocked_step: int | None = None
+    shadow_would_abort_at: str | None = None
+
+    @property
+    def feasible(self) -> bool:
+        return self.reason is None
+
+
+def simulate_tool_budget_sequence(
+    plan: ToolBudgetPlan, *, prompt_text: str, steps: Sequence[ToolBudgetSimStep], adapter_kind: str = "",
+) -> ToolBudgetSimResult:
+    """Stop at the first start that would drain or abort, before receiving its result."""
+    state = ToolBudgetSimState(history_bytes=len(prompt_text.encode("utf-8")))
+    armed = "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
+    warning = None
+    for index, step in enumerate(steps, 1):
+        if step.quarters <= 0 or step.result_bytes < 0:
+            raise ValueError("invalid tool budget simulation step")
+        state = state.start(plan, step.quarters, kimi_prompt_read=armed and step.kimi_prompt_read)
+        reason, shadow = state.limits(plan)
+        warning = warning or shadow
+        if reason:
+            return ToolBudgetSimResult(state, reason, index, warning)
+        state = state.append(step.result_bytes)
+    return ToolBudgetSimResult(state, shadow_would_abort_at=warning)
+
+
 class ToolBudgetTracker:
     """Thread-safe live/replay tracker for one worker turn."""
     def __init__(
@@ -467,13 +545,13 @@ class ToolBudgetTracker:
         self.abort_event = abort_event if abort_event is not None else threading.Event()
         self.deny_all_tools = bool(deny_all_tools)
         self._lock = threading.Lock()
-        self.raw_calls = self.work_quarters = self.visible_history_bytes = self.extra_replay_quarter_bytes = 0
-        self._replay_history_bytes = self.tool_output_bytes = self.largest_tool_result_bytes = 0
+        self._state = ToolBudgetSimState()
+        self.visible_history_bytes = self.tool_output_bytes = self.largest_tool_result_bytes = 0
         self.seen_call_ids: set[str] = set()
         self.active_read_calls: dict[str, float] = {}
         self.active_batch_read_count = 0
         self.phase: BudgetPhase = "running"
-        self.soft_reached = self.live_aborted = self.kimi_prompt_read_exempted = False
+        self.soft_reached = self.live_aborted = False
         self.draining_started_at: float | None = None
         self.abort_reason: str | None = None
         self.shadow_would_abort_at: str | None = None
@@ -483,13 +561,30 @@ class ToolBudgetTracker:
         self.adapter_kind = ""
         self._kimi_prompt_file: str | None = None
 
+    @property
+    def raw_calls(self) -> int:
+        return self._state.raw_calls
+
+    @property
+    def work_quarters(self) -> int:
+        return self._state.work_quarters
+
+    @property
+    def extra_replay_quarter_bytes(self) -> int:
+        return self._state.extra_replay_quarter_bytes
+
+    @property
+    def kimi_prompt_read_exempted(self) -> bool:
+        return self._state.kimi_prompt_read_exempted
+
     def seed_initial_prompt(
         self, prompt_text: str, *, adapter_kind: str = "", kimi_prompt_file: str | None = None,
     ) -> None:
         with self._lock:
             self.prompt_char_len = len(prompt_text)
             self.adapter_kind = adapter_kind
-            self.visible_history_bytes = self._replay_history_bytes = len(prompt_text.encode("utf-8", errors="ignore"))
+            self.visible_history_bytes = len(prompt_text.encode("utf-8", errors="ignore"))
+            self._state = replace(self._state, history_bytes=self.visible_history_bytes)
             self._kimi_prompt_file = kimi_prompt_file
             self._kimi_prompt_armed = "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
 
@@ -502,7 +597,7 @@ class ToolBudgetTracker:
             size = len(text.encode("utf-8", errors="ignore"))
             self.visible_history_bytes = _add_saturated(self.visible_history_bytes, size)
             # Replay has always charged only the prompt, tool results and assistant text.
-            self._replay_history_bytes = _add_saturated(self._replay_history_bytes, size)
+            self._state = self._state.append(size)
             if tool_result:
                 self.tool_output_bytes = _add_saturated(self.tool_output_bytes, size)
                 self.largest_tool_result_bytes = max(self.largest_tool_result_bytes, size)
@@ -514,12 +609,7 @@ class ToolBudgetTracker:
             self.active_batch_read_count = 0
 
     def _charge_locked(self, quarters: int) -> None:
-        self.raw_calls = _add_saturated(self.raw_calls, 1)
-        self.work_quarters = _add_saturated(self.work_quarters, quarters)
-        if self.raw_calls > self.plan.base_limit:
-            self.extra_replay_quarter_bytes = _add_saturated(
-                self.extra_replay_quarter_bytes, quarters * self._replay_history_bytes
-            )
+        self._state = self._state.start(self.plan, quarters)
 
     def _is_kimi_prompt_read_locked(self, event: NormalizedEvent, tool_name: str) -> bool:
         if not self._kimi_prompt_armed or self.kimi_prompt_read_exempted or tool_name != "read":
@@ -557,32 +647,15 @@ class ToolBudgetTracker:
     ) -> ToolBudgetDecision:
         if self.phase == "abort":
             return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
-        if not self.plan.enabled:
-            return ToolBudgetDecision(phase="running", should_abort=False)
-        if self.plan.mode in ("strict", "legacy"):
-            if self.raw_calls >= self.plan.strict_limit:
-                self._abort_locked("strict_raw_limit")
-                return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
-            return ToolBudgetDecision(phase="running", should_abort=False)
-        if self.plan.mode == "shadow":
-            if self.shadow_would_abort_at is None:
-                if self.raw_calls >= self.plan.raw_limit:
-                    self.shadow_would_abort_at = "adaptive_raw_limit"
-                elif self.plan.replay_limit_quarter_bytes > 0 and self.extra_replay_quarter_bytes >= self.plan.replay_limit_quarter_bytes:
-                    self.shadow_would_abort_at = "adaptive_replay_limit"
-                elif self.plan.work_limit_quarters > 0 and self.work_quarters >= self.plan.work_limit_quarters:
-                    self.shadow_would_abort_at = "adaptive_work_limit"
-            if self.raw_calls >= self.plan.strict_limit:
-                self._abort_locked("strict_raw_limit")
-                return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
-            return ToolBudgetDecision(phase="running", should_abort=False)
-        if self.raw_calls >= self.plan.raw_limit:
-            self._abort_locked("adaptive_raw_limit")
+        limit, shadow = self._state.limits(self.plan)
+        self.shadow_would_abort_at = self.shadow_would_abort_at or shadow
+        if limit in ("strict_raw_limit", "adaptive_raw_limit"):
+            self._abort_locked(limit)
             return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+        if not self.plan.enabled or self.plan.mode != "adaptive":
+            return ToolBudgetDecision(phase="running", should_abort=False)
         replay_limit = self.plan.replay_limit_quarter_bytes
-        replay_full = replay_limit > 0 and self.extra_replay_quarter_bytes >= replay_limit
         work_limit = self.plan.work_limit_quarters
-        work_full = work_limit > 0 and self.work_quarters >= work_limit
         ratio = self.plan.soft_ratio
         entered_soft = self.phase == "running" and (
             (replay_limit > 0 and self.extra_replay_quarter_bytes >= ratio * replay_limit)
@@ -591,7 +664,7 @@ class ToolBudgetTracker:
         )
         if entered_soft:
             self.phase, self.soft_reached = "soft", True
-        if (replay_full or work_full) and self.phase != "draining":
+        if limit and self.phase != "draining":
             self.phase, self.draining_started_at = "draining", now
             return ToolBudgetDecision(phase="draining", should_abort=False, entered_soft=entered_soft, entered_draining=True)
         if self.phase == "draining" and self.draining_started_at is not None:
@@ -599,7 +672,7 @@ class ToolBudgetTracker:
             if remaining_wall_s is not None:
                 window = min(window, max(0.0, remaining_wall_s))
             if now - self.draining_started_at >= window:
-                self._abort_locked("adaptive_replay_limit" if replay_full else "drain_deadline")
+                self._abort_locked("adaptive_replay_limit" if limit == "adaptive_replay_limit" else "drain_deadline")
                 return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
         return ToolBudgetDecision(phase=self.phase, should_abort=False, entered_soft=entered_soft)
 
@@ -643,7 +716,7 @@ class ToolBudgetTracker:
                         )
                     saw_tool_start = True
                     if self._is_kimi_prompt_read_locked(event, name):
-                        self.kimi_prompt_read_exempted = True
+                        self._state = self._state.start(self.plan, 4, kimi_prompt_read=True)
                         if call_id:
                             self.seen_call_ids.add(call_id)
                         continue
@@ -767,10 +840,9 @@ class ToolBudgetTracker:
         with self._lock:
             self.discarded_round_calls += self.raw_calls
             self.__dict__.update({
-                "raw_calls": 0, "work_quarters": 0, "visible_history_bytes": 0, "extra_replay_quarter_bytes": 0,
-                "_replay_history_bytes": 0, "tool_output_bytes": 0, "largest_tool_result_bytes": 0,
+                "_state": ToolBudgetSimState(), "visible_history_bytes": 0, "tool_output_bytes": 0, "largest_tool_result_bytes": 0,
                 "active_batch_read_count": 0, "phase": "running", "soft_reached": False, "draining_started_at": None,
-                "live_aborted": False, "abort_reason": None, "shadow_would_abort_at": None, "kimi_prompt_read_exempted": False,
+                "live_aborted": False, "abort_reason": None, "shadow_would_abort_at": None,
                 "wrapup_attempted": False, "wrapup_completed": False, "wrapup_tool_calls": 0,
                 "wrapup_failure_reason": None,
                 "prompt_char_len": 0, "adapter_kind": "", "_kimi_prompt_armed": False, "_kimi_prompt_file": None,

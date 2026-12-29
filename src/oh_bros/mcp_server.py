@@ -143,6 +143,7 @@ from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_workt
 from oh_bros.quality.arena_delivery import is_arena_review, resolve_bound_arena_pack
 from oh_bros.quality.blind_review import (
     ReviewPlan,
+    _arena_file,
     _arena_rubric,
     _contract_spec_digest,
     _resolve_git_state_ref,
@@ -174,6 +175,7 @@ from oh_bros.quality.review_orchestrator import (
     check_delta_rereview_eligibility,
     evaluate_review_convergence,
     evaluate_review_evidence,
+    review_evidence_trusted,
     review_plan_page,
     resolve_expected_read_roots,
     should_dispatch_blind_review,
@@ -2369,7 +2371,11 @@ def _focus_delta_output(
 
 
 def _focus_task_index(entry: dict[str, Any]) -> dict[str, Any]:
-    return {key: entry[key] for key in ("id", "role", "state", "int", "rev", "att")}
+    index = {key: entry[key] for key in ("id", "role", "state", "int", "rev", "att")}
+    if entry["role"] == "verify_review" and "arena_cov" in entry:
+        index.update(digest=_truncate_utf8(entry.get("digest") or "", 160),
+                     arena_cov=entry["arena_cov"], arena_verdict=entry["arena_verdict"])
+    return index
 
 
 @mcp.tool()
@@ -2629,6 +2635,21 @@ def oh_bros_status(
         if t.get("result_json"):
             obs, claimed, _ = parse_current_result(t)
             if obs:
+                if view == "focus" and t["role"] == "verify_review":
+                    try:
+                        judge = TaskBrief.model_validate_json(t["brief_json"])
+                    except (KeyError, ValueError, TypeError):
+                        judge = None
+                    if judge and parse_competing_group_target(judge.review_target) is not None:
+                        trusted, _ = review_evidence_trusted(
+                            brief=judge, task_row=t, observed=obs, run_row=run_row, ledger=ledger, run_dir=run_dir,
+                        )
+                        verdict = obs.get("review_verdict") or "unverified"
+                        entry.update(
+                            digest=_truncate_utf8(entry["digest"], 160),
+                            arena_cov=f"{obs.get('arena_candidates_covered', 0)}/{obs.get('arena_candidates_total', 0)}",
+                            arena_verdict="unverified" if verdict == "pass" and not trusted else verdict,
+                        )
                 entry["refs"] = {
                     "report": obs.get("report_artifact_ref"),
                     "diff": obs.get("diff_artifact_ref"),
@@ -3539,7 +3560,7 @@ def oh_bros_report_submit(
     if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":
         # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.
         state = TaskState.NEEDS_DECISION
-    summary = " ".join((claimed.summary or "").split())[:150]
+    summary = " ".join((claimed.summary or "").split())[:runner._DIGEST_SUMMARY_CHARS]
     cs_part = f" cs={claimed.status}" if claimed.status not in ("done", "unknown", "") else ""
     files_count = len(observed.diff_files) + len(observed.untracked_files)
     tamper_summary = ""
@@ -3547,10 +3568,10 @@ def oh_bros_report_submit(
         filenames = ", ".join(observed.tampered_files[:3])
         tamper_summary = f" TEST_TAMPERING! ({len(observed.tampered_files)}) {_truncate_utf8(filenames, 220)}"
     raw_digest = (
-        f"[oh-bros] task={task_id} attempt={attempt_num} agent={observed.agent_id} "
+        f"[oh-bros] {runner._arena_digest_prefix(observed)}task={task_id} attempt={attempt_num} agent={observed.agent_id} "
         f"state={state.value} dur={observed.duration_s:.1f}s files={files_count}{cs_part}{tamper_summary} | {summary}"
     )
-    digest = _truncate_utf8(raw_digest, 512)
+    digest = _truncate_utf8(raw_digest, runner._DIGEST_MAX_BYTES)
 
     if not observed.phase_timings:
         observed.phase_timings = {
@@ -3575,9 +3596,10 @@ def oh_bros_report_submit(
         "attempt": attempt_num,
         "findings_count": len(claimed.findings),
         "report_ref": str(report_file),
+        "digest": digest,
     }
     if tamper_summary:
-        response.update(digest=digest, test_tampering_detected=True,
+        response.update(test_tampering_detected=True,
                         tampered_files=[_truncate_utf8(path, 120) for path in observed.tampered_files[:3]])
     if self_edit is not None:
         response["self_edit"] = self_edit
@@ -3600,8 +3622,21 @@ def oh_bros_report_submit(
             for item in failed_checks_payload:
                 item["excerpt"] = _truncate_utf8(str(item["excerpt"]), cap)
 
-    # Commit FIRST (state + attempt validated atomically in the ledger TX), then publish report.md,
-    # so a rejected/late submission never leaves an orphan artifact behind.
+    # Candidate readers can race the post-CAS publication of the compatibility report.md.
+    # Only a request-specific file may become visible before the winning CAS.
+    if brief.competing_group and brief.access == AccessMode.READ_ONLY:
+        immutable = report_file.with_name(f"report-{request_sha256[:16]}.md")
+        try:
+            if immutable.exists():
+                data = raw_report.encode("utf-8", errors="replace")
+                if _arena_file(run_dir, immutable, len(data)) != data:
+                    return _err("candidate_report_conflict", task_id=task_id)
+            else:
+                write_text_atomic(immutable, raw_report)
+        except (OSError, ValueError) as exc:
+            return _err(f"Could not stage candidate report: {exc}", task_id=task_id)
+        result.observed.report_artifact_ref = str(immutable)
+
     submit_kwargs = _supported_kwargs(
         ledger.submit_native_result,
         phase_timings=observed.phase_timings,

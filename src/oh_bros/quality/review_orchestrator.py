@@ -14,6 +14,7 @@ import math
 import os
 import posixpath
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +32,7 @@ from oh_bros.contracts import (
     ObservedReport,
     ParsedFinding,
     RiskLevel,
+    TaskBrief,
 )
 from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family as _normalized_family
 from oh_bros.quality.review_pack_meta import (
@@ -44,6 +46,60 @@ from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import _run_git
 from oh_bros.workspace.scope_lock import path_matches_any
+
+
+def review_evidence_trusted(
+    *, brief: TaskBrief, task_row: Mapping[str, Any], observed: Mapping[str, Any],
+    run_row: Mapping[str, Any], ledger: Any = None, run_dir: Path | None = None,
+    allow_historical_binding: bool = False,
+) -> tuple[bool, str]:
+    from oh_bros.quality.blind_review import (
+        is_arena_binding, live_candidate_set_sha256, parse_competing_group_target,
+        read_arena_snapshot, resolve_latest_arena_binding,
+    )
+
+    group = parse_competing_group_target(brief.review_target)
+    if group is None:
+        return observed.get("review_coverage_ok") is True, "coverage"
+    try:
+        version = int(observed.get("arena_coverage_version") or 0)
+    except (ValueError, TypeError, OverflowError):
+        version = 0
+    if version < 2:
+        return False, "arena_legacy_v1"
+    if task_row.get("state") != "succeeded":
+        return False, "arena_task_not_succeeded"
+    try:
+        reviewed = int(task_row.get("last_intent_revision") or 0)
+        current = int(run_row.get("intent_revision") or 0)
+        stopping = int(run_row.get("last_stopping_intent_revision") or 0)
+    except (ValueError, TypeError, OverflowError):
+        return False, "arena_intent_stale"
+    if reviewed < stopping or (current > 0 and reviewed != current):
+        return False, "arena_intent_stale"
+    if ledger is not None and run_dir is not None:
+        binding = observed.get("arena_binding_sha256")
+        if not is_arena_binding(binding):
+            return False, "arena_invalid_binding"
+        try:
+            marker = run_dir / "arena" / "snapshots" / binding / "superseded.json"
+            if os.path.lexists(marker):
+                return False, "arena_snapshot_superseded"
+            snapshot = read_arena_snapshot(run_dir, group, binding)
+            if live_candidate_set_sha256(ledger, run_dir, snapshot) != snapshot["candidate_set_sha256"]:
+                return False, "arena_candidate_set_changed"
+            if not allow_historical_binding and binding != resolve_latest_arena_binding(run_dir, group):
+                return False, "arena_binding_stale"
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError, OverflowError, sqlite3.Error):
+            return False, "arena_snapshot_invalid"
+    if observed.get("review_coverage_ok") is not True:
+        return False, "coverage"
+    if observed.get("review_verdict") != "pass":
+        return False, "arena_verdict"
+    if observed.get("review_independence") != "independent":
+        return False, "arena_independence"
+    return True, "coverage"
+
 
 _SLOW_API_LATENCY_S = 180.0
 _DEFAULT_UNKNOWN_LATENCY_S = 120.0

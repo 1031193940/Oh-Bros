@@ -6618,7 +6618,13 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             if eff_fam in latest_by_family:
                 continue
             if verdict == "pass":
+                from oh_bros.quality.review_orchestrator import review_evidence_trusted
+
                 coverage = obs.get("review_coverage_ok")
+                if brief_data is not None and (plan_v2 or isinstance(coverage, bool)):
+                    coverage, _ = review_evidence_trusted(
+                        brief=brief_data, task_row=t, observed=obs, run_row=run,
+                    )
                 if coverage is False or (plan_v2 and coverage is not True):
                     verdict = "unverified"
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)

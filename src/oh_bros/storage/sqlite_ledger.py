@@ -47,6 +47,7 @@ from oh_bros.contracts import (
     SelfCheckReceipt,
     TaskBrief,
     TaskExecutionResult,
+    TASK_DIGEST_MAX_BYTES,
     TaskProfile,
     TaskRole,
     TaskState,
@@ -1251,11 +1252,18 @@ def _autoresolve_prior_review_findings_in_tx(
             return 0
 
     # [7] Reviewer independence against all integrated write tasks (including carried/observed authors).
+    from oh_bros.quality.review_orchestrator import review_evidence_trusted
+
+    review_run = conn.execute(
+        "SELECT intent_revision, last_stopping_intent_revision FROM runs WHERE run_id = ?", (run_id,),
+    ).fetchone()
+    if review_run is None:
+        return 0
     run_tasks = [
         dict(row)
         for row in conn.execute(
             """
-            SELECT task_id, role, state, family, access, attempt, created_at,
+            SELECT task_id, role, state, family, access, attempt, created_at, last_intent_revision,
                    brief_json, result_json, author_families_json, integrated
             FROM tasks
             WHERE run_id = ?
@@ -1387,7 +1395,9 @@ def _autoresolve_prior_review_findings_in_tx(
                 for item in rev_findings
             )
             if (
-                rev_obs.get("review_coverage_ok") is not True
+                not review_evidence_trusted(
+                    brief=rev_brief, task_row=rev_dict, observed=rev_obs, run_row=dict(review_run),
+                )[0]
                 or has_blocking
                 or rev_contract_sha != cur_contract_sha
             ):
@@ -3921,7 +3931,8 @@ class Ledger:
                     detail = (prefix + str(result.observed.failure_detail or "")).strip()[:400]
                     result.state = TaskState.NEEDS_DECISION
                     result.observed = result.observed.model_copy(update={"failure_detail": detail})
-                    result.digest = result.digest.replace("state=succeeded", "state=needs_decision", 1)
+                    amended = result.digest.replace("state=succeeded", "state=needs_decision", 1)
+                    result.digest = amended.encode()[:TASK_DIGEST_MAX_BYTES].decode(errors="ignore")
             _upsert_telemetry(conn, _result_telemetry(result, task["role"], now), authoritative=True)
 
             # Same-root-cause streak: each attempt is counted at most once; infra / transient failures (empty
@@ -4679,7 +4690,10 @@ class Ledger:
                 f"accept_blocked: task '{task_id}' has unreadable observed evidence ({type(exc).__name__}); "
                 "provide an explicit override_reason."
             ) from exc
-        if not str(task["agent_id"]).startswith("native:") or is_write:
+        full_fence = not str(task["agent_id"]).startswith("native:") or is_write
+        arena_judge = (task["role"] == "verify_review" and brief is not None
+                       and (brief.review_target or "").startswith("competing_group:"))
+        if full_fence or arena_judge:
             try:
                 res_attempt = int(res.get("attempt", 0))
             except (TypeError, ValueError):
@@ -4689,6 +4703,7 @@ class Ledger:
                     f"accept_blocked: observed evidence is from attempt {res_attempt} but task '{task_id}' is at "
                     f"attempt {task['attempt']} (fencing mismatch)."
                 )
+        if full_fence:
             obs = res.get("observed") or {}
             if not isinstance(obs, dict) or not isinstance(obs.get("checks", []), list):
                 raise ConflictError(f"accept_blocked: invalid observed evidence for task '{task_id}'.")
@@ -6208,7 +6223,9 @@ class Ledger:
                 note = "Intent revision changed with tighten/supersede during native attempt; review before accepting."
                 update["state"] = TaskState.NEEDS_DECISION
                 digest = update.get("digest", "").replace("state=succeeded", "state=needs_decision", 1)
-                update["digest"] = f"{digest} {note}".strip()
+                room = TASK_DIGEST_MAX_BYTES - len(note.encode()) - 1
+                prefix = digest.encode()[:room].decode(errors="ignore")
+                update["digest"] = f"{prefix} {note}".strip()
                 update["observed"] = result.observed.model_copy(update={
                     "failure_detail": f"{result.observed.failure_detail or ''} {note}".strip(),
                 })

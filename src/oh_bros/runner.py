@@ -101,6 +101,7 @@ from oh_bros.contracts import (
     RiskLevel,
     TaskBrief,
     TaskExecutionResult,
+    TASK_DIGEST_MAX_BYTES,
     TaskRole,
     TaskState,
     ToolBudgetObservation,
@@ -148,7 +149,7 @@ from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.arena_delivery import (
     ArenaDeliveryEvaluation, ArenaDeliveryObserver, ArenaDeliveryPlan, build_symmetric_arena_preview,
-    kimi_prompt_read, prepare_arena_chunks,
+    admit_arena_context_and_budget, kimi_prompt_read, prepare_arena_chunks,
     allocate_arena_view, cleanup_arena_view, is_arena_review, resolve_bound_arena_pack, verify_arena_view,
 )
 from oh_bros.quality.baseline import (
@@ -1247,6 +1248,19 @@ def _channel_key_for(bucket_key: str, agent: AgentRecord) -> str:
 # ── Small helpers ─────────────────────────────────────────────────────────────
 
 
+_DIGEST_MAX_BYTES = TASK_DIGEST_MAX_BYTES
+_DIGEST_SUMMARY_CHARS = 150
+
+
+def _arena_digest_prefix(obs: ObservedReport) -> str:
+    if not obs.arena_coverage_version and parse_competing_group_target(obs.review_target) is None:
+        return ""
+    gaps = obs.arena_missing_labels or obs.arena_rubric_missing or obs.arena_coverage_reasons
+    gap = f" gap={','.join(gaps[:3])[:48]}" if gaps else ""
+    return (f"arena={obs.arena_candidates_covered}/{obs.arena_candidates_total} "
+            f"cov={str(obs.review_coverage_ok is True).lower()} verdict={obs.review_verdict or 'unverified'}{gap} ")
+
+
 def _build_digest(result: TaskExecutionResult) -> str:
     obs = result.observed
     checks_part = ""
@@ -1269,15 +1283,15 @@ def _build_digest(result: TaskExecutionResult) -> str:
             )
         else:
             budget_part = f" budget=strict:{tool_budget.raw_calls}/{tool_budget.raw_limit}"
-    summary = " ".join((result.claimed.summary or obs.failure_detail or "").split())[:150]
+    summary = " ".join((result.claimed.summary or obs.failure_detail or "").split())[:_DIGEST_SUMMARY_CHARS]
     line = (
-        f"[oh-bros] task={result.task_id} attempt={result.attempt} agent={obs.agent_id} "
+        f"[oh-bros] {_arena_digest_prefix(obs)}task={result.task_id} attempt={result.attempt} agent={obs.agent_id} "
         f"state={result.state.value} dur={obs.duration_s:.1f}s files={files_n}"
         f"{checks_part}{viol_part}{tamp_part}{fail_part}{cs_part}{budget_part} | {summary}"
     )
     encoded = line.encode("utf-8")
-    if len(encoded) > 512:
-        line = encoded[:508].decode("utf-8", errors="ignore") + "..."
+    if len(encoded) > _DIGEST_MAX_BYTES:
+        line = encoded[:_DIGEST_MAX_BYTES - 4].decode("utf-8", errors="ignore") + "..."
     return line
 
 
@@ -4708,7 +4722,8 @@ def _run_claimed_attempt(
     arena_transport_ok = False
     arena_parts: dict[str, bytes] = {}
     arena_content = ""
-    arena_limit = ctx_cfg.worker.prompt_bytes_by_role.get("verify_review", 131072) if arena_only else 0
+    arena_limit = min(ctx_cfg.worker.prompt_bytes_by_role.get("verify_review", 131072),
+                      ctx_cfg.worker.arena_inline_prompt_bytes) if arena_only else 0
     group_name = parse_competing_group_target(brief.review_target) if brief.role == TaskRole.VERIFY_REVIEW else None
     if group_name is not None:
         if not any(ref.name.startswith(f"blind-arena-{group_name}-") for ref in refs):
@@ -5888,33 +5903,70 @@ def _run_claimed_attempt(
 
             stabilized_prompt = _stabilize_prompt(ctx_pack, is_delta=False, render_fn=_render_full)
             if arena_plan is not None and arena_source is not None and pack_ref is not None:
-                def fits_arena(text: str) -> bool:
-                    return (len(text.encode()) <= arena_limit and arena_content in text
-                            and not (composed_prompt and composed_prompt.mandatory_overflow))
+                def admit_prompt(
+                    candidate: ArenaDeliveryPlan, text: str, budget: ToolBudgetPlan, *, fresh: bool,
+                ) -> ArenaDeliveryPlan:
+                    prior = prev_observed.get("context") if not fresh else None
+                    history = prior.get("visible_history_bytes") if isinstance(prior, dict) else 0
+                    admission = admit_arena_context_and_budget(
+                        candidate, prompt_text=text, policy=effective_policy, worker=ctx_cfg.worker,
+                        tool_budget=budget, fresh_session=fresh, history_bytes=history if type(history) is int else 0,
+                        mandatory_overflow=bool(composed_prompt and composed_prompt.mandatory_overflow),
+                    )
+                    reason = admission.reason
+                    if not reason and (not arena_content or arena_content not in text):
+                        reason = "arena_prompt_overflow"
+                    return replace(candidate, mode="unavailable" if reason else candidate.mode,
+                                   window_source=admission.window_source, admission_reason=reason)
 
                 assert stabilized_prompt is not None
-                if (not pack_arena_truncated(review_meta) and fits_arena(stabilized_prompt[0])
+                fresh = not resume_sid and brief.session_mode != "resume"
+                inline = admit_prompt(replace(arena_plan, mode="full_inline"), *stabilized_prompt[:2], fresh=fresh)
+                if (inline.mode == "full_inline" and not pack_arena_truncated(review_meta)
                         and _arena_inline_complete(arena_content, arena_catalog)):
-                    arena_plan = replace(arena_plan, mode="full_inline", inline_verified=True)
-                elif adapter_kind in {"claude-code", "kimi-code", "codex", "cursor-agent", "omp",
-                                      "deepseek-harness", "antigravity"} and not isinstance(adapter, GenericCLIAdapter):
-                    arena_plan, bodies, arena_parts = prepare_arena_chunks(arena_plan, run_dir, arena_catalog)
+                    arena_plan = replace(inline, inline_verified=True)
+                elif (inline.window_source != "byte_fallback"
+                      and adapter_kind in {"claude-code", "kimi-code", "codex", "cursor-agent", "omp",
+                                           "deepseek-harness", "antigravity"}
+                      and not isinstance(adapter, GenericCLIAdapter)):
+                    arena_plan, bodies, arena_parts = prepare_arena_chunks(
+                        arena_plan, run_dir, arena_catalog, chunk_bytes=ctx_cfg.worker.arena_chunk_bytes,
+                        chunk_lines=ctx_cfg.worker.arena_chunk_lines,
+                    )
                     ws.work_dir = _arena_workspace(arena_plan.delivery_id, arena_parts).work_dir
-                    arena_plan = replace(arena_plan, view_id=ws.work_dir.name)
+                    chunk_plan = replace(arena_plan, view_id=ws.work_dir.name)
                     for size in (arena_limit // 2, arena_limit // 8, 0):
                         previews = build_symmetric_arena_preview(bodies, total_preview_bytes=size)
                         arena_content = render_arena_mode_p_prompt(
-                            pack_ref, arena_source=arena_source, previews=previews, plan=arena_plan,
+                            pack_ref, arena_source=arena_source, previews=previews, plan=chunk_plan,
                         )
                         extra_inst = (before_refs + "\n\n<upstream untrusted>\n"
                                       + _escape_upstream_close(arena_content) + "\n</upstream>").strip()
                         effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
                         stabilized_prompt = _stabilize_prompt(ctx_pack, is_delta=False, render_fn=_render_full)
                         assert stabilized_prompt is not None
-                        if fits_arena(stabilized_prompt[0]):
+                        arena_plan = admit_prompt(chunk_plan, *stabilized_prompt[:2], fresh=fresh)
+                        if arena_plan.mode == "chunks":
                             break
-                    else:
-                        arena_plan = replace(arena_plan, mode="unavailable")
+                else:
+                    rejection = inline.admission_reason or (
+                        "arena_unknown_window" if inline.window_source == "byte_fallback" else "arena_delivery_unavailable"
+                    )
+                    arena_plan = replace(inline, mode="unavailable", admission_reason=rejection)
+                if arena_plan.mode == "unavailable":
+                    # Do not dispatch rejected reports or leave a readable chunk view for Mode B.
+                    if arena_parts:
+                        arena_parts = {}
+                        ws.work_dir = _arena_workspace(arena_plan.delivery_id, arena_parts).work_dir
+                        arena_plan = replace(arena_plan, view_id=ws.work_dir.name, chunks=(), round_robin_order=())
+                    arena_content = render_arena_mode_p_prompt(
+                        pack_ref, arena_source=arena_source, previews={}, plan=arena_plan,
+                    )
+                    extra_inst = (before_refs + "\n\n<upstream untrusted>\n"
+                                  + _escape_upstream_close(arena_content) + "\n</upstream>").strip()
+                    effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
+                    stabilized_prompt = _stabilize_prompt(ctx_pack, is_delta=False, render_fn=_render_full)
+                    assert stabilized_prompt is not None
                 arena_plan = replace(arena_plan, prompt_sha256=hashlib.sha256(stabilized_prompt[0].encode()).hexdigest())
 
         assert stabilized_prompt is not None
@@ -8099,8 +8151,14 @@ def _run_claimed_attempt(
                     arena_plan = replace(
                         arena_plan, delivery_id=delivery_id, round_id=secrets.token_hex(16), view_id=ws.work_dir.name,
                         prompt_sha256=hashlib.sha256(prompt_text.encode()).hexdigest(),
-                        mode=arena_plan.mode if fits_arena(prompt_text) else "unavailable",
                     )
+                    if arena_plan.mode != "unavailable":
+                        fallback_plan = admit_prompt(arena_plan, prompt_text, budget_plan, fresh=True)
+                        if fallback_plan.mode == "unavailable":
+                            # The extra guidance may push a previously admitted prompt over its limit.
+                            prompt_text = initial_prompt_text
+                            fallback_plan = admit_prompt(arena_plan, prompt_text, budget_plan, fresh=True)
+                        arena_plan = replace(fallback_plan, prompt_sha256=hashlib.sha256(prompt_text.encode()).hexdigest())
                     arena_observer = None
                     arena_transport_ok = False
                     arena_rounds.clear()

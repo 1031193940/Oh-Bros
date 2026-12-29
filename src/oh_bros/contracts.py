@@ -886,6 +886,9 @@ class ObservedReport(BaseModel):
     context: ContextObservation | None = None
 
 
+TASK_DIGEST_MAX_BYTES = 512
+
+
 class TaskExecutionResult(BaseModel):
     run_id: str
     task_id: str
@@ -1135,10 +1138,20 @@ class WorkerContextBudgetConfig(BaseModel):
         }
     )
     pack_stream_hard_bytes: _BudgetLimit = 2_097_152
+    arena_inline_prompt_bytes: _BudgetLimit = 131_072
+    arena_unknown_window_inline_bytes: _BudgetLimit = 16_384
+    arena_chunk_bytes: _BudgetLimit = 65_536
+    arena_chunk_lines: _BudgetLimit = 512
     p0_p1_omitted_prompt_cap: _BudgetLimit = 50
     epoch_card_max_chars: _BudgetLimit = 4_000
     max_epochs_per_task: _BudgetLimit = 3
     allow_write_fresh_reuse: bool = False
+
+    @model_validator(mode="after")
+    def _validate_arena_limit(self) -> Self:
+        if self.arena_inline_prompt_bytes > self.pack_stream_hard_bytes:
+            raise ValueError("arena_inline_prompt_bytes must not exceed pack_stream_hard_bytes")
+        return self
 
 
 class HostContextBudgetConfig(BaseModel):

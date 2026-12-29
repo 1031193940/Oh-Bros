@@ -675,6 +675,22 @@ def _latest_reviews_by_family(
         if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
             continue
         coverage_ok = observed.get("review_coverage_ok") is True
+        if raw_brief:
+            if str(brief_data.get("review_target") or "").startswith("competing_group:"):
+                continue
+            # Older integration projections contain only the gate, without a run row.
+            run_row = gate.get("run_row")
+            if isinstance(run_row, Mapping):
+                from oh_bros.quality.review_orchestrator import review_evidence_trusted
+
+                try:
+                    review_brief = TaskBrief.model_validate(brief_data)
+                except ValueError:
+                    pass
+                else:
+                    coverage_ok, _ = review_evidence_trusted(
+                        brief=review_brief, task_row=task, observed=observed, run_row=run_row,
+                    )
         latest[task_fam] = {
             "task_id": str(task.get("task_id") or ""),
             "verdict": verdict,

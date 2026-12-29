@@ -44,11 +44,12 @@ def _confirmed_failure(proof: dict[str, Any]) -> bool:
 
 
 def _reviews(
-    tasks: list[dict[str, Any]], writer: TaskExecutionResult, *, digest: str, review_digest: str,
+    tasks: list[dict[str, Any]], writer: TaskExecutionResult, *, run_row: dict[str, Any], digest: str, review_digest: str,
     spec_digest: str, contract_digest: str, policy_digest: str, decisions: dict[str, Any], lineage_ids: set[str],
 ) -> tuple[list[dict[str, Any]], int]:
     """Use the engine's observed verdicts. Only attribution and proof come from the host."""
     from oh_bros.contracts import TaskBrief, TaskExecutionResult
+    from oh_bros.quality.review_orchestrator import review_evidence_trusted
 
     authors = collect_target_author_families(tasks, target=writer.task_id)
     reviews = []
@@ -83,7 +84,9 @@ def _reviews(
                 task_family=task["family"], observed_family=observed.family, author_families=authors,
                 observed_independence=observed.review_independence, require_non_empty_authors=True,
             ).independent
-            and observed.review_coverage_ok is True and not brief.review_paths
+            and review_evidence_trusted(
+                brief=brief, task_row=task, observed=observed.model_dump(), run_row=run_row,
+            )[0] and not brief.review_paths
             and observed.spec_digest == spec_digest and observed.contract_sha256 == contract_digest
             and observed.review_policy_digest == policy_digest
         )
@@ -170,7 +173,7 @@ def _candidate(request: dict[str, Any], deliver: bool) -> dict[str, Any]:
     if contract_digest == "unreadable":
         raise ValueError("unreadable_project_contract")
     reviews, rounds = _reviews(
-        evidence["all_run_tasks"], writer, digest=digest, review_digest=compute_patch_diff_sha256(text, files),
+        evidence["all_run_tasks"], writer, run_row=run, digest=digest, review_digest=compute_patch_diff_sha256(text, files),
         lineage_ids=set(evidence["lineage_ids"]),
         spec_digest=compute_spec_digest([brief]),
         contract_digest=contract_digest,

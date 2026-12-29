@@ -58,6 +58,7 @@ _PRESERVED_REF_KEYS = (
     "arena_meta_ref",
     "review_pack_mode",
     "reader_brief",
+    "digest",
 )
 
 

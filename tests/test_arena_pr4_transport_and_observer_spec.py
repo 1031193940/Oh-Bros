@@ -235,7 +235,19 @@ def test_kimi_file_pointer_and_jsonl(tmp_path):
     assert not check("antigravity", "bad", spec, tmp_path, receipt, [])
 
 
-def test_codex_arena_fills_empty_stdin_before_dispatch(group, lab, worker):
+@pytest.fixture
+def known_window(lab, monkeypatch):
+    from oh_bros.contracts import ContextScopeBudgetOverride
+
+    config = runner.load_context_budget_config(lab.paths)
+    config.agents["codex"] = ContextScopeBudgetOverride.model_validate({
+        "models": {"flagship-model": {"context_window_tokens": 262144}},
+    })
+    monkeypatch.setattr(runner, "load_context_budget_config", lambda *a, **k: config)
+    return config
+
+
+def test_codex_arena_fills_empty_stdin_before_dispatch(group, lab, worker, known_window):
     pack, _ = pr2._build(lab)
     tid = phase1.task(lab, "judge", role="verify_review", review_target=pr2.TARGET,
                       background="Cost", upstream_refs=[str(pack.pack_path)])
@@ -273,12 +285,10 @@ def test_inline_pairwise_comparison_requires_named_candidate_and_criterion(label
 
 
 @pytest.mark.parametrize("mode", ["full_inline", "chunks", "fallback", "unavailable", "overflow"])
-def test_runner_delivery_and_fresh_fallback(group, lab, monkeypatch, mode):
+def test_runner_delivery_and_fresh_fallback(group, lab, monkeypatch, mode, known_window):
     pack, meta = pr2._build(lab, max_total_chars=None if mode in ("full_inline", "overflow") else 300)
     if mode == "overflow":
-        config = runner.load_context_budget_config(lab.paths)
-        monkeypatch.setitem(config.worker.prompt_bytes_by_role, "verify_review", 14000)
-        monkeypatch.setattr(runner, "load_context_budget_config", lambda *a, **k: config)
+        monkeypatch.setitem(known_window.worker.prompt_bytes_by_role, "verify_review", 14000)
         assert not pack.truncated
         mode = "chunks"
     frozen = meta.read_bytes(), pack.pack_path.read_bytes(), pack.manifest_path.read_bytes()

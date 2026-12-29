@@ -59,7 +59,7 @@ def test_last_resort_order_and_byte_limits():
     assert _PRESERVED_REF_KEYS == (
         "error", "run_id", "task_id", "plan_ref", "conflict_pack_ref", "mission_artifact_ref",
         "pending_decision_count", "mission_ref", "roster_ref", "handoff_ref", "blind_review_pack",
-        "arena_meta_ref", "review_pack_mode", "reader_brief",
+        "arena_meta_ref", "review_pack_mode", "reader_brief", "digest",
     )
     payload = dict.fromkeys(_PRESERVED_REF_KEYS, "id")
     payload.update(blob="x" * 10000, plan_ref="p" * 800, mission_ref="m" * 700,

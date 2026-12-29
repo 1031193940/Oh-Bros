@@ -1274,6 +1274,9 @@ def _after_applied(task: Row, run: Row) -> bool:
 def _workspace_review(
     ledger: Ledger, row: Row, runs: list[Row], fp: str, *, allow_previous: bool = False,
 ) -> ReviewedBaseline | None:
+    from oh_bros.contracts import TaskBrief
+    from oh_bros.quality.review_orchestrator import review_evidence_trusted
+
     # Pin the reviewed tree, since committing a previously untracked file changes the Git patch
     # presentation even when its contents are identical. Always revalidate the actual review task.
     root = Path(row["isolation_path"])
@@ -1304,11 +1307,23 @@ def _workspace_review(
             brief = json.loads(task["brief_json"])
             if brief.get("review_paths") or has_delta_pack(brief.get("upstream_refs") or []):
                 continue
+            if str(brief.get("review_target") or "").startswith("competing_group:"):
+                continue
             obs = _observed(task)
+            coverage = obs.get("review_coverage_ok")
+            if isinstance(coverage, bool):
+                try:
+                    review_brief = TaskBrief.model_validate(brief)
+                except ValueError:
+                    pass  # Preserve the legacy partial-brief coverage rule.
+                else:
+                    coverage, _ = review_evidence_trusted(
+                        brief=review_brief, task_row=task, observed=obs, run_row=run,
+                    )
             if (
                 obs.get("review_target") != "workspace_diff"
                 or obs.get("review_verdict") != "pass"
-                or obs.get("review_coverage_ok") is False
+                or coverage is False
                 or not obs.get("diff_sha256")
             ):
                 continue

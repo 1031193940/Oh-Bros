@@ -6240,8 +6240,16 @@ def _has_fresh_passing_external_review(
                 "OR change_kind IN ('task_claimed', 'task_prepared'))), 0)"
                 if has_cc else "0"
             )
+            intent_columns = ", ".join(
+                f"{table}.{key}" if key in columns else f"0 AS {key}"
+                for table, columns, key in (
+                    ("tasks", task_cols, "last_intent_revision"),
+                    ("runs", run_cols, "intent_revision"),
+                    ("runs", run_cols, "last_stopping_intent_revision"),
+                )
+            )
             query = (
-                "SELECT tasks.rowid AS task_rowid, tasks.run_id, tasks.family, tasks.created_at, "
+                f"SELECT tasks.state, {intent_columns}, tasks.rowid AS task_rowid, tasks.run_id, tasks.family, tasks.created_at, "
                 f"tasks.result_json, tasks.brief_json, {owner_column} AS owner, {task_seq} AS task_seq "
                 "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
                 f"WHERE {external} AND tasks.role = 'verify_review' "
@@ -6292,7 +6300,7 @@ def _has_fresh_passing_external_review(
         if not isinstance(observed, dict):
             continue
         obs_fam = str(observed.get("family") or fam).strip().casefold()
-        if not obs_fam or obs_fam in (host_fam_cf, "unknown") or observed.get("review_coverage_ok") is False:
+        if not obs_fam or obs_fam in (host_fam_cf, "unknown"):
             continue
 
         verdict = observed.get("review_verdict")
@@ -6304,6 +6312,23 @@ def _has_fresh_passing_external_review(
         except (ValueError, TypeError):
             continue
         if not isinstance(brief, dict) or brief.get("review_paths"):
+            continue
+        from oh_bros.contracts import TaskBrief
+        from oh_bros.quality.review_orchestrator import review_evidence_trusted
+
+        if str(brief.get("review_target") or "").startswith("competing_group:"):
+            continue  # A judge cannot certify workspace or integration edits.
+        coverage = observed.get("review_coverage_ok")
+        if isinstance(coverage, bool):
+            try:
+                parsed = TaskBrief.model_validate(brief)
+            except ValueError:
+                pass  # Older hooks also accepted partial non-arena briefs.
+            else:
+                coverage, _ = review_evidence_trusted(
+                    brief=parsed, task_row=dict(row), observed=observed, run_row=dict(row),
+                )
+        if coverage is False:
             continue
         excluded = set(applied_authors)
         for w_rowid, fams in prior_run_authors.get(str(row["run_id"]), ()):
