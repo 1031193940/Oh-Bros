@@ -30,6 +30,7 @@ from oh_bros.contracts import (
     TaskBrief,
     load_context_budget_config,
     load_perf_rollout_config,
+    validate_competing_group_name,
     validate_replay_paths,
 )
 from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
@@ -3646,9 +3647,7 @@ def build_competing_group_blind_pack(
     rubric: str = "", seed: str | None = None, max_total_chars: int = BLIND_REVIEW_MAX_DIFF_CHARS,
 ) -> tuple[BlindReviewPack, Path]:
     """Publish anonymous read-only reports, keeping the label mapping in host-only arena metadata."""
-    group_name = group_name.strip()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", group_name):
-        raise ValueError("Invalid competing_group name.")
+    group_name = validate_competing_group_name(group_name.strip())
     validate_run_id(run_id)
     run = ledger.get_run(run_id)
     if run is None:

@@ -12,7 +12,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
-    BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer, model_validator,
+    BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, StrictInt, field_validator, model_serializer, model_validator,
 )
 
 
@@ -55,6 +55,18 @@ def validate_run_id(run_id: str) -> str:
             "or Windows reserved device name."
         )
     return run_id
+
+
+def validate_competing_group_name(raw: str) -> str:
+    """Validate a group used as a filename stem, including on Windows."""
+    if (
+        not isinstance(raw, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", raw)
+        or raw.endswith(".")
+        or _RUN_ID_RESERVED_RE.fullmatch(raw)
+    ):
+        raise ValueError("Invalid competing_group name.")
+    return raw
 
 
 def utc_now_iso() -> str:
@@ -485,6 +497,11 @@ class TaskBrief(BaseModel):
 
     _validate_stage_round = field_validator("stage_round", mode="before")(_reject_bool)
 
+    @field_validator("competing_group")
+    @classmethod
+    def _validate_competing_group(cls, value: str | None) -> str | None:
+        return validate_competing_group_name(value) if value is not None else None
+
     @field_validator("summary", mode="before")
     @classmethod
     def _normalize_summary(cls, value: Any) -> str:
@@ -847,6 +864,17 @@ class ObservedReport(BaseModel):
     gate_erosion_signals: list[dict[str, Any]] = Field(default_factory=list)
     ac_delivery_digest: str = ""  # Host-confirmed full AC delivery for a clipped summary.
     review_coverage_ok: bool | None = None
+    arena_coverage_version: StrictInt = 0
+    arena_binding_sha256: str = ""
+    arena_delivery_digest: str = ""
+    arena_delivery_mode: str = ""
+    arena_candidates_total: int = 0
+    arena_candidates_covered: int = 0
+    arena_missing_labels: list[str] = Field(default_factory=list)
+    arena_coverage_reasons: list[str] = Field(default_factory=list)
+    arena_rubric_complete: bool = False
+    arena_rubric_missing: list[str] = Field(default_factory=list)
+    arena_raw_verdict: str = ""
     uncovered_diff_files: list[str] = Field(default_factory=list)
     review_read_files: list[str] = Field(default_factory=list)
     replay_receipts: list[ReviewReplayReceipt] = Field(default_factory=list)

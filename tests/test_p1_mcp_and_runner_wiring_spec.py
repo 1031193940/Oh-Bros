@@ -71,7 +71,8 @@ def test_capped_receipt_preserves_arena_refs():
     assert receipt["arena_meta_ref"] == "a" and receipt["review_pack_mode"] == "arena"
 
 
-def test_arena_prepare_select_and_judge(lab, worker, monkeypatch):
+@pytest.mark.parametrize("covered, truncated", [(True, False), (False, False), (True, True)])
+def test_arena_prepare_select_and_judge(lab, worker, monkeypatch, covered, truncated):
     agent = lab.db.get_agent_record("codex")
     agent.model_options[0].credential = CredentialStatus.VERIFIED
     lab.db.save_agent_record(agent)
@@ -81,7 +82,8 @@ def test_arena_prepare_select_and_judge(lab, worker, monkeypatch):
     for family in ("alpha", "bravo"):
         task_id = phase1.task(lab, family, agent=family, role="design", competing_group="arch")
         report = run_dir / f"{family}.md"
-        report.write_text(f"Proposal from {family}", encoding="utf-8")
+        body = f"Proposal from {family}" + (" detail" * 5000 if truncated else "")
+        report.write_text(body, encoding="utf-8")
         result = json.dumps({"observed": {"report_artifact_ref": str(report)}})
         with closing(sqlite3.connect(lab.db.db_path)) as conn, conn:
             conn.execute("UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?", (result, task_id))
@@ -124,10 +126,19 @@ def test_arena_prepare_select_and_judge(lab, worker, monkeypatch):
         assert selected == pack and headers["review_target"] == brief.review_target
         live.assert_not_called()
     assert runner._prepare_context_pack_brief(brief, review_meta=headers, all_checks=[], work_dir=lab.repo) is None
-    monkeypatch.setattr(runner, "extract_review_verdict", lambda text: "pass")
+    evidence = "\n## Coverage\n- [ac:R1] Candidate B has lower latency." if covered else ""
+    verdict = f"## Status\ndone\n## Summary\nVerdict: pass{evidence}\n## Findings\n- none\n## Open Questions\n- none"
+    adapter = runner.get_adapter("codex", paths=lab.paths)
+    monkeypatch.setattr(type(adapter), "extract_final_text", lambda self, **kwargs: verdict)
     judged = runner.execute_task(receipt["task_id"], paths=lab.paths)
     assert judged.state.value == "succeeded", judged.observed.failure_detail
-    assert judged.observed.review_coverage_ok and judged.observed.review_verdict == "pass"
+    observed = judged.observed
+    assert observed.arena_coverage_version == 2 and observed.arena_raw_verdict == "pass"
+    assert observed.arena_rubric_complete is covered
+    assert observed.arena_rubric_missing == ([] if covered else ["R1"])
+    assert observed.review_coverage_ok is (covered and not truncated)
+    assert observed.review_verdict == ("pass" if covered and not truncated else "unverified")
+    assert bool(observed.arena_coverage_reasons) is (not covered or truncated)
     prompt = worker.turns[-1][1]
     assert "## Candidate A" in prompt and "## Candidate B" in prompt and "- R1: Low latency" in prompt
     assert "Proposal from alpha" not in prompt and "Proposal from bravo" not in prompt

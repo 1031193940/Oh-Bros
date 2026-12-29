@@ -3294,142 +3294,159 @@ def oh_bros_report_submit(
         )
 
     if brief.role == TaskRole.VERIFY_REVIEW:
-        review_meta: dict[str, str] = {}
-        pack_ref: Path | None = None
-        if brief.review_target:
-            reviews_dir = (run_dir / "reviews").resolve()
-            for ref in brief.upstream_refs:
-                try:
-                    candidate = Path(ref)
-                    if candidate.name.startswith("blind-") and candidate.parent.resolve() == reviews_dir:
-                        pack_ref = candidate
-                        break
-                except (OSError, ValueError):
-                    continue
-            if pack_ref is not None and pack_ref.is_file():
-                try:
-                    review_meta = parse_blind_review_pack_metadata(pack_ref)
-                except OSError:
-                    review_meta = {}
-            if review_meta and review_meta.get("review_target") == brief.review_target:
-                observed.review_target = review_meta["review_target"]
-                observed.integration_state_id = review_meta.get("integration_state_id") or None
-                observed.spec_digest = review_meta.get("spec_digest", "")
-                observed.diff_sha256 = review_meta.get("diff_sha256", "")
-                observed.contract_sha256 = str(review_meta.get("contract_sha256") or "")
-                observed.review_policy_digest = str(review_meta.get("review_policy_digest") or "")
-            else:
-                # Fail closed: never rebuild a pack against a newer tree at submit time, and never
-                # let mismatched pack metadata leak into evidence/replay binding decisions.
-                review_meta = {}
-                observed.review_target = brief.review_target
-                observed.integration_state_id = None
-                observed.spec_digest = ""
-                observed.diff_sha256 = ""
-                observed.contract_sha256 = ""
-                observed.review_policy_digest = ""
-        diff_truncated = pack_diff_truncated(review_meta)
-        target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
-        p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
-        reviewed_row = (
-            ledger.get_task(brief.review_target)
-            if brief.review_target and brief.review_target not in ("integration", "workspace_diff")
-            else None
-        )
-        expected_roots = resolve_expected_read_roots(
-            review_target=str(brief.review_target or ""),
-            run_row=run_row,
-            project_root=run_row["project_root"],
-            target_row=reviewed_row,
-        )
-        host_reads = load_host_read_files(report_file.parent, runs_root=paths.runs_dir)
-        ac_body = None
-        received = False
-        if pack_ref is not None and review_meta.get("spec_truncated") == "true":
-            ac_body = verified_ac_body(pack_ref, review_meta, run_id=run_id)
-            received = ac_body is not None and ac_read_confirmed(ac_sidecar_path(pack_ref), host_reads, ac_body)
-            if received:
-                observed.ac_delivery_digest = review_meta["ac_delivery_digest"]
-        review_ev = evaluate_review_evidence(
-            raw_report,
-            spec_truncated=(review_meta.get("spec_truncated") == "true"
-                            or bool(brief.review_target and review_meta.get("spec_truncated") not in ("true", "false")
-                                    and legacy_ac_missing(review_meta, ledger.list_tasks(run_id), brief.review_target))),
-            ac_delivery_verified=received,
-            ac_catalog=json.loads(review_meta["ac_catalog"]) if received else [],
-            diff_truncated=diff_truncated,
-            tool_use_count=int(observed.tool_use_count or 0),
-            target_diff_files=target_diff_files,
-            omitted_files=p0_p1_omitted,
-            read_files=host_reads if (p0_p1_omitted is not None or host_reads) else None,
-            expected_root=expected_roots,
-        )
-        observed.review_verdict = review_ev.effective_verdict
-        observed.review_coverage_ok = review_ev.coverage_ok
-        observed.uncovered_diff_files = list(review_ev.uncovered_diff_files)
-        observed.review_read_files = host_reads
-        if brief.review_target:
-            decl_ids = [
-                ac.id.strip()
-                for ac in review_declarative_criteria(
-                    brief, pack_has_ac_catalog=pack_ac_catalog_flag(review_meta),
-                )
-            ]
-            # Keep uncommitted text separate from the winning submission until the CAS succeeds.
-            staged_report = report_file.with_name(f"review-{request_sha256}.md")
-            try:
-                write_text_atomic(staged_report, raw_report)
-            except OSError as exc:
-                return _err(f"Could not stage review: {exc}", task_id=task_id)
-            deadline = submit_start + min(_MCP_REPLAY_TIMEOUT_S, brief.timeout_s - duration)
-            cancel, stop = threading.Event(), threading.Event()
-
-            def watch_dispatch() -> None:
-                while not stop.wait(0.25):
+        group_name = parse_competing_group_target(brief.review_target)
+        if group_name is not None:
+            # Bind only to the prepared anonymous pack. A rebuild could change the candidates or order.
+            _, arena_meta = runner._select_blind_review_pack(
+                [Path(ref) for ref in brief.upstream_refs], run_id=run_id, run_dir=run_dir,
+                brief=brief, ledger=ledger, paths=paths,
+            )
+            observed.review_target = brief.review_target
+            observed.spec_digest = arena_meta.get("spec_digest", "")
+            observed.diff_sha256 = arena_meta.get("diff_sha256", "")
+            observed.contract_sha256 = arena_meta.get("contract_sha256", "")
+            observed.review_policy_digest = arena_meta.get("review_policy_digest", "")
+            runner._stamp_arena_review(brief, raw_report, arena_meta, observed)
+            observed.liveness_diagnostics["review_replay_status"] = (
+                "static_arena" if arena_meta else "arena_binding_lost"
+            )
+        else:
+            review_meta: dict[str, str] = {}
+            pack_ref: Path | None = None
+            if brief.review_target:
+                reviews_dir = (run_dir / "reviews").resolve()
+                for ref in brief.upstream_refs:
                     try:
-                        consumed = ledger.check_native_dispatch(
-                            run_id, task_id, lease_token=lease_token, expected_attempt=expected_attempt,
-                            expected_revision=expected_revision, payload_sha256=request_sha256,
-                        )
-                        if consumed is None and (ledger.get_run(run_id) or {}).get("status") != "cancelled":
-                            continue
-                    except (ConflictError, KeyError, sqlite3.Error):
-                        pass
-                    cancel.set()
-                    return
+                        candidate = Path(ref)
+                        if candidate.name.startswith("blind-") and candidate.parent.resolve() == reviews_dir:
+                            pack_ref = candidate
+                            break
+                    except (OSError, ValueError):
+                        continue
+                if pack_ref is not None and pack_ref.is_file():
+                    try:
+                        review_meta = parse_blind_review_pack_metadata(pack_ref)
+                    except OSError:
+                        review_meta = {}
+                if review_meta and review_meta.get("review_target") == brief.review_target:
+                    observed.review_target = review_meta["review_target"]
+                    observed.integration_state_id = review_meta.get("integration_state_id") or None
+                    observed.spec_digest = review_meta.get("spec_digest", "")
+                    observed.diff_sha256 = review_meta.get("diff_sha256", "")
+                    observed.contract_sha256 = str(review_meta.get("contract_sha256") or "")
+                    observed.review_policy_digest = str(review_meta.get("review_policy_digest") or "")
+                else:
+                    # Fail closed: never rebuild a pack against a newer tree at submit time, and never
+                    # let mismatched pack metadata leak into evidence/replay binding decisions.
+                    review_meta = {}
+                    observed.review_target = brief.review_target
+                    observed.integration_state_id = None
+                    observed.spec_digest = ""
+                    observed.diff_sha256 = ""
+                    observed.contract_sha256 = ""
+                    observed.review_policy_digest = ""
+            diff_truncated = pack_diff_truncated(review_meta)
+            target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
+            p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
+            reviewed_row = (
+                ledger.get_task(brief.review_target)
+                if brief.review_target and brief.review_target not in ("integration", "workspace_diff")
+                else None
+            )
+            expected_roots = resolve_expected_read_roots(
+                review_target=str(brief.review_target or ""),
+                run_row=run_row,
+                project_root=run_row["project_root"],
+                target_row=reviewed_row,
+            )
+            host_reads = load_host_read_files(report_file.parent, runs_root=paths.runs_dir)
+            ac_body = None
+            received = False
+            if pack_ref is not None and review_meta.get("spec_truncated") == "true":
+                ac_body = verified_ac_body(pack_ref, review_meta, run_id=run_id)
+                received = ac_body is not None and ac_read_confirmed(ac_sidecar_path(pack_ref), host_reads, ac_body)
+                if received:
+                    observed.ac_delivery_digest = review_meta["ac_delivery_digest"]
+            review_ev = evaluate_review_evidence(
+                raw_report,
+                spec_truncated=(review_meta.get("spec_truncated") == "true"
+                                or bool(brief.review_target and review_meta.get("spec_truncated") not in ("true", "false")
+                                        and legacy_ac_missing(review_meta, ledger.list_tasks(run_id), brief.review_target))),
+                ac_delivery_verified=received,
+                ac_catalog=json.loads(review_meta["ac_catalog"]) if received else [],
+                diff_truncated=diff_truncated,
+                tool_use_count=int(observed.tool_use_count or 0),
+                target_diff_files=target_diff_files,
+                omitted_files=p0_p1_omitted,
+                read_files=host_reads if (p0_p1_omitted is not None or host_reads) else None,
+                expected_root=expected_roots,
+            )
+            observed.review_verdict = review_ev.effective_verdict
+            observed.review_coverage_ok = review_ev.coverage_ok
+            observed.uncovered_diff_files = list(review_ev.uncovered_diff_files)
+            observed.review_read_files = host_reads
+            if brief.review_target:
+                decl_ids = [
+                    ac.id.strip()
+                    for ac in review_declarative_criteria(
+                        brief, pack_has_ac_catalog=pack_ac_catalog_flag(review_meta),
+                    )
+                ]
+                # Keep uncommitted text separate from the winning submission until the CAS succeeds.
+                staged_report = report_file.with_name(f"review-{request_sha256}.md")
+                try:
+                    write_text_atomic(staged_report, raw_report)
+                except OSError as exc:
+                    return _err(f"Could not stage review: {exc}", task_id=task_id)
+                deadline = submit_start + min(_MCP_REPLAY_TIMEOUT_S, brief.timeout_s - duration)
+                cancel, stop = threading.Event(), threading.Event()
 
-            replay_start = time.monotonic()
-            watcher = threading.Thread(target=watch_dispatch, daemon=True)
-            watcher.start()
-            try:
-                receipts = runner._bounded_review_replay(
-                    replay_cited_frozen_checks, deadline=deadline, cancel=cancel,
-                    observation_loader=integrator.collect_integration_observations,
-                    diagnostics=observed.liveness_diagnostics, report=staged_report,
-                    task_id=task_id, attempt=attempt_num,
-                    review_observation_reuse=runner.load_perf_rollout_config(paths).review_observation_reuse,
-                    run_id=run_id, review_target=brief.review_target, review_text=raw_report,
-                    findings=claimed.findings, review_verdict=observed.review_verdict, review_meta=review_meta,
-                    ledger=ledger, paths=paths, project_root=Path(str(run_row["project_root"])),
-                    review_paths=brief.review_paths or None, review_declarative_ids=decl_ids,
-                )
-            finally:
-                stop.set()
-                watcher.join(timeout=0.25)
-            replay_s = round(time.monotonic() - replay_start, 4)
-            observed.duration_s = round(duration + replay_s, 4)
-            observed.phase_timings.update(agent_exec_s=duration, replay_s=replay_s, total_s=observed.duration_s)
-            if "verification_pending" in observed.liveness_diagnostics or observed.liveness_diagnostics.get("review_replay_status") == "unlocated":
-                if state == TaskState.SUCCEEDED:
-                    state = TaskState.NEEDS_DECISION
-                if observed.review_verdict == "pass":
-                    observed.review_verdict = "unverified"
-            observed.replay_receipts = receipts
-            if brief.review_target == "workspace_diff" and observed.review_verdict == "pass":
-                if any(receipt.verdict == "contradicted" for receipt in receipts):
-                    observed.review_verdict = "fail"
-                elif any(receipt.verdict == "inconclusive" for receipt in receipts):
-                    observed.review_verdict = "unverified"
+                def watch_dispatch() -> None:
+                    while not stop.wait(0.25):
+                        try:
+                            consumed = ledger.check_native_dispatch(
+                                run_id, task_id, lease_token=lease_token, expected_attempt=expected_attempt,
+                                expected_revision=expected_revision, payload_sha256=request_sha256,
+                            )
+                            if consumed is None and (ledger.get_run(run_id) or {}).get("status") != "cancelled":
+                                continue
+                        except (ConflictError, KeyError, sqlite3.Error):
+                            pass
+                        cancel.set()
+                        return
+
+                replay_start = time.monotonic()
+                watcher = threading.Thread(target=watch_dispatch, daemon=True)
+                watcher.start()
+                try:
+                    receipts = runner._bounded_review_replay(
+                        replay_cited_frozen_checks, deadline=deadline, cancel=cancel,
+                        observation_loader=integrator.collect_integration_observations,
+                        diagnostics=observed.liveness_diagnostics, report=staged_report,
+                        task_id=task_id, attempt=attempt_num,
+                        review_observation_reuse=runner.load_perf_rollout_config(paths).review_observation_reuse,
+                        run_id=run_id, review_target=brief.review_target, review_text=raw_report,
+                        findings=claimed.findings, review_verdict=observed.review_verdict, review_meta=review_meta,
+                        ledger=ledger, paths=paths, project_root=Path(str(run_row["project_root"])),
+                        review_paths=brief.review_paths or None, review_declarative_ids=decl_ids,
+                    )
+                finally:
+                    stop.set()
+                    watcher.join(timeout=0.25)
+                replay_s = round(time.monotonic() - replay_start, 4)
+                observed.duration_s = round(duration + replay_s, 4)
+                observed.phase_timings.update(agent_exec_s=duration, replay_s=replay_s, total_s=observed.duration_s)
+                if "verification_pending" in observed.liveness_diagnostics or observed.liveness_diagnostics.get("review_replay_status") == "unlocated":
+                    if state == TaskState.SUCCEEDED:
+                        state = TaskState.NEEDS_DECISION
+                    if observed.review_verdict == "pass":
+                        observed.review_verdict = "unverified"
+                observed.replay_receipts = receipts
+                if brief.review_target == "workspace_diff" and observed.review_verdict == "pass":
+                    if any(receipt.verdict == "contradicted" for receipt in receipts):
+                        observed.review_verdict = "fail"
+                    elif any(receipt.verdict == "inconclusive" for receipt in receipts):
+                        observed.review_verdict = "unverified"
         runner._stamp_review_independence(ledger, task_row, brief, observed, paths)
 
     if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":

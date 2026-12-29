@@ -642,10 +642,13 @@ def resolve_expected_read_roots(
     (or the live project root) from spoofing a read of the integration/target worktree:
 
     - ``workspace_diff`` (and legacy empty targets) -> the live ``project_root`` only;
+    - ``competing_group:`` -> only the reviewer's worktree, when available;
     - ``integration`` -> integration worktree and a verified checkout of the same commit;
     - a task id -> that task's ``worktree_path``, else its host-observed ``cwd``, only.
     """
     target = str(review_target or "").strip()
+    if target.startswith("competing_group:"):
+        return [str(reviewer_worktree)] if reviewer_worktree is not None else []
     if target == "integration":
         integration_worktree = str((run_row or {}).get("integration_worktree") or "").strip()
         project = Path(project_root).resolve()
@@ -782,6 +785,69 @@ def extract_coverage_criterion_ids(review_text: str, *, require_path: bool = Fal
         return list(dict.fromkeys(cid for line in text.splitlines() if _cited_paths(line)
                                   for cid in extract_cited_criterion_ids(line)))
     return extract_cited_criterion_ids(text)
+
+
+class ArenaReplayReceipt(BaseModel):
+    raw_verdict: str
+    verdict: Literal["pass", "fail", "unverified"]
+    coverage_ok: bool
+    rubric_complete: bool
+    missing_ids: list[str]
+    missing_labels: list[str]
+    reasons: list[str]
+
+
+_ARENA_INCOMPLETE_RE = re.compile(
+    r"(?<!未)(?<!没有)(?<!无)(?<!没有被)(?<!未被)截断|未见全文|未看到全文|无法完整比较|无法完整对比"
+    r"|(?<!not )(?<!no )\btruncat(?:ed|ion)\b(?!\s*[:=]\s*false)"
+    r"|\b(?:cannot|can't|could not|couldn't|unable to) (?:fully compare|compare fully)"
+    r"|\b(?:did not|didn't|could not|couldn't|cannot|can't|unable to) (?:see|read|access) (?:the )?full\b",
+    re.IGNORECASE,
+)
+
+
+def replay_arena_evidence(
+    *, raw_report: str, rubric_ids: Sequence[str] = (), rubric_lines: Sequence[str] = (),
+    pack_truncated: bool = False, delivery_verified: bool = True,
+    expected_labels: Sequence[str] = (), pack_present: bool = True,
+) -> ArenaReplayReceipt:
+    """Evaluate a static comparison without executing checks or requiring source paths."""
+    raw_verdict = _parse_raw_verdict(raw_report)
+    cited = set(extract_coverage_criterion_ids(raw_report, require_path=False))
+    missing_ids = [cid for cid in rubric_ids if cid not in cited]
+    coverage = " ".join(_coverage_text(raw_report).split()).casefold()
+    rubric_complete = not missing_ids
+    if not rubric_ids and rubric_lines:
+        rubric_complete = "rubric coverage: free-text acknowledged" in coverage or all(
+            " ".join(line.split()).casefold() in coverage for line in rubric_lines
+        )
+    missing_labels = [
+        label for label in expected_labels
+        if not re.search(rf"(?<!\w){re.escape(label)}(?!\w)", coverage, re.IGNORECASE)
+    ]
+    reasons = []
+    if not pack_present:
+        reasons.append("arena_binding_lost")
+    if pack_truncated and not delivery_verified:
+        reasons.append("arena_pack_truncated")
+    if not rubric_complete:
+        reasons.append("arena_rubric_incomplete")
+    if missing_labels:
+        reasons.append("arena_candidates_missing")
+    if raw_verdict not in ("pass", "fail"):
+        reasons.append("arena_verdict_unverified")
+    if _ARENA_INCOMPLETE_RE.search(_mask_fenced_blocks(raw_report)):
+        reasons.append("arena_report_incomplete")
+
+    verdict: Literal["pass", "fail", "unverified"] = "unverified"
+    if raw_verdict == "fail" and (not reasons or _concrete_high_or_blocker(raw_report)):
+        verdict = "fail"
+    elif raw_verdict == "pass" and not reasons:
+        verdict = "pass"
+    return ArenaReplayReceipt(
+        raw_verdict=raw_verdict, verdict=verdict, coverage_ok=not reasons, rubric_complete=rubric_complete,
+        missing_ids=missing_ids, missing_labels=missing_labels, reasons=reasons,
+    )
 
 
 def extract_failing_finding_criterion_ids(findings: Sequence[Any]) -> tuple[list[str], bool]:
@@ -1438,6 +1504,7 @@ def check_delta_rereview_eligibility(
 
 
 __all__ = [
+    "ArenaReplayReceipt",
     "ConvergenceDecision",
     "DeltaRereviewDecision",
     "EarlyStopDecision",
@@ -1454,6 +1521,7 @@ __all__ = [
     "extract_coverage_criterion_ids",
     "extract_failing_finding_criterion_ids",
     "plan_review_dispatch",
+    "replay_arena_evidence",
     "resolve_expected_read_roots",
     "should_dispatch_blind_review",
 ]

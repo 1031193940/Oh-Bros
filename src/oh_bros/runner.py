@@ -181,7 +181,6 @@ from oh_bros.quality.report_parser import (
     _has_blind_pack,
     detect_tool_degraded,
     evidence_bypass_reason,
-    extract_review_verdict,
     is_valid_structured_report,
     parse_claimed_report,
     render_worker_prompt,
@@ -191,10 +190,10 @@ from oh_bros.quality.handoff import (
     consume_carry_patch_bytes, is_carry_patch_applied_to_worktree, mark_carry_patch_applied,
 )
 from oh_bros.quality.review_pack_meta import (
-    AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_ac_catalog_flag, pack_diff_truncated,
+    AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_ac_catalog_flag, pack_arena_truncated, pack_diff_truncated,
     remove_staged_ac, review_declarative_criteria, stage_ac_sidecar, verified_ac_body,
 )
-from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
+from oh_bros.quality.review_orchestrator import evaluate_review_evidence, replay_arena_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks, replay_deadline
 from oh_bros.quality.selfcheck_portal import ReceiptSession, SelfCheckPortal, Step9Inputs
 from oh_bros.quality.verifier import (
@@ -3733,6 +3732,26 @@ def _live_review_authors(ledger: Ledger, run_id: str, target: str, paths: OhBros
         merged_log_ids=(r["task_id"] for r in ledger.list_integrations(run_id) if r["status"] == "merged"),
         host_native_family=resolve_host_native_family(paths)[0] if target == "workspace_diff" else None,
     )
+
+
+def _stamp_arena_review(
+    brief: TaskBrief, raw_report: str, review_meta: Mapping[str, str], observed: ObservedReport,
+) -> None:
+    """Use the same static evidence gate for CLI and native arena judges."""
+    truncated = pack_arena_truncated(review_meta)
+    receipt = replay_arena_evidence(
+        raw_report=raw_report,
+        rubric_ids=[ac.id.strip() for ac in brief.acceptance_criteria],
+        rubric_lines=[line.strip() for line in brief.background.splitlines() if line.strip()],
+        pack_present=bool(review_meta), pack_truncated=truncated, delivery_verified=not truncated,
+    )
+    observed.review_verdict = receipt.verdict
+    observed.review_coverage_ok = receipt.coverage_ok
+    observed.arena_coverage_version = 2
+    observed.arena_raw_verdict = receipt.raw_verdict
+    observed.arena_rubric_complete = receipt.rubric_complete
+    observed.arena_rubric_missing = receipt.missing_ids
+    observed.arena_coverage_reasons = receipt.reasons
 
 
 def _stamp_review_independence(
@@ -8581,10 +8600,8 @@ def _run_claimed_attempt(
             # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
             # out-of-tree receipt can never masquerade as a read of the reviewed tree.
             review_read_files = _absolute_read_paths(extract_cli_read_files(events_file), ws.work_dir)
-        if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
-            review_verdict = extract_review_verdict(final_text)
-            review_coverage_ok = True
-        elif brief.role == TaskRole.VERIFY_REVIEW:
+        arena_review = brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None
+        if brief.role == TaskRole.VERIFY_REVIEW and not arena_review:
             cli_reads = review_read_files
             diff_truncated = pack_diff_truncated(review_meta)
             target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
@@ -8757,6 +8774,8 @@ def _run_claimed_attempt(
             salvaged_from_timeout=salvaged_from_timeout,
             **common_obs,
         )
+        if arena_review:
+            _stamp_arena_review(brief, final_text, review_meta, observed)
         result = finish_attempt(
             state=final_state,
             obs=observed,

@@ -667,8 +667,16 @@ def ac_read_confirmed(path: Path, reads: Sequence[str], body: str, *, staged: bo
 
 
 def pack_diff_truncated(meta: Mapping[str, str]) -> bool:
+    if str(meta.get("review_target") or "").strip().startswith("competing_group:"):
+        return False
     return (meta.get("diff_truncated", "").lower() == "true"
             or (meta.get("truncated", "").lower() == "true" and meta.get("spec_truncated") != "true"))
+
+
+def pack_arena_truncated(meta: Mapping[str, str]) -> bool:
+    return str(meta.get("review_target") or "").strip().startswith("competing_group:") and any(
+        meta.get(key, "").lower() == "true" for key in ("truncated", "arena_body_truncated")
+    )
 
 
 def legacy_ac_missing(meta: Mapping[str, str], tasks: Sequence[Mapping[str, Any]], target: str) -> bool:
