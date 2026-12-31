@@ -28,6 +28,7 @@ PLUGIN_SKILL_NAMES = (
     "bros-forge",
     "bros-interrogate",
     "bros-bugfix",
+    "bros-crucible",
 )
 PLUGIN_REQUIRED_RELS = (
     "plugin.json",

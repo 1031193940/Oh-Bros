@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "plugins/oh-bros"
 INSTALLED = ROOT / "src/oh_bros/assets/plugin"
 SPEC = ROOT / "docs/dev/output-ux/spec.md"
-SKILLS = ("orchestrate", "review", "bugfix", "interrogate", "how", "why", "arena", "forge")
+SKILLS = ("orchestrate", "review", "bugfix", "interrogate", "how", "why", "arena", "forge", "crucible")
 RULES = "rules/AGENTS.md"
 BACKSTAGE = (
     "task_id", "lane", "risk_static", "ratchet_events", "lease_token", "worktree_path",
@@ -40,15 +40,28 @@ def test_installed_host_contract(rel: str) -> None:
     assert any("`summary`" in line and "中文" in line for line in text.splitlines())
     _, marker, reply = text.partition("**Host reply only (user language):**")
     assert marker
-    reply = " ".join(reply.split())
+    reply = " ".join(reply.partition("**Worker evidence (internal/L2)**")[0].split())
     assert re.search(r"No inline [^.]*\bcall chains\b", reply)
     assert "verified OB-" in reply
     if rel == "skills/bros-forge/SKILL.md":
         assert len(raw) <= 12000
+    if rel == "skills/bros-crucible/SKILL.md":
+        assert len(raw) <= 10000
+        assert "assumption:" in reply
+    if rel in {"skills/bros-forge/SKILL.md", "skills/bros-crucible/SKILL.md"}:
         for cue in ("open questions", "path:line", "diff", "MISSION.md"):
             assert cue in reply
     if rel in {"skills/bros-orchestrate/SKILL.md", "skills/bros-review/SKILL.md"}:
         assert re.search(r'Bad: "[^"]+" Good: "[^"]+"', reply)
+
+
+def test_first_reply_template_table_covers_all_skills() -> None:
+    spec = SPEC.read_text(encoding="utf-8")
+    _, heading, rest = spec.partition("\n## 九个技能的首答模板\n")
+    assert heading
+    section = rest.partition("\n## ")[0]
+    rows = re.findall(r"^\| (bros-[a-z-]+) \| [^|\n]+ \| [^|\n]+ \|$", section, re.MULTILINE)
+    assert sorted(rows) == sorted(f"bros-{name}" for name in SKILLS)
 
 
 def test_l1_examples_exclude_backstage_tokens() -> None:

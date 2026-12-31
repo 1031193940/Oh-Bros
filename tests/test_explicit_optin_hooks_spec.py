@@ -9,6 +9,7 @@ conversation into the v0.5 guardrails.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -193,6 +194,11 @@ def test_extract_user_input_priority_and_normalization() -> None:
         "请用/bros-bugfix直接修复",
         "bros-bugfix",
         "/bros-forge",
+        "/bros-crucible",
+        "bros-crucible",
+        "请用/bros-crucible比较设计方案",
+        "Please use /bros-crucible to compare the designs",
+        "> /bros-crucible cited example\n\n/BROS-CRUCIBLE refine the design",
         "> /bros-bugfix cited example\n\n/BROS-BUGFIX reproduce it",
         "bros-arena",
         "请用 /bros-arena 对比",
@@ -231,11 +237,77 @@ def test_explicit_command_matrix_matches(text: str) -> None:
         "> /bros-bugfix 直接修复",
         "skills/bros-forge/SKILL.md",
         "> /bros-forge",
+        "plugins/oh-bros/skills/bros-crucible/SKILL.md",
+        "skills/bros-crucible/SKILL.md",
+        "bros-crucible-v2",
+        "Explain `/bros-crucible`",
+        "“/bros-crucible 比较方案” 是一个例子",
+        'Example: "/bros-crucible compare designs"',
+        "Example\n```text\n/bros-crucible compare designs\n```",
+        "[/bros-crucible](README.md)",
+        "> /bros-crucible compare designs",
+        "- > 引用 /BROS-CRUCIBLE 比较设计方案",
         "- > 引用 /BROS-BUGFIX 请直接修复",
     ],
 )
 def test_explicit_command_matrix_rejects(text: str) -> None:
     assert hooks_cmd._has_explicit_oh_bros_command(text) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("> /bros-crucible“比较两个设计”", False),
+        ("> /bros-crucible`arg`", False),
+        ("> /bros-forge/bros-review", False),
+        ("> /BROS-BUGFIX`example`", False),
+        ("> /bros-review", True),
+        ("> /bros-arena", True),
+        # Backticks pair across continuation lines within the same block.
+        ("Example `open\n/bros-crucible`", False),
+        ("> Example `open\n> /bros-review`", False),
+        ("- Example `open\n  /bros-crucible`", False),
+        ("> - Example `open\n>   /bros-review`", False),
+        # Unclosed spans cannot consume a command in a separate block.
+        ("> typo `unclosed\n/bros-crucible `arg`", True),
+        ("typo `open\n> /bros-review `arg`", True),
+        ("typo `open\n> ~~~\n> example\n> ~~~\n/bros-crucible `arg`", True),
+        ("typo `open\n    code\n/bros-crucible `arg`", True),
+        ("typo `open\n\n/bros-crucible `arg`", True),
+        ("typo `open\n- /bros-crucible `arg`", True),
+        ("- typo `open\n/bros-crucible `arg`", True),
+        ("- typo `open\n- /bros-crucible `arg`", True),
+    ],
+)
+def test_explicit_command_quoted_examples_and_inline_block_boundaries(text: str, expected: bool) -> None:
+    assert hooks_cmd._has_explicit_oh_bros_command(text) is expected
+
+
+def test_dirty_core_discovery_preserves_git_index(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo, {"clean.py": "x = 1\n", "dirty.py": "y = 2\n", "staged.py": "z = 3\n"})
+    (repo / "staged.py").write_text("z = 30\n", encoding="utf-8")
+    _git(repo, "add", "staged.py")
+    (repo / "dirty.py").write_text("y = 20\n", encoding="utf-8")
+    (repo / "new.py").write_text("w = 4\n", encoding="utf-8")
+    clean = repo / "clean.py"
+    stat = clean.stat()
+    os.utime(clean, ns=(stat.st_atime_ns, stat.st_mtime_ns - 5_000_000_000))
+
+    index = repo / ".git" / "index"
+    lock = index.with_name("index.lock")
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    for locked in (False, True):
+        if locked:
+            lock.write_bytes(b"sentinel")
+        files, ok = hooks_cmd._discover_dirty_core_files(str(repo))
+        assert ok
+        assert {Path(path).name for path in files} == {"dirty.py", "staged.py", "new.py"}
+        assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+        if locked:
+            assert lock.read_bytes() == b"sentinel"
+        else:
+            assert not lock.exists()
 
 
 def test_default_session_schema_and_legacy_session_defaults(paths: OhBrosPaths) -> None:
@@ -2646,6 +2718,19 @@ def test_strip_fenced_code_blocks_deep_lists_blockquotes_and_blank_lines_are_lin
     assert hooks_cmd._has_explicit_oh_bros_command(blockquote_text) is False
     elapsed = time.perf_counter() - started
     assert elapsed < 0.2, f"deep blank-line filtering took {elapsed:.3f}s"
+
+
+def test_inline_block_scanner_preserves_linear_blank_line_behavior() -> None:
+    started = time.perf_counter()
+    for prefix in ("", "> "):
+        text = (
+            prefix + "- " * 2000 + "typo `open\n"
+            + (prefix + "\n") * 2000
+            + prefix + "  " * 2000 + "/bros-review `arg`"
+        )
+        assert hooks_cmd._has_explicit_oh_bros_command(text)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.2, f"inline block filtering took {elapsed:.3f}s"
 
 
 def test_turn_hash_ignores_trailing_whitespace_but_preserves_indentation() -> None:

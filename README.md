@@ -41,7 +41,7 @@ oh-bros doctor --probe
 
 ## Plugin Skills (`bros-*`)
 
-`oh-bros setup` bundles eight `bros-*` skills into the plugin. Each requires an explicit command or a direct request to use Oh-Bros. Without one, Antigravity handles the request with the model selected in the conversation, regardless of file count, diff size or risk level. No automatic delegation or external blind review occurs.
+`oh-bros setup` bundles nine `bros-*` skills into the plugin. Each requires an explicit command or a direct request to use Oh-Bros. Without one, Antigravity handles the request with the model selected in the conversation, regardless of file count, diff size or risk level. No automatic delegation or external blind review occurs.
 
 - **`bros-orchestrate`** — coordinates isolated workers, verification, blind review and delivery. Trivial low-risk single-file edits of ≤50 lines stay on the Fast Path except for explicitly requested fixes under `/bros-bugfix`.
 - **`bros-review`** — independent cross-family blind code review with three distinct targets: candidate diffs (`review_target="<task_id>"`), direct orchestrator workspace edits (`review_target="workspace_diff"`), and integrated branch diffs (`review_target="integration"`); only a full unsharded `review_target="integration"` review earns the `review_ok` release gate for `oh-bros apply`.
@@ -51,6 +51,7 @@ oh-bros doctor --probe
 - **`bros-forge`** — deepens one chosen design from a rough idea, an arena winner or verified interrogation findings. It stays strictly read-only, uses only approved sources and stops after one round unless you request a second round on a specific gap.
 - **`bros-interrogate`** — adversarial multi-agent falsification of designs/RFCs/plans/code changes; every finding is independently verified against real code/execution, dropped claims are counted with reasons, and output is strictly report-only (never satisfies `review_ok`; contrasts with `bros-review`).
 - **`bros-bugfix`** — starts with read-only diagnosis. Agents independently test competing explanations, trace the regression, compare fixes and challenge the proposed changes. Request a fix explicitly to enable isolated edits, regression checks and independent review until verified in-scope medium, high and blocker findings are clear or a convergence limit stops the run. [Workflow and acceptance criteria](docs/dev/bros-bugfix/spec.md)
+- **`bros-crucible`** — compares designs in Arena, challenges the combined proposal in Interrogate and refines one direction in Forge. This strictly read-only pipeline inherits each skill’s compatible rules at runtime.
 
 For example, `/bros-bugfix Switching scenes twice drops the active material. How should we fix it?` returns a diagnosis and a plan. Add “Please fix it directly” to the request or follow up on the same diagnosis to authorize local changes. The host coordinates the other skills without additional commands. The final report separates code review from verification of the original failure. By default, changes stay uncommitted on a dedicated Git branch or in a numbered pending Perforce changelist. Submission, push and integration into the original workspace require separate authorization.
 

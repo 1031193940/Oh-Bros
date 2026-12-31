@@ -196,9 +196,12 @@ def test_public_surface_baseline() -> None:
         "snapshot task_detail task_decide run_action agent_action config_get config_preview config_save queue_snapshot queue_mutate".split()
     }
     assert {t.name for t in tools} - dashboard - app_only == {
-        "oh_bros_" + suffix for suffix in "discover prepare prepare_dag status decide artifact report_submit native_ack queue".split()
+        "oh_bros_" + suffix for suffix in
+        "discover prepare prepare_dag status decide artifact report_submit native_ack queue arena_result".split()
     }
-    assert set(PLUGIN_SKILL_NAMES) == {"bros-" + n for n in "orchestrate review why how arena forge interrogate bugfix".split()}
+    assert set(PLUGIN_SKILL_NAMES) == {
+        "bros-" + n for n in "orchestrate review why how arena forge interrogate bugfix crucible".split()
+    }
 
 def test_storage_checkpoint_validates_before_returning_a_projection(tmp_path: Path) -> None:
     from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly

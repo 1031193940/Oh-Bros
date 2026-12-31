@@ -1927,7 +1927,7 @@ def prepare_task_operation(
     dirty_workspace_warning: str | None = None
     if is_git and git_toplevel is not None and review_target != "workspace_diff":
         try:
-            st = _run_git(git_toplevel, ["status", "--porcelain=v1", "--untracked-files=normal"])
+            st = _run_git(git_toplevel, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"])
             dirty_lines = [line for line in (st.stdout or "").splitlines() if line.strip()]
             if dirty_lines:
                 dirty_workspace_warning = (
@@ -2805,38 +2805,95 @@ def _resolve_auto_handoff(
     return mode, diff_path
 
 
-def _is_handoff_artifact_ref(raw: Any) -> bool:
-    """True when `raw` points at a generated `handoffs/` artifact (not an operator-supplied ref)."""
-    text = str(raw or "").strip().replace("\\", "/")
-    segments = [segment for segment in text.split("/") if segment]
-    return len(segments) >= 2 and any(segment.casefold() == "handoffs" for segment in segments[:-1])
+def _is_handoff_artifact_ref(raw: Any, *, run_dir: Path | None = None, task_id: str | None = None) -> bool:
+    """Recognize only the current task's generated filenames in this run, without following links."""
+    if run_dir is None or not task_id or not isinstance(raw, (str, Path)):
+        return False
+    path = Path(raw)
+    if path.parent != run_dir / "handoffs":
+        return False
+    return path.name == "old.md" or re.fullmatch(
+        rf"{re.escape(task_id)}-a(?:0|[1-9][0-9]*)-[A-Za-z0-9_-]{{1,32}}\.md", path.name,
+    ) is not None
 
 
-def _replace_handoff_background(background: str, summary: str) -> str:
-    """Keep prior context but replace any previous compact `[Handoff ...]` block with the latest one."""
-    blocks = [
-        block.strip()
-        for block in re.split(r"\n\s*\n", background.strip())
-        if block.strip()
-    ]
-    kept = [
-        block
-        for block in blocks
-        if not block.casefold().startswith(("[handoff", "[reroute handoff"))
-    ]
-    latest = summary.strip()
-    if latest:
-        kept.append(latest)
-    return "\n\n".join(kept)
+_HANDOFF_OPEN = "[oh-bros-handoff:v1]\n"
+_HANDOFF_CLOSE = re.compile(r"\[/oh-bros-handoff:v1 bytes=([1-9][0-9]{0,18}) sha256=([0-9a-f]{64})\]")
+_LEGACY_HANDOFF = re.compile(r"\[Reroute Handoff \| mode=(?:clean_base|carry_diff)(?: \| [^\]\n]*)?\]")
 
 
-def _apply_reroute_context(brief: TaskBrief, summary: str, rework_reason: str) -> None:
-    if brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None:
-        brief.extra_instructions = _replace_handoff_background(brief.extra_instructions, summary)
+def _strip_legacy_handoff(background: str, prior_ref: str) -> str:
+    """Match an old summary by its exact final ref, even when feedback spans paragraphs."""
+    blocks = background.split("\n\n")
+    start = None
+    old = Path(prior_ref).parts[-2:] == ("handoffs", "old.md")
+    for i, block in enumerate(blocks):
+        if old and re.fullmatch(r"\[Handoff old\](?: [^\r\n]*)?", block):
+            return "\n\n".join(blocks[:i] + blocks[i + 1:])
+        if _LEGACY_HANDOFF.match(block):
+            start = i
+        if start is not None and "Full handoff ref: " in block:
+            if block.endswith(f"Full handoff ref: {prior_ref}"):
+                return "\n\n".join(blocks[:start] + blocks[i + 1:])
+            start = None
+    return background
+
+
+def _handoff_digest(ref: str, body: bytes) -> str:
+    return hashlib.sha256(ref.encode("utf-8") + b"\0" + body).hexdigest()
+
+
+def _strip_prior_handoff(background: str, prior_ref: str | None) -> str:
+    """Remove only a verified terminal envelope bound to the unique prior artifact."""
+    if not prior_ref:
+        return background
+    if "[oh-bros-handoff:" not in background and "[/oh-bros-handoff:" not in background:
+        return _strip_legacy_handoff(background, prior_ref)
+
+    # Work backwards by byte length. Feedback may contain arbitrary markers and blank lines.
+    content, _, footer = background.rpartition("\n")
+    match = _HANDOFF_CLOSE.fullmatch(footer)
+    if not match:
+        return background
+    size = int(match[1])
+    raw = content.encode("utf-8")
+    prefix, body = raw[:-size], raw[-size:]
+    if len(body) != size or _handoff_digest(prior_ref, body) != match[2]:
+        return background
+    opening = _HANDOFF_OPEN.encode("utf-8")
+    if prefix == opening:
+        return ""
+    if prefix.endswith(b"\n\n" + opening):
+        return prefix[:-(len(opening) + 2)].decode("utf-8")
+    return background
+
+
+def _replace_handoff_background(
+    background: str, summary: str, *, prior_ref: str | None = None, new_ref: str | None = None,
+) -> str:
+    kept = _strip_prior_handoff(background, prior_ref)
+    if not summary.strip():
+        return kept
+    body = summary.encode("utf-8")
+    digest = _handoff_digest(new_ref or "", body)
+    footer = f"[/oh-bros-handoff:v1 bytes={len(body)} sha256={digest}]"
+    envelope = f"{_HANDOFF_OPEN}{summary}\n{footer}"
+    return f"{kept}\n\n{envelope}" if kept else envelope
+
+
+def _apply_reroute_context(
+    brief: TaskBrief, summary: str, rework_reason: str, *, prior_ref: str | None = None, new_ref: str | None = None,
+) -> None:
+    judge = brief.role == TaskRole.VERIFY_REVIEW and parse_competing_group_target(brief.review_target) is not None
+    if judge:
+        # The background is the rubric. Keep the handoff last so its footer remains verifiable.
+        brief.extra_instructions = _strip_prior_handoff(brief.extra_instructions, prior_ref)
     else:
-        brief.background = _replace_handoff_background(brief.background, summary)
+        brief.background = _replace_handoff_background(brief.background, summary, prior_ref=prior_ref, new_ref=new_ref)
     if rework_reason.strip():
         brief.extra_instructions = replace_rework_reason_block(brief.extra_instructions, rework_reason)
+    if judge:
+        brief.extra_instructions = _replace_handoff_background(brief.extra_instructions, summary, new_ref=new_ref)
 
 
 def _request_carry_patch_path(paths: OhBrosPaths, run_id: str, task_id: str, attempt: int, token: str) -> Path:
@@ -3444,11 +3501,16 @@ def decide_task_operation(
                 brief.effort = min_effort
 
         brief.exclude_families = sorted(plan.persisted_exclude_families)
-        _apply_reroute_context(brief, handoff.handoff_summary, rework_reason)
-        brief.upstream_refs = [
-            ref for ref in brief.upstream_refs if not _is_handoff_artifact_ref(ref)
-        ]
-        brief.upstream_refs.append(handoff_ref)
+        owned_refs: list[str] = []
+        kept_refs: list[str] = []
+        for ref in brief.upstream_refs:
+            if _is_handoff_artifact_ref(ref, run_dir=paths.runs_dir / run_id, task_id=task_id):
+                owned_refs.append(ref)
+            else:
+                kept_refs.append(ref)
+        prior_ref = owned_refs[0] if len(owned_refs) == 1 else None
+        _apply_reroute_context(brief, handoff.handoff_summary, rework_reason, prior_ref=prior_ref, new_ref=handoff_ref)
+        brief.upstream_refs = [*kept_refs, handoff_ref]
 
         effective_reroute_risk = RiskLevel(
             ledger.get_effective_risk(task_id, default_risk=brief.risk.value)

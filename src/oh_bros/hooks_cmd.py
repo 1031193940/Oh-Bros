@@ -57,12 +57,14 @@ _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])"
 # `bros-how.md`, `my-bros-arena`, and `"/bros-review"` never look like user intent.
 _EXPLICIT_COMMAND_RE = re.compile(
     r"(?<![A-Za-z0-9_/\\.:~#?&=`\"'“”‘’「」『』-])"
-    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate|(?P<bugfix>bugfix)|(?P<forge>forge))|/oh-bros)"
+    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate|"
+    r"(?P<bugfix>bugfix)|(?P<forge>forge)|(?P<crucible>crucible))|/oh-bros)"
     r"(?![A-Za-z0-9_/\\:~`\"'“”‘’「」『』-]|\.[A-Za-z0-9])",
     # re.ASCII: `re.IGNORECASE` alone would let U+017F (`ſ`) fold onto ASCII `s`, so
     # `/broſ-review` would falsely opt in. CJK prefixes/quotes are unaffected.
     re.IGNORECASE | re.ASCII,
 )
+_BLOCKQUOTE_EXAMPLE_RE = re.compile(r"bros-(?:bugfix|forge|crucible)", re.IGNORECASE | re.ASCII)
 # CommonMark fences: 3+ backticks OR 3+ tildes, optionally prefixed by blockquote and/or
 # list-item containers, closed by a fence of the SAME character and AT LEAST the opening
 # length. The line-by-line scanner below stays O(N), normalizes CRLF, and tracks blockquote
@@ -73,7 +75,7 @@ _FENCE_OPEN_RE = re.compile(r"[ ]{0,3}(`{3,}|~{3,})([^\n]*)$")
 _FENCE_CLOSE_RE = re.compile(r"[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"[ ]{0,3}>[ ]?")
 # Capturing groups expose the marker and the whitespace after it so list content columns can be
-# measured without regex backtracking (`_strip_fenced_code_blocks` never uses a prefix regex
+# measured without regex backtracking (`_strip_fenced_and_indented_lines` never uses a prefix regex
 # capable of exponential repetition).
 _LIST_ITEM_PREFIX_RE = re.compile(r"[ ]{0,3}([-*+]|\d{1,9}[.)])([ \t]+|$)")
 # Inline code, Markdown links, and quoted citations are prose; strict O(len(text)) scanners keep
@@ -553,8 +555,8 @@ def _advance_columns(line: str, pos: int, end: int, col: int) -> int:
     return col
 
 
-def _strip_fenced_code_blocks(text: str) -> str:
-    """Remove CommonMark fenced and indented code in one O(N) container-stack pass.
+def _strip_fenced_and_indented_lines(text: str) -> list[tuple[str, bool, bool]]:
+    """Return (content, is_quoted, break_before) in one O(N) container-stack pass.
 
     Each line is matched against an ordered outer-to-inner stack of open blockquote and list
     containers using integer cursors (`_consume_columns`), so nested `>` prefixes cost linear
@@ -564,7 +566,9 @@ def _strip_fenced_code_blocks(text: str) -> str:
     and is dropped. Unterminated fences run through end of input, per CommonMark.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    kept: list[str] = []
+    kept: list[tuple[str, bool, bool]] = []
+    # Track transitions, not copies of the stack. Blank lines can retain deep lists.
+    pending_break = False
     containers: list[tuple[str, int]] = []
     # Strictly increasing indices of the open ("quote", _) containers. A blank line/remainder
     # can jump to the next quote in O(1) instead of walking every nested list container.
@@ -602,7 +606,9 @@ def _strip_fenced_code_blocks(text: str) -> str:
                 break
             pos, col = next_pos, next_col
             matched += 1
-        del containers[matched:]
+        if matched < len(containers):
+            pending_break = True
+            del containers[matched:]
         while quote_indices and quote_indices[-1] >= matched:
             quote_indices.pop()
         # 2. Fenced body/closing line handling.
@@ -630,6 +636,7 @@ def _strip_fenced_code_blocks(text: str) -> str:
                 break
             quote = _BLOCKQUOTE_PREFIX_RE.match(line, content_pos)
             if quote is not None:
+                pending_break = True
                 quote_indices.append(len(containers))
                 containers.append(("quote", 0))
                 col = _advance_columns(line, content_pos, quote.end(), content_col)
@@ -637,6 +644,7 @@ def _strip_fenced_code_blocks(text: str) -> str:
                 continue
             item = _LIST_ITEM_PREFIX_RE.match(line, content_pos)
             if item is not None:
+                pending_break = True
                 marker = item.group(1)
                 marker_width = len(marker)
                 marker_end = item.end(1)
@@ -660,9 +668,11 @@ def _strip_fenced_code_blocks(text: str) -> str:
         # 4. Drop indented code, consume a fence opener, or keep the line's remaining content.
         rel_indent, content_pos, _ = _measure_indent(line, pos, col)
         if content_pos >= len(line):
-            kept.append("")
+            kept.append(("", bool(quote_indices), True))
+            pending_break = True
             continue
         if rel_indent >= 4:
+            pending_break = True
             continue
         opening = _FENCE_OPEN_RE.match(line, content_pos)
         if opening is not None:
@@ -670,18 +680,27 @@ def _strip_fenced_code_blocks(text: str) -> str:
             # CommonMark forbids backticks in a backtick fence's info string, so an inline
             # span such as ```/bros-review``` is prose, not an opening fence.
             if marker[0] == "~" or "`" not in opening.group(2):
+                pending_break = True
                 fence_char = marker[0]
                 fence_len = len(marker)
                 fence_stack_len = len(containers)
                 continue
-        content = line[pos:]
-        if quote_indices:
-            # A quoted bug report can include a sample command. Keep legacy commands' blockquote semantics.
-            content = _EXPLICIT_COMMAND_RE.sub(
-                lambda match: " " if match["bugfix"] or match["forge"] else match[0], content,
-            )
-        kept.append(content)
-    return "\n".join(kept)
+        kept.append((line[pos:], bool(quote_indices), pending_break))
+        pending_break = False
+    return kept
+
+
+def _suppress_blockquote_examples(value: str) -> str:
+    # Keep token boundaries intact so a suffix like /bros-review cannot become a command.
+    return _BLOCKQUOTE_EXAMPLE_RE.sub(lambda m: m[0][:-1] + "z", value)
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Keep the text-only interface for callers that do not need inline block boundaries."""
+    return "\n".join(
+        _suppress_blockquote_examples(line) if quoted else line
+        for line, quoted, _ in _strip_fenced_and_indented_lines(text)
+    )
 
 
 def _strip_inline_code_spans(text: str) -> str:
@@ -855,11 +874,28 @@ def _strip_quoted_spans(text: str) -> str:
 
 
 def _strip_code_spans(text: str) -> str:
-    """Blank fenced/indented code, inline code spans, Markdown links, and quoted citations."""
-    text = _strip_fenced_code_blocks(text)
-    text = _strip_inline_code_spans(text)
-    text = _strip_markdown_links(text)
-    return _strip_quoted_spans(text)
+    """Pair inline delimiters only across continuation lines of the same block."""
+    blocks: list[str] = []
+    lines: list[str] = []
+    quoted = False
+
+    def flush() -> None:
+        if lines:
+            value = _strip_inline_code_spans("\n".join(lines))
+            value = _strip_quoted_spans(_strip_markdown_links(value))
+            blocks.append(_suppress_blockquote_examples(value) if quoted else value)
+            lines.clear()
+
+    for line, is_quoted, break_before in _strip_fenced_and_indented_lines(text):
+        if break_before or is_quoted != quoted or not line:
+            flush()
+        quoted = is_quoted
+        if line:
+            lines.append(line)
+        else:
+            blocks.append("")
+    flush()
+    return "\n".join(blocks)
 
 
 def _has_explicit_oh_bros_command(text: str) -> bool:
@@ -6157,7 +6193,10 @@ def _discover_dirty_core_files(
     try:
         status_res = _run_git_stop(
             repo_top,
-            ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+            [
+                "--no-optional-locks", "-c", "core.quotePath=false", "status",
+                "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+            ],
         )
     except (OSError, subprocess.SubprocessError):
         return [], False
@@ -6167,7 +6206,10 @@ def _discover_dirty_core_files(
         if len(record) > 3:
             names.add(record[3:])
     try:
-        diff_res = _run_git_stop(repo_top, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"])
+        # Status covers the worktree. Avoid rechecking unstaged stat changes against a stale index.
+        diff_res = _run_git_stop(
+            repo_top, ["--no-optional-locks", "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "-z", "HEAD"],
+        )
         if diff_res.returncode == 0:
             names.update(entry for entry in (diff_res.stdout or "").split("\0") if entry)
     except subprocess.TimeoutExpired:
