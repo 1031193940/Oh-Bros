@@ -63,7 +63,7 @@ from oh_bros.check_rules import (
     parse_task_dependency_ids, unmet_transitive_dependencies,
     classify_check_kind, evaluate_refactor_behavioral_pin, normalize_pattern,
     path_matches_any, resolve_check_mode, scopes_overlap, compute_spec_digest,
-    collect_target_author_families, evaluate_reviewer_independence,
+    collect_target_author_families, evaluate_reviewer_independence, integration_review_evidence_trusted,
     extract_task_author_families as extract_task_author_families, normalize_family,
 )
 from oh_bros.paths import OhBrosPaths
@@ -1252,11 +1252,7 @@ def _autoresolve_prior_review_findings_in_tx(
             return 0
 
     # [7] Reviewer independence against all integrated write tasks (including carried/observed authors).
-    from oh_bros.quality.review_orchestrator import review_evidence_trusted
-
-    review_run = conn.execute(
-        "SELECT intent_revision, last_stopping_intent_revision FROM runs WHERE run_id = ?", (run_id,),
-    ).fetchone()
+    review_run = conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
     if review_run is None:
         return 0
     run_tasks = [
@@ -1395,9 +1391,7 @@ def _autoresolve_prior_review_findings_in_tx(
                 for item in rev_findings
             )
             if (
-                not review_evidence_trusted(
-                    brief=rev_brief, task_row=rev_dict, observed=rev_obs, run_row=dict(review_run),
-                )[0]
+                not integration_review_evidence_trusted(rev_brief, rev_obs)[0]
                 or has_blocking
                 or rev_contract_sha != cur_contract_sha
             ):

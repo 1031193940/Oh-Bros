@@ -13,7 +13,7 @@ import test_v05_phase1_fpy_pool_spec as phase1
 from oh_bros import mcp_server as mcp
 from oh_bros import runner, task_ops
 from oh_bros.contracts import CredentialStatus, TaskBrief, TaskState
-from oh_bros.quality import blind_review as blind
+from oh_bros.quality import arena_delivery as delivery, blind_review as blind
 from oh_bros.quality.report_parser import ARENA_REVIEW_INSTRUCTIONS, render_worker_prompt
 from oh_bros.storage.artifacts import is_arena_unblind_artifact
 from oh_bros.storage.sqlite_ledger import CLAIMABLE_STATES, DECISION_IMMUTABLE_STATES
@@ -60,7 +60,7 @@ def _build(lab, rubric="Cost", **kwargs):
 
 
 def _select(pack, rubric="Cost"):
-    return runner._select_arena_pack(
+    return delivery._select_arena_pack(
         [pack.pack_path], pack.pack_path.parent.parent, TARGET, "arch", live_rubric_sha256=_digest(rubric.encode()),
     )
 
@@ -185,7 +185,7 @@ def test_selection_pins_and_validates_snapshot(group, lab):
             assert _select(pack) == (None, {})
         target.write_bytes(original)
     for link in (path.parent.parent, path.parent, path):
-        with patch.object(runner, "is_reparse_or_symlink", side_effect=lambda p: p == link):
+        with patch.object(delivery, "is_reparse_or_symlink", side_effect=lambda p: p == link):
             assert _select(pack) == (None, {})
     with patch.object(blind, "_is_link_fail_closed", side_effect=lambda p: p == path.parent.parent):
         with pytest.raises(ValueError, match="Unsafe"):

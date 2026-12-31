@@ -1563,6 +1563,22 @@ def _families(values: Iterable[object]) -> frozenset[str]:
     return frozenset(filter(None, map(normalize_family, [values] if isinstance(values, str) else values)))
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def integration_review_evidence_trusted(brief: TaskBrief, observed: Mapping[str, Any]) -> tuple[bool, str]:
+    """Only full integration reviews can supply coverage for findings autoclose."""
+    if brief.review_target != "integration":
+        return False, "unsupported_target"
+    return observed.get("review_coverage_ok") is True, "coverage"
+
+
 def _decode(raw: Any, kind: type) -> Any:
     if isinstance(raw, (str, bytes, bytearray)):
         try:

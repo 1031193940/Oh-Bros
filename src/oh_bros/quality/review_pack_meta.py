@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Literal, NotRequired, TypeVar, TypedDict
 
+from oh_bros.check_rules import _reject_duplicate_json_keys as _reject_duplicate_json_keys
 from oh_bros.contracts import AcceptanceCriterion, TaskBrief, TaskRole, validate_replay_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import is_reparse_or_symlink
@@ -280,15 +281,6 @@ T = TypeVar("T")
 class ParsedField(Generic[T]):
     state: Literal["absent", "valid", "invalid"]
     value: T | None = None
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON key: {key!r}")
-        out[key] = value
-    return out
 
 
 def _loads_json_strict(raw: str) -> Any:

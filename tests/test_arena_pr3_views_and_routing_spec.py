@@ -131,7 +131,7 @@ def test_cli_private_arena_without_git_status_or_live_workspace(project, lab, wo
         patch.object(runner.WorktreePool, "acquire", side_effect=AssertionError("Git pool")),
         patch.object(runner, "prepare_direct_workspace", side_effect=AssertionError("live root")),
         patch.object(isolation, "_run_git", wraps=isolation._run_git) as git,
-        patch.object(runner, "_select_arena_pack", wraps=runner._select_arena_pack) as select,
+        patch.object(delivery, "_select_arena_pack", wraps=delivery._select_arena_pack) as select,
     ):
         result = runner.execute_task(tid, paths=lab.paths)
     assert result.state.value == "succeeded", result.observed.failure_detail

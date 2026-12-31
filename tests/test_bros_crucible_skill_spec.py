@@ -30,6 +30,7 @@ from oh_bros.contracts import (
     ModelOption, ModelTier, ObservedReport, RiskLevel, TaskBrief, TaskExecutionResult, TaskRole, TaskState,
     resolve_effective_context_policy, utc_now_iso,
 )
+from oh_bros.execution.arena_admission import admit_arena_context_and_budget
 from oh_bros.execution.tool_budget import ToolBudgetContext, resolve_tool_budget
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import arena_delivery, blind_review, report_parser
@@ -2118,7 +2119,7 @@ def test_runtime_11_unknown_window_admission_boundary() -> None:
             TaskBrief(goal="Compare", role="verify_review", tool_budget_mode="adaptive"),
             context=ToolBudgetContext(role="verify_review", prompt_char_len=len(text)), environ={},
         )
-        admission = arena_delivery.admit_arena_context_and_budget(
+        admission = admit_arena_context_and_budget(
             plan, prompt_text=text, policy=policy, worker=cfg.worker, tool_budget=budget,
             fresh_session=fresh, mandatory_overflow=False, history_bytes=history,
         )

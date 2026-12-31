@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -903,6 +903,86 @@ class TaskExecutionResult(BaseModel):
     observed: ObservedReport
     digest: str = ""
     completed_at: str = Field(default_factory=utc_now_iso)
+
+
+@dataclass(frozen=True)
+class ArenaChunk:
+    index: int
+    label: str
+    relative_path: str
+    start_byte: int
+    end_byte: int
+    utf8_bytes: int
+    line_count: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ArenaReadReceipt:
+    delivery_id: str
+    round_id: str
+    session_id: str
+    call_id: str
+    chunk_index: int
+    path: str
+    arguments_complete: bool
+    result_ok: bool
+    returned_bytes: int
+    returned_sha256: str
+    proof_kind: str
+
+
+@dataclass(frozen=True)
+class ArenaDeliveryPlan:
+    run_id: str
+    task_id: str
+    attempt: int
+    delivery_id: str
+    round_id: str
+    pack_sha256: str
+    prompt_sha256: str
+    mode: Literal["full_inline", "chunks", "unavailable"]
+    transport: str
+    view_id: str
+    chunks: Sequence[ArenaChunk] = ()
+    round_robin_order: Sequence[int] = ()
+    binding_sha256: str = ""
+    candidates: Mapping[str, tuple[int, str]] = field(default_factory=dict)
+    inline_verified: bool = False
+    admission_reason: str = ""
+    window_source: str = ""
+
+    @property
+    def attempt_key(self) -> tuple[str, str, int]:
+        return self.run_id, self.task_id, self.attempt
+
+    @property
+    def delivery_key(self) -> tuple[str, str, int, str]:
+        return *self.attempt_key, self.delivery_id
+
+    @property
+    def round_key(self) -> tuple[str, str, int, str, str]:
+        return *self.delivery_key, self.round_id
+
+
+@dataclass(frozen=True)
+class ArenaDeliveryEvaluation:
+    coverage_ok: bool
+    delivery_mode: str
+    delivery_digest: str
+    candidates_total: int
+    candidates_covered: int
+    missing_labels: list[str]
+    reasons: list[str]
+    receipts: list[ArenaReadReceipt]
+    delivered_sha256: str
+
+
+@dataclass(frozen=True)
+class ArenaAdmission:
+    allowed: bool
+    window_source: str
+    reason: str = ""
 
 
 @dataclass

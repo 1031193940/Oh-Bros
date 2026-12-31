@@ -22,11 +22,12 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard
+from typing import Any, BinaryIO, TypeGuard
 
 from oh_bros.contracts import (
     AcceptanceCriterion,
     AccessMode,
+    ArenaDeliveryPlan,
     CheckKind,
     CheckMode,
     TaskBrief,
@@ -63,6 +64,7 @@ from oh_bros.workspace.isolation import (
     is_secret_filename,
     snapshot_directory_hashes,
 )
+from oh_bros.workspace.safe_io import _is_link_fail_closed as _safe_is_link_fail_closed
 from oh_bros.workspace.perforce import (
     P4OpenedEntry,
     P4WorkspaceInfo,
@@ -500,9 +502,6 @@ def _header_line(stream: BinaryIO, chunk: bytes, budget: int) -> bytearray | Non
         chunk = stream.readline(_PACK_CHUNK_BYTES)
     return data
 
-
-if TYPE_CHECKING:
-    from oh_bros.quality.arena_delivery import ArenaDeliveryPlan
 
 _ArenaSource = tuple[bytes, Mapping[str, Any]]
 
@@ -2373,10 +2372,7 @@ def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: l
 
 
 def _is_link_fail_closed(path: Path) -> bool:
-    try:
-        return is_reparse_or_symlink(path)
-    except OSError:
-        return True
+    return _safe_is_link_fail_closed(path, is_link_fn=is_reparse_or_symlink)
 
 
 def _is_ignored_or_secret_parts(parts: Sequence[str]) -> bool:

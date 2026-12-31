@@ -17,6 +17,7 @@ from oh_bros.contracts import (
     ContextBudgetConfig, DecisionKind, NormalizedEvent, TaskBrief, TaskExecutionResult, WorkerContextBudgetConfig,
     resolve_effective_context_policy,
 )
+from oh_bros.execution.arena_admission import admit_arena_context_and_budget
 from oh_bros.execution.tool_budget import (
     ToolBudgetContext, ToolBudgetSimStep, ToolBudgetTracker, resolve_tool_budget, simulate_tool_budget_sequence,
 )
@@ -102,7 +103,7 @@ def admit(text, *, n=0, window=None, fresh=True, overflow=False, plan=None, hist
     mode = "chunks" if n else "full_inline"
     arena = delivery.ArenaDeliveryPlan("run", "tid", 1, "d", "r", "pack", "prompt", mode, "codex", "v",
                                       chunks, list(range(1, n + 1)))
-    return delivery.admit_arena_context_and_budget(
+    return admit_arena_context_and_budget(
         arena, prompt_text=text, policy=policy, worker=cfg.worker, tool_budget=plan or budget(text),
         fresh_session=fresh, mandatory_overflow=overflow, history_bytes=history,
     )

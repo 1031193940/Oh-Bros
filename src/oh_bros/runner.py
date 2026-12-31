@@ -144,12 +144,13 @@ from oh_bros.execution.sandbox_policy import (
     resolve_sandbox_mode,
     snapshot_critical_host_metadata,
 )
+from oh_bros.execution.arena_admission import admit_arena_context_and_budget
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.arena_delivery import (
     ArenaDeliveryEvaluation, ArenaDeliveryObserver, ArenaDeliveryPlan, build_symmetric_arena_preview,
-    admit_arena_context_and_budget, kimi_prompt_read, prepare_arena_chunks,
+    _select_arena_pack as _select_arena_pack, kimi_prompt_read, prepare_arena_chunks,
     allocate_arena_view, cleanup_arena_view, is_arena_review, resolve_bound_arena_pack, verify_arena_view,
 )
 from oh_bros.quality.baseline import (
@@ -172,10 +173,8 @@ from oh_bros.quality.blind_review import (
     build_competing_group_blind_pack,
     compute_contract_sha256,
     compute_spec_digest,
-    pack_manifest_path,
     parse_blind_review_pack_metadata,
     parse_competing_group_target,
-    read_arena_snapshot,
     render_arena_mode_p_prompt,
     render_blind_pack_for_prompt,
     sanitize_blind_review_text,
@@ -204,7 +203,6 @@ from oh_bros.quality.handoff import (
     consume_carry_patch_bytes, is_carry_patch_applied_to_worktree, mark_carry_patch_applied,
 )
 from oh_bros.quality.review_pack_meta import (
-    _reject_duplicate_json_keys,
     AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_ac_catalog_flag, pack_arena_truncated, pack_diff_truncated,
     remove_staged_ac, review_declarative_criteria, stage_ac_sidecar, verified_ac_body,
 )
@@ -3396,66 +3394,6 @@ def _prior_integration_pack_state_mismatched(
     return False
 
 
-def _select_arena_pack(
-    refs: Sequence[Path], run_dir: Path, target: str, group_name: str,
-    *, intent_revision: int = 0, effective_objective_sha256: str = "",
-    live_rubric_sha256: str | None = None,
-) -> tuple[Path | None, dict[str, str]]:
-    # The prepared pack pins the judge's rubric and anonymous ordering, not a Git state.
-    reviews = run_dir / "reviews"
-    ref = next((p for p in reversed(refs) if p.name.startswith(f"blind-arena-{group_name}-")), None)
-    if ref is None or ref.parent != reviews:
-        return None, {}
-    try:
-        sidecar = pack_manifest_path(ref)
-        if any(is_reparse_or_symlink(path) for path in (run_dir, reviews, ref, sidecar)):
-            return None, {}
-        manifest = json.loads(_arena_file(run_dir, sidecar, _DEFAULT_MAX_MANIFEST_BYTES),
-                              object_pairs_hook=_reject_duplicate_json_keys)
-        binding = manifest["arena_binding_sha256"]
-        if not isinstance(binding, str) or not re.fullmatch("[a-f0-9]{64}", binding):
-            return None, {}
-        if live_rubric_sha256 is not None and live_rubric_sha256 != manifest["rubric_sha256"]:
-            return None, {}
-        snapshot = run_dir / "arena" / "snapshots" / binding
-        if any(is_reparse_or_symlink(path) for path in (
-            snapshot.parent.parent, snapshot.parent, snapshot, snapshot / "meta.json",
-        )):
-            return None, {}
-        frozen = read_arena_snapshot(run_dir, group_name, binding, expected_manifest=manifest)
-        data = _arena_file(run_dir, ref, _DEFAULT_MAX_MANIFEST_BYTES)
-        digest = hashlib.sha256(data).hexdigest()
-        if digest != frozen["pack_sha256"] or ref.name != f"blind-arena-{group_name}-{digest[:16]}.md":
-            return None, {}
-        meta = parse_blind_review_pack_metadata(ref, arena_source=(data, manifest))
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-        return None, {}
-    bindings = (
-        "review_target", "diff_sha256", "spec_digest", "contract_spec_digest", "contract_sha256",
-        "arena_binding_sha256", "rubric_sha256", "candidate_set_sha256", "arena_snapshot_sha256",
-    )
-    if meta.get("review_target") != target or any(not meta.get(k) or manifest.get(k) != meta[k] for k in bindings):
-        return None, {}
-    if not isinstance(manifest.get("review_policy_digest"), str) or manifest["review_policy_digest"] != meta.get(
-        "review_policy_digest"
-    ):
-        return None, {}
-    if intent_revision > 0 or effective_objective_sha256:
-        if meta["contract_spec_digest"] != _contract_spec_digest(
-            meta["spec_digest"], meta["contract_sha256"], meta["review_policy_digest"],
-            intent_revision=intent_revision, effective_objective_sha256=effective_objective_sha256,
-        ):
-            return None, {}
-    if any(manifest.get(key) != [] for key in ("target_diff_files", "omitted_files", "p0_p1_omitted_files")):
-        return None, {}
-    if any(manifest.get(key) != {} for key in ("approved_checks", "approved_check_specs")):
-        return None, {}
-    if manifest.get("integration_state_id") == meta.get("integration_state_id") == "":
-        meta["pack_sha256"] = digest
-        return ref, meta
-    return None, {}
-
-
 def _select_blind_review_pack(
     refs: Sequence[Path],
     *,
@@ -3471,7 +3409,10 @@ def _select_blind_review_pack(
     target = str(brief.review_target)
     group_name = parse_competing_group_target(target)
     if group_name is not None:
-        return resolve_bound_arena_pack(refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths)
+        return resolve_bound_arena_pack(
+            refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths,
+            is_link=is_reparse_or_symlink,
+        )
     try:
         get_run = getattr(ledger, "get_run", None)
         run_row = get_run(run_id) if callable(get_run) else None
@@ -4746,6 +4687,7 @@ def _run_claimed_attempt(
             refs.append(arena_pack.pack_path)
         pack_ref, review_meta = resolve_bound_arena_pack(
             refs, run_id=run_id, run_dir=run_dir, brief=brief, ledger=ledger, paths=paths,
+            is_link=is_reparse_or_symlink,
         )
         if pack_ref is None:
             obs = _observed(
