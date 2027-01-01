@@ -1668,6 +1668,8 @@ def _usage_delta(event: UsageEvent, previous: UsageEvent | None) -> tuple[dict[s
     if event.source == "unknown" or event.adapter == "unknown" or semantics is None or event.counter_scope == "unknown":
         return {}, "unknown_source_or_semantics"
     if event.completeness != "complete" or event.counter_scope == "partial_steps":
+        if event.counter_stream == "acp_usage" and event.cached_input_tokens is None:
+            return {}, "acp_cached_tokens_missing"
         return {}, "incomplete"
     if previous is not None:
         if previous.sequence is None or event.sequence is None or event.sequence <= previous.sequence:

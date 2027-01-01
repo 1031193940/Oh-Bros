@@ -796,6 +796,34 @@ def sync_code_index(
         if isolated_bs > 0 or unstable > 0:
             partial = True
         coverage = "partial" if partial else "complete"
+        if (
+            not reset_tree
+            and not upserts
+            and not tombstones
+            and prev_meta.generation > 0
+            and prev_meta.tree_key == tree_key
+            and prev_meta.head_commit == head_commit
+            and prev_meta.coverage == coverage
+            and sorted(curr_dirty) == prev_meta.prev_dirty_paths
+            and prev_meta.latest_snapshot_path
+            and Path(prev_meta.latest_snapshot_path).is_file()
+        ):
+            return IndexSyncResult(
+                ok=True,
+                committed=True,
+                source_kind="git",
+                tree_key=prev_meta.tree_key,
+                generation=prev_meta.generation,
+                coverage=prev_meta.coverage,
+                negative_result_authoritative=prev_meta.negative_result_authoritative,
+                indexed_files=0,
+                tombstoned_files=0,
+                reused_l1_blobs=reused_l1,
+                isolated_backslash_files=isolated_bs,
+                unstable_files=unstable,
+                snapshot_path=prev_meta.latest_snapshot_path,
+                meta=prev_meta,
+            )
         committed, new_meta = store.commit_generation(
             tree_key=tree_key,
             head_commit=head_commit,
@@ -916,6 +944,32 @@ def sync_code_index(
     tombstones.update(extra_tombs)
     partial = local_partial or offline_p4_fallback or isolated_bs > 0 or unstable > 0
     coverage = "partial" if partial else "complete"
+    if (
+        not force_full
+        and not upserts
+        and not tombstones
+        and prev_meta.generation > 0
+        and prev_meta.tree_key == tree_key
+        and prev_meta.coverage == coverage
+        and prev_meta.latest_snapshot_path
+        and Path(prev_meta.latest_snapshot_path).is_file()
+    ):
+        return IndexSyncResult(
+            ok=True,
+            committed=True,
+            source_kind="local",
+            tree_key=prev_meta.tree_key,
+            generation=prev_meta.generation,
+            coverage=prev_meta.coverage,
+            negative_result_authoritative=prev_meta.negative_result_authoritative,
+            indexed_files=0,
+            tombstoned_files=0,
+            reused_l1_blobs=reused_l1,
+            isolated_backslash_files=isolated_bs,
+            unstable_files=unstable,
+            snapshot_path=prev_meta.latest_snapshot_path,
+            meta=prev_meta,
+        )
     committed, new_meta = store.commit_generation(
         tree_key=tree_key,
         head_commit="",

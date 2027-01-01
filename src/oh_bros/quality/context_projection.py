@@ -68,6 +68,37 @@ def format_delivery_notice(deliveries: Sequence[FileDelivery]) -> str:
     return "Partial/omitted files (use Read/Grep for exact code): " + "; ".join(groups) if groups else ""
 
 
+def worst_case_delivery_notice_bytes(max_path_bytes: int = 256) -> int:
+    """Upper bound $B_{\\text{notice,max}}$ for `format_delivery_notice()`: 3 kinds x 16 worst-case paths."""
+    sample_path = "p" * max(16, int(max_path_bytes))
+    worst = [
+        FileDelivery(path=sample_path, representation=kind)
+        for kind in ("outline", "omitted", "unavailable")
+        for _ in range(17)
+    ]
+    return len(format_delivery_notice(worst).encode("utf-8"))
+
+
+def compute_mandatory_budget_bound(
+    *,
+    control_bytes: int,
+    goal_intent_ac_bytes: int,
+    mandatory_skeleton_bytes: int,
+    framing_bytes: int = 512,
+    max_path_bytes: int = 256,
+    max_guidance_bytes: int = 1024,
+) -> int:
+    """Complete mandatory byte bound $M^*$ ensuring optional block budget $P = \\max(0, B - M^*)$ converges."""
+    return (
+        max(0, int(control_bytes))
+        + max(0, int(goal_intent_ac_bytes))
+        + max(0, int(mandatory_skeleton_bytes))
+        + max(0, int(framing_bytes))
+        + worst_case_delivery_notice_bytes(max_path_bytes=max_path_bytes)
+        + max(0, int(max_guidance_bytes))
+    )
+
+
 def _safe(value: object) -> str:
     return _escape_upstream_close(redact_sensitive_text(str(value if value is not None else "").strip()))
 

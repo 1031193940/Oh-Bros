@@ -781,7 +781,132 @@ def _wait_for_integration(args: argparse.Namespace, ledger: Any, paths: Any) -> 
             delay = min(1.0, delay * 2) if hint() == before else 0.05
 
 
+def _evidence_command_isolated(args: argparse.Namespace, state_path_raw: str) -> int:
+    """Zero-SQLite, zero-OH_BROS_DATA_DIR `oh-bros evidence` backed by isolated temp-root `state.json`."""
+    from oh_bros.check_rules import path_matches_any
+    from oh_bros.storage.evidence_state import (
+        EvidenceReadV2,
+        load_evidence_state_safe,
+    )
+    from oh_bros.workspace.context_pack import DeliveredInterval, read_evidence_interval
+    from oh_bros.workspace.safe_io import read_file_stable_dual_digest, validate_index_rel_path
+
+    root = Path.cwd()
+    outcome = validate_index_rel_path(args.path)
+    if outcome.isolated_backslash:
+        # POSIX literal backslash filenames are isolated and NEVER omitted under S8-A.
+        raw_path = root / args.path
+        raw_bytes = raw_path.read_bytes() if raw_path.is_file() else b""
+        text = raw_bytes.decode("utf-8", errors="replace")
+        ev = EvidenceReadV2(
+            round_id=None,
+            rel_path=str(args.path),
+            requested_range=[args.start, args.end],
+            file_sha256="",
+            rendered_sha256="",
+            delivered_mode="full" if text else "empty",
+            text=text,
+            bypass_reason="posix_literal_backslash_isolated",
+        )
+        out = (ev.to_json() + "\n") if args.as_json else text
+        sys.stdout.write(out)
+        return 0
+    if not outcome.allowed or outcome.rel_path is None:
+        raise ValueError("Invalid evidence path")
+    rel = outcome.rel_path
+
+    state = load_evidence_state_safe(state_path_raw)
+    active = False
+    snapshot_seq: int | None = None
+    round_id: str | None = None
+    bypass_reason: str | None = None
+    prior: list[DeliveredInterval] = []
+
+    if state is not None:
+        if state.get("run_id") == args.run_id and state.get("task_id") == args.task:
+            snapshot_seq = int(state["snapshot_seq"])
+            round_id = str(state.get("round_id") or "")
+            protected_rules = [str(p) for p in state.get("protected_rules", []) if isinstance(p, str)]
+            if protected_rules and path_matches_any(rel, protected_rules):
+                bypass_reason = "protected_rule"
+            else:
+                active = True
+                for item in state.get("confirmed_intervals", []):
+                    if not isinstance(item, dict) or item.get("rel_path") != rel:
+                        continue
+                    try:
+                        prior.append(
+                            DeliveredInterval(
+                                rel_path=rel,
+                                start_line=int(item["start_line"]),
+                                end_line=int(item["end_line"]),
+                                content_sha256=str(item["content_sha256"]),
+                                ref=str(item["ref"]),
+                            )
+                        )
+                    except (KeyError, ValueError, TypeError):
+                        continue
+
+    stable = read_file_stable_dual_digest(root, root.resolve(), rel, require_single_link=False)
+    file_sha = stable.raw_sha256 if (stable is not None and not stable.unstable_source) else ""
+    ren_sha = stable.rendered_sha256 if (stable is not None and not stable.unstable_source) else ""
+    if stable is None or stable.unstable_source:
+        active = False
+
+    result = read_evidence_interval(
+        root,
+        rel,
+        delivered_manifest=prior if active else [],
+        start_line=args.start,
+        end_line=args.end,
+        force_full=args.full,
+        transport_confirmed=active,
+        bypass_reason=bypass_reason,
+    )
+    # Re-check `state.json` snapshot_seq & revocation AFTER reading to catch mid-read revocation/compaction.
+    if result.omitted:
+        post_state = load_evidence_state_safe(state_path_raw)
+        if post_state is None or int(post_state.get("snapshot_seq", -1)) != snapshot_seq:
+            active = False
+            result = read_evidence_interval(
+                root, rel, delivered_manifest=[], start_line=args.start, end_line=args.end, force_full=True
+            )
+
+    delivered_mode = "empty" if (not result.delivered_manifest and not result.omitted) else (
+        "omitted" if result.omitted and not result.delivered_manifest else "full"
+    )
+    ev2 = EvidenceReadV2(
+        round_id=round_id if active else None,
+        rel_path=rel,
+        requested_range=[args.start, args.end],
+        file_sha256=file_sha,
+        rendered_sha256=ren_sha,
+        delivered_mode=delivered_mode,
+        delivered_manifest=[d.model_dump() for d in result.delivered_manifest],
+        omitted_intervals=[d.model_dump() for d in result.omitted],
+        text=result.text,
+        bypass_reason=bypass_reason,
+        snapshot_seq=snapshot_seq if active else None,
+    )
+    if args.as_json:
+        output = ev2.to_json() + "\n"
+    else:
+        output = "".join(
+            f"[already delivered {d.rel_path}:{d.start_line}-{d.end_line} {d.ref}]\n" for d in result.omitted
+        ) + result.text
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(newline="")
+    sys.stdout.write(output)
+    return 0
+
+
 def _evidence_command(args: argparse.Namespace) -> int:
+    from oh_bros.storage.evidence_state import EVIDENCE_STATE_ENV
+
+    isolated_state_path = os.environ.get(EVIDENCE_STATE_ENV, "").strip()
+    if isolated_state_path:
+        return _evidence_command_isolated(args, isolated_state_path)
+
     import hashlib
 
     from oh_bros.contracts import TaskBrief
@@ -807,7 +932,7 @@ def _evidence_command(args: argparse.Namespace) -> int:
     scope = next((r for r in reversed(rows) if r["strategy"] == "context"), None)
     context = json.loads(scope["metadata_json"]) if scope else {}
     token = os.environ.get("OH_BROS_EVIDENCE_ROUND")
-    active = bool(scope and token and context.get("round") == token and scope["delivered_mode"] == "active"
+    active = bool(checkpoint >= 0 and scope and token and context.get("round") == token and scope["delivered_mode"] == "active"
                   and scope["source_digest"] == evidence_tree_key(root))
     reason = evidence_bypass_reason(brief, rel, context.get("protected", []))
     prior: list[DeliveredInterval] = []

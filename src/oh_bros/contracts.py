@@ -1311,6 +1311,53 @@ class PerfRolloutConfig(BaseModel):
     context_epoch_enforce: bool = True
 
 
+class CodeIndexingConfig(BaseModel):
+    """Independent top-level `code_indexing:` section in `preferences.yaml` (all default False).
+
+    Strict isolation invariant (R2-08 / S2-11): `PerfRolloutConfig` stays frozen at 9 fields,
+    and validation diagnostics in `code_indexing:` NEVER pollute `PerfRolloutConfig` or disable
+    `async_integration`.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    code_index: bool = False
+    context_pack_v5: bool = False
+    prefix_cache: bool = False
+    micro_coalescing: bool = False
+
+
+def load_code_indexing_config_with_diagnostics(paths: Any = None) -> tuple[CodeIndexingConfig, str | None]:
+    """Load `preferences.yaml`'s independent `code_indexing:` section; fail closed to all-False on error."""
+    import yaml
+    from oh_bros.paths import resolve_paths
+
+    resolved = paths or resolve_paths()
+    pref_path = resolved.config_dir / "preferences.yaml"
+    if not pref_path.is_file():
+        return CodeIndexingConfig(), None
+    try:
+        raw = yaml.safe_load(pref_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return CodeIndexingConfig(), f"code_indexing_yaml_error: {exc}"
+    if raw is None:
+        return CodeIndexingConfig(), None
+    if not isinstance(raw, dict):
+        return CodeIndexingConfig(), "code_indexing_preferences_not_mapping"
+    section = raw.get("code_indexing")
+    if section is None:
+        return CodeIndexingConfig(), None
+    if not isinstance(section, dict):
+        return CodeIndexingConfig(), "code_indexing_section_not_mapping"
+    try:
+        return CodeIndexingConfig.model_validate(section), None
+    except Exception as exc:
+        return CodeIndexingConfig(), f"code_indexing_invalid: {exc}"
+
+
+def load_code_indexing_config(paths: Any = None) -> CodeIndexingConfig:
+    return load_code_indexing_config_with_diagnostics(paths)[0]
+
+
 def load_perf_rollout_config_with_diagnostics(paths: Any = None) -> tuple[PerfRolloutConfig, str | None]:
     import yaml
 

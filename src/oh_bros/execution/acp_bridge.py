@@ -985,7 +985,9 @@ class ACPTurnResult:
     timed_out_reason: str = ""
     stop_reason: str | None = None
     input_tokens: int | None = None
+    cached_input_tokens: int | None = None
     output_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
     context_used: int | None = None
     context_size: int | None = None
@@ -1020,6 +1022,7 @@ class ACPClientSession:
         dispatched_state: dict[str, bool] | None = None,
         strict_config: bool = True,
         on_poll_tick: Callable[[], None] | None = None,
+        on_event: Callable[[NormalizedEvent], None] | None = None,
         budget_tracker: ToolBudgetTracker | None = None,
     ) -> None:
         self._binary = binary
@@ -1039,6 +1042,7 @@ class ACPClientSession:
         self._dispatched_state = dispatched_state
         self._strict_config = strict_config
         self._on_poll_tick = on_poll_tick
+        self._on_event = on_event
         self._budget_tracker = budget_tracker
 
         self._mp: ManagedProcess | None = None
@@ -1095,7 +1099,9 @@ class ACPClientSession:
         self._message_chunks: list[str] = []
         self._saw_tool_since_message = False
         self._input_tokens: int | None = None
+        self._cached_input_tokens: int | None = None
         self._output_tokens: int | None = None
+        self._reasoning_output_tokens: int | None = None
         self._cost_usd: float | None = None
         self._context_used: int | None = None
         self._context_size: int | None = None
@@ -1710,18 +1716,31 @@ class ACPClientSession:
             # Never fabricate input_tokens/output_tokens from `used` (context window occupancy);
             # capture only explicit token fields if an extended payload provides them.
             explicit_in = _extract_int_usage(update, "inputTokens", "input_tokens")
+            explicit_cached = _extract_int_usage(
+                update, "cachedInputTokens", "cached_input_tokens", "cacheReadTokens", "cache_read_tokens"
+            )
             explicit_out = _extract_int_usage(update, "outputTokens", "output_tokens")
+            explicit_reason = _extract_int_usage(
+                update, "reasoningOutputTokens", "reasoning_output_tokens", "thinkingTokens", "thinking_tokens"
+            )
             explicit_cost = _extract_float_usage(update, "costUsd", "cost_usd")
             if explicit_in is not None:
                 self._input_tokens = explicit_in
+            if explicit_cached is not None:
+                self._cached_input_tokens = explicit_cached
             if explicit_out is not None:
                 self._output_tokens = explicit_out
+            if explicit_reason is not None:
+                self._reasoning_output_tokens = explicit_reason
             if explicit_cost is not None:
                 self._cost_usd = explicit_cost
             ev = NormalizedEvent(kind="other", raw=raw_payload)
             self._write_event_json({"type": "acp.update", **raw_payload})
             self._events.append(ev)
             self._tracker.record_event(ev)
+            if self._on_event is not None:
+                with suppress(Exception):
+                    self._on_event(ev)
             with self._wd_lock:
                 self._watchdog.mark_event(event_type="other")
             return
@@ -1981,7 +2000,9 @@ class ACPClientSession:
         self._message_chunks = []
         self._saw_tool_since_message = False
         self._input_tokens = None
+        self._cached_input_tokens = None
         self._output_tokens = None
+        self._reasoning_output_tokens = None
         self._cost_usd = None
         self._context_used = None
         self._context_size = None
@@ -2033,11 +2054,13 @@ class ACPClientSession:
         dispatched_state: dict[str, bool] | None = None,
         strict_config: bool | None = None,
         on_poll_tick: Callable[[], None] | None = None,
+        on_event: Callable[[NormalizedEvent], None] | None = None,
         budget_tracker: ToolBudgetTracker | None = None,
     ) -> None:
         """Rebind all attempt-scoped handles/state and rotate log files before reusing a warm transport."""
         self._arm_idle_eof_callback(None)
         self._detach_attempt_io()
+        self._on_event = on_event
         with self._io_lock:
             self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
             with self._wd_lock:
@@ -2628,12 +2651,22 @@ class ACPClientSession:
                         usage = result_obj.get("usage")
                         if isinstance(usage, dict):
                             explicit_in = _extract_int_usage(usage, "inputTokens", "input_tokens")
+                            explicit_cached = _extract_int_usage(
+                                usage, "cachedInputTokens", "cached_input_tokens", "cacheReadTokens", "cache_read_tokens"
+                            )
                             explicit_out = _extract_int_usage(usage, "outputTokens", "output_tokens")
+                            explicit_reason = _extract_int_usage(
+                                usage, "reasoningOutputTokens", "reasoning_output_tokens", "thinkingTokens", "thinking_tokens"
+                            )
                             explicit_cost = _extract_float_usage(usage, "costUsd", "cost_usd")
                             if explicit_in is not None:
                                 self._input_tokens = explicit_in
+                            if explicit_cached is not None:
+                                self._cached_input_tokens = explicit_cached
                             if explicit_out is not None:
                                 self._output_tokens = explicit_out
+                            if explicit_reason is not None:
+                                self._reasoning_output_tokens = explicit_reason
                             if explicit_cost is not None:
                                 self._cost_usd = explicit_cost
                         if stop_reason == "end_turn":
@@ -2679,7 +2712,9 @@ class ACPClientSession:
             timed_out_reason=timed_out_reason,
             stop_reason=stop_reason,
             input_tokens=self._input_tokens,
+            cached_input_tokens=self._cached_input_tokens,
             output_tokens=self._output_tokens,
+            reasoning_output_tokens=self._reasoning_output_tokens,
             cost_usd=self._cost_usd,
             context_used=self._context_used,
             context_size=self._context_size,
@@ -3566,6 +3601,7 @@ def run_acp_turn(
     dispatched_state: dict[str, bool] | None = None,
     strict_config: bool = True,
     on_poll_tick: Callable[[], None] | None = None,
+    on_event: Callable[[NormalizedEvent], None] | None = None,
     transport_pool: ACPTransportPool | None = None,
     use_pool: bool = True,
     budget_tracker: ToolBudgetTracker | None = None,
@@ -3573,7 +3609,9 @@ def run_acp_turn(
     """Execute one real-time streaming ACP turn, reusing warm pooled transports by default."""
 
     env_snapshot = dict(env) if env is not None else {}
-    session_budget_kwargs = _callable_supported_kwargs(ACPClientSession, budget_tracker=budget_tracker)
+    session_budget_kwargs = _callable_supported_kwargs(
+        ACPClientSession, budget_tracker=budget_tracker, on_event=on_event
+    )
 
     def _make_session() -> ACPClientSession:
         if ACPClientSession is _REAL_ACP_CLIENT_SESSION:
@@ -3680,7 +3718,9 @@ def run_acp_turn(
                     dispatched_state=dispatched_state,
                     strict_config=strict_config,
                     on_poll_tick=on_poll_tick,
-                    **_callable_supported_kwargs(session.rebind_attempt, budget_tracker=budget_tracker),
+                    **_callable_supported_kwargs(
+                        session.rebind_attempt, budget_tracker=budget_tracker, on_event=on_event
+                    ),
                 )
                 if not session.is_transport_alive():
                     warm_hit = False
