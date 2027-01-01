@@ -195,7 +195,7 @@ from oh_bros.routing.circuit_breaker import (
     account_breaker_key, channel_breaker_key, liveness_breaker_key, mode_breaker_key,
     model_breaker_key, project_breakers_for_display,
 )
-from oh_bros.routing.policy import RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
+from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
@@ -486,13 +486,13 @@ def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) 
     return envelope
 
 
-def _s0_breaker_keys(r: AgentRecord) -> list[str]:
+def _s0_breaker_keys(r: AgentRecord, *, options: list[ModelOption] | None = None) -> list[str]:
     keys = {
         account_breaker_key(r.vendor, r.account_fingerprint),
         channel_breaker_key(resolve_model_binding(r)[1]),
         mode_breaker_key(r.agent_id, r.version or "unknown", "read_only"),
     }
-    for option in _agent_options(r):
+    for option in [*_agent_options(r), *(options or [])]:
         _, channel, _ = resolve_model_binding(r, option)
         keys.add(channel_breaker_key(channel))
         keys.add(model_breaker_key(channel, option.slug))
@@ -501,9 +501,55 @@ def _s0_breaker_keys(r: AgentRecord) -> list[str]:
     return sorted(keys)
 
 
+def _s0_breaker_health(
+    r: AgentRecord, options: list[ModelOption], states: dict[str, str], occupied: set[str],
+) -> dict[str, Any]:
+    account = account_breaker_key(r.vendor, r.account_fingerprint)
+    mode = mode_breaker_key(r.agent_id, r.version or "unknown", "read_only")
+    seen: set[tuple[str, str]] = set()
+    by_option: dict[str, dict[str, Any]] = {}
+    flagship: list[bool] = []
+    other: list[bool] = []
+    for opt in options:
+        _, channel, _ = resolve_model_binding(r, opt)
+        identity = (channel, opt.slug.casefold())
+        if identity in seen:
+            continue
+        seen.add(identity)
+        base = (account, mode, channel_breaker_key(channel), model_breaker_key(channel, opt.slug))
+        liveness = {
+            effort: liveness_breaker_key(r.agent_id, r.version, opt.slug, effort)
+            for effort in opt.efforts or r.efforts or ["default"]
+        }
+        efforts = {
+            effort: all(
+                states.get(k, BreakerState.CLOSED) == BreakerState.CLOSED and k not in occupied
+                for k in (*base, key)
+            )
+            for effort, key in liveness.items()
+        }
+        required = [e for e in efforts if EFFORT_RANK.get(e, -1) >= EFFORT_RANK["high"]]
+        healthy = all(efforts[e] for e in required) if required else all(efforts.values())
+        busy = sorted(occupied.intersection((*base, *liveness.values())))
+        by_option[f"{channel}#{opt.slug}"] = {
+            "slug": opt.slug, "provider_channel": channel, "tier": opt.tier.value,
+            "family": opt.family or r.family, "credential": opt.credential.value, "healthy": healthy,
+            "half_open_probe_busy": bool(busy), "occupied_keys": busy, "efforts": efforts,
+        }
+        if opt.credential in (CredentialStatus.MISSING, CredentialStatus.INVALID):
+            continue
+        if r.model_options and opt.credential == CredentialStatus.UNKNOWN:
+            continue
+        (flagship if opt.tier == ModelTier.FLAGSHIP else other).append(healthy)
+    return {
+        "states": states, "half_open_probe_busy": bool(occupied), "occupied_keys": sorted(occupied),
+        "by_option": by_option, "healthy": any(flagship or other),
+    }
+
+
 def _roster_agent(
     r: AgentRecord, paths: OhBrosPaths, project_root: str | None,
-    states: dict[str, str], occupied: set[str],
+    states: dict[str, str], occupied: set[str], *, routable_options: list[ModelOption] | None = None,
 ) -> dict[str, Any]:
     adapter = r.adapter or r.agent_id
     offline = agent_adapter_supports_read_only_offline(r.agent_id, r.adapter)
@@ -527,18 +573,16 @@ def _roster_agent(
         "cursor_offline_config_reason": "Custom CURSOR_CONFIG_DIR prevents managed offline rules." if cursor_blocked else None,
         "project_config_blocked": blocked is not None,
         "project_config_reason": blocked[1] if blocked else None,
-        "breakers": {
-            "states": states,
-            "half_open_probe_busy": bool(occupied),
-            "healthy": not occupied and all(state == BreakerState.CLOSED for state in states.values()),
-        },
+        "breakers": _s0_breaker_health(
+            r, routable_options if routable_options is not None else _agent_options(r), states, occupied,
+        ),
     }
     return agent
 
 
 def _persist_full_roster(
     paths: OhBrosPaths, records: list[AgentRecord], mode: str, policy: RoutingPolicy, policy_err: str | None,
-    *, ledger: Ledger, project_root: str | None = None,
+    *, ledger: Ledger, project_root: str | None = None, router: Router | None = None, prefs: dict[str, Any] | None = None,
 ) -> tuple[Path | None, str | None]:
     """Persist the un-truncated roster (secret-free: only `env_keys`, never env values)."""
     roster_path = paths.runs_dir / _ROSTER_FILE
@@ -547,8 +591,16 @@ def _persist_full_roster(
         sha12 = hashlib.sha256(project_root.encode("utf-8")).hexdigest()[:12]
         roster_path = paths.runs_dir / f"_roster_full_{sha12}.json"
 
+    # Standalone callers may omit the discovery context. A failed advisory router
+    # in discover still permits raw diagnostics, but cannot certify any options.
+    if router is None and prefs is None:
+        router = Router(ledger, paths=paths)
+    routable = [
+        [opt for opt in router._options(r, prefs or {}) if not policy.is_model_denied(opt.slug)] if router else []
+        for r in records
+    ]
     # Shared channels should have the same snapshot across all aliases.
-    by_agent = [_s0_breaker_keys(r) for r in records]
+    by_agent = [_s0_breaker_keys(r, options=opts) for r, opts in zip(records, routable)]
     keys = sorted({key for group in by_agent for key in group})
     snapshot = ledger.breaker_snapshot(keys)
     states = {key: CircuitBreakerRecord.model_validate_json(raw).state.value for key, raw in snapshot.items()}
@@ -564,9 +616,9 @@ def _persist_full_roster(
             _roster_agent(
                 r, paths, project_root,
                 {key: states.get(key, BreakerState.CLOSED.value) for key in group},
-                occupied.intersection(group),
+                occupied.intersection(group), routable_options=opts,
             )
-            for r, group in zip(records, by_agent)
+            for r, group, opts in zip(records, by_agent, routable)
         ],
     }
     if policy_err:
@@ -651,17 +703,17 @@ def oh_bros_discover(
             _invalidate_quick_discovery_cache()
 
     policy, prefs, policy_err = load_routing_policy_safe(paths)
+    try:
+        router: Router | None = Router(ledger, paths=paths)
+    except Exception:  # advisory only
+        router = None
     roster_path, roster_sha256 = _persist_full_roster(
-        paths, records, mode, policy, policy_err, ledger=ledger, project_root=project_root,
+        paths, records, mode, policy, policy_err, ledger=ledger, project_root=project_root, router=router, prefs=prefs,
     )
     try:
         open_keys = {b.key for b in ledger.list_breakers() if b.state == BreakerState.OPEN}
     except Exception:  # advisory only
         open_keys = set()
-    try:
-        router: Router | None = Router(ledger, paths=paths)
-    except Exception:  # advisory only
-        router = None
 
     compact_agents: list[dict[str, Any]] = []
     fam: dict[str, list[str]] = {}

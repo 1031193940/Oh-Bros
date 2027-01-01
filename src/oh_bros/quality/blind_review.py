@@ -3734,15 +3734,11 @@ def arena_judge_view(pack_content: str) -> str:
     return title + newline + header + blank + body
 
 
-def render_arena_mode_p_prompt(
-    pack_path: Path, *, arena_source: _ArenaSource, previews: Mapping[str, str], plan: ArenaDeliveryPlan,
-) -> str:
-    """Only the sealed source supplies the spec. Headings in untrusted prose cannot shorten it."""
+def _arena_spec(arena_source: _ArenaSource) -> str:
+    """Match the digest so headings in untrusted prose cannot shorten the spec."""
     data, manifest = arena_source
-    catalog = manifest["arena_candidates"]
-    labels = [item["label"] for item in catalog]
     body = data.partition(b"\n\n")[2]
-    delimiter = f"\n\n## {labels[0]}\n".encode()
+    delimiter = f"\n\n## {manifest['arena_candidates'][0]['label']}\n".encode()
     digest = hashlib.sha256()
     start = 0
     while True:
@@ -3751,10 +3747,18 @@ def render_arena_mode_p_prompt(
             raise ValueError("arena_spec_mismatch")
         digest.update(body[start:end])
         if digest.hexdigest()[:12] == manifest["spec_digest"]:
-            break
+            return body[:end].decode()
         digest.update(body[end:end+1])
         start = end + 1
-    lines = ["# Blind Review Pack", _anonymous_reports_header(catalog), "", body[:end].decode(), ""]
+
+
+def render_arena_mode_p_prompt(
+    pack_path: Path, *, arena_source: _ArenaSource, previews: Mapping[str, str], plan: ArenaDeliveryPlan,
+) -> str:
+    """Only the sealed source supplies the spec."""
+    catalog = arena_source[1]["arena_candidates"]
+    labels = [item["label"] for item in catalog]
+    lines = ["# Blind Review Pack", _anonymous_reports_header(catalog), "", _arena_spec(arena_source), ""]
     if plan.mode == "unavailable":
         for label in labels:
             lines.extend([f"## {label}", "Report unavailable.", ""])
@@ -3816,7 +3820,7 @@ def _arena_file(run_dir: Path, path: Path, limit: int) -> bytes:
 
 
 def _publish_arena_snapshot(run_dir: Path, snapshot: Path, files: Mapping[str, str]) -> None:
-    """Publish the complete tree in one rename. A concurrent winner must be identical."""
+    """Publish in one rename. Existing snapshots must match all binding inputs."""
     if not snapshot.exists():
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=snapshot.parent) as staging:
@@ -3830,6 +3834,8 @@ def _publish_arena_snapshot(run_dir: Path, snapshot: Path, files: Mapping[str, s
                     raise
     try:
         for name, content in files.items():
+            if name == "spec_redaction.json":  # Optional on older snapshots, never overwrite the winner.
+                continue
             expected = content.encode()
             if _arena_file(run_dir, snapshot / name, len(expected)) != expected:
                 raise ValueError
@@ -4024,23 +4030,52 @@ def publish_latest_arena_binding(run_dir: Path, group_name: str, binding: str) -
     }))
 
 
-def pack_spec_redacted(pack_path: Path | str | None) -> bool:
-    """Recover the flag from an existing arena pack without changing its frozen metadata."""
-    if not pack_path:
+def _clean_arena_text(redacted: str) -> str:
+    clean = _escape_upstream_close(sanitize_blind_review_text(redacted))
+    return clean.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def pack_spec_redacted(
+    pack_path: Path | str | None, *, run_dir: Path | None = None, binding: str | None = None,
+    objective: str | None = None,
+) -> bool:
+    """Prefer the prepare-time flag. Only pre-upgrade snapshots need reconstruction."""
+    if run_dir is None and pack_path and Path(pack_path).parent.name == "reviews":
+        run_dir = Path(pack_path).parent.parent
+    if run_dir is None:
         return False
-    in_spec = False
     try:
-        with Path(pack_path).open(encoding="utf-8") as stream:
-            for line in stream:
-                if line.startswith(("## Candidate ", "## Active Intent Amendments")):
-                    break
-                if line.rstrip() in ("## Objective", "## Evaluation Rubric"):
-                    in_spec = True
-                elif in_spec and "[redacted-identity]" in line:
-                    return True
-    except (OSError, ValueError):
+        if binding is None and pack_path:
+            binding = arena_ref_binding(run_dir, pack_path)
+        if not is_arena_binding(binding):
+            return False
+        flag = run_dir / "arena" / "snapshots" / binding / "spec_redaction.json"
+        try:
+            flag.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            data = json.loads(_arena_file(run_dir, flag, 4096), object_pairs_hook=_reject_duplicate_json_keys)
+            if not isinstance(data, dict) or data.get("arena_binding_sha256") != binding:
+                return False
+            return data.get("spec_redacted") is True
+
+        source, meta = arena_prompt_source(run_dir, binding)
+        redact = arena_identity_redactor(meta["tokens"], meta["literals"])
+        rubric = str(meta.get("rubric") or "").strip()
+        if rubric and redact(rubric) != rubric:
+            return True
+        if not objective:
+            return False
+        original = objective.strip()
+        redacted = redact(original)
+        expected = "## Objective\n" + _clean_arena_text(redacted)
+        if rubric:
+            expected += "\n\n## Evaluation Rubric\n" + _clean_arena_text(redact(rubric))
+        spec = _arena_spec(source)
+        return redacted != original and (spec == expected or spec.startswith(expected + "\n\n## Active Intent Amendments\n"))
+    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return False
-    return False
 
 
 def build_competing_group_blind_pack(
@@ -4102,8 +4137,7 @@ def build_competing_group_blind_pack(
         redacted = redact(text)
         if label in ("objective", "rubric") and redacted != text:
             spec_redacted = True
-        clean = _escape_upstream_close(sanitize_blind_review_text(redacted))
-        clean = clean.replace("\r\n", "\n").replace("\r", "\n")
+        clean = _clean_arena_text(redacted)
         _assert_arena_anonymized(clean, tokens=tokens, literals=literals, label=label)
         return clean
 
@@ -4198,6 +4232,9 @@ def build_competing_group_blind_pack(
     manifest_json = _arena_json(manifest)
     _publish_arena_snapshot(run_dir, snapshot, {
         "pack.md": content, "manifest.json": manifest_json, "meta.json": _arena_json(meta), **full_bodies,
+        "spec_redaction.json": _arena_json({
+            "schema_version": 1, "arena_binding_sha256": binding, "spec_redacted": spec_redacted,
+        }),
     })
     write_text_atomic(pack_path, content)
     write_text_atomic(manifest_path, manifest_json)

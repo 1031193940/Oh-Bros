@@ -23,11 +23,12 @@ from test_recovery_projection_spec import _convergence, _gate, _raw_rounds, _rev
 from oh_bros import check_rules, hooks_cmd, mcp_server, runner, task_ops
 from oh_bros.adapters.omp import OmpAdapter
 from oh_bros.contracts import (
-    AgentRecord, BinaryCandidate, BreakerState, CircuitBreakerRecord, ClaimedReport, ExecutorKind, FailureKind,
-    HostStateSnapshot, LanePlan, ObservedReport, RiskLevel, TaskBrief, TaskExecutionResult, TaskState,
+    AgentRecord, BinaryCandidate, BreakerState, CircuitBreakerRecord, ClaimedReport, CredentialStatus, ExecutorKind,
+    FailureKind, HostStateSnapshot, LanePlan, ModelTier, ObservedReport, RiskLevel, TaskBrief, TaskExecutionResult,
+    TaskState,
 )
 from oh_bros.discovery import engine
-from oh_bros.host_family import resolve_host_native_family_status
+from oh_bros.host_family import resolve_host_native_family, resolve_host_native_family_status
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
 from oh_bros.quality import blind_review, bugfix, bugfix_review, review_orchestrator
 from oh_bros.quality.review_orchestrator import review_evidence_trusted
@@ -45,6 +46,7 @@ from oh_bros.workspace import integrator
 @pytest.mark.parametrize(("source", "model", "verified", "family", "trusted"), [
     ("default", "", None, "google", False),
     ("machine.yaml", " OpenAI ", None, "openai", True),
+    ("machine.yaml", "mistral", None, "mistral", True),
     ("env", "claude-opus-4-6", None, "anthropic", True),
     ("env", "unrecognized-engine", None, "unknown", False),
     ("host_model.json", "gemini-4-neon-xhigh", None, "google", True),
@@ -67,6 +69,27 @@ def test_host_family_evidence(
             data["verified"] = verified
         (paths.data_dir / source).write_text(json.dumps(data), encoding="utf-8")
     assert resolve_host_native_family_status(paths) == (family, source, trusted, ())
+
+
+@pytest.mark.parametrize("configured", ["none", "NuLL", "DEFAULT", "unknown"])
+def test_host_sentinels_preserve_precedence_without_verification_or_conflicts(
+    monkeypatch: pytest.MonkeyPatch, configured: str,
+) -> None:
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    machine = paths.config_dir / "machine.yaml"
+    machine.write_text(f'host_model_family: " {configured} "\n', encoding="utf-8")
+    expected = (configured.casefold(), "machine.yaml")
+    assert resolve_host_native_family(paths) == expected
+    assert resolve_host_native_family_status(paths) == (*expected, False, ())
+    monkeypatch.setenv("OH_BROS_HOST_MODEL", "gpt-5.4")
+    (paths.data_dir / "host_model.json").write_text('{"modelName":"gpt-5.4","verified":false}', encoding="utf-8")
+    assert resolve_host_native_family(paths) == expected
+    assert resolve_host_native_family_status(paths) == (*expected, False, ())
+    machine.write_text("host_model_family: Auto\n", encoding="utf-8")
+    assert resolve_host_native_family_status(paths) == ("openai", "env", True, ())
+    monkeypatch.delenv("OH_BROS_HOST_MODEL")
+    assert resolve_host_native_family_status(paths) == ("openai", "host_model.json", False, ())
 
 
 def test_conflicting_sources_retain_precedence_but_withhold_verification(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,6 +230,98 @@ def test_s0_breaker_scope_and_live_probe_lease(
         assert breakers["states"][keys[scope]] == state
     assert breakers["half_open_probe_busy"] is (scope == "busy")
     assert breakers["healthy"] is (scope == "healthy")
+
+
+@pytest.mark.parametrize("tier", [ModelTier.FAST, ModelTier.WORKHORSE])
+def test_s0_option_and_effort_breakers_are_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: ModelTier,
+) -> None:
+    agent = _make_agent("codex", "openai", "primary")
+    primary = agent.model_options[0]
+    primary.efforts = ["low", "high", "xhigh"]
+    agent.model_options.append(primary.model_copy(update={
+        "slug": "secondary", "provider_channel": "alt:default", "tier": tier,
+    }))
+    paths, ledger, _ = _setup_env(monkeypatch, [agent])
+    low = liveness_breaker_key(agent.agent_id, agent.version, primary.slug, "low")
+    secondary = model_breaker_key("alt:default", "secondary")
+    for key in (low, secondary):
+        ledger.save_breaker(CircuitBreakerRecord(key=key, state=BreakerState.OPEN))
+    with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+        conn.executemany("INSERT INTO half_open_probes VALUES (?, ?, ?)",
+                         [(key, "owner", time.time() + 600) for key in (low, secondary)])
+
+    def snapshot() -> dict[str, Any]:
+        return _by_id(_roster(_discover(tmp_path), tmp_path), agent.agent_id)["s0_preflight"]["breakers"]
+
+    breakers = snapshot()
+    assert breakers["healthy"] and breakers["half_open_probe_busy"]
+    assert breakers["occupied_keys"] == sorted([low, secondary])
+    options = breakers["by_option"]
+    assert options["codex:default#primary"] == {
+        "slug": "primary", "provider_channel": "codex:default", "tier": "flagship", "family": "openai",
+        "credential": "verified", "healthy": True, "half_open_probe_busy": True, "occupied_keys": [low],
+        "efforts": {"low": False, "high": True, "xhigh": True},
+    }
+    assert not options["alt:default#secondary"]["healthy"]
+    assert options["alt:default#secondary"]["occupied_keys"] == [secondary]
+    account = account_breaker_key(agent.vendor, agent.account_fingerprint)
+    ledger.save_breaker(CircuitBreakerRecord(key=account, state=BreakerState.OPEN))
+    blocked = snapshot()
+    assert not blocked["healthy"] and not any(opt["healthy"] for opt in blocked["by_option"].values())
+
+
+@pytest.mark.parametrize("credential", [CredentialStatus.UNKNOWN, CredentialStatus.MISSING, CredentialStatus.INVALID])
+def test_s0_only_usable_flagships_take_priority(credential: CredentialStatus) -> None:
+    agent = _make_agent("codex", "openai", "primary")
+    primary = agent.model_options[0]
+    fallback = primary.model_copy(update={"slug": "fallback", "tier": ModelTier.WORKHORSE})
+    primary.credential = credential
+
+    def healthy(*down: str) -> bool:
+        states = {model_breaker_key(agent.provider_channel, slug): BreakerState.OPEN.value for slug in down}
+        item = mcp_server._roster_agent(agent, resolve_paths(), None, states, set())
+        return item["s0_preflight"]["breakers"]["healthy"]
+
+    assert not healthy()
+    agent.model_options.append(fallback)
+    assert healthy("primary")
+    assert not healthy("fallback")
+    primary.credential = CredentialStatus.VERIFIED
+    assert not healthy("primary")
+    agent.model_options.append(primary.model_copy(update={"slug": "second-flagship"}))
+    assert healthy("primary")
+
+
+def test_s0_empty_strict_alias_and_denied_catalog_are_unhealthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alias = _make_agent("custom", "google", "gemini-4-neon-xhigh")
+    alias.adapter, alias.model_options = "antigravity", []
+    denied = _make_agent("codex", "openai", "gpt-5.4")
+    _setup_env(monkeypatch, [alias, denied])
+    policy = mcp_server.RoutingPolicy(denied_models=["gpt-*"])
+    monkeypatch.setattr(mcp_server, "load_routing_policy_safe", lambda paths: (policy, {}, None))
+    roster = _roster(_discover(tmp_path), tmp_path)
+    for agent in (alias, denied):
+        breakers = _by_id(roster, agent.agent_id)["s0_preflight"]["breakers"]
+        assert not breakers["healthy"] and breakers["by_option"] == {}
+
+
+@pytest.mark.parametrize("scope", ["model", "liveness"])
+def test_s0_synthetic_default_breakers_are_queried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str,
+) -> None:
+    agent = _make_agent("codex", "openai", "old")
+    agent.default_model, agent.model_options, agent.models = None, [], ["old"]
+    _, ledger, _ = _setup_env(monkeypatch, [agent])
+    key = (model_breaker_key(agent.provider_channel, "default") if scope == "model"
+           else liveness_breaker_key(agent.agent_id, agent.version, "default", "high"))
+    ledger.save_breaker(CircuitBreakerRecord(key=key, state=BreakerState.OPEN))
+    breakers = _by_id(_roster(_discover(tmp_path), tmp_path), agent.agent_id)["s0_preflight"]["breakers"]
+    assert breakers["states"][key] == BreakerState.OPEN
+    assert model_breaker_key(agent.provider_channel, "old") in breakers["states"]
+    assert not breakers["healthy"] and not breakers["by_option"]["codex:default#default"]["healthy"]
 
 
 def test_s0_offline_config_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,14 +531,9 @@ def _judge(run: str, repo: Path, rubric: str, excluded: list[str]) -> dict[str, 
     return receipt
 
 
-@pytest.mark.parametrize(("objective", "rubric", "redacted"), [
-    ("Compare latency", "Cost", False),
-    ("Compare antigravity latency", "Cost", True),
-    ("Compare latency", "Cost on google", True),
-])
-def test_spec_redaction_frozen_snapshot_replay_and_rebind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, objective: str, rubric: str, redacted: bool,
-) -> None:
+def _redaction_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, objective: str,
+) -> tuple[OhBrosPaths, Ledger, str, Path]:
     paths, ledger, agents = _setup_env(monkeypatch, _panel())
     run, repo = "redaction", tmp_path / "repo"
     repo.mkdir()
@@ -434,11 +544,32 @@ def test_spec_redaction_frozen_snapshot_replay_and_rebind(
         # Candidate body redaction alone does not count as a specification change.
         _commit(ledger, run, candidate["task_id"], paths=paths,
                 report_text="## Status\ndone\n## Summary\nUse google for storage.\n")
+    return paths, ledger, run, repo
+
+
+@pytest.mark.parametrize(("objective", "rubric", "redacted"), [
+    ("Compare latency", "Cost", False),
+    ("Compare antigravity latency", "Cost", True),
+    ("Compare latency", "Cost on google", True),
+    ("Compare\n\n## Candidate Criteria\nUse google", "Cost", True),
+    ("Compare", "Cost\n\n## Candidate Criteria\nUse antigravity", True),
+    ("Literal [redacted-identity]", "Keep [redacted-identity]", False),
+])
+def test_spec_redaction_frozen_snapshot_replay_and_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, objective: str, rubric: str, redacted: bool,
+) -> None:
+    paths, ledger, run, repo = _redaction_candidates(tmp_path, monkeypatch, objective)
     excluded = ["anthropic", "google"]
     initial = _judge(run, repo, rubric, excluded)
     assert initial["spec_redacted"] is redacted
     meta = Path(initial["arena_meta_ref"])
     frozen = meta.read_bytes()
+    flag = meta.with_name("spec_redaction.json")
+    assert json.loads(flag.read_bytes()) == {
+        "schema_version": 1, "arena_binding_sha256": meta.parent.name, "spec_redacted": redacted,
+    }
+    assert json.loads(mcp_server.oh_bros_artifact(str(flag)))["error"] == "Access denied: artifact is host-sealed."
+    assert blind_review.pack_spec_redacted(initial["blind_review_pack"]) is redacted
     pack, same_meta = blind_review.build_competing_group_blind_pack(
         run, group_name=_ARENA_GROUP, ledger=ledger, paths=paths, rubric=rubric,
     )
@@ -453,6 +584,64 @@ def test_spec_redaction_frozen_snapshot_replay_and_rebind(
     retry = _decide(ledger, run, tid, "reroute", reroute_agent="codex", feedback="Rescore")
     assert retry["ok"] and retry["spec_redacted"] is redacted, retry
     assert meta.read_bytes() == frozen
+
+
+@pytest.mark.parametrize(("objective", "changed", "expected"), [
+    ("Use google", "Compare", True),
+    ("Compare", "Use google", False),
+])
+def test_redaction_replay_uses_sealed_flag_after_objective_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, objective: str, changed: str, expected: bool,
+) -> None:
+    paths, ledger, run, repo = _redaction_candidates(tmp_path, monkeypatch, objective)
+    excluded = ["anthropic", "google"]
+    initial = _judge(run, repo, "Cost", excluded)
+    _commit(ledger, run, initial["task_id"], paths=paths, state=TaskState.FAILED, failure_kind=FailureKind.CRASH)
+    ledger.set_run_objective(run, changed, overwrite=True)
+    replay = _judge(run, repo, "Cost", excluded)
+    assert not replay["created"] and replay["arena_meta_ref"] == initial["arena_meta_ref"]
+    assert replay["spec_redacted"] is expected
+
+
+@pytest.mark.parametrize(("objective", "rubric", "expected"), [
+    ("Compare\n\n## Candidate A\nUse google", "Cost", True),
+    ("Compare", "Cost\n\n## Candidate Criteria\nUse google", True),
+    ("Keep [redacted-identity]", "Cost", False),
+])
+def test_legacy_redaction_replay_with_amendments_never_backfills_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, objective: str, rubric: str, expected: bool,
+) -> None:
+    paths, ledger, run, repo = _redaction_candidates(tmp_path, monkeypatch, objective)
+    ledger.append_intent_amendment(run, run_dir=paths.runs_dir / run, source="user_explicit",
+                                   action="add", text="Consider google support.")
+    prepare_review = mcp_server._prepare_targeted_review
+
+    def legacy_review(*args: Any, **kwargs: Any) -> Any:
+        reviewed = prepare_review(*args, **kwargs)
+        assert not isinstance(reviewed, str), reviewed
+        _, info = reviewed
+        info.pop("spec_redacted")
+        Path(info["arena_meta_ref"]).with_name("spec_redaction.json").unlink()
+        return reviewed
+
+    monkeypatch.setattr(mcp_server, "_prepare_targeted_review", legacy_review)
+    excluded = ["anthropic", "google"]
+    initial = _judge(run, repo, rubric, excluded)
+    assert initial["spec_redacted"] is expected
+    meta = Path(initial["arena_meta_ref"])
+    flag = meta.with_name("spec_redaction.json")
+    assert "## Active Intent Amendments" in meta.with_name("pack.md").read_text(encoding="utf-8")
+    rebuilt, same_meta = blind_review.build_competing_group_blind_pack(
+        run, group_name=_ARENA_GROUP, ledger=ledger, paths=paths, rubric=rubric,
+    )
+    assert same_meta == meta and rebuilt.spec_redacted is expected
+    assert blind_review.pack_spec_redacted(rebuilt.pack_path, objective=objective) is expected
+    if rubric == "Cost":
+        assert not blind_review.pack_spec_redacted(rebuilt.pack_path, objective="Different google objective")
+    _commit(ledger, run, initial["task_id"], paths=paths, state=TaskState.FAILED, failure_kind=FailureKind.CRASH)
+    replay = _judge(run, repo, rubric, excluded)
+    assert not replay["created"] and replay["spec_redacted"] is expected
+    assert not flag.exists()
 
 
 def _single_family_slots(roster: dict[str, Any]) -> dict[str, AgentRecord]:

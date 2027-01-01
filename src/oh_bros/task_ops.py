@@ -338,7 +338,10 @@ def _replay_dispatch_receipt(
             meta_path = paths.runs_dir / run_id / "arena" / "snapshots" / binding / "meta.json"
             existing_receipt.update(
                 review_pack_mode="arena", blind_review_pack=str(arena_pack),
-                arena_meta_ref=str(meta_path), spec_redacted=pack_spec_redacted(arena_pack),
+                arena_meta_ref=str(meta_path), spec_redacted=pack_spec_redacted(
+                    arena_pack, run_dir=paths.runs_dir / run_id, binding=binding,
+                    objective=str((bound_run or {}).get("objective") or ""),
+                ),
             )
         else:
             existing_receipt["review_pack_mode"] = (
@@ -1801,7 +1804,10 @@ def prepare_task_operation(
         brief, review_info = reviewed
         blind_pack_ref = review_info["blind_review_pack"]
         if parse_competing_group_target(review_target) is not None and "spec_redacted" not in review_info:
-            review_info["spec_redacted"] = pack_spec_redacted(blind_pack_ref)
+            review_info["spec_redacted"] = pack_spec_redacted(
+                blind_pack_ref, run_dir=paths.runs_dir / run_id,
+                objective=str((ledger.get_run(run_id) or {}).get("objective") or ""),
+            )
 
     # Phase 2 static pre-triage (S1-S7) & decoupled process-lane selection
     triage_root = contract_root if contract_root.is_dir() else None

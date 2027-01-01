@@ -11,6 +11,8 @@ from typing import Any, NamedTuple
 
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 
+_UNIDENTIFIED_FAMILIES: frozenset[str] = frozenset({"", "unknown", "none", "null", "default"})
+
 
 def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str:
     """Identify the model behind a provider or proxy from its name.
@@ -102,8 +104,8 @@ def resolve_host_native_family_status(paths: OhBrosPaths | None = None) -> HostF
     """Keep the winning source but withhold verification when known sources disagree."""
     sources = list(_host_sources(paths or resolve_paths()))
     family, source, verified = sources[0]
-    known = {src: fam for fam, src, _ in sources if src != "default" and fam not in ("", "unknown", "default")}
+    known = {src: fam for fam, src, _ in sources if src != "default" and fam not in _UNIDENTIFIED_FAMILIES}
     conflicts: tuple[str, ...] = ()
     if len(set(known.values())) > 1:
         conflicts = tuple(sorted(f"{src}={fam}" for src, fam in known.items()))
-    return HostFamilyStatus(family, source, verified and family not in ("", "unknown") and not conflicts, conflicts)
+    return HostFamilyStatus(family, source, verified and family not in _UNIDENTIFIED_FAMILIES and not conflicts, conflicts)
