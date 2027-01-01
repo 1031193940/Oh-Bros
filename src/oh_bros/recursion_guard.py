@@ -91,9 +91,11 @@ def _candidate_worktree_roots(cwd: Path, resolved_cwd: Path | None = None) -> li
     return roots
 
 
-def path_inside_worker_worktree(path: Path | str | None) -> bool:
+def _path_inside_worker_worktree_core(path: Path | str | None, *, honor_override: bool) -> bool:
     """Check both the supplied path and its real location without write probes."""
-    if not path or os.environ.get(ALLOW_WORKTREE_HOST_ENV, "").strip() == "1":
+    if not path:
+        return False
+    if honor_override and os.environ.get(ALLOW_WORKTREE_HOST_ENV, "").strip() == "1":
         return False
     try:
         cwd = _lexical_abs(path)
@@ -126,6 +128,32 @@ def path_inside_worker_worktree(path: Path | str | None) -> bool:
         except (OSError, RuntimeError, ValueError):
             continue
     return False
+
+
+def path_inside_worker_worktree(path: Path | str | None) -> bool:
+    """Check both the supplied path and its real location without write probes."""
+    return _path_inside_worker_worktree_core(path, honor_override=True)
+
+
+def path_inside_worker_worktree_strict(path: Path | str | None) -> bool:
+    """Strict worktree containment check that ALWAYS ignores `OH_BROS_ALLOW_WORKTREE_HOST=1` (R2-03)."""
+    return _path_inside_worker_worktree_core(path, honor_override=False)
+
+
+def check_code_query_host_guard(target_root: Path | str | None = None) -> str | None:
+    """Strict host-only guard for `--code-query`: rejects worker depth and worktree cwd/targets,
+    explicitly IGNORING `OH_BROS_ALLOW_WORKTREE_HOST=1`.
+    """
+    if is_worker_depth():
+        return _DEPTH_BLOCK_MESSAGE
+    try:
+        if path_inside_worker_worktree_strict(Path.cwd()):
+            return _WORKTREE_BLOCK_MESSAGE
+    except (OSError, RuntimeError, ValueError):
+        return _WORKTREE_BLOCK_MESSAGE
+    if target_root is not None and path_inside_worker_worktree_strict(target_root):
+        return _WORKTREE_BLOCK_MESSAGE
+    return None
 
 
 def _cwd_inside_worker_worktree() -> bool:

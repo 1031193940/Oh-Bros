@@ -84,12 +84,22 @@ class P4OpenedEntry:
     rel_path: str | None = None
 
 
+def _p4_clean_env() -> dict[str, str]:
+    """Return a clean environment for `p4` invocations stripping P4MERGE/P4DIFF/P4DIFFUNICODE/P4PAGER."""
+    env = os.environ.copy()
+    for key in list(env):
+        if key.upper() in {"P4MERGE", "P4DIFF", "P4DIFFUNICODE", "P4PAGER"}:
+            del env[key]
+    return env
+
+
 def _run_p4(cwd: Path, args: Sequence[str], *, stdin_text: str | None = None, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
     payload = None if stdin_text is None else stdin_text.encode("utf-8")
+    env = _p4_clean_env()
     if sys.platform == "win32":
-        raw = subprocess.run(["p4", *args], cwd=str(cwd), capture_output=True, timeout=timeout, creationflags=_CREATE_NO_WINDOW, input=payload)
+        raw = subprocess.run(["p4", *args], cwd=str(cwd), env=env, capture_output=True, timeout=timeout, creationflags=_CREATE_NO_WINDOW, input=payload)
     else:
-        raw = subprocess.run(["p4", *args], cwd=str(cwd), capture_output=True, timeout=timeout, input=payload)
+        raw = subprocess.run(["p4", *args], cwd=str(cwd), env=env, capture_output=True, timeout=timeout, input=payload)
     return subprocess.CompletedProcess(raw.args, raw.returncode, (raw.stdout or b"").decode("utf-8", errors="replace"), (raw.stderr or b"").decode("utf-8", errors="replace"))
 
 
@@ -99,10 +109,7 @@ _DEFAULT_RUN_P4 = _run_p4
 def _run_p4_diff_bytes(
     project_root: Path, args: Sequence[str], *, stdin_text: str, timeout: float
 ) -> subprocess.CompletedProcess[bytes]:
-    env = os.environ.copy()
-    for key in list(env):
-        if key.upper() in {"P4DIFF", "P4DIFFUNICODE", "P4PAGER"}:
-            del env[key]
+    env = _p4_clean_env()
     payload = stdin_text.encode("utf-8")
     if sys.platform == "win32":
         raw = subprocess.run(

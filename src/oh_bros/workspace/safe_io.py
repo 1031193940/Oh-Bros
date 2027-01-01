@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import stat
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -372,3 +375,223 @@ def _arena_file(
     if data is None:
         raise ValueError("unsafe_arena_file")
     return data
+
+
+# ── Phase 2 R2-10: Unified cross-platform path policy, physical line table & dual-digest stable read ──
+
+_WIN_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_PHYSICAL_EOL_RE = re.compile(rb"\r\n|\n|\r")
+
+
+@dataclass(frozen=True)
+class PathPolicyOutcome:
+    """Unified cross-surface path validation result (R2-10)."""
+
+    rel_path: str | None
+    allowed: bool
+    isolated_backslash: bool = False
+    reason: str = ""
+
+
+def validate_index_rel_path(
+    raw: str,
+    *,
+    is_windows: bool | None = None,
+    is_secret_fn: Callable[[str], bool] | None = None,
+) -> PathPolicyOutcome:
+    """Validate a workspace-relative path uniformly across indexing, projection, protection, and evidence.
+
+    - Rejects NUL, absolute paths, drive prefixes, UNC paths, ADS (`:`), `..`, reserved Windows
+      device names, ignored directories, and secret filenames.
+    - On POSIX (`not is_windows`), a literal backslash `\\` is NEVER folded to `/`: it is
+      explicitly isolated (`allowed=False, isolated_backslash=True`) so callers mark
+      `coverage="partial"` and forbid S8-A omission.
+    """
+    win = IS_WINDOWS if is_windows is None else bool(is_windows)
+    text = str(raw)
+    if not text or "\x00" in text:
+        return PathPolicyOutcome(None, False, False, "empty_or_nul")
+    if text.startswith(("/", "\\")) or text.startswith("\\\\"):
+        return PathPolicyOutcome(None, False, False, "absolute_or_unc")
+    if not win and "\\" in text:
+        return PathPolicyOutcome(None, False, True, "posix_literal_backslash_isolated")
+    if ":" in text:
+        return PathPolicyOutcome(None, False, False, "drive_or_ads_colon")
+
+    norm = text.replace("\\", "/") if win else text
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm:
+        return PathPolicyOutcome(None, False, False, "empty_after_norm")
+    parts = norm.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            return PathPolicyOutcome(None, False, False, "dot_or_empty_component")
+        base_stem = part.split(".", 1)[0].rstrip(" ").lower()
+        if base_stem in _WIN_RESERVED_DEVICE_NAMES:
+            return PathPolicyOutcome(None, False, False, "reserved_device_name")
+        if win and part[-1] in (" ", "."):
+            return PathPolicyOutcome(None, False, False, "windows_trailing_dot_or_space")
+    if _is_ignored_or_secret(parts, is_secret_fn=is_secret_fn):
+        return PathPolicyOutcome(None, False, False, "ignored_or_secret")
+    return PathPolicyOutcome(norm, True, False, "")
+
+
+@dataclass(frozen=True)
+class PhysicalLineTable:
+    """1-based physical line table splitting strictly on `\\r\\n`, `\\n`, or `\\r` (never \\f/\\v/\\u2028)."""
+
+    line_starts: tuple[int, ...]
+    line_ends: tuple[int, ...]
+    total_bytes: int
+
+    @property
+    def line_count(self) -> int:
+        return len(self.line_starts)
+
+    def byte_span(self, start_line: int, end_line: int) -> tuple[int, int]:
+        if self.line_count == 0:
+            return 0, 0
+        lo = max(1, min(int(start_line), self.line_count))
+        hi = max(lo, min(int(end_line), self.line_count))
+        return self.line_starts[lo - 1], self.line_ends[hi - 1]
+
+
+def build_physical_line_table(raw: bytes) -> PhysicalLineTable:
+    """Build exact 1-based physical line byte offsets (`[start, end)` per line) from raw bytes."""
+    total = len(raw)
+    if total == 0:
+        return PhysicalLineTable((), (), 0)
+    starts: list[int] = []
+    ends: list[int] = []
+    pos = 0
+    for match in _PHYSICAL_EOL_RE.finditer(raw):
+        starts.append(pos)
+        ends.append(match.end())
+        pos = match.end()
+    if pos < total:
+        starts.append(pos)
+        ends.append(total)
+    return PhysicalLineTable(tuple(starts), tuple(ends), total)
+
+
+def normalize_physical_lf(raw: bytes) -> str:
+    """Decode UTF-8 (replacement on invalid sequences) and normalize physical `\\r\\n`/`\\r` to `\\n`."""
+    lf_bytes = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return lf_bytes.decode("utf-8", errors="replace")
+
+
+def slice_physical_lines(raw: bytes, table: PhysicalLineTable, start_line: int, end_line: int) -> bytes:
+    lo, hi = table.byte_span(start_line, end_line)
+    return raw[lo:hi]
+
+
+@dataclass(frozen=True)
+class StableReadResult:
+    """Tear-free file read carrying separated `raw_sha256` (exact disk bytes) and `rendered_sha256` (LF UTF-8)."""
+
+    rel_path: str
+    raw_bytes: bytes
+    rendered_text: str
+    raw_sha256: str
+    rendered_sha256: str
+    line_table: PhysicalLineTable
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    unstable_source: bool = False
+
+
+def read_file_stable_dual_digest(
+    work_dir: Path,
+    work_resolved: Path,
+    rel: str,
+    *,
+    max_bytes: int | None = None,
+    require_single_link: bool = True,
+    max_retries: int = 2,
+    is_link_fn: Callable[[Path], bool] | None = None,
+    final_path_fn: Callable[[int], str | None] | None = None,
+    is_secret_fn: Callable[[str], bool] | None = None,
+) -> StableReadResult | None:
+    """Descriptor-bound tear-free file read with pre/post `fstat` verification and dual SHA-256 digests.
+
+    Returns:
+    - `None` if path policy rejects, symlink/reparse detected, hardlink rejected, or file missing/overflowed;
+    - `StableReadResult(..., unstable_source=True)` if file metadata drifted across all `max_retries + 1` attempts;
+    - `StableReadResult(..., unstable_source=False)` on verified stable read.
+    """
+    outcome = validate_index_rel_path(rel, is_secret_fn=is_secret_fn)
+    if not outcome.allowed or outcome.rel_path is None:
+        return None
+    norm_rel = outcome.rel_path
+    limit = _MAX_FILE_BYTES if max_bytes is None else max_bytes
+
+    last_st: os.stat_result | None = None
+    for _ in range(max(0, int(max_retries)) + 1):
+        try:
+            with _open_file_fd_safe(
+                work_dir,
+                work_resolved,
+                norm_rel,
+                require_single_link=require_single_link,
+                is_link_fn=is_link_fn,
+                final_path_fn=final_path_fn,
+                is_secret_fn=is_secret_fn,
+            ) as fd:
+                if fd is None:
+                    return None
+                before = os.fstat(fd)
+                last_st = before
+                if before.st_size > limit:
+                    return None
+                data = _read_fd_bounded(fd, limit, reject_overflow=False)
+                after = os.fstat(fd)
+                last_st = after
+                stable = (
+                    before.st_dev == after.st_dev
+                    and before.st_ino == after.st_ino
+                    and before.st_size == after.st_size
+                    and before.st_mtime_ns == after.st_mtime_ns
+                    and before.st_ctime_ns == after.st_ctime_ns
+                    and len(data) == after.st_size
+                )
+                if stable:
+                    rendered = normalize_physical_lf(data)
+                    raw_sha = hashlib.sha256(data).hexdigest()
+                    ren_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+                    table = build_physical_line_table(data)
+                    return StableReadResult(
+                        rel_path=norm_rel,
+                        raw_bytes=data,
+                        rendered_text=rendered,
+                        raw_sha256=raw_sha,
+                        rendered_sha256=ren_sha,
+                        line_table=table,
+                        size=after.st_size,
+                        mtime_ns=after.st_mtime_ns,
+                        ctime_ns=after.st_ctime_ns,
+                        unstable_source=False,
+                    )
+        except OSError:
+            return None
+
+    return StableReadResult(
+        rel_path=norm_rel,
+        raw_bytes=b"",
+        rendered_text="",
+        raw_sha256="",
+        rendered_sha256="",
+        line_table=PhysicalLineTable((), (), 0),
+        size=last_st.st_size if last_st is not None else 0,
+        mtime_ns=last_st.st_mtime_ns if last_st is not None else 0,
+        ctime_ns=last_st.st_ctime_ns if last_st is not None else 0,
+        unstable_source=True,
+    )

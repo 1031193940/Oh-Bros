@@ -43,6 +43,14 @@ _ALLOWED_EXEC_RE = re.compile(
     _OH_BROS_PREFIX + r"exec[ \t]+(t-[a-f0-9]{10})[ \t]*$",
     re.IGNORECASE | re.ASCII,
 )
+_ALLOWED_CODE_QUERY_RE = re.compile(
+    _OH_BROS_PREFIX
+    + r"status[ \t]+--run-id[ \t]+([A-Za-z0-9_][A-Za-z0-9._-]{0,127})"
+    + r"[ \t]+--code-query[ \t]+(q1\.[A-Za-z0-9_-]+)"
+    + r"(?:[ \t]+--cursor[ \t]+([A-Za-z0-9_-]+))?"
+    + r"(?:[ \t]+--json)?[ \t]*$",
+    re.ASCII,
+)
 
 _TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE | re.ASCII)
 _TASK_ID_RE = re.compile(r"t-[a-f0-9]{10}", re.IGNORECASE | re.ASCII)
@@ -3232,6 +3240,12 @@ def _queue_shell(paths: OhBrosPaths, payload: dict[str, Any], args: dict[str, An
             return _decision(False)
         _auto_lease_run(payload, task_id=task_id)
         return _decision(True)
+    if cq := _ALLOWED_CODE_QUERY_RE.fullmatch(cmd):
+        from oh_bros.recursion_guard import check_code_query_host_guard
+
+        if check_code_query_host_guard(root) is not None:
+            return _decision(False)
+        return _decision(bool(_SAFE_RUN_ID_RE.fullmatch(cq[1])) and _authorized_run(paths.db_path, cq[1], workspace=root))
     if re.fullmatch(_OH_BROS_PREFIX + r"queue[ \t]+verify[ \t]+" + re.escape(card["item_id"]) + r"[ \t]*", cmd):
         return _decision(True)
     apply = re.fullmatch(_OH_BROS_PREFIX + r"apply[ \t]+([\w.-]+)[ \t]+--mode[ \t]+apply[ \t]*", cmd)
@@ -4169,9 +4183,23 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
         _sync_existing_session_passthrough(payload)
         return {"decision": "ask"}
 
-    # Never allow shell chaining characters to smuggle commands alongside `oh-bros exec`
+    # Never allow shell chaining characters to smuggle commands alongside `oh-bros exec` / `--code-query`
     exec_match = _ALLOWED_EXEC_RE.match(cmd)
-    standalone = not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r"))
+    standalone = not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r", ">", "<"))
+    cq_match = _ALLOWED_CODE_QUERY_RE.fullmatch(cmd)
+    if cq_match is not None and standalone and "&" not in cmd.lstrip().removeprefix("&"):
+        from oh_bros.recursion_guard import check_code_query_host_guard
+
+        effective_ws = _workspace_root(payload)
+        if (
+            not any(k.lower().replace("_", "") in {"env", "environment", "environmentvariables", "envvars"} and v
+                    for source in (args, payload) for k, v in source.items())
+            and check_code_query_host_guard(effective_ws) is None
+            and _SAFE_RUN_ID_RE.fullmatch(cq_match.group(1)) is not None
+        ):
+            _sync_existing_session_passthrough(payload)
+            return {"decision": "allow"}
+        return {"decision": "deny", "reason": "Blocked unauthorized or unsafe host --code-query command."}
     if exec_match is not None and standalone:
         # Extract the task id from the `exec` argument only: a task id embedded in the install
         # path must NEVER opt the conversation in.

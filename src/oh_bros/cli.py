@@ -485,6 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show runs or task ledger for a run.")
     p_st.add_argument("--run-id", default=None)
     p_st.add_argument("--emit-capsule", action="store_true", help="Emit a bounded JSON handoff for --run-id.")
+    p_st.add_argument("--code-query", default=None, help="Host-only read-only code index query (q1.<Base64URL> or JSON).")
+    p_st.add_argument("--cursor", default=None, help="Signed HMAC keyset pagination cursor for --code-query.")
     p_st.add_argument("--json", action="store_true", dest="as_json")
     p_st.add_argument("--save-state", metavar="FILE", help="Save a UTF-8 JSON host snapshot, or - for stdin.")
     p_st.add_argument("--project-root", help="Project root required by --save-state.")
@@ -946,6 +948,61 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{args.run_id}: {usage['recorded_host_usage']} host calls, {usage['recorded_usage_events']} new "
                   f"usage events, {usage['skipped_conflicts']} conflicts, {usage['skipped_incomplete']} incomplete.")
         return 0
+
+    # Phase 2 R2-03 / S2-15: Host-only read-only code-index query MUST validate mutual exclusion,
+    # strict worktree denial (ignoring OH_BROS_ALLOW_WORKTREE_HOST=1), and cross-process query_auth
+    # BEFORE any `Ledger` import or initialization.
+    if args.command == "status" and (args.code_query is not None or args.cursor is not None):
+        from oh_bros.recursion_guard import check_code_query_host_guard
+        from oh_bros.storage.code_index import (
+            decode_code_query_token,
+            query_sealed_snapshot,
+            verify_query_auth,
+        )
+
+        try:
+            if args.emit_capsule or args.save_state:
+                raise ValueError("--code-query cannot be combined with --emit-capsule or --save-state")
+            if not args.code_query:
+                raise ValueError("--cursor requires --code-query")
+            guard_err = check_code_query_host_guard(args.project_root)
+            if guard_err:
+                raise PermissionError(guard_err)
+            rid = _validate_cli_run_id(args.run_id)
+            query = decode_code_query_token(args.code_query)
+            paths = resolve_paths()
+            run_dir = paths.runs_dir / rid
+            expected_root = Path(args.project_root) if args.project_root else None
+            auth = verify_query_auth(paths, run_dir, run_id=rid, expected_root=expected_root)
+            target_root = Path(auth["project_root"])
+            guard_target_err = check_code_query_host_guard(target_root)
+            if guard_target_err:
+                raise PermissionError(guard_target_err)
+            result = query_sealed_snapshot(
+                paths,
+                target_root,
+                query,
+                cursor_token=args.cursor,
+                policy_digest=str(auth.get("policy_digest") or ""),
+            )
+            # Re-verify cross-process authorization after query (detect revocation/rotation).
+            verify_query_auth(
+                paths,
+                run_dir,
+                run_id=rid,
+                expected_root=target_root,
+                expected_tree_key=str(auth.get("tree_key") or ""),
+                expected_policy_digest=str(auth.get("policy_digest") or ""),
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        except (ValueError, PermissionError, FileNotFoundError, OSError) as exc:
+            err_payload = {"ok": False, "error": str(exc)}
+            if args.as_json:
+                print(json.dumps(err_payload, ensure_ascii=False))
+            else:
+                _cli_error("status --code-query", exc)
+            return 2 if isinstance(exc, ValueError) else 1
 
     if args.command in ("integrate", "wait") or (args.command == "status" and args.emit_capsule):
         import sqlite3
