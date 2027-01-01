@@ -83,6 +83,7 @@ def _reviews(
             and evaluate_reviewer_independence(
                 task_family=task["family"], observed_family=observed.family, author_families=authors,
                 observed_independence=observed.review_independence, require_non_empty_authors=True,
+                reviewer_families=observed.author_families,
             ).independent
             and review_evidence_trusted(
                 brief=brief, task_row=task, observed=observed.model_dump(), run_row=run_row,
@@ -97,6 +98,8 @@ def _reviews(
             findings.append(dict(finding.model_dump(), origin=annotation.get("origin"), evidence=annotation.get("evidence")))
         reviews.append(dict(
             candidate_id=digest, family=observed.family, tier=task["tier"], effort=task["effort"],
+            task_family=task["family"], review_independence=observed.review_independence,
+            reviewer_families=observed.author_families,
             verdict=observed.review_verdict, coverage_ok=qualified, findings=findings,
         ))
     return reviews, len(rounds)

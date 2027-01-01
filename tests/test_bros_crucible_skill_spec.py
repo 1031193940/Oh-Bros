@@ -24,6 +24,7 @@ from test_docs_surface_drift_spec import (
 from test_output_contract_spec import BACKSTAGE, FORBIDDEN
 
 from oh_bros import bench, cli, mcp_server, runner, setup_cmd, task_ops
+from oh_bros.adapters.registry import agent_adapter_supports_read_only_offline
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CircuitBreakerRecord, ContextBudgetConfig,
     CredentialStatus, ExecutorKind, FailureKind, HealthLevel, HostStateSnapshot, ModeProbeResult,
@@ -37,6 +38,7 @@ from oh_bros.quality.independence import collect_target_author_families, normali
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.routing.circuit_breaker import model_breaker_key
 from oh_bros.routing.router import Router
+from oh_bros.runtime_primitives import EFFORT_RANK
 from oh_bros.storage.host_state import (
     _host_state_exists, inspect_host_state, load_host_state_readonly, save_host_state,
 )
@@ -475,9 +477,9 @@ OVERLAY_DEFINITION = re.compile(r"^(O-[A-Z]+-\d+|V\d+):", re.MULTILINE)
 OVERLAY_BODY_SHA12 = {
     "O-ALL-1": "d6526b16f8b6", "O-ALL-2": "4b4c92883070", "O-ALL-3": "87b84e7c89b7",
     "## Dispatch": "409ea53ab76a",
-    "V1": "3fe8a36a0263", "V2": "348d64b96276", "V3": "4c1bb3ed0756", "V4": "c4ce73cd5dc4",
-    "O-ARENA-1": "4867b4d64259", "O-ARENA-2": "178f7c4bc4ac", "O-ARENA-3": "f0228bf18cdb", "O-ARENA-4": "228f75895f42",
-    "O-INTERR-1": "eab8ce39464e", "O-INTERR-2": "e48066892ec2", "O-INTERR-3": "f3bd7c89486f",
+    "V1": "3fe8a36a0263", "V2": "348d64b96276", "V3": "4c1bb3ed0756", "V4": "c719ccedc1e8",
+    "O-ARENA-1": "d5f2872f30e8", "O-ARENA-2": "178f7c4bc4ac", "O-ARENA-3": "f0228bf18cdb", "O-ARENA-4": "228f75895f42",
+    "O-INTERR-1": "ca45954905f3", "O-INTERR-2": "e48066892ec2", "O-INTERR-3": "f17be7de6137",
     "O-FORGE-1": "04144a72915e", "O-FORGE-2": "96183090f355", "O-FORGE-3": "d437adacc3b4",
     "O-FORGE-4": "81781633f5b8", "O-FORGE-5": "a7cb2984c444",
     "## Closure": "871f178c72ed",
@@ -769,12 +771,12 @@ def _ngrams(tokens: list[str], n: int = 24) -> set[tuple[str, ...]]:
 def test_layer3_overlay_mirror_budget_quotes_and_tools() -> None:
     raw = (PLUGIN_DIR / CRUCIBLE_REL).read_bytes()
     assert raw == (PACKAGED_PLUGIN_DIR / CRUCIBLE_REL).read_bytes()
-    assert b"\r" not in raw and raw.endswith(b"\n") and len(raw) <= 9685
+    assert b"\r" not in raw and raw.endswith(b"\n") and len(raw) <= 9828
     for base in MIRROR_BASES:
         combined = (base / "rules/AGENTS.md").stat().st_size + sum(
             (base / "skills" / name / "SKILL.md").stat().st_size for name in CRUCIBLE_FOUR
         )
-        assert combined <= 39_843 <= 40_000
+        assert combined <= 39_986 <= 40_000
     text = raw.decode("utf-8")
     example = "“交叉验证并深化离线同步设计”"
     assert any(line.startswith("调用 `oh_bros_prepare`") and "`summary`" in line and example in line
@@ -865,6 +867,12 @@ def test_layer3_crucible_l1_backstage_token_guard() -> None:
         "状态：只读设计，未改仓库（[MISSION.md](file:///runs/r1/MISSION.md)）。下一步：确认定稿或指定深化缺口。"
     )
     assert FORBIDDEN.findall(sample) == []
+    overlap = (
+        "候选乙与主持模型同族，使用独立离线会话，最终选为基础方案，与外部盲评首选一致。"
+        "为隐藏身份，评审材料删去了需求中的模型名称，盲评无法核实该模型的兼容性。"
+        "两组非主持模型家族均已完成质疑，覆盖 2/2。"
+    )
+    assert FORBIDDEN.findall(overlap) == []
     for token in ("flagship", "xhigh", "task_id", *BACKSTAGE):
         assert token in FORBIDDEN.findall(f"状态说明：{token} 已记录。")
 
@@ -905,6 +913,13 @@ def test_layer3_dual_layout_setup_and_release_bundle_sync(tmp_path: Path, monkey
 
     assert proj_plugin_root is not None
     release["_assert_project_plugin"](proj_dir, venv)
+    assert CRUCIBLE_REL in release["PLUGIN_GUIDANCE_RELS"]
+    expected = {CRUCIBLE_REL: hashlib.sha256((PLUGIN_DIR / CRUCIBLE_REL).read_bytes()).hexdigest()}
+    release["_assert_plugin_skill_hashes"](proj_plugin_root, expected)
+    installed = proj_plugin_root / CRUCIBLE_REL
+    installed.write_bytes(installed.read_bytes().replace(b"V4:", b"V9:", 1))
+    with pytest.raises(release["VerifyError"], match="SHA-256 mismatch"):
+        release["_assert_plugin_skill_hashes"](proj_plugin_root, expected)
     (proj_plugin_root / CRUCIBLE_REL).unlink()
     with pytest.raises(release["VerifyError"], match=re.escape(CRUCIBLE_REL)):
         release["_assert_project_plugin"](proj_dir, venv)
@@ -1665,6 +1680,7 @@ def test_runtime_07_f3_competing_group_taint_and_monotonic_r2_recovery(
 def _v4_ok(
     receipt: dict[str, Any], row: dict[str, Any], agent: AgentRecord, *, host_family: str,
     occupied_families: set[str] | None = None, observed: dict[str, Any] | None = None,
+    stage: str = "", f_ext: int = 0, offline_enforced: bool = False, fresh_session: bool = False,
 ) -> bool:
     agent_f = normalize_family(agent.family)
     routed_f = normalize_family(row.get("family"))
@@ -1673,7 +1689,13 @@ def _v4_ok(
         return False
     union = {agent_f, routed_f}
     occupied = {normalize_family(f) for f in occupied_families or ()}
-    if host_f in union or union & occupied or "" in occupied:
+    if union & occupied or "" in occupied:
+        return False
+    if host_f in union and not (
+        union == {host_f} and stage == "s1_candidate" and f_ext == 2 and offline_enforced and fresh_session
+        and agent.executor == ExecutorKind.CLI and not agent.agent_id.startswith("native:")
+        and agent_adapter_supports_read_only_offline(agent.agent_id, agent.adapter)
+    ):
         return False
     if receipt.get("agent") != agent.agent_id or row.get("agent_id") != agent.agent_id:
         return False
@@ -1682,11 +1704,23 @@ def _v4_ok(
     if receipt.get("decision") != "reroute" or "family" in receipt:
         if receipt.get("family") != row["family"]:
             return False
-    if row.get("tier") != "flagship" or row.get("effort") not in ("high", "xhigh"):
+    risk = row.get("risk") or json.loads(row.get("brief_json") or "{}").get("risk")
+    floor = "xhigh" if risk == "critical" else "high"
+    if row.get("tier") != "flagship" or EFFORT_RANK.get(row.get("effort"), -1) < EFFORT_RANK[floor]:
         return False
     if any(receipt.get(key) != row[key] for key in ("model", "tier", "effort")):
         return False
-    return observed is None or all(observed.get(k) == row[k] for k in ("agent_id", "family", "model", "effort"))
+    if observed is None:
+        return True
+    if any(observed.get(k) != row[k] for k in ("agent_id", "family", "model")):
+        return False
+    option = next((opt for opt in agent.model_options if opt.slug == row["model"]), None)
+    supported = (option and option.efforts) or agent.efforts
+    if row["effort"] == "max":
+        floor = "max"
+    elif row["effort"] == "xhigh" and any(level in supported for level in ("xhigh", "max")):
+        floor = "xhigh"
+    return EFFORT_RANK.get(observed.get("effort"), -1) >= EFFORT_RANK[floor]
 
 
 def test_runtime_08_gateway_union_exclusion_strict_pin_and_post_reroute_pre_exec_check(
@@ -1699,7 +1733,7 @@ def test_runtime_08_gateway_union_exclusion_strict_pin_and_post_reroute_pre_exec
     gw.model_options[0] = gw.model_options[0].model_copy(update={"family": "anthropic"})
     paths, ledger, roster = _setup_env(monkeypatch, [
         gw, _make_agent("codex", "openai", "gpt-5.4"),
-        _make_agent("kimi-code", "moonshot", "kimi-k2-thinking"), _make_agent("antigravity", "google", "gemini-3-pro"),
+        _make_agent("kimi-code", "moonshot", "kimi-k2-thinking"), _make_agent("antigravity", "google", "gemini-4-neon-xhigh"),
     ])
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1724,6 +1758,33 @@ def test_runtime_08_gateway_union_exclusion_strict_pin_and_post_reroute_pre_exec
     for occupied in ("OpenAI", " anthropic "):
         assert not _v4_ok(pinned, initial, gw, host_family="google", occupied_families={occupied})
     assert not _v4_ok({**pinned, "family": "openai"}, initial, gw, host_family="google")
+    host = roster[-1]
+    encoded = _prep(run_id, "encoded", repo, "Fresh design", agent=host.agent_id, model=host.default_model,
+                    pin_mode="strict", risk="high", competing_group="crucible-a1")
+    assert encoded["ok"] and encoded["model"] == "gemini-4-neon-xhigh", encoded
+    slot = cli_row(encoded["task_id"])
+    allow: dict[str, Any] = dict(host_family="google", stage="s1_candidate", f_ext=2,
+                                 offline_enforced=True, fresh_session=True)
+    assert _v4_ok(encoded, slot, host, **allow)
+    for key, value in (("stage", "s1_judge"), ("stage", "s2"), ("stage", "probe"), ("f_ext", 1),
+                       ("f_ext", 3), ("offline_enforced", False), ("fresh_session", False),
+                       ("occupied_families", {"google"})):
+        assert not _v4_ok(encoded, slot, host, **{**allow, key: value})
+    for update in ({"family": "zhipu"}, {"executor": ExecutorKind.NATIVE}, {"agent_id": "native:self"},
+                   {"adapter": "generic_cli"}, {"adapter": "deepseek-harness"}):
+        invalid = host.model_copy(update=update)
+        assert not _v4_ok({**encoded, "agent": invalid.agent_id}, {**slot, "agent_id": invalid.agent_id}, invalid, **allow)
+
+    high_max = gw.model_copy(deep=True)
+    high_max.model_options[0].efforts = ["medium", "high"]
+    request = {**pinned, "effort": "xhigh"}
+    requested = {**initial, "risk": "high", "effort": "xhigh"}
+    actual = {**requested, "effort": "high"}
+    assert _v4_ok(request, requested, high_max, host_family="google", observed=actual)
+    assert not _v4_ok(request, requested, gw, host_family="google", observed=actual)
+    critical = {**requested, "risk": "critical"}
+    assert not _v4_ok(request, critical, high_max, host_family="google", observed=actual)
+    assert _v4_ok(request, critical, gw, host_family="google", observed={**actual, "effort": "max"})
     _open_breaker(ledger, "omp:default", "claude-opus-4-6")
     rejected = _prep(run_id, "gw-2", repo, "Pinned 2", agent="omp", model="claude-opus-4-6", pin_mode="strict")
     assert rejected["ok"] is False and "circuit_open" in rejected["error"]
@@ -2468,13 +2529,21 @@ def test_runtime_14_vcs_and_baseline_drift_git_unborn_nongit_perforce(
     assert ok1 and {(e.depot_file, e.action, e.change) for e in e1} != {(e.depot_file, e.action, e.change) for e in e0}
 
 
-def test_runtime_15_unconditional_host_family_exclusion_all_stages(
+def test_runtime_15_host_exclusion_except_approved_two_family_backtrack_candidate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths, ledger, roster = _setup_env(monkeypatch)
     repo = tmp_path / "repo"
     bench._init_git_repo(repo, {"core.py": "x = 1\n"})
     run_id = "crucible-host-excl"
+    host = next(a for a in roster if a.family == "google")
+    host_slot: dict[str, Any] = dict(host_family="google", stage="s1_candidate", offline_enforced=True,
+                                     fresh_session=True, occupied_families={"openai"})
+    extra = _prep(run_id, "extra", repo, "Design", agent=host.agent_id, model=host.default_model,
+                  competing_group="crucible-extra", pin_mode="strict", run_objective="Design")
+    assert extra["ok"], extra
+    assert not _v4_ok(extra, ledger.get_task(extra["task_id"]), host, f_ext=3, **host_slot)
+    assert _decide(ledger, run_id, extra["task_id"], "cancel")["ok"]
 
     # S1 judge blocks when 3rd external family breaks (never falls back to healthy host google).
     c1 = _prep(run_id, "c1", repo, "C1", competing_group="crucible-a1", agent="codex", model="gpt-5.4", run_objective="Design")
@@ -2484,6 +2553,23 @@ def test_runtime_15_unconditional_host_family_exclusion_all_stages(
     _open_breaker(ledger, "kimi-code:default", "kimi-k2-thinking")
     assert _prep(run_id, "s1-j", repo, "Judge", role="verify_review", review_target="competing_group:crucible-a1",
                  exclude_families=["google"], background="## Rubric\n1. A\n2. B\n3. C")["ok"] is False
+
+    # Approved 3 -> 2 backtrack reserves the second external family for the judge.
+    bt = "crucible-approved-bt"
+    ext = _prep(bt, "ext", repo, "Design", competing_group="crucible-bt1", agent="codex",
+                model="gpt-5.4", pin_mode="strict", run_objective="Design")
+    isolated = _prep(bt, "host", repo, "Design", competing_group="crucible-bt1", agent=host.agent_id,
+                     model=host.default_model, pin_mode="strict")
+    assert ext["ok"] and ext["family"] == "openai" and isolated["ok"], (ext, isolated)
+    row = ledger.get_task(isolated["task_id"])
+    brief = TaskBrief.model_validate_json(row["brief_json"])
+    assert brief.session_mode == "fresh" and brief.resume_session_id is None
+    assert _v4_ok(isolated, row, host, f_ext=2, **host_slot)
+    for candidate in (ext, isolated):
+        _commit(ledger, bt, candidate["task_id"], paths=paths)
+    judge = _prep(bt, "judge", repo, "Judge", role="verify_review", review_target="competing_group:crucible-bt1",
+                  exclude_families=["google", "openai"], background="## Rubric\n1. A\n2. B\n3. C")
+    assert judge["ok"] and judge["family"] == "anthropic", judge
 
     # S2 adversaries & backtrack block when non-host external families drop below required count.
     _open_breaker(ledger, "claude-code:default", "claude-opus-4-6")

@@ -168,6 +168,7 @@ class InvocationSpec:
     stdin_bytes: bytes
     last_message_file: Path | None = None
     notes: list[str] = field(default_factory=list)
+    effective_effort: str | None = None
 
 
 class _InvocationArgs(TypedDict):

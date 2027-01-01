@@ -362,6 +362,7 @@ class BlindReviewPack:
     ac_check_map: dict[str, list[str]] = field(default_factory=dict, repr=False)
     arena_binding_sha256: str = ""
     arena_snapshot_sha256: str = ""
+    spec_redacted: bool = False
 
 
 @dataclass
@@ -4023,6 +4024,25 @@ def publish_latest_arena_binding(run_dir: Path, group_name: str, binding: str) -
     }))
 
 
+def pack_spec_redacted(pack_path: Path | str | None) -> bool:
+    """Recover the flag from an existing arena pack without changing its frozen metadata."""
+    if not pack_path:
+        return False
+    in_spec = False
+    try:
+        with Path(pack_path).open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.startswith(("## Candidate ", "## Active Intent Amendments")):
+                    break
+                if line.rstrip() in ("## Objective", "## Evaluation Rubric"):
+                    in_spec = True
+                elif in_spec and "[redacted-identity]" in line:
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def build_competing_group_blind_pack(
     run_id: str, *, group_name: str, ledger: Ledger, paths: OhBrosPaths | None = None,
     rubric: str = "", seed: str | None = None, max_total_chars: int | None = None,
@@ -4075,9 +4095,14 @@ def build_competing_group_blind_pack(
         for variant in (str(path), str(path).replace("\\", "/"), str(path).replace("/", "\\"))
     })
     redact = arena_identity_redactor(tokens, literals)
+    spec_redacted = False
 
     def anonymize(text: str, label: str) -> str:
-        clean = _escape_upstream_close(sanitize_blind_review_text(redact(text)))
+        nonlocal spec_redacted
+        redacted = redact(text)
+        if label in ("objective", "rubric") and redacted != text:
+            spec_redacted = True
+        clean = _escape_upstream_close(sanitize_blind_review_text(redacted))
         clean = clean.replace("\r\n", "\n").replace("\r", "\n")
         _assert_arena_anonymized(clean, tokens=tokens, literals=literals, label=label)
         return clean
@@ -4180,6 +4205,7 @@ def build_competing_group_blind_pack(
         publish_latest_arena_binding(run_dir, group_name, binding)
     return BlindReviewPack(
         pack_path=pack_path, implementer_families=sorted(families), truncated=truncated,
+        spec_redacted=spec_redacted,
         diff_sha256=diff_sha256, spec_digest=spec_digest, manifest_path=manifest_path,
         contract_sha256=contract_sha256, contract_spec_digest=contract_spec_digest,
         review_policy_digest=review_policy_digest, arena_binding_sha256=binding, arena_snapshot_sha256=snapshot_sha256,

@@ -23,7 +23,7 @@ from typing import Any
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 from oh_bros.quality.blind_review import compute_live_workspace_diff_sha256
-from oh_bros.quality.independence import collect_target_author_families, evaluate_reviewer_independence
+from oh_bros.check_rules import collect_target_author_families, evaluate_reviewer_independence
 from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.queue.ag_bridge import (
     Binding,
@@ -1337,13 +1337,14 @@ def _workspace_review(
         proof = [task["task_id"], task["attempt"], obs["diff_sha256"], row["base_fingerprint"]]
         saved_review = saved.get("proof") == proof
         excluded = pinned_excluded if saved_review else live_excluded
-        if not saved_review and run["applied_state"] not in {"applied", "rolled_back"}:
+        if run["applied_state"] not in {"applied", "rolled_back"}:
             excluded = excluded | _integrated_authors(run["tasks"][:index])
         eligibility = evaluate_reviewer_independence(
             task_family=task.get("family"),
             observed_family=(obs["family"] or "") if "family" in obs else None,
             author_families=excluded,
             observed_independence=obs.get("review_independence", "independent"),
+            reviewer_families=obs.get("author_families"),
             strict_family_match=False, allow_legacy_alias=False,
         )
         if saved_review:

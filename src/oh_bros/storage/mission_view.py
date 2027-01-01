@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros import ports
+from oh_bros.check_rules import (
+    max_disjoint_review_families, normalize_family, reviewer_family_union, validate_delivery_unions,
+    validate_reviewer_families,
+)
 from oh_bros.contracts import AccessMode, HostStateSnapshot, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import load_yaml_file, resolve_paths
 from oh_bros.quality.report_parser import _ASSUMPTION_RE, normalize_open_question
@@ -577,14 +581,23 @@ def _latest_reviews_by_family(
     strict_contract: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Return the latest valid independent integration review per reviewer family, fail closed."""
+    return _latest_reviews_with_unions(gate, tasks, strict_contract=strict_contract)[0]
+
+
+def _latest_reviews_with_unions(
+    gate: Mapping[str, Any] | None,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    strict_contract: bool = True,
+) -> tuple[dict[str, dict[str, Any]], dict[str, frozenset[str]]]:
     if not isinstance(gate, Mapping):
-        return {}
+        return {}, {}
     state_id = gate.get("state_id")
     if not isinstance(state_id, str) or not state_id.strip():
-        return {}
+        return {}, {}
     spec_digest = gate.get("spec_digest")
     if not isinstance(spec_digest, str) or not spec_digest.strip():
-        return {}
+        return {}, {}
     policy_digest = gate.get("review_policy_digest")
     contract_sha = gate.get("contract_sha256")
     if (
@@ -592,14 +605,14 @@ def _latest_reviews_by_family(
         or not isinstance(contract_sha, str)
         or not contract_sha.strip()
     ):
-        return {}
+        return {}, {}
     raw_authors = gate.get("author_families")
     if isinstance(raw_authors, (str, bytes, bytearray)) or not isinstance(raw_authors, Iterable):
-        return {}
+        return {}, {}
     author_families: set[str] = set()
     for author in raw_authors:
         if not isinstance(author, str):
-            return {}
+            return {}, {}
         author_families.add(author.strip().casefold())
 
     ordered = sorted(
@@ -608,6 +621,7 @@ def _latest_reviews_by_family(
         reverse=True,
     )
     latest: dict[str, dict[str, Any]] = {}
+    unions: dict[str, frozenset[str]] = {}
     for task in ordered:
         if str(task.get("state")) not in _REVIEW_EVIDENCE_STATES:
             continue
@@ -653,23 +667,19 @@ def _latest_reviews_by_family(
             obs_contract_str = str(obs_contract_sha or "")
             if obs_contract_str and obs_contract_str != contract_sha:
                 continue
-        task_fam = str(task.get("family") or "").strip().casefold()
-        obs_fam = str(observed.get("family") or "").strip().casefold()
+        task_fam = normalize_family(task.get("family"))
+        extra = observed.get("author_families")
         if strict_contract:
-            if (
-                not task_fam
-                or task_fam == "unknown"
-                or not obs_fam
-                or obs_fam == "unknown"
-                or task_fam in author_families
-                or obs_fam in author_families
-                or obs_fam != task_fam
-            ):
+            union, reason = reviewer_family_union(
+                task_family=task_fam, observed_family=observed.get("family"), reviewer_families=extra,
+            )
+            if reason or observed.get("review_independence", "independent") != "independent":
                 continue
         else:
-            if task_fam in author_families or obs_fam in author_families:
-                continue
-        if task_fam in latest:
+            # Keep malformed legacy rows visible so a newer veto cannot disappear.
+            valid_extra, _ = validate_reviewer_families(extra)
+            union = valid_extra.union({task_fam, normalize_family(observed.get("family"))}) - {""}
+        if union & author_families or task_fam in latest:
             continue
         verdict = str(observed.get("review_verdict") or "").strip().casefold() or "unknown"
         if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
@@ -691,13 +701,14 @@ def _latest_reviews_by_family(
                     coverage_ok, _ = review_evidence_trusted(
                         brief=review_brief, task_row=task, observed=observed, run_row=run_row,
                     )
+        unions[task_fam] = union
         latest[task_fam] = {
             "task_id": str(task.get("task_id") or ""),
             "verdict": verdict,
             "coverage_ok": coverage_ok,
             "passed": verdict == "pass" and coverage_ok,
         }
-    return latest
+    return latest, unions
 
 
 def same_open_round(
@@ -726,11 +737,12 @@ def same_open_round(
 
 
 def _gate_review_lists_consistent(
-    gate: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]]
+    gate: Mapping[str, Any], latest: Mapping[str, Mapping[str, Any]],
+    unions: Mapping[str, frozenset[str]] | None = None,
 ) -> bool:
     """Reject explicitly supplied but malformed, asymmetric, or mismatched gate review lists."""
     if "review_verdicts" not in gate and "delivered_review_families" not in gate:
-        return True
+        return "delivered_review_family_unions" not in gate
     raw_verdicts = gate.get("review_verdicts")
     raw_delivered = gate.get("delivered_review_families")
     if (
@@ -752,15 +764,23 @@ def _gate_review_lists_consistent(
         if not norm or norm not in latest or norm in delivered:
             return False
         delivered.add(norm)
-    return delivered == set(latest)
+    if delivered != set(latest):
+        return False
+    if "delivered_review_family_unions" not in gate:
+        return True
+    explicit = validate_delivery_unions(raw_delivered, gate["delivered_review_family_unions"])
+    return explicit is not None and (
+        unions is None or all(unions.get(normalize_family(fam)) == explicit[i] for i, fam in enumerate(raw_delivered))
+    )
 
 
 def _compat_reviews_consistent(
     gate: Mapping[str, Any],
     tasks: Sequence[Mapping[str, Any]],
     latest: Mapping[str, Mapping[str, Any]],
+    unions: Mapping[str, frozenset[str]],
 ) -> bool:
-    if not _gate_review_lists_consistent(gate, latest):
+    if not _gate_review_lists_consistent(gate, latest, unions):
         return False
     compat_latest = _latest_reviews_by_family(gate, tasks, strict_contract=False)
     return compat_latest == latest and all(item["passed"] for item in compat_latest.values())
@@ -784,11 +804,11 @@ def _strict_independent_review_ok(
     required = _required_review_families(gate)
     if required is None:
         return False
-    latest = _latest_reviews_by_family(gate, tasks)
+    latest, unions = _latest_reviews_with_unions(gate, tasks)
     return (
-        len(latest) >= required
+        max_disjoint_review_families(list(unions.values())) >= required
         and all(item["passed"] for item in latest.values())
-        and _compat_reviews_consistent(gate, tasks, latest)
+        and _compat_reviews_consistent(gate, tasks, latest, unions)
     )
 
 
@@ -869,12 +889,12 @@ def project_review_convergence(
     if _latest_round_passed(gate, tasks, raw_rounds=raw_rounds):
         return None
     required = _required_review_families(gate)
-    latest = _latest_reviews_by_family(gate, tasks)
+    latest, unions = _latest_reviews_with_unions(gate, tasks)
     if (
         required is not None
-        and 0 < len(latest) < required
+        and 0 < max_disjoint_review_families(list(unions.values())) < required
         and all(item["passed"] for item in latest.values())
-        and _compat_reviews_consistent(gate, tasks, latest)
+        and _compat_reviews_consistent(gate, tasks, latest, unions)
     ):
         return None
     return halt_payload()

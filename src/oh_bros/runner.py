@@ -77,10 +77,13 @@ from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.cursor_agent import CursorModelPolicyError, resolve_grok_model
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.registry import (
+    _BUILTIN_ADAPTERS,
+    _custom_config,
     adapter_declares_direct_read_only,
     adapter_declares_resume,
     adapter_retained_access_label,
     adapter_uses_text_stdout,
+    agent_adapter_supports_read_only_offline,
     get_adapter,
     resolve_adapter_capabilities,
 )
@@ -187,8 +190,9 @@ from oh_bros.quality.context_projection import (
     format_delivery_notice,
     render_epoch_card,
 )
-from oh_bros.quality.independence import (
+from oh_bros.check_rules import (
     collect_target_author_families, evaluate_reviewer_independence, extract_task_author_families,
+    validate_reviewer_families,
 )
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
@@ -370,7 +374,11 @@ def _wrapup_timeout(remaining_s: float) -> float:
     return min(120.0, max(45.0, remaining_s * 0.5), max(0.0, remaining_s))
 
 
-def _wrapup_effort(agent: AgentRecord, model: str | None, effort: str | None) -> str | None:
+def _wrapup_effort(
+    agent: AgentRecord, model: str | None, effort: str | None, risk: RiskLevel | None = None,
+) -> str | None:
+    if risk == RiskLevel.CRITICAL:
+        return effort if EFFORT_RANK.get(effort or "", -1) >= EFFORT_RANK["xhigh"] else "xhigh"
     option = next((opt for opt in agent.model_options if opt.slug == (model or agent.default_model)), None)
     supported = option.efforts if option and option.efforts else agent.efforts
     return "medium" if effort in ("high", "xhigh", "max") and "medium" in supported else effort
@@ -3885,14 +3893,18 @@ def _stamp_arena_review(
 
 def _stamp_review_independence(
     ledger: Ledger, task_row: dict[str, Any], brief: TaskBrief, observed: ObservedReport, paths: OhBrosPaths,
+    *, agent_family: str | None = None,
 ) -> None:
     if brief.role != TaskRole.VERIFY_REVIEW:
         return
     target = brief.review_target
     live = _live_review_authors(ledger, task_row["run_id"], target, paths) if target else frozenset()
+    authors = live.union(brief.exclude_families)
     verdict = evaluate_reviewer_independence(
         task_family=task_row.get("family"), observed_family=observed.family,
-        author_families=live.union(brief.exclude_families), observed_independence=observed.review_independence,
+        agent_family=agent_family,
+        author_families=authors, observed_independence=observed.review_independence,
+        reviewer_families=observed.author_families if authors or target else None,
         require_non_empty_authors=bool(target),
     )
     observed.review_independence = "independent" if verdict.independent else "degraded"
@@ -4134,7 +4146,9 @@ def execute_task(
                 f"(limit {chan_limit}, global {cfg['max_global']}); task re-queueable."
             ),
         )
-        _stamp_review_independence(ledger, task_row, brief, obs, paths)
+        _stamp_review_independence(
+            ledger, task_row, brief, obs, paths, agent_family=agent.family if agent is not None else None,
+        )
         res = TaskExecutionResult(
             run_id=task_row["run_id"],
             task_id=task_id,
@@ -4219,7 +4233,9 @@ def execute_task(
                 ),
                 phase_timings=_build_phase_timings(start_ts=start_ts),
             )
-            _stamp_review_independence(ledger, task_row, brief, obs, paths)
+            _stamp_review_independence(
+                ledger, task_row, brief, obs, paths, agent_family=agent.family if agent is not None else None,
+            )
             result = _finish(
                 ledger,
                 task_row=task_row,
@@ -4304,7 +4320,9 @@ def execute_task(
                     failure_detail=f"Runner {'interrupted' if interrupted else 'crashed'}: {type(exc).__name__}: {exc}"[:600],
                     phase_timings=crash_timings,
                 )
-                _stamp_review_independence(ledger, task_row, brief, obs, paths)
+                _stamp_review_independence(
+                    ledger, task_row, brief, obs, paths, agent_family=agent.family if agent is not None else None,
+                )
                 _finish(
                     ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
                 )
@@ -4536,7 +4554,9 @@ def _run_claimed_attempt(
         _close_open_spans(
             ledger, phase_state, outcome="incomplete" if state == TaskState.INTERRUPTED else "error",
         )
-        _stamp_review_independence(ledger, task_row, brief, obs, paths)
+        _stamp_review_independence(
+            ledger, task_row, brief, obs, paths, agent_family=agent.family if agent is not None else None,
+        )
         result = _finish(
             ledger,
             task_row=task_row,
@@ -4569,6 +4589,25 @@ def _run_claimed_attempt(
         "queue_waited_s": waited_s,
         "sandbox_mode_used": SANDBOX_NATIVE,
     }
+
+    # Discovery may have refreshed the agent record since prepare. Pin the adapter
+    # used below to the live configuration we actually verified.
+    adapter_key = agent.adapter if agent else None
+    if brief.access == AccessMode.READ_ONLY and is_offline_network_policy(brief):
+        live_adapter = agent_id if agent_id in _BUILTIN_ADAPTERS else (_custom_config(agent_id, paths) or {}).get("adapter")
+        if (
+            not isinstance(live_adapter, str)
+            or (brief.prepared_adapter is not None and live_adapter != brief.prepared_adapter)
+            or not agent_adapter_supports_read_only_offline(agent_id, live_adapter)
+        ):
+            obs = _observed(
+                agent_id=agent_id, family=str(task_row["family"]), cwd=str(project_root), exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.PERMISSION_BLOCKED,
+                failure_detail=f"Offline read-only adapter for '{agent_id}' changed, was removed or lacks offline enforcement.",
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
+        adapter_key = live_adapter
 
     if agent is None or not agent.selected_binary:
         obs = _observed(
@@ -4623,7 +4662,7 @@ def _run_claimed_attempt(
             **common_obs,
         )
         return finish_attempt(state=TaskState.FAILED, obs=obs)
-    adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
+    adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=adapter_key))
     adapter_kind = (
         "generic_cli"
         if isinstance(adapter, GenericCLIAdapter)
@@ -5648,6 +5687,8 @@ def _run_claimed_attempt(
             _is_review_pack_truncated(review_meta) if brief.role == TaskRole.VERIFY_REVIEW else False
         )
         start_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
+        if brief.risk == RiskLevel.CRITICAL:
+            start_effective_risk = RiskLevel.CRITICAL
         effective_feedback = (
             _resolve_resume_feedback(
                 feedback=feedback, brief=brief, ledger=ledger, run_id=task_row["run_id"], task_id=task_id,
@@ -6165,6 +6206,17 @@ def _run_claimed_attempt(
         )
         return finish_attempt(state=TaskState.FAILED, obs=obs)
 
+    def check_invocation_effort(spec: InvocationSpec, risk: RiskLevel) -> TaskExecutionResult | None:
+        effective = getattr(spec, "effective_effort", None)
+        if effective is not None:
+            common_obs["effort"] = effective
+            if risk == RiskLevel.CRITICAL and EFFORT_RANK.get(effective, -1) < EFFORT_RANK["xhigh"]:
+                return reject_invocation(
+                    FailureKind.PERMISSION_BLOCKED,
+                    f"CRITICAL requires at least xhigh effort, but the adapter selected '{effective}'.",
+                )
+        return None
+
     selfcheck_portal: SelfCheckPortal | None = (
         SelfCheckPortal(attempt_dir=attempt_dir) if (not is_read_only and all_checks) else None
     )
@@ -6349,6 +6401,7 @@ def _run_claimed_attempt(
         elif adapter_kind == "codex" and prev_observed.get("session_id") == resume_sid and prev_observed.get("rounds_total") == 1:
             previous_usage = prev_observed
 
+    round_risk = start_effective_risk
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         tokens_before_round = execution_budget.new_tokens if execution_budget else 0
         usage_cursor = 0
@@ -6836,6 +6889,8 @@ def _run_claimed_attempt(
                 )
             except ValueError as exc:
                 return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
+            if rejected := check_invocation_effort(spec, round_risk):
+                return rejected
             # Codex reads the raw prompt from stdin. Fill an omitted payload before
             # dispatch so the writer must still prove delivery of this round's bytes.
             if arena_plan is not None and adapter_kind == "codex" and spec.stdin_bytes == b"":
@@ -7508,7 +7563,7 @@ def _run_claimed_attempt(
             budget_tracker.wrapup_failure_reason = None
             wrapup_prompt = (_BUDGET_WRAPUP_PROMPT.replace("TOOL BUDGET", "EXECUTION BUDGET")
                              if execution_reason else _BUDGET_WRAPUP_PROMPT)
-            wrap_effort = _wrapup_effort(agent, model_slug, task_row.get("effort"))
+            wrap_effort = _wrapup_effort(agent, model_slug, task_row.get("effort"), risk=round_risk)
             wrapup_dir = attempt_dir / "wrapup"
             try:
                 wrapup_dir.mkdir(parents=True, exist_ok=True)
@@ -7745,6 +7800,8 @@ def _run_claimed_attempt(
                         wrapup_build_error = True
                         wrapup_allowed = False
                         raise _WrapupSkipped
+                    if rejected := check_invocation_effort(wrap_spec, round_risk):
+                        return rejected
                     wrap_spec.env.update(hydration.extra_env)
                     wrap_last_message_file = wrap_spec.last_message_file
                     rem_before_spawn = wrapup_deadline - time.monotonic()
@@ -8282,25 +8339,37 @@ def _run_claimed_attempt(
             portal_tampered_now = portal_tampering_detected
             portal_tampered_files_now = set(portal_tampered_files)
 
-        routed_family = str(task_row.get("family") or agent.family)
+        raw_task_family = task_row.get("family")
+        routed_family = str(raw_task_family or agent.family)
+        strict_provenance = bool(
+            brief.review_target or brief.exclude_families or brief.access == AccessMode.WRITE
+            or (brief.competing_group or "").strip()
+        )
+        persisted = task_row.get("author_families_json")
+        if isinstance(persisted, str):
+            try:
+                persisted = json.loads(persisted)
+            except (TypeError, ValueError, RecursionError):
+                persisted = None
         author_family_sources: list[str] = []
+        if strict_provenance and (
+            not isinstance(persisted, list)
+            or not validate_reviewer_families(persisted)[1]
+            or not validate_reviewer_families([raw_task_family, agent.family])[1]
+            or not validate_reviewer_families(brief.carried_author_families)[1]
+            or not validate_reviewer_families(carried_binding_families)[1]
+        ):
+            author_family_sources.append("unknown")
         if brief.handoff_mode == "carry_diff":
             author_family_sources.extend(extract_task_author_families(task_row))
-        else:
+        elif isinstance(persisted, list):
             # `clean_base` ignores stale `result_json`; `record_decision` reset the persisted list.
-            persisted = task_row.get("author_families_json")
-            if isinstance(persisted, str):
-                try:
-                    persisted = json.loads(persisted)
-                except (TypeError, ValueError, RecursionError):
-                    persisted = []
-            if isinstance(persisted, list):
-                author_family_sources.extend(str(f) for f in persisted if isinstance(f, str))
-        author_family_sources.extend(str(f) for f in brief.carried_author_families)
+            author_family_sources.extend(f for f in persisted if isinstance(f, str))
+        author_family_sources.extend(brief.carried_author_families)
         author_family_sources.extend(carried_binding_families or [])
         author_family_sources.extend((routed_family, agent.family))
         observed_author_families = sorted(
-            {f.strip().casefold() for f in author_family_sources if f and f.strip()}
+            {f.strip().casefold() for f in author_family_sources if isinstance(f, str) and f.strip()}
         )
 
         if selfcheck_still_running:
@@ -8864,7 +8933,8 @@ def _run_claimed_attempt(
         )
         if brief.risk == RiskLevel.CRITICAL:
             effective_risk_after_round = RiskLevel.CRITICAL
-        cur_effort_norm = str(task_row.get("effort") or "").strip().lower()
+        round_risk = effective_risk_after_round
+        cur_effort_norm = str(common_obs.get("effort") or "").strip().lower()
         cur_tier_norm = str(task_row.get("tier") or "").strip().lower()
         if not cur_tier_norm:
             cur_model_slug = str(task_row.get("model") or "").strip()

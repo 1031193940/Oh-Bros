@@ -443,6 +443,9 @@ class AcceptanceCriterion(BaseModel):
     kind: CheckKind | None = None
 
 
+BRIEF_IDEMPOTENCY_EXCLUDE: frozenset[str] = frozenset({"summary", "prepared_adapter"})
+
+
 class TaskBrief(BaseModel):
     role: TaskRole = TaskRole.IMPLEMENT
     risk: RiskLevel = RiskLevel.MEDIUM
@@ -455,6 +458,7 @@ class TaskBrief(BaseModel):
     non_goals: list[str] = Field(default_factory=list)
     access: AccessMode = AccessMode.READ_ONLY
     network_policy: NetworkPolicy | None = None
+    prepared_adapter: str | None = None
     stage_round: int | None = Field(default=None, ge=1)
     write_scope: list[str] = Field(default_factory=list)
     max_changed_lines: int = 500
@@ -496,6 +500,9 @@ class TaskBrief(BaseModel):
     carried_author_families: list[str] = Field(default_factory=list)
 
     _validate_stage_round = field_validator("stage_round", mode="before")(_reject_bool)
+
+    def idempotency_view(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude=set(BRIEF_IDEMPOTENCY_EXCLUDE))
 
     @field_validator("competing_group")
     @classmethod

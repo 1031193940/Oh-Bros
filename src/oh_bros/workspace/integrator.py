@@ -30,7 +30,9 @@ from threading import TIMEOUT_MAX, Event, Thread
 from typing import Any, Literal
 
 from oh_bros import ports
-from oh_bros.check_rules import classify_check_kind
+from oh_bros.check_rules import (
+    classify_check_kind, collect_target_author_families, evaluate_reviewer_independence, reviewer_family_union,
+)
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.workspace import snapshot_evidence
 from oh_bros.workspace.snapshot_evidence import (
@@ -79,7 +81,6 @@ from oh_bros.quality.binding import (
 )
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
 from oh_bros.quality.check_plan import build_logical_checks
-from oh_bros.quality.independence import collect_target_author_families, evaluate_reviewer_independence
 from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
@@ -6177,6 +6178,7 @@ def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
             and evaluate_reviewer_independence(
                 task_family=t.get("family"), observed_family=obs.get("family"), author_families=authors,
                 observed_independence=obs.get("review_independence", "independent"), require_non_empty_authors=True,
+                reviewer_families=obs.get("author_families"),
             ).independent
         ):
             reviews_done.append(done_at)
@@ -6537,6 +6539,7 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         tasks, target="integration", merged_log_ids=merged_log_ids,
     ))
     latest_by_family: dict[str, tuple[str, str]] = {}
+    delivered_unions: dict[str, list[str]] = {}
     list_findings = getattr(ledger, "list_review_findings", None)
     findings = list_findings(run_id) if callable(list_findings) else []
     blocking = [
@@ -6610,12 +6613,11 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
             eligibility = evaluate_reviewer_independence(
                 task_family=t.get("family"), observed_family=obs.get("family"), author_families=author_families,
                 observed_independence=obs.get("review_independence", "independent"),
+                reviewer_families=obs.get("author_families"),
                 strict_family_match=plan_v2, allow_legacy_alias=not plan_v2,
             )
-            if not eligibility.independent:
-                continue
             eff_fam = eligibility.normalized_family
-            if eff_fam in latest_by_family:
+            if not eff_fam or eff_fam in author_families or eff_fam in latest_by_family:
                 continue
             if verdict == "pass":
                 from oh_bros.quality.review_orchestrator import review_evidence_trusted
@@ -6627,8 +6629,19 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                     )
                 if coverage is False or (plan_v2 and coverage is not True):
                     verdict = "unverified"
+            if not eligibility.independent:
+                if eligibility.reason == "author_family" or (verdict == "pass" and eligibility.reason != "degraded"):
+                    continue
+                # Preserve the veto without attributing an independent slot to it.
+                latest_by_family[eff_fam] = (str(t["task_id"]), "unverified" if verdict == "pass" else verdict)
+                continue
+            union, _ = reviewer_family_union(
+                task_family=eff_fam, observed_family=obs.get("family"), reviewer_families=obs.get("author_families"),
+                strict_family_match=plan_v2, allow_legacy_alias=not plan_v2,
+            )
+            delivered_unions[eff_fam] = sorted(union)
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)
-    delivered_families = list(latest_by_family.keys())
+    delivered_families = list(delivered_unions)
     review_verdicts = [verdict for _, verdict in latest_by_family.values()]
     passing_review_id: str | None = next(
         (
@@ -6655,6 +6668,7 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         "verification_deferred": deferred_pending,
         "risk_effective_final": risk_effective_final.value,
         "delivered_review_families": delivered_families,
+        "delivered_review_family_unions": list(delivered_unions.values()),
         "author_families": author_families,
         "review_verdicts": review_verdicts,
         "base": base,

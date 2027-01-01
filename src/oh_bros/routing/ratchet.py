@@ -17,7 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from oh_bros.check_rules import evaluate_reviewer_independence
+from oh_bros.check_rules import max_disjoint_review_families, normalize_family, validate_delivery_unions
 from oh_bros.contracts import ObservedReport, RiskLevel, TaskBrief
 from oh_bros.ports import strip_inline_comment as _strip_inline_comment
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -2606,28 +2606,33 @@ def _as_str_sequence(items: Sequence[str] | str | None) -> list[str]:
     return [str(value).strip() for value in values]
 
 
+_INVALID_UNIONS = "invalid delivered review family unions"
+
+
 def check_delivery_gate(
     *,
     risk_effective_final: RiskLevel,
     delivered_review_families: Sequence[str],
     primary_author_families: Sequence[str],
     review_verdicts: Sequence[str],
+    delivered_review_family_unions: object = None,
     full_verify_passed: bool = True,
     safety_override_reason: str = "",
 ) -> DeliveryGateResult:
     risk = RiskLevel(risk_effective_final)
     raw_families = _as_str_sequence(delivered_review_families)
     raw_verdicts = _as_str_sequence(review_verdicts)
-    authors = _as_str_sequence(primary_author_families)
-    independent = set()
-    for family in raw_families:
-        verdict = evaluate_reviewer_independence(
-            task_family=family, observed_family=family, author_families=authors,
-        )
-        if verdict.independent:
-            independent.add(verdict.normalized_family)
+    authors = set(map(normalize_family, _as_str_sequence(primary_author_families)))
     required = 2 if risk == RiskLevel.CRITICAL else 1
     missing: list[str] = []
+    if delivered_review_family_unions is not None:
+        unions = validate_delivery_unions(raw_families, delivered_review_family_unions)
+        if unions is None:
+            missing.append(_INVALID_UNIONS)
+            unions = []
+    else:
+        unions = [frozenset({normalize_family(family)}) for family in raw_families]
+    independent = max_disjoint_review_families([u for u in unions if u.isdisjoint(authors)])
 
     if not full_verify_passed:
         missing.append("full verification did not pass")
@@ -2642,28 +2647,39 @@ def check_delivery_gate(
             if not raw_family or raw_verdict.casefold() != "pass":
                 missing.append("a delivered review verdict was not passing")
                 break
-    if len(independent) < required:
+    if independent < required:
         unit = "family" if required == 1 else "families"
-        missing.append(f"requires {required} independent review {unit}, delivered {len(independent)}")
+        missing.append(f"requires {required} independent review {unit}, delivered {independent}")
 
     return DeliveryGateResult(
         allowed=not missing,
         risk_effective_final=risk,
         required_review_families=required,
-        delivered_review_families=len(independent),
+        delivered_review_families=independent,
         missing_requirements=missing,
     )
+
+
+def _evidence_json_default(value: object) -> list[Any]:
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=lambda item: (type(item).__name__, str(item)))
+    raise TypeError(f"Unsupported evidence type: {type(value).__name__}")
+
 
 def evaluate_release_gate_policy(
     evidence: Mapping[str, Any], *, mode: str = "apply", override_reason: str = "",
 ) -> dict[str, Any]:
     """Decide delivery from one host snapshot. Override reasons are audit annotations."""
     risk = RiskLevel(evidence.get("risk_effective_final", "low"))
-    families = evidence.get("delivered_review_families", [])
-    verdicts = evidence.get("review_verdicts", [])
+    families = _as_str_sequence(evidence.get("delivered_review_families"))
+    verdicts = _as_str_sequence(evidence.get("review_verdicts"))
+    unions = evidence.get("delivered_review_family_unions")
+    if "delivered_review_family_unions" in evidence and unions is None:
+        unions = (None,)  # Explicit null is invalid even when no reviews were delivered.
     proof_ok = evidence.get("proof_ok") is True and not evidence.get("verification_deferred")
     delivery = check_delivery_gate(
         risk_effective_final=risk, delivered_review_families=families,
+        delivered_review_family_unions=unions,
         primary_author_families=evidence.get("author_families", []),
         review_verdicts=verdicts, full_verify_passed=proof_ok,
     )
@@ -2676,7 +2692,10 @@ def evaluate_release_gate_policy(
                        else "missing_independent_review")
     if strict and not evidence.get("review_task_id") and "missing_independent_review" not in reasons:
         reasons.append("missing_independent_review")
-    if len(families) != len(verdicts) or any(str(v).strip().casefold() != "pass" for v in verdicts):
+    invalid_unions = _INVALID_UNIONS in delivery.missing_requirements
+    if invalid_unions:
+        reasons.append("invalid_review_family_unions")
+    if len(families) != len(verdicts) or not all(families) or any(v.casefold() != "pass" for v in verdicts):
         reasons.append("non_passing_review_verdict")
     if evidence.get("review_pending") is not None:
         reasons.append("review_pending")
@@ -2685,7 +2704,9 @@ def evaluate_release_gate_policy(
     modes = {"apply": {"allowed": not reasons, "needs_override": False},
              "branch": {"allowed": True}, "patch": {"allowed": True}}
     allowed_modes = [name for name, value in modes.items() if value["allowed"]]
-    canonical = json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(
+        dict(evidence), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_evidence_json_default,
+    )
     return {
         "allowed": mode in allowed_modes, "blocking_reasons": reasons if mode == "apply" else [],
         "overridable_reasons": [], "overridable": False, "allowed_modes": allowed_modes,
@@ -2693,6 +2714,6 @@ def evaluate_release_gate_policy(
         "delivery_gate": delivery.model_dump(mode="json"),
         "review_ok": delivery.delivered_review_families >= delivery.required_review_families
         and bool(evidence.get("review_task_id")) and bool(verdicts)
-        and len(families) == len(verdicts) and all(v == "pass" for v in verdicts)
+        and not invalid_unions and all(families) and len(families) == len(verdicts) and all(v == "pass" for v in verdicts)
         and evidence.get("review_pending") is None,
     }

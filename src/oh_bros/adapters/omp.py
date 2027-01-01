@@ -138,8 +138,12 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
             elif effort == "medium" and effort not in supported and "high" in supported:
                 effort = "high"
             argv.append(f"--thinking={effort}")
+        else:
+            effort = None
         env = self.build_env(agent=agent, env_overrides=env_overrides)
-        return InvocationSpec(argv=argv, cwd=cwd, env=env, stdin_bytes=prompt_text.encode("utf-8"))
+        return InvocationSpec(
+            argv=argv, cwd=cwd, env=env, stdin_bytes=prompt_text.encode("utf-8"), effective_effort=effort,
+        )
 
     def parse_event_line(self, line: str) -> NormalizedEvent | None:
         try:

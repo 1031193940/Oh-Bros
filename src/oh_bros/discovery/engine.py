@@ -60,6 +60,8 @@ from oh_bros.contracts import (
     AuthState,
     BinaryCandidate,
     BreakerState,
+    CircuitBreakerRecord,
+    CredentialFingerprint,
     CredentialStatus,
     ExecutorKind,
     FailureKind,
@@ -1095,8 +1097,11 @@ class DiscoveryEngine:
         reset_breaker: str | None = None,
         probe_agents: list[str] | None = None,
         cwd: Path | None = None,
+        read_only: bool = False,
     ) -> list[AgentRecord]:
-        if reset_breaker:
+        if read_only:
+            mode = "quick"
+        elif reset_breaker:
             self.breakers.reset(reset_breaker)
 
         machine = load_yaml_file(self.paths.config_dir / "machine.yaml")
@@ -1287,24 +1292,34 @@ class DiscoveryEngine:
             if not binary:
                 notes.append("Not installed or inaccessible on this machine.")
 
-            fp = None
-            if not builtin and not bound and not env and adapter != "antigravity":
-                fp = capture_default_channel_fingerprint(channel, records, paths=self.paths)
-            fp = fp or capture_credential_fingerprint(
-                agent_id, channel=channel, paths=self.paths, adapter_kind=adapter,
-                credential_paths=credential_paths, env_overrides=env,
-                identity_tag=identity_tag,
-                identity_digest=(
-                    catalog_cache.credential_fingerprint.identity_digest
-                    if adapter == "antigravity" and catalog_cache and (
-                        not fetch_live or (credential == CredentialStatus.UNKNOWN and not identity_tag)
-                    ) else None
-                ),
-            )
-            credentials_changed = cached_same is not None and (
-                not fp.matches(cached_same.credential_fingerprint.digest)
-                or fp.identity_digest != cached_same.credential_fingerprint.identity_digest
-            )
+            if read_only:
+                # Both capture helpers can create or repair the host HMAC key. Only
+                # reuse persisted probe evidence for the same binary and binding.
+                if catalog_cache and catalog_cache.provider_channel == channel and not missing_binding:
+                    fp = catalog_cache.credential_fingerprint
+                    credentials_changed = False
+                else:
+                    fp = CredentialFingerprint()
+                    credentials_changed = cached_same is not None
+            else:
+                shared_fp = None
+                if not builtin and not bound and not env and adapter != "antigravity":
+                    shared_fp = capture_default_channel_fingerprint(channel, records, paths=self.paths)
+                fp = shared_fp or capture_credential_fingerprint(
+                    agent_id, channel=channel, paths=self.paths, adapter_kind=adapter,
+                    credential_paths=credential_paths, env_overrides=env,
+                    identity_tag=identity_tag,
+                    identity_digest=(
+                        catalog_cache.credential_fingerprint.identity_digest
+                        if adapter == "antigravity" and catalog_cache and (
+                            not fetch_live or (credential == CredentialStatus.UNKNOWN and not identity_tag)
+                        ) else None
+                    ),
+                )
+                credentials_changed = cached_same is not None and (
+                    not fp.matches(cached_same.credential_fingerprint.digest)
+                    or fp.identity_digest != cached_same.credential_fingerprint.identity_digest
+                )
             if adapter == "antigravity" and catalog_cache and not credentials_changed and not missing_binding:
                 if catalog_cache.auth_state == AuthState.REQUIRED and (not fetch_live or credential == CredentialStatus.UNKNOWN):
                     credential = CredentialStatus.MISSING
@@ -1312,7 +1327,7 @@ class DiscoveryEngine:
                     credential = CredentialStatus.PRESENT
                 for option in options:
                     option.credential = credential
-            reprobe = credentials_changed and cached_same is not None and any(
+            reprobe = not read_only and credentials_changed and cached_same is not None and any(
                 opt.credential == CredentialStatus.VERIFIED for opt in cached_same.model_options
             )
             if adapter == "antigravity" and not fetch_live:
@@ -1387,11 +1402,11 @@ class DiscoveryEngine:
                 for option in rec.model_options:
                     if cached_cursor_missing and option.provider_channel == channel:
                         option.credential = CredentialStatus.MISSING
-                    if adapter in ("cursor-agent", "antigravity") and option.credential == CredentialStatus.MISSING:
+                    if (read_only or adapter in ("cursor-agent", "antigravity")) and option.credential == CredentialStatus.MISSING:
                         continue
                     if option.provider_channel in verified_channels and not missing_binding:
                         option.credential = CredentialStatus.VERIFIED
-            self._refresh_channel_states(rec)
+            self._refresh_channel_states(rec, read_only=read_only)
             empty_catalog = adapter in ("cursor-agent", "antigravity") and not rec.model_options
             if refresh_errors:
                 rec.notes.extend(refresh_errors)
@@ -1421,7 +1436,8 @@ class DiscoveryEngine:
             self._summarize(rec, preferences)
             if builtin and adapter == "codex":
                 rec.models = rec.models[:12]
-            self.ledger.save_agent_record(rec)
+            if not read_only:
+                self.ledger.save_agent_record(rec)
             records.append(rec)
 
         for agent_id in locators:
@@ -1431,7 +1447,7 @@ class DiscoveryEngine:
                 if isinstance(agent_id, str) and isinstance(config, dict) and agent_id not in locators:
                     discover_cli(agent_id, str(config.get("adapter") or "generic_cli"), config)
 
-        if pending_probes:
+        if pending_probes and not read_only:
             probe_root = cwd or Path.cwd()
             groups: dict[str, list[AgentRecord]] = {}
             for rec in pending_probes:
@@ -1483,7 +1499,8 @@ class DiscoveryEngine:
             )
             self._supplement_catalog(rec, preferences, False)
             self._summarize(rec, preferences)
-            self.ledger.save_agent_record(rec)
+            if not read_only:
+                self.ledger.save_agent_record(rec)
             records.append(rec)
 
         return records
@@ -1553,33 +1570,42 @@ class DiscoveryEngine:
         rec.models = [option.slug for option in rec.model_options]
         rec.models_by_tier = summarize_models_by_tier(rec.model_options)
 
-    def _refresh_channel_states(self, rec: AgentRecord) -> None:
+    def _refresh_channel_states(self, rec: AgentRecord, *, read_only: bool = False) -> None:
         fp = rec.credential_fingerprint
         channels = {option.provider_channel for option in rec.model_options}
         if not channels and rec.adapter in ("cursor-agent", "antigravity"):
             channels.add(rec.provider_channel)
-        channel_breakers = {
-            channel: self.breakers.evaluate(channel_breaker_key(channel), current_cred_fingerprint=fp)
-            for channel in channels
-        }
+        account_key = account_breaker_key(rec.vendor, rec.account_fingerprint)
+        snapshot = None
+        if read_only:
+            keys = [channel_breaker_key(channel) for channel in channels]
+            if len(channels) <= 1:
+                keys.append(account_key)
+            snapshot = self.ledger.breaker_snapshot(keys)
+
+        def breaker_for(key: str) -> CircuitBreakerRecord:
+            if snapshot is None:
+                return self.breakers.evaluate(key, current_cred_fingerprint=fp)
+            return CircuitBreakerRecord.model_validate_json(snapshot[key]) if key in snapshot else CircuitBreakerRecord(key=key)
+
+        channel_breakers = {channel: breaker_for(channel_breaker_key(channel)) for channel in channels}
         for option in rec.model_options:
             breaker = channel_breakers[option.provider_channel]
             if breaker.state == BreakerState.OPEN and breaker.failure_kind == FailureKind.AUTH_EXPIRED:
                 option.credential = CredentialStatus.INVALID
         rec.breaker = channel_breakers.get(rec.provider_channel)
         if len(channel_breakers) <= 1:
-            account = self.breakers.evaluate(
-                account_breaker_key(rec.vendor, rec.account_fingerprint), current_cred_fingerprint=fp,
-            )
+            account = breaker_for(account_key)
             if rec.breaker is None or rec.breaker.state == BreakerState.CLOSED:
                 rec.breaker = account
-        version = rec.version or "unknown"
-        for mode_name in ("read_only", "write"):
-            for sandbox_mode in (SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED):
-                self.breakers.evaluate(
-                    mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=sandbox_mode),
-                    current_cred_fingerprint=fp,
-                )
+        if not read_only:
+            version = rec.version or "unknown"
+            for mode_name in ("read_only", "write"):
+                for sandbox_mode in (SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED):
+                    self.breakers.evaluate(
+                        mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=sandbox_mode),
+                        current_cred_fingerprint=fp,
+                    )
         statuses = {option.credential for option in rec.model_options}
         if statuses & {CredentialStatus.VERIFIED, CredentialStatus.PRESENT}:
             rec.auth_state = AuthState.VERIFIED

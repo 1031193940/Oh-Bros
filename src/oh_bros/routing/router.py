@@ -196,12 +196,16 @@ def _matches_selectors(option: ModelOption, brief: TaskBrief) -> bool:
     )
 
 
-def _family_rejection(option: ModelOption, brief: TaskBrief) -> str | None:
-    family = normalize_family(option.family)
-    if brief.exclude_families and not family:
-        return "unknown family (cross-family independence cannot be verified)"
-    if family in map(normalize_family, brief.exclude_families):
-        return f"excluded family '{option.family}' (cross-family independence)"
+def _family_rejection(option: ModelOption, brief: TaskBrief, *, agent_family: str | None = None) -> str | None:
+    if not brief.exclude_families:
+        return None
+    excluded = set(map(normalize_family, brief.exclude_families))
+    for raw in (option.family, agent_family) if agent_family is not None else (option.family,):
+        family = normalize_family(raw)
+        if not family:
+            return "unknown family (cross-family independence cannot be verified)"
+        if family in excluded:
+            return f"excluded family '{raw}' (cross-family independence)"
     return None
 
 
@@ -386,7 +390,7 @@ class Router:
             return f"credential={option.credential.value}"
         if option.credential == CredentialStatus.UNKNOWN and not allow_unknown:
             return "credential=unknown (channel requires verification)"
-        if (reason := _family_rejection(option, brief)) and not _review_safety_override(brief):
+        if (reason := _family_rejection(option, brief, agent_family=agent.family)) and not _review_safety_override(brief):
             return reason
 
         channel = option.provider_channel
@@ -496,7 +500,8 @@ class Router:
                 option for agent_id, options in options_by_id.items()
                 if self._harness_rejection(by_id[agent_id], brief, disabled) is None
                 for option in options if option.tier == ModelTier.FLAGSHIP
-                and _matches_selectors(option, brief) and _family_rejection(option, brief) is None
+                and _matches_selectors(option, brief)
+                and _family_rejection(option, brief, agent_family=by_id[agent_id].family) is None
             ]
             if not flagships:
                 return "No flagship models in the catalog."
@@ -620,7 +625,10 @@ class Router:
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason
             if _review_safety_override(brief):
-                independent = [item for item in eligible + below_candidates if not _family_rejection(item.option, brief)]
+                independent = [
+                    item for item in eligible + below_candidates
+                    if not _family_rejection(item.option, brief, agent_family=item.agent.family)
+                ]
                 if independent:
                     eligible = [item for item in eligible if item in independent]
                     below_candidates = [item for item in below_candidates if item in independent]
@@ -674,7 +682,9 @@ class Router:
                 selected_account_fingerprint=option.account_fingerprint,
                 selected_tier=option.tier.value,
                 selected_family=option.family,
-                review_independence="degraded" if _family_rejection(option, brief) else "independent",
+                review_independence=(
+                    "degraded" if _family_rejection(option, brief, agent_family=agent.family) else "independent"
+                ),
             )
 
         pinned_agent = brief.agent if brief.agent and brief.agent != "auto" else None

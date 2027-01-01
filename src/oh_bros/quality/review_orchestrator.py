@@ -37,7 +37,10 @@ from oh_bros.contracts import (
     TaskExecutionResult,
     TaskState,
 )
-from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family as _normalized_family
+from oh_bros.quality.independence import (
+    disjoint_review_pairs, evaluate_reviewer_independence, max_disjoint_review_families,
+    normalize_family as _normalized_family, reviewer_family_union,
+)
 from oh_bros.quality.review_pack_meta import (
     build_delta_rereview_pack as build_delta_rereview_pack,
     is_safe_criterion_id,
@@ -77,6 +80,8 @@ def review_evidence_trusted(
         read_arena_snapshot, resolve_latest_arena_binding,
     )
 
+    if observed.get("review_independence") == "degraded":
+        return False, "degraded"
     group = parse_competing_group_target(brief.review_target)
     if group is None:
         return observed.get("review_coverage_ok") is True, "coverage"
@@ -268,6 +273,7 @@ class ReviewEvidenceCheck(BaseModel):
 class ReviewerOutcome(BaseModel):
     agent_id: str
     family: str
+    reviewer_families: tuple[str, ...] = ()
     blocking: bool = True
     completed: bool = True
     review_text: str = ""
@@ -425,7 +431,7 @@ def plan_review_dispatch(
     effort = "xhigh" if risk == RiskLevel.CRITICAL else "high"
     excluded: set[str] = {family for family in authors if family}
 
-    eligible: list[tuple[AgentRecord, ModelOption, str, float | None]] = []
+    eligible: list[tuple[AgentRecord, ModelOption, str, float | None, frozenset[str]]] = []
     for agent in available_agents:
         agent_family = _normalized_family(agent.family)
         options = _flagship_options(agent)
@@ -437,31 +443,28 @@ def plan_review_dispatch(
         for option in options:
             opt_family = _option_family(agent, option)
             verdict = evaluate_reviewer_independence(
-                task_family=opt_family, observed_family=opt_family, author_families=authors,
+                task_family=opt_family, observed_family=opt_family, author_families=authors, agent_family=agent_family,
             )
-            if not agent_ok or not verdict.independent:
+            if not agent_ok or not agent_family or not opt_family or not verdict.independent:
                 excluded.add(opt_family or "unknown")
                 continue
-            eligible.append((agent, option, opt_family, latency))
+            eligible.append((agent, option, opt_family, latency, frozenset({agent_family, opt_family})))
 
     eligible.sort(key=lambda item: (_latency_order_key(item[0], item[3]), item[2], item[1].slug))
 
     primary: ReviewSlot | None = None
     secondary: ReviewSlot | None = None
+    lane = lane_plan.lane
     if eligible:
-        agent, option, opt_family, latency = eligible[0]
+        pairs = [] if lane is ProcessLane.FAST else disjoint_review_pairs([item[4] for item in eligible])
+        first, second = pairs[0] if pairs else (0, None)
+        agent, option, opt_family, latency, _ = eligible[first]
         primary = _slot_for(
             agent, option, family=opt_family, effort=effort, blocking=True, delay_s=0.0, latency=latency,
         )
 
-    lane = lane_plan.lane
-    if primary is not None and lane is not ProcessLane.FAST:
-        secondary_item = next(
-            (item for item in eligible[1:] if item[2] != primary.family),
-            None,
-        )
-        if secondary_item is not None:
-            agent, option, opt_family, latency = secondary_item
+        if second is not None:
+            agent, option, opt_family, latency, _ = eligible[second]
             blocking = lane is ProcessLane.DEEP
             secondary = _slot_for(
                 agent,
@@ -1134,20 +1137,21 @@ def evaluate_early_stop(
                     f"{norm_fam or 'unknown'}"
                 ),
                 trigger_family=norm_fam or None,
-                verified_pass_families=_verified_pass_families(completed),
+                verified_pass_families=_verified_pass_families(completed)[0],
                 unverified_families=_unverified_families(completed),
             )
 
-    verified = _verified_pass_families(completed)
+    verified, unions = _verified_pass_families(completed)
+    independent_count = max_disjoint_review_families(unions)
     unverified = _unverified_families(completed)
     required = 2 if risk == RiskLevel.CRITICAL else 1
     incomplete_blocking = [outcome for outcome in outcomes if outcome.blocking and not outcome.completed]
     completed_failures = [outcome for outcome, check in completed if check.effective_verdict == "fail"]
 
-    if len(verified) < required:
+    if independent_count < required:
         return EarlyStopDecision(
             action="continue",
-            reason=f"requires {required} distinct verified passing families, have {len(verified)}",
+            reason=f"requires {required} distinct verified passing families, have {independent_count}",
             verified_pass_families=verified,
             unverified_families=unverified,
         )
@@ -1167,21 +1171,29 @@ def evaluate_early_stop(
         )
     return EarlyStopDecision(
         action="approve",
-        reason=f"{len(verified)} distinct verified passing families satisfy the {required}-family floor",
+        reason=f"{independent_count} distinct verified passing families satisfy the {required}-family floor",
         verified_pass_families=verified,
         unverified_families=unverified,
     )
 
 
-def _verified_pass_families(completed: Sequence[CompletedCheck]) -> list[str]:
+def _verified_pass_families(completed: Sequence[CompletedCheck]) -> tuple[list[str], list[frozenset[str]]]:
     families: list[str] = []
+    unions = []
     for outcome, check in completed:
-        family = _normalized_family(outcome.family)
-        if not family or family == "unknown":
+        if check.effective_verdict != "pass" or not check.evidence_ok:
             continue
-        if check.effective_verdict == "pass" and check.evidence_ok and family not in families:
+        union, reason = reviewer_family_union(
+            task_family=outcome.family, observed_family=outcome.family,
+            reviewer_families=outcome.reviewer_families or None,
+        )
+        if reason:
+            continue
+        unions.append(union)
+        family = _normalized_family(outcome.family)
+        if family not in families:
             families.append(family)
-    return families
+    return families, unions
 
 
 def _unverified_families(completed: Sequence[CompletedCheck]) -> list[str]:

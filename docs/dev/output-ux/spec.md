@@ -62,7 +62,7 @@ Worker evidence (internal/L2) 保留解析协议。使用 ASCII 标题 `## Statu
 | bros-why | 一至两句要点，分直接记录、推断、记录未回答三段，允许短 SHA、日期和 PR 时间线 | 引文、差异与完整时间线 |
 | bros-arena | 选谁及理由、吸收与舍弃的做法和原因、盲评是否一致、验证边界，可用小表 | 完整综合说明、评分和各候选细节 |
 | bros-forge | 深化后的方向与影响、关键修改及理由、来源限制与核实范围、缺口和风险、待决问题与假设、只读交付状态、一个下一步建议 | 完整设计快照、修改历史、分项证据、剔除的主张及原因、未采纳的方案与分歧 |
-| bros-crucible | 方案选择与影响、评判局限与质询覆盖、已核实问题与方案修订、落地缺口、来源策略、实际分析深度与限制、风险、待答问题与最多三条 `assumption:`、只读状态和下一步 | 设计快照、评分、原始模型档位与推理强度、吸收的做法、探针、来源、决策、分歧、剔除理由及修订复核对照表 |
+| bros-crucible | 方案选择与影响、是否有候选与主模型同族及其方案是否入选为底稿、盲评与最终选择是否一致及分歧、评判局限（含规格删减的影响）、其他模型家族的质询覆盖、已核实问题与方案修订、落地缺口、来源策略、实际分析深度与限制、风险、待答问题与最多三条 `assumption:`、只读状态和下一步 | 各方完整的模型家族并集、`payload.audit` 的 12 个平铺字段（`host_cli_used`、`host_cli_stage`、`host_cli_agent_id`、`host_cli_won_base`、`f_ext_count`、`h_cli_count`、`f_tot_count`、`judge_excluded_families`、`s2_non_host_completed`、`s2_unseen_external_count`、`depth_clamped_reason`、`spec_redacted`）、设计快照、评分、原始模型档位与推理强度、吸收的做法、探针、来源、决策、分歧、剔除理由及修订复核对照表 |
 
 ## 四组完整前后对照
 
