@@ -1686,11 +1686,288 @@ def clean_safe_worktrees(
     }
 
 
+def _wal_group_files(base_dir: Path) -> list[tuple[Path, list[Path]]]:
+    """Return `(main_db, all_existing_group_files)` for every SQLite WAL group under `base_dir`."""
+    if not _path_still_exists_strict(base_dir) or _has_reparse_or_symlink_component(base_dir):
+        return []
+    groups: list[tuple[Path, list[Path]]] = []
+    for root, dirs, files in os.walk(base_dir, followlinks=False):
+        root_path = Path(root)
+        dirs[:] = [d for d in dirs if not is_reparse_or_symlink(root_path / d)]
+        for name in sorted(files):
+            low = name.lower()
+            if not (low.endswith(".sqlite") or low.endswith(".db")):
+                continue
+            main_path = root_path / name
+            if is_reparse_or_symlink(main_path):
+                continue
+            members = [main_path]
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{main_path}{suffix}")
+                if _path_still_exists_strict(sidecar) and not is_reparse_or_symlink(sidecar):
+                    members.append(sidecar)
+            groups.append((main_path, members))
+    return groups
+
+
+def _is_file_exclusively_unlocked(path: Path) -> bool:
+    """Return False when another handle holds an active lock preventing safe atomic removal."""
+    if not _path_still_exists_strict(path) or is_reparse_or_symlink(path):
+        return True
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        create_file.restype = ctypes.c_void_p
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        handle = create_file(
+            str(path),
+            GENERIC_READ | GENERIC_WRITE,
+            0,  # dwShareMode = 0 (exclusive probe, non-destructive)
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE or handle is None:
+            err = ctypes.get_last_error()
+            # 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION
+            if err in (32, 33):
+                return False
+            # File gone or access denied: fail closed if access denied (5)
+            return err == 2  # ERROR_FILE_NOT_FOUND
+        close_handle(handle)
+        return True
+
+    # POSIX: probe non-blocking exclusive flock on non-directory regular file.
+    try:
+        import fcntl
+
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _find_locked_wal_groups(base_dir: Path) -> list[Path]:
+    """Return main DB paths whose WAL group (`.db`/`.sqlite` + `-wal`/`-shm`/`-journal`) has any locked member."""
+    locked: list[Path] = []
+    for main_db, members in _wal_group_files(base_dir):
+        if any(not _is_file_exclusively_unlocked(member) for member in members):
+            locked.append(main_db)
+    return locked
+
+
+def _write_cleanup_pending(anchor_dir: Path, pending_paths: list[str], reason: str) -> Path | None:
+    """Persist `.cleanup_pending` marker alongside/inside protected directory without modifying WAL files."""
+    try:
+        if not _path_still_exists_strict(anchor_dir) or _has_reparse_or_symlink_component(anchor_dir):
+            return None
+        marker = anchor_dir / ".cleanup_pending"
+        if is_reparse_or_symlink(marker):
+            return None
+        existing: list[str] = []
+        if marker.is_file():
+            with suppress(OSError, ValueError):
+                raw = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("pending"), list):
+                    existing = [str(p) for p in raw["pending"] if isinstance(p, str)]
+        merged = list(dict.fromkeys([*existing, *pending_paths]))
+        payload = {
+            "version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "reason": reason,
+            "pending": merged,
+        }
+        tmp = marker.with_name(f".cleanup_pending.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(marker)
+        return marker
+    except OSError:
+        return None
+
+
+def _reclaim_verified_orphans(paths: OhBrosPaths) -> list[str]:
+    """Idempotently reclaim `.orphan-*`, `.cleanup_pending`, stale code-index snapshots,
+    orphan `readonly-src-*` views, and expired `oh-bros-ev-*` temp roots.
+    """
+    import tempfile
+
+    reclaimed: list[str] = []
+    # 1. Reclaim `.orphan-*` sibling directories next to cache/data/config dirs.
+    parents = list(dict.fromkeys(p.parent for p in (paths.cache_dir, paths.data_dir, paths.config_dir) if p.parent != p))
+    for parent in parents:
+        if not _path_still_exists_strict(parent) or _has_reparse_or_symlink_component(parent):
+            continue
+        with suppress(OSError):
+            for entry in sorted(parent.iterdir(), key=lambda p: p.name):
+                if not entry.name.startswith(".orphan-") or is_reparse_or_symlink(entry) or not entry.is_dir():
+                    continue
+                if _find_locked_wal_groups(entry):
+                    continue
+                with suppress(OSError, ValueError):
+                    if _remove_verified_dir_from_root(entry):
+                        reclaimed.append(str(entry))
+
+    # 2. Reclaim `.cleanup_pending` markers once their targets are unlocked/gone.
+    for anchor in (paths.cache_dir, paths.data_dir, paths.config_dir):
+        marker = anchor / ".cleanup_pending"
+        if not _path_still_exists_strict(marker) or is_reparse_or_symlink(marker) or not marker.is_file():
+            continue
+        try:
+            raw = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        pending_list = raw.get("pending") if isinstance(raw, dict) else None
+        if not isinstance(pending_list, list):
+            continue
+        remaining: list[str] = []
+        for item in pending_list:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            target = Path(item)
+            if not _path_still_exists_strict(target):
+                continue
+            if _has_reparse_or_symlink_component(target):
+                continue
+            if target.is_dir():
+                if _find_locked_wal_groups(target):
+                    remaining.append(item)
+                    continue
+                with suppress(OSError, ValueError):
+                    if _remove_verified_dir_from_root(target):
+                        reclaimed.append(str(target))
+                        continue
+                if _path_still_exists_strict(target):
+                    remaining.append(item)
+            else:
+                remaining.append(item)
+        if not remaining:
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
+                if not _path_still_exists_strict(marker):
+                    reclaimed.append(str(marker))
+        elif len(remaining) < len(pending_list):
+            _write_cleanup_pending(anchor, remaining, "partial_reclaim")
+
+    # 3. Prune expired code-index snapshots (keep newest 2 generations per repo).
+    code_idx_root = paths.cache_dir / "code_index"
+    if _path_still_exists_strict(code_idx_root) and not _has_reparse_or_symlink_component(code_idx_root):
+        with suppress(OSError):
+            for repo_dir in sorted(code_idx_root.iterdir(), key=lambda p: p.name):
+                snap_dir = repo_dir / "snapshots"
+                if not _path_still_exists_strict(snap_dir) or is_reparse_or_symlink(snap_dir) or not snap_dir.is_dir():
+                    continue
+                snaps = sorted(
+                    (p for p in snap_dir.iterdir() if p.is_file() and not is_reparse_or_symlink(p) and p.name.startswith("gen-") and p.name.endswith(".sqlite")),
+                    key=lambda p: (p.stat().st_mtime_ns, p.name),
+                    reverse=True,
+                )
+                for stale_snap in snaps[2:]:
+                    if _is_file_exclusively_unlocked(stale_snap):
+                        with suppress(OSError):
+                            stale_snap.unlink()
+                            reclaimed.append(str(stale_snap))
+
+    # 4. Reclaim orphan `readonly-src-*` views for terminal tasks.
+    if _path_still_exists_strict(paths.runs_dir) and not _has_reparse_or_symlink_component(paths.runs_dir):
+        active_task_ids: set[str] = set()
+        if paths.db_path.is_file():
+            with suppress(sqlite3.Error, OSError):
+                with closing(sqlite3.connect(f"{paths.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
+                    active_task_ids = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT task_id FROM tasks WHERE state IN ('prepared', 'queued', 'running', 'needs_decision')"
+                        )
+                    }
+        with suppress(OSError):
+            for run_dir in paths.runs_dir.iterdir():
+                tasks_dir = run_dir / "tasks"
+                if not tasks_dir.is_dir() or is_reparse_or_symlink(tasks_dir):
+                    continue
+                for task_dir in tasks_dir.iterdir():
+                    if task_dir.name in active_task_ids or not task_dir.is_dir() or is_reparse_or_symlink(task_dir):
+                        continue
+                    for attempt_dir in task_dir.iterdir():
+                        if not attempt_dir.is_dir() or is_reparse_or_symlink(attempt_dir):
+                            continue
+                        for view_dir in attempt_dir.iterdir():
+                            if not view_dir.name.startswith("readonly-src-") or is_reparse_or_symlink(view_dir) or not view_dir.is_dir():
+                                continue
+                            with suppress(OSError, ValueError):
+                                if _remove_verified_dir_from_root(view_dir):
+                                    reclaimed.append(str(view_dir))
+
+    # 5. Reclaim expired orphan `oh-bros-ev-*` temp roots in system temp directory.
+    tmp_root = Path(tempfile.gettempdir())
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if _path_still_exists_strict(tmp_root) and not is_reparse_or_symlink(tmp_root):
+        with suppress(OSError):
+            for entry in tmp_root.iterdir():
+                if not entry.name.startswith("oh-bros-ev-") or is_reparse_or_symlink(entry) or not entry.is_dir():
+                    continue
+                state_file = entry / "state.json"
+                expired = False
+                if state_file.is_file() and not is_reparse_or_symlink(state_file):
+                    with suppress(OSError, ValueError):
+                        st_data = json.loads(state_file.read_text(encoding="utf-8"))
+                        if isinstance(st_data, dict):
+                            if st_data.get("revoked") is True or st_data.get("active") is False:
+                                expired = True
+                            exp_raw = st_data.get("expires_at")
+                            if isinstance(exp_raw, str):
+                                exp_dt = _parse_utc_iso(exp_raw)
+                                if exp_dt is not None and exp_dt.timestamp() <= now_ts:
+                                    expired = True
+                else:
+                    # No state.json and older than 1 hour -> orphan.
+                    with suppress(OSError):
+                        if now_ts - entry.stat().st_mtime > 3600:
+                            expired = True
+                if expired:
+                    with suppress(OSError, ValueError):
+                        if _remove_verified_dir_from_root(entry):
+                            reclaimed.append(str(entry))
+
+    return reclaimed
+
+
 def run_clean(*, project_dir: Path | None = None, paths: OhBrosPaths | None = None) -> list[str]:
-    """Remove stale external worktrees/snapshots while protecting active and unintegrated state."""
+    """Remove stale external worktrees/snapshots/orphans while protecting active and unintegrated state."""
     paths = paths or resolve_paths()
     result = clean_safe_worktrees(paths, project_dir=project_dir, remove_empty_default_root=True)
-    return list(result.get("removed", []))
+    removed = list(result.get("removed", []))
+    removed.extend(_reclaim_verified_orphans(paths))
+    return removed
 
 
 def _remove_verified_dir_from_root(target: Path) -> bool:
@@ -1759,9 +2036,95 @@ def run_uninstall(
     removed.extend(run_clean(project_dir=checked_project_dir, paths=paths))
 
     if purge:
-        purge_dirs = (paths.data_dir, paths.config_dir, paths.cache_dir) if explicit_paths else resolve_state_dirs_lexical()
-        for d in purge_dirs:
-            _remove_dir_checked(d)
+        if explicit_paths:
+            data_dir_t, config_dir_t, cache_dir_t = paths.data_dir, paths.config_dir, paths.cache_dir
+        else:
+            data_dir_t, config_dir_t, cache_dir_t = resolve_state_dirs_lexical()
+
+        # Pre-check ALL WAL groups in cache_dir and data_dir BEFORE destroying anything, so a
+        # locked SQLite WAL group is never split file-by-file and data/config dirs are never torn
+        # down while a live database handle is still active.
+        pending: list[str] = []
+        errors: list[str] = []
+        for label, target_dir in (("cache_dir", cache_dir_t), ("data_dir", data_dir_t)):
+            if not _path_still_exists_strict(target_dir) or _has_reparse_or_symlink_component(target_dir):
+                continue
+            locked_dbs = _find_locked_wal_groups(target_dir)
+            if locked_dbs:
+                pending.append(str(target_dir))
+                errors.append(
+                    f"locked_wal_group:{label}:{', '.join(str(p) for p in locked_dbs)}"
+                )
+                _write_cleanup_pending(target_dir, [str(target_dir)], f"locked_wal_group:{label}")
+
+        if pending:
+            return {
+                "ok": False,
+                "removed": removed,
+                "purged": False,
+                "pending": pending,
+                "errors": errors,
+            }
+
+        # Process in strict safe order: cache_dir FIRST, then data_dir, then config_dir.
+        # Stage same-volume directory rename to `.orphan-*` before removal so an unexpected
+        # concurrent lock never leaves half-split WAL files inside the live directory.
+        for label, target_dir in (
+            ("cache_dir", cache_dir_t),
+            ("data_dir", data_dir_t),
+            ("config_dir", config_dir_t),
+        ):
+            if not _path_still_exists_strict(target_dir):
+                continue
+            if _has_reparse_or_symlink_component(target_dir):
+                # Preserve existing safe-skip behavior for untrusted symlinked roots.
+                continue
+            abs_dir = _reject_dotdot(target_dir)
+            orphan = abs_dir.with_name(f".orphan-{abs_dir.name}-{os.getpid()}-{secrets.token_hex(4)}")
+            moved = False
+            try:
+                os.rename(abs_dir, orphan)
+                moved = True
+            except OSError as exc:
+                if _find_locked_wal_groups(abs_dir):
+                    pending.append(str(abs_dir))
+                    errors.append(f"locked_during_purge:{label}:{exc}")
+                    _write_cleanup_pending(abs_dir, [str(abs_dir)], f"locked_during_purge:{label}")
+                    return {
+                        "ok": False,
+                        "removed": removed,
+                        "purged": False,
+                        "pending": pending,
+                        "errors": errors,
+                    }
+            if moved:
+                if _remove_verified_dir_from_root(orphan):
+                    removed.append(str(target_dir))
+                else:
+                    pending.append(str(orphan))
+                    errors.append(f"orphan_removal_incomplete:{label}:{orphan}")
+                    _write_cleanup_pending(orphan, [str(orphan)], f"orphan_removal_incomplete:{label}")
+                    return {
+                        "ok": False,
+                        "removed": removed,
+                        "purged": False,
+                        "pending": pending,
+                        "errors": errors,
+                    }
+            else:
+                _remove_dir_checked(target_dir)
+                if _path_still_exists_strict(target_dir) and not _has_reparse_or_symlink_component(target_dir):
+                    pending.append(str(target_dir))
+                    errors.append(f"purge_incomplete:{label}:{target_dir}")
+                    _write_cleanup_pending(target_dir, [str(target_dir)], f"purge_incomplete:{label}")
+                    return {
+                        "ok": False,
+                        "removed": removed,
+                        "purged": False,
+                        "pending": pending,
+                        "errors": errors,
+                    }
+
         # Also remove parent ~/.oh-bros folder if empty after purging subdirs
         parent_home = Path.home() / ".oh-bros"
         with suppress(OSError):
@@ -1770,4 +2133,4 @@ def run_uninstall(
                 if not _path_still_exists_strict(parent_home):
                     removed.append(str(parent_home))
 
-    return {"ok": True, "removed": removed, "purged": purge}
+    return {"ok": True, "removed": removed, "purged": purge, "pending": [], "errors": []}

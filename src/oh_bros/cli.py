@@ -1283,15 +1283,20 @@ def main(argv: list[str] | None = None) -> int:
         from oh_bros.setup_cmd import run_uninstall
 
         res = run_uninstall(scope=args.scope, project_dir=args.project_dir, purge=args.purge)
+        ok = bool(res.get("ok", True))
         if args.as_json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
-            print("Oh-Bros uninstalled:")
-            for item in res["removed"]:
+            print("Oh-Bros uninstalled:" if ok else "Oh-Bros uninstall incomplete:")
+            for item in res.get("removed", []):
                 print(f"  removed: {item}")
-            if not res["removed"]:
+            for item in res.get("pending", []):
+                print(f"  pending: {item}")
+            for err in res.get("errors", []):
+                print(f"  error: {err}")
+            if not res.get("removed") and not res.get("pending") and not res.get("errors"):
                 print("  (nothing to remove)")
-        return 0
+        return 0 if ok else 1
 
     return 1
 

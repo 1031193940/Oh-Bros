@@ -200,6 +200,7 @@ from oh_bros.storage.artifacts import (
     ARTIFACT_MAX_BYTES,
     MCP_MAX_BYTES,
     cap_mcp_json,
+    cap_native_credential_json,
     index_artifact_file,
     is_arena_unblind_artifact,
     is_sensitive_artifact as _is_sensitive_artifact,
@@ -207,6 +208,10 @@ from oh_bros.storage.artifacts import (
     read_artifact_section,
     read_artifact_slice,
     write_text_atomic,
+)
+from oh_bros.storage.dispatch_journal import (
+    append_dispatch_event,
+    has_unresolved_unknown_dispatch,
 )
 from oh_bros.storage.human_view import build_reader_brief, parse_current_result, runs_relative_ref, safe_file_uri
 from oh_bros.storage.mission_view import (
@@ -4252,6 +4257,19 @@ def oh_bros_native_ack(
         run_row is not None and run_row.get("status") == "cancelled"
     ):
         return _err("ack requires a native task in an active run")
+    run_dir = paths.runs_dir / run_id
+    if has_unresolved_unknown_dispatch(run_dir, task_id=task_id):
+        return cap_native_credential_json(
+            {
+                "ok": False,
+                "error_code": "unresolved_unknown_dispatch",
+                "error": f"Task '{task_id}' has an unresolved unknown dispatch event; manual decision required.",
+                "run_id": run_id,
+                "task_id": task_id,
+                "state": task_row["state"],
+                "revision": task_row["revision"],
+            }
+        )
     try:
         ledger.check_native_dispatch(run_id, task_id, lease_token=lease_token, expected_attempt=expected_attempt,
                                      expected_revision=expected_revision)
@@ -4260,6 +4278,13 @@ def oh_bros_native_ack(
     contract = load_project_contract(Path(run_row["project_root"])) if run_row is not None else ProjectContract()
     was_prepared = str(task_row["state"]) == TaskState.PREPARED.value
     brief = _task_brief_or_none(task_row.get("brief_json"))
+    if was_prepared and run_row is not None:
+        try:
+            task_row = native_verify.finalize_pending_native_recovery(
+                task_row, run_row, brief, ledger=ledger, paths=paths
+            )
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+            return _err(f"native_recovery_failed: {exc}; re-prepare via continue", task_id=task_id, reprepare_required=True)
     read_binding = {}
     if brief is not None and run_row is not None:
         try:
@@ -4353,28 +4378,99 @@ def oh_bros_native_ack(
     except (ConflictError, KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
     newly_claimed = was_prepared and int(updated["attempt"]) > initial_attempt
+    dispatch_id: str | None = None
+    if newly_claimed:
+        with suppress(OSError, ValueError):
+            ev = append_dispatch_event(
+                run_dir,
+                run_id=run_id,
+                task_id=task_id,
+                attempt=int(updated["attempt"]),
+                state="intent",
+                transport="native_ack",
+                phase_id="ack",
+            )
+            dispatch_id = ev["dispatch_id"]
+
+    def _release_and_regrant(error_code: str, message: str) -> str:
+        retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
+        current = ledger.get_task(task_id) or updated
+        rebuilt: dict[str, Any] = {}
+        if retry_grant:
+            with suppress(OSError, ValueError):
+                append_dispatch_event(
+                    run_dir,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt=int(updated["attempt"]),
+                    state="pre_dispatch_abort",
+                    dispatch_id=dispatch_id,
+                    transport="native_ack",
+                    phase_id="ack_rollback",
+                    reason=error_code,
+                )
+            if run_row is not None:
+                try:
+                    rebuilt = native_verify.stage_native_ack_rollback_recovery(
+                        current,
+                        run_row,
+                        brief,
+                        ledger=ledger,
+                        paths=paths,
+                        failed_attempt=int(updated["attempt"]),
+                        next_attempt=int(retry_grant["expected_attempt"]),
+                        reason=error_code,
+                    )
+                    current = ledger.get_task(task_id) or current
+                except (ValueError, OSError, RuntimeError, KeyError, TypeError) as rec_exc:
+                    message = f"{message}; recovery_deferred: {rec_exc}"
+        else:
+            with suppress(OSError, ValueError):
+                append_dispatch_event(
+                    run_dir,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt=int(updated["attempt"]),
+                    state="unknown",
+                    dispatch_id=dispatch_id,
+                    transport="native_ack",
+                    phase_id="ack_rollback",
+                    reason=f"{error_code}:release_failed",
+                )
+        err_payload: dict[str, Any] = {
+            "ok": False,
+            "error_code": error_code,
+            "error": message,
+            "run_id": run_id,
+            "task_id": task_id,
+            "executor": "native",
+            "agent": str(current.get("agent_id") or ""),
+            "state": current["state"],
+            "revision": current["revision"],
+            "attempt": current["attempt"],
+        }
+        if brief is not None and brief.protocol_version:
+            err_payload["protocol_version"] = brief.protocol_version
+        if current.get("worktree_path"):
+            err_payload["worktree_path"] = current["worktree_path"]
+        for k in ("view_kind", "view_id", "state_digest", "integration_seq", "delivery_id", "pack_sha256"):
+            if k in rebuilt:
+                err_payload[k] = rebuilt[k]
+        err_payload.update(retry_grant)
+        return cap_native_credential_json(err_payload)
+
     if newly_claimed:
         try:
             post_unmet = ledger.get_unmet_dependencies(task_id)
         except sqlite3.Error as exc:
-            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
-            current = ledger.get_task(task_id) or updated
-            return _err(
+            return _release_and_regrant(
+                "post_ack_dependency_check_error",
                 f"Failed to verify dependencies after concurrent update: {exc}",
-                task_id=task_id,
-                state=current["state"],
-                revision=current["revision"],
-                **retry_grant,
             )
         if post_unmet:
-            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
-            current = ledger.get_task(task_id) or updated
-            return _err(
+            return _release_and_regrant(
+                "unmet_dependencies_after_ack",
                 f"Task '{task_id}' has unmet dependencies after concurrent update: {post_unmet}",
-                task_id=task_id,
-                state=current["state"],
-                revision=current["revision"],
-                **retry_grant,
             )
     if needs_write_refresh and pre_wm is not None and newly_claimed:
         # Close the post-refresh-to-ack window while still holding `@_serialize_task_mutation`
@@ -4412,39 +4508,50 @@ def oh_bros_native_ack(
         except sqlite3.Error as exc:
             post_err = f"failed to verify integration watermark: {exc}"
         if post_unmet_loop:
-            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
-            current = ledger.get_task(task_id) or updated
-            return _err(
+            return _release_and_regrant(
+                "unmet_dependencies_after_ack_refresh",
                 f"Task '{task_id}' has unmet dependencies after concurrent update: {post_unmet_loop}",
-                task_id=task_id,
-                state=current["state"],
-                revision=current["revision"],
-                **retry_grant,
             )
         if post_err is not None:
-            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
-            current = ledger.get_task(task_id) or updated
-            return _err(
+            return _release_and_regrant(
+                "post_ack_refresh_failed",
                 f"Native workspace refresh failed after concurrent upstream integration: {post_err}",
-                task_id=task_id,
-                state=current["state"],
-                revision=current["revision"],
-                **retry_grant,
             )
     if newly_claimed:
+        with suppress(OSError, ValueError):
+            append_dispatch_event(
+                run_dir,
+                run_id=run_id,
+                task_id=task_id,
+                attempt=int(updated["attempt"]),
+                state="sent",
+                dispatch_id=dispatch_id,
+                transport="native_ack",
+                phase_id="ack_confirmed",
+            )
         started = time.monotonic()
         prepare_id = runner._latest_closed_span(ledger, run_id, ("mcp_prepare",), task_id=task_id, before_s=started)
         runner._span_start(ledger, run_id, "native_exec", started, task_id=task_id, attempt=updated["attempt"],
                            waits_on=[prepare_id] if prepare_id else [])
     payload: dict[str, Any] = {
-        "ok": True, "run_id": run_id, "task_id": task_id,
-        "state": updated["state"], "revision": updated["revision"], "attempt": updated["attempt"],
+        "ok": True,
+        "run_id": run_id,
+        "task_id": task_id,
+        "executor": "native",
+        "agent": str(updated.get("agent_id") or ""),
+        "state": updated["state"],
+        "revision": updated["revision"],
+        "attempt": updated["attempt"],
     }
+    if brief is not None and brief.protocol_version:
+        payload["protocol_version"] = brief.protocol_version
+    if updated.get("worktree_path"):
+        payload["worktree_path"] = updated["worktree_path"]
     payload.update(read_binding)
     payload.update(_native_credentials(updated))
     if note:
         payload["note"] = str(note)[:160]
-    return cap_mcp_json(payload)
+    return cap_native_credential_json(payload)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

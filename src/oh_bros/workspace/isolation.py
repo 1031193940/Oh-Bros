@@ -2831,6 +2831,168 @@ def verify_readonly_integration_view(
     return {"worktree_path": str(view), "integration_seq": integration_seq, "state_digest": digest}
 
 
+def _readonly_source_locations(
+    run_dir: Path, project_root: Path, task_id: str, attempt: int, source: Path,
+) -> Path:
+    if not task_id or Path(task_id).name != task_id or task_id in (".", "..") or attempt < 1:
+        raise WorkspaceSnapshotError("Invalid read-only source attempt identity")
+    target = run_dir / "tasks" / task_id / f"a{attempt}"
+    if (
+        not source.is_dir()
+        or _same_or_contains_root(run_dir, project_root)
+        or any(
+            is_reparse_or_symlink(p)
+            for p in (run_dir, source, target.parent.parent, target.parent, target)
+        )
+    ):
+        raise WorkspaceSnapshotError("Unsafe or missing read-only source tree or attempt directory")
+    return target
+
+
+def allocate_readonly_source_view(
+    *,
+    run_dir: Path,
+    task_id: str,
+    attempt: int,
+    project_root: Path,
+    source: Path,
+    source_tree_digest: str = "",
+    review_binding_proof: str = "",
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+) -> PreparedWorkspace:
+    """Allocate a private read-only source view `a<attempt>/readonly-src-<hex>/` + `readonly_source_view.json`."""
+    target = _readonly_source_locations(run_dir, project_root, task_id, attempt, source)
+    max_files = max_files or DEFAULT_MAX_SNAPSHOT_FILES
+    max_bytes = max_bytes or DEFAULT_MAX_SNAPSHOT_BYTES
+    preflight_snapshot_budget(
+        source,
+        target.parent,
+        extra_excludes=READONLY_INTEGRATION_EXCLUDES,
+        max_files=max_files,
+        max_bytes=max_bytes,
+        copies=1,
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = target / "readonly_source_view.json"
+    view = Path(tempfile.mkdtemp(dir=target, prefix="readonly-src-"))
+    try:
+        copy_tree_without_links(
+            source,
+            view,
+            extra_excludes=READONLY_INTEGRATION_EXCLUDES,
+            max_files=max_files,
+            max_bytes=max_bytes,
+        )
+        for parent, _, files in os.walk(view, topdown=False):
+            for name in files:
+                entry = Path(parent) / name
+                entry.chmod(entry.stat().st_mode & ~0o222)
+            Path(parent).chmod(Path(parent).stat().st_mode & ~0o222)
+        hashes = _readonly_hashes(view, source=False, max_files=max_files, max_bytes=max_bytes)
+        if hashes != _readonly_hashes(source, source=True, max_files=max_files, max_bytes=max_bytes):
+            raise WorkspaceSnapshotError("Source tree changed while copying the read-only source view")
+        digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        view_id = view.name
+        write_bytes_atomic(
+            manifest,
+            json.dumps(
+                {
+                    "view_kind": "readonly_source",
+                    "view_id": view_id,
+                    "run_id": run_dir.name,
+                    "task_id": task_id,
+                    "attempt": attempt,
+                    "view_path": str(view),
+                    "source_path": str(source.resolve()),
+                    "state_digest": digest,
+                    "source_tree_digest": source_tree_digest or digest,
+                    "review_binding_proof": review_binding_proof,
+                    "file_hashes": hashes,
+                    "max_files": max_files,
+                    "max_bytes": max_bytes,
+                }
+            ).encode(),
+        )
+        return PreparedWorkspace(
+            "dir_snapshot",
+            view,
+            project_root,
+            disposable=True,
+            baseline_hashes=hashes,
+            readonly_manifest=manifest,
+        )
+    except BaseException:
+        _remove_readonly_copy(view)
+        raise
+
+
+def verify_readonly_source_view(
+    *,
+    run_dir: Path,
+    task_id: str,
+    attempt: int,
+    project_root: Path,
+    source: Path,
+    view: Path,
+) -> dict[str, Any]:
+    """Verify a `readonly-src-*` view and its `readonly_source_view.json` manifest fail-closed."""
+    target = _readonly_source_locations(run_dir, project_root, task_id, attempt, source)
+    manifest = target / "readonly_source_view.json"
+    if (
+        view.parent != target
+        or not view.name.startswith("readonly-src-")
+        or not view.is_dir()
+        or is_reparse_or_symlink(view)
+        or is_reparse_or_symlink(manifest)
+        or not manifest.is_file()
+    ):
+        raise WorkspaceSnapshotError("Read-only source view is missing or outside the bound attempt")
+    record = json.loads(manifest.read_bytes())
+    if record.get("view_kind") != "readonly_source":
+        raise WorkspaceSnapshotError("Unexpected view_kind in readonly_source_view.json")
+    if (
+        record.get("run_id"),
+        record.get("task_id"),
+        record.get("attempt"),
+        record.get("view_path"),
+        record.get("view_id"),
+    ) != (run_dir.name, task_id, attempt, str(view), view.name):
+        raise WorkspaceSnapshotError("Stale read-only source view generation; re-prepare the task")
+    hashes = _readonly_hashes(view, source=False, max_files=record["max_files"], max_bytes=record["max_bytes"])
+    live = _readonly_hashes(source, source=True, max_files=record["max_files"], max_bytes=record["max_bytes"])
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    if hashes != live or hashes != record["file_hashes"] or digest != record["state_digest"]:
+        raise WorkspaceSnapshotError("Read-only source snapshot or live source tree changed; re-prepare the task")
+    return {
+        "worktree_path": str(view),
+        "view_kind": "readonly_source",
+        "view_id": view.name,
+        "state_digest": digest,
+        "source_tree_digest": str(record.get("source_tree_digest") or digest),
+        "review_binding_proof": str(record.get("review_binding_proof") or ""),
+    }
+
+
+def cleanup_readonly_source_view(task_dir: Path, view: Path) -> None:
+    """Safely remove a private `readonly-src-*` view and its manifest inside `task_dir`."""
+    try:
+        if (
+            view.parent.parent != task_dir
+            or not re.fullmatch(r"a[1-9][0-9]*", view.parent.name)
+            or not view.name.startswith("readonly-src-")
+            or any(is_reparse_or_symlink(p) for p in (task_dir, view.parent, view))
+        ):
+            return
+        if view.exists():
+            _remove_readonly_copy(view)
+        manifest = view.parent / "readonly_source_view.json"
+        if manifest.exists() and not is_reparse_or_symlink(manifest):
+            manifest.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def cleanup_workspace(ws: PreparedWorkspace) -> None:
     """Safely remove disposable worktrees or snapshots (never deletes a `direct` or live project root)."""
     if ws.mode == "direct" or _same_or_contains_root(ws.work_dir, ws.project_root):

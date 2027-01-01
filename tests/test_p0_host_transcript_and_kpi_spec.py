@@ -105,7 +105,8 @@ def test_oversized_transcript_line_skips_without_wedging(paths, ledger, monkeypa
     with path.open("ab") as stream:
         stream.write(b'{"type":"CHECKPOINT","step_index":99}')
     assert poll("conv") is None
-    assert get_run_checkpoint_epoch(paths, "r1") == 0
+    # While skipping an oversized (>chunk) line, poll status is `backlog` -> forces full text (-1).
+    assert get_run_checkpoint_epoch(paths, "r1") == -1
     with path.open("ab") as stream:
         stream.write(b'"}\n' + _line(5, "CHECKPOINT", output_tokens=2))
     assert "checkpoint step 5" in poll("conv")

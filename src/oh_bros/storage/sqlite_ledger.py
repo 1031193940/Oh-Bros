@@ -6185,6 +6185,16 @@ class Ledger:
                     f"Task '{result.task_id}' is in state '{task['state']}'; "
                     "report_submit requires a prepared or running native task."
                 )
+            brief_obj = _brief_from_json(task["brief_json"])
+            if (
+                brief_obj is not None
+                and getattr(brief_obj, "protocol_version", "") == "native_ack_v2"
+                and task["state"] == TaskState.PREPARED.value
+            ):
+                raise ConflictError(
+                    "native_ack_required: protocol_version=native_ack_v2 forbids direct submit from prepared; "
+                    "call oh_bros_native_ack first."
+                )
             run = conn.execute(
                 "SELECT status, intent_revision, last_stopping_intent_revision FROM runs WHERE run_id = ?",
                 (task["run_id"],),

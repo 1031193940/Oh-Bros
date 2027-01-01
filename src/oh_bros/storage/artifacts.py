@@ -62,16 +62,36 @@ _PRESERVED_REF_KEYS = (
 )
 
 
-_SENSITIVE_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal", ".db", ".db-wal", ".db-shm", ".db-journal")
+_SENSITIVE_SUFFIXES = (
+    ".sqlite",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite-journal",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".seal.json",
+)
 _SENSITIVE_NAMES = frozenset(
     {
         "ag_bridge.json",
+        "dispatch_journal.jsonl",
+        "dispatch_journal.lock",
+        "host_query_secret",
+        "host_query_secret.key",
+        "native_recovery.json",
+        "native_workspace.json",
         "oh_bros.db",
         "oh_bros.db-wal",
         "oh_bros.db-shm",
         "oh-bros.sqlite",
         "oh-bros.sqlite-wal",
         "oh-bros.sqlite-shm",
+        "query_auth.json",
+        "readonly_source_view.json",
+        "readonly_view.json",
+        "state.json",
         "dsh_overlay.yml",
         "dsh_probe_overlay.yml",
         "dsh_calibrate_overlay.yml",
@@ -81,7 +101,11 @@ _SENSITIVE_NAMES = frozenset(
 
 def is_sensitive_artifact(target: Path) -> bool:
     name = target.name.lower()
-    if name in _SENSITIVE_NAMES or name.startswith("ag_bridge.json.") or name.endswith(_SENSITIVE_SUFFIXES):
+    if (
+        name in _SENSITIVE_NAMES
+        or name.startswith(("ag_bridge.json.", "host_query_secret", "query_auth.", "state.json.", "dispatch_journal."))
+        or name.endswith(_SENSITIVE_SUFFIXES)
+    ):
         return True
     return "overlay" in name and name.endswith((".yml", ".yaml"))
 
@@ -551,3 +575,320 @@ def cap_mcp_json(
         if ok:
             return serialized
     return _dumps({"ok": payload.get("ok", True), "_truncated": True})
+
+
+NATIVE_CREDENTIAL_CORE_KEYS: tuple[str, ...] = (
+    "ok",
+    "error_code",
+    "run_id",
+    "task_id",
+    "executor",
+    "agent",
+    "state",
+    "revision",
+    "attempt",
+    "protocol_version",
+    "lease_token",
+    "expected_attempt",
+    "expected_revision",
+    "worktree_path",
+    "view_kind",
+    "view_id",
+    "state_digest",
+    "integration_seq",
+    "delivery_id",
+    "pack_sha256",
+    "reprepare_required",
+)
+
+_NATIVE_OPTIONAL_DROP_ORDER: tuple[str, ...] = (
+    "next_step",
+    "note",
+    "summary",
+    "message",
+    "reader_brief",
+    "digest",
+    "native_invocation_hint",
+    "tool_budget_source",
+    "provider_channel",
+    "tier",
+    "effort",
+    "model",
+    "family",
+    "blind_review_pack",
+    "arena_meta_ref",
+    "review_pack_mode",
+    "created",
+    "exec_command",
+)
+
+
+def _verify_native_core_roundtrip(serialized: str, original: dict[str, Any]) -> None:
+    parsed = json.loads(serialized)
+    if not isinstance(parsed, dict):
+        raise ValueError("native_credential_core_roundtrip_not_object")
+    for key in NATIVE_CREDENTIAL_CORE_KEYS:
+        if key not in original or original[key] is None:
+            continue
+        expected_val = original[key]
+        actual_val = parsed.get(key)
+        if type(actual_val) is not type(expected_val) or actual_val != expected_val:
+            raise ValueError(f"native_credential_core_mismatch:{key}")
+        if isinstance(expected_val, str) and isinstance(actual_val, str) and actual_val.encode("utf-8") != expected_val.encode("utf-8"):
+            raise ValueError(f"native_credential_core_bytes_mismatch:{key}")
+
+
+def cap_native_credential_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str:
+    """Losslessly serialize a Native ACK / prepare / re-grant payload within `max_bytes`.
+
+    Core credential and workspace-binding fields are NEVER truncated (`[:600]`) or dropped.
+    Only explanatory / auxiliary keys are trimmed or shed. Raises `ValueError` fail-closed
+    if even the mandatory core cannot fit within `max_bytes`.
+    """
+    sanitized = _sanitize_surrogates(payload)
+    if not isinstance(sanitized, dict):
+        raise ValueError("native_credential_payload_must_be_dict")
+    ok, serialized = _fits(sanitized, max_bytes)
+    if ok:
+        _verify_native_core_roundtrip(serialized, sanitized)
+        return serialized
+
+    trimmed = dict(sanitized)
+    trimmed["_truncated"] = True
+
+    # Phase 1: drop non-core keys that are neither core nor `error`.
+    core_set = set(NATIVE_CREDENTIAL_CORE_KEYS) | {"_truncated", "error"}
+    for key in list(trimmed.keys()):
+        if key not in core_set and key not in _NATIVE_OPTIONAL_DROP_ORDER:
+            trimmed.pop(key, None)
+            ok, serialized = _fits(trimmed, max_bytes)
+            if ok:
+                _verify_native_core_roundtrip(serialized, sanitized)
+                return serialized
+
+    # Phase 2: shed optional metadata in deterministic order.
+    for key in _NATIVE_OPTIONAL_DROP_ORDER:
+        if key in trimmed and key not in NATIVE_CREDENTIAL_CORE_KEYS:
+            trimmed.pop(key, None)
+            ok, serialized = _fits(trimmed, max_bytes)
+            if ok:
+                _verify_native_core_roundtrip(serialized, sanitized)
+                return serialized
+
+    # Phase 3: binary-search shrink `error` text (never touching `error_code` or core credentials).
+    if isinstance(trimmed.get("error"), str):
+        err_text = trimmed["error"]
+        lo, hi, best = 0, len(err_text), ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            trimmed["error"] = err_text[:mid]
+            if _fits(trimmed, max_bytes)[0]:
+                best = err_text[:mid]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best:
+            trimmed["error"] = best
+            ok, serialized = _fits(trimmed, max_bytes)
+            if ok:
+                _verify_native_core_roundtrip(serialized, sanitized)
+                return serialized
+        trimmed.pop("error", None)
+        ok, serialized = _fits(trimmed, max_bytes)
+        if ok:
+            _verify_native_core_roundtrip(serialized, sanitized)
+            return serialized
+
+    # Final check with strictly the lossless core (without even `_truncated` if that saves bytes).
+    core_only = {k: sanitized[k] for k in NATIVE_CREDENTIAL_CORE_KEYS if k in sanitized and sanitized[k] is not None}
+    ok, serialized = _fits(core_only, max_bytes)
+    if ok:
+        _verify_native_core_roundtrip(serialized, sanitized)
+        return serialized
+    raise ValueError(
+        f"native_credential_core_exceeds_cap: {len(serialized.encode('utf-8'))} > {max_bytes}"
+    )
+
+
+MARKDOWN_PROJECTION_MAX_SECTIONS = 64
+MARKDOWN_PROJECTION_MAX_INDEX_JSON_BYTES = 12_288
+
+
+def _format_markdown_section(title: str, body: str) -> str:
+    clean_title = re.sub(r"[\r\n]+", " ", title).strip() or "Section"
+    clean_body = body.rstrip("\r\n")
+    return f"## {clean_title}\n\n{clean_body}\n\n"
+
+
+def _estimate_index_json_bytes(path: Path, entries: list[dict[str, Any]], total_bytes: int) -> int:
+    payload = {
+        "ok": True,
+        "exists": True,
+        "path": str(path),
+        "view": "index",
+        "total_bytes": total_bytes,
+        "sha256": "0" * 64,
+        "total_sections": len(entries),
+        "sections": entries,
+    }
+    return _nbytes(_dumps(payload))
+
+
+def build_sharded_markdown_projection(
+    target_dir: Path,
+    stem: str,
+    sections: list[tuple[str, str]],
+    *,
+    max_sections_per_volume: int = MARKDOWN_PROJECTION_MAX_SECTIONS,
+    max_index_json_bytes: int = MARKDOWN_PROJECTION_MAX_INDEX_JSON_BYTES,
+) -> dict[str, Any]:
+    """Write Markdown projection volumes + `.manifest.json` obeying dual per-volume caps.
+
+    Every emitted volume satisfies BOTH:
+    - `<= max_sections_per_volume` (default 64) indexed sections, AND
+    - `index_artifact_file(vol)` serialized JSON `<= max_index_json_bytes` (default 12,288 B,
+      leaving comfortable headroom below `ARTIFACT_MAX_BYTES = 16,384 B`).
+    Directory / manifest index nodes respect the same dual cap with acyclic traversal.
+    """
+    if max_sections_per_volume < 1:
+        raise ValueError("max_sections_per_volume must be >= 1")
+    if max_index_json_bytes < 512:
+        raise ValueError("max_index_json_bytes must be >= 512")
+
+    out_dir = Path(target_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Partition sections into volumes respecting BOTH section-count and index-JSON-byte caps.
+    volumes_spec: list[list[tuple[str, str]]] = []
+    current_chunks: list[tuple[str, str]] = []
+    current_entries: list[dict[str, Any]] = []
+    current_offset = 0
+
+    def _probe_path(vol_idx: int) -> Path:
+        return out_dir / f"{stem}.part-{vol_idx:03d}.md"
+
+    for raw_title, raw_body in sections:
+        clean_title = re.sub(r"[\r\n]+", " ", raw_title).strip() or "Section"
+        # Ensure titles themselves stay bounded so even a single-section volume fits under cap.
+        safe_title = clean_title[:200]
+        rendered = _format_markdown_section(safe_title, raw_body)
+        chunk_bytes = len(rendered.encode("utf-8", errors="replace"))
+        vol_idx = len(volumes_spec) + 1
+        candidate_entry = {
+            "id": f"s{len(current_entries) + 1}",
+            "kind": "heading",
+            "level": 2,
+            "title": safe_title,
+            "start_offset": current_offset,
+            "end_offset": current_offset + chunk_bytes,
+            "bytes": chunk_bytes,
+        }
+        candidate_entries = [*current_entries, candidate_entry]
+        would_exceed_count = len(candidate_entries) > max_sections_per_volume
+        would_exceed_bytes = (
+            _estimate_index_json_bytes(_probe_path(vol_idx), candidate_entries, current_offset + chunk_bytes)
+            > max_index_json_bytes
+        )
+        if current_chunks and (would_exceed_count or would_exceed_bytes):
+            volumes_spec.append(current_chunks)
+            current_chunks = []
+            current_entries = []
+            current_offset = 0
+            vol_idx = len(volumes_spec) + 1
+            candidate_entry = {
+                "id": "s1",
+                "kind": "heading",
+                "level": 2,
+                "title": safe_title,
+                "start_offset": 0,
+                "end_offset": chunk_bytes,
+                "bytes": chunk_bytes,
+            }
+        # If even one section title exceeds index json cap (e.g. very long path), shorten title safely.
+        while (
+            len(safe_title) > 16
+            and _estimate_index_json_bytes(_probe_path(vol_idx), [candidate_entry], current_offset + chunk_bytes)
+            > max_index_json_bytes
+        ):
+            safe_title = safe_title[: max(16, len(safe_title) // 2)]
+            rendered = _format_markdown_section(safe_title, raw_body)
+            chunk_bytes = len(rendered.encode("utf-8", errors="replace"))
+            candidate_entry = {
+                "id": f"s{len(current_entries) + 1}",
+                "kind": "heading",
+                "level": 2,
+                "title": safe_title,
+                "start_offset": current_offset,
+                "end_offset": current_offset + chunk_bytes,
+                "bytes": chunk_bytes,
+            }
+        current_chunks.append((safe_title, raw_body))
+        current_entries.append(candidate_entry)
+        current_offset += chunk_bytes
+
+    if current_chunks or not volumes_spec:
+        volumes_spec.append(current_chunks)
+
+    single = len(volumes_spec) == 1
+    volumes_meta: list[dict[str, Any]] = []
+    for idx, vol_sections in enumerate(volumes_spec, start=1):
+        vol_path = out_dir / (f"{stem}.md" if single else f"{stem}.part-{idx:03d}.md")
+        body = "".join(_format_markdown_section(t, b) for t, b in vol_sections)
+        if not body:
+            body = "## Empty\n\n(no sections)\n"
+        write_text_atomic(vol_path, body)
+        idx_info = index_artifact_file(vol_path, max_json_bytes=max_index_json_bytes)
+        volumes_meta.append(
+            {
+                "volume": idx,
+                "path": str(vol_path),
+                "sha256": str(idx_info.get("sha256") or ""),
+                "total_bytes": int(idx_info.get("total_bytes") or 0),
+                "total_sections": int(idx_info.get("total_sections") or 0),
+                "index_json_bytes": _nbytes(_dumps({"ok": True, **idx_info})),
+                "sections_truncated": bool(idx_info.get("sections_truncated")),
+            }
+        )
+
+    # Emit acyclic directory tree nodes when volume count or manifest size exceeds dual caps.
+    directory_nodes: list[dict[str, Any]] = []
+    if len(volumes_meta) > max_sections_per_volume or _nbytes(_dumps({"volumes": volumes_meta})) > max_index_json_bytes:
+        node_idx = 0
+        bucket: list[dict[str, Any]] = []
+        for vm in volumes_meta:
+            candidate = [*bucket, vm]
+            if bucket and (
+                len(candidate) > max_sections_per_volume
+                or _nbytes(_dumps({"volumes": candidate})) > max_index_json_bytes
+            ):
+                node_idx += 1
+                node_path = out_dir / f"{stem}.dir-{node_idx:03d}.json"
+                node_payload = {"node": node_idx, "acyclic": True, "volumes": bucket}
+                write_text_atomic(node_path, json.dumps(node_payload, ensure_ascii=False, indent=2) + "\n")
+                directory_nodes.append(
+                    {"node": node_idx, "path": str(node_path), "volume_count": len(bucket)}
+                )
+                bucket = [vm]
+            else:
+                bucket = candidate
+        if bucket:
+            node_idx += 1
+            node_path = out_dir / f"{stem}.dir-{node_idx:03d}.json"
+            node_payload = {"node": node_idx, "acyclic": True, "volumes": bucket}
+            write_text_atomic(node_path, json.dumps(node_payload, ensure_ascii=False, indent=2) + "\n")
+            directory_nodes.append({"node": node_idx, "path": str(node_path), "volume_count": len(bucket)})
+
+    manifest: dict[str, Any] = {
+        "format": "markdown_projection_v1",
+        "stem": stem,
+        "max_sections_per_volume": max_sections_per_volume,
+        "max_index_json_bytes": max_index_json_bytes,
+        "volume_count": len(volumes_meta),
+        "acyclic": True,
+        "volumes": volumes_meta if not directory_nodes else [],
+        "directory_nodes": directory_nodes,
+    }
+    manifest_path = out_dir / f"{stem}.manifest.json"
+    write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    manifest["manifest_path"] = str(manifest_path)
+    return manifest

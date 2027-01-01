@@ -148,7 +148,8 @@ def test_cursor_and_corruption(paths: OhBrosPaths) -> None:
     for prefix in ("conv", "run"):
         (directory / f"{prefix}-{key}.json").write_text("{", encoding="utf-8")
     assert load_conversation_cursor(paths, identifier) == {}
-    assert get_run_checkpoint_epoch(paths, identifier) == 0
+    # Corrupt run checkpoint state MUST force full text (`-1`), never fold to epoch 0 (Phase 1 R2-05).
+    assert get_run_checkpoint_epoch(paths, identifier) == -1
     assert get_host_projection_bytes(paths, identifier) == {}
 
 

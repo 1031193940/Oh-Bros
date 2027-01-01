@@ -326,6 +326,12 @@ def _replay_dispatch_receipt(
     if (existing["agent_id"].startswith("native:") and existing["state"] in ("prepared", "running")
             and bound_run and stored.access == AccessMode.READ_ONLY):
         try:
+            from oh_bros.native_verify import finalize_pending_native_recovery
+
+            if existing["state"] == "prepared":
+                existing = finalize_pending_native_recovery(
+                    existing, bound_run, stored, ledger=ledger, paths=paths
+                )
             existing.update(verify_native_read_workspace(
                 existing, bound_run, stored, ledger=ledger, paths=paths, arena_meta=arena_meta,
             ))
@@ -2197,6 +2203,31 @@ def prepare_dag_operation(
         if module["access"] == AccessMode.WRITE and _has_invalid_write_scope(module["write_scope"]):
             return _err(f"prepare_dag_failed: invalid_write_scope: {sid}")
     specs = ({stage["slice_id"]: stage} if stage else {}) | modules
+    # Pre-creation aggregate credential-core budget preflight (R2-02 / S2-14): fail with ZERO
+    # created tasks if the aggregate credential core for this DAG would exceed the 4 KiB cap.
+    from oh_bros.storage.artifacts import MCP_MAX_BYTES
+
+    est_plan_ref = str(paths.runs_dir / run_id / "dag_plan.json")
+    est_tasks = [
+        {
+            "slice_id": sid,
+            "task_id": "t-0000000000",
+            "lease_token": "x" * 43,
+            "expected_attempt": 1,
+            "expected_revision": 1,
+        }
+        for sid in slice_order
+    ]
+    est_envelope = {
+        "ok": True,
+        "run_id": run_id,
+        "plan_ref": est_plan_ref,
+        "tasks": est_tasks,
+    }
+    if len(json.dumps(est_envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MCP_MAX_BYTES:
+        return _err(
+            "prepare_dag_failed: native_credential_budget_exceeded: aggregate credential core exceeds 4 KiB; split DAG into smaller batches"
+        )
     created: list[str] = []
     budget_defaults = dag_defaults or {}
     task_map: dict[str, str] = {}

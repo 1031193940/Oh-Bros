@@ -26,6 +26,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from oh_bros.contracts import AccessMode
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths, resolve_worktree_root
@@ -290,6 +291,50 @@ def _resolve_git_dirs(project_root: Path) -> tuple[Path | None, Path | None]:
         return None, None
 
 
+STOP_DISPATCH_CONTROL_NAME = "stop_dispatch.json"
+_STOP_DISPATCH_LABEL = f"oh_bros:{STOP_DISPATCH_CONTROL_NAME}"
+
+
+def read_stop_dispatch_record(paths: OhBrosPaths | None = None) -> dict[str, Any] | None:
+    import json
+
+    resolved = paths or resolve_paths()
+    path = resolved.data_dir / STOP_DISPATCH_CONTROL_NAME
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def is_authorized_stop_dispatch_transition(
+    before_record: dict[str, Any] | None,
+    after_record: dict[str, Any] | None,
+) -> bool:
+    """Return True ONLY for host-authorized monotonic de-escalation (never deletion/tamper/re-enable).
+
+    Authorized monotonic de-escalation:
+    - `after_record` exists (deletion is NEVER authorized),
+    - `after_record.get("authorized_by") == "host"` and `after_record.get("active") is False`
+      (re-enabling `active=True` is NEVER authorized),
+    - `after_record.get("revoked") is True`, and
+    - `after_record.get("auth_seq")` is strictly greater than `before_record.get("auth_seq", 0)`.
+    """
+    if after_record is None:
+        return False
+    if after_record.get("authorized_by") != "host":
+        return False
+    if after_record.get("active") is not False or after_record.get("revoked") is not True:
+        return False
+    prev_seq = before_record.get("auth_seq", 0) if isinstance(before_record, dict) else 0
+    next_seq = after_record.get("auth_seq")
+    if type(prev_seq) is not int or type(next_seq) is not int:
+        return False
+    return next_seq > prev_seq
+
+
 def snapshot_critical_host_metadata(*, project_root: Path, paths: OhBrosPaths | None = None) -> dict[str, str]:
     """SHA-256 every host-level file an unconfined worker could abuse. Missing files are skipped cleanly.
 
@@ -305,6 +350,7 @@ def snapshot_critical_host_metadata(*, project_root: Path, paths: OhBrosPaths | 
 
     for name in ("machine.yaml", "preferences.yaml", "custom_agents.yaml"):
         _add(f"oh_bros:{name}", paths.config_dir / name)
+    _add(_STOP_DISPATCH_LABEL, paths.data_dir / STOP_DISPATCH_CONTROL_NAME)
     _add("oh_bros:hooks.json", paths.global_plugin_dir / "hooks.json")
 
     git_dir, common_dir = _resolve_git_dirs(project_root)
@@ -327,22 +373,40 @@ def snapshot_critical_host_metadata(*, project_root: Path, paths: OhBrosPaths | 
     return snapshot
 
 
-def diff_critical_host_metadata(before: dict[str, str], after: dict[str, str]) -> list[str]:
-    """Sorted labels that were added, modified, or deleted between two snapshots."""
+def diff_critical_host_metadata(
+    before: dict[str, str],
+    after: dict[str, str],
+    *,
+    before_stop_record: dict[str, Any] | None = None,
+    after_stop_record: dict[str, Any] | None = None,
+) -> list[str]:
+    """Sorted labels that were added, modified, or deleted between two snapshots.
+
+    An authorized monotonic stop-dispatch de-escalation is exempted only when verified via
+    `before_stop_record`/`after_stop_record`; deletion, tampering, or re-enable still flags.
+    """
     before = before or {}
     after = after or {}
-    return sorted(label for label in set(before) | set(after) if before.get(label) != after.get(label))
+    changed = [label for label in set(before) | set(after) if before.get(label) != after.get(label)]
+    if _STOP_DISPATCH_LABEL in changed and is_authorized_stop_dispatch_transition(
+        before_stop_record, after_stop_record
+    ):
+        changed.remove(_STOP_DISPATCH_LABEL)
+    return sorted(changed)
 
 
 __all__ = [
     "SANDBOX_ERROR_PATTERNS",
     "SANDBOX_NATIVE",
     "SANDBOX_WORKTREE_UNCONFINED",
+    "STOP_DISPATCH_CONTROL_NAME",
     "VALID_SANDBOX_MODES",
     "agent_has_vendor_os_sandbox",
     "detect_sandbox_error_signature",
     "diff_critical_host_metadata",
     "get_configured_agent_sandbox_mode",
+    "is_authorized_stop_dispatch_transition",
+    "read_stop_dispatch_record",
     "resolve_sandbox_mode",
     "snapshot_critical_host_metadata",
     "verify_isolated_worktree_cwd",

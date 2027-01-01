@@ -46,6 +46,77 @@ _ALLOWED_EXEC_RE = re.compile(
 
 _TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE | re.ASCII)
 _TASK_ID_RE = re.compile(r"t-[a-f0-9]{10}", re.IGNORECASE | re.ASCII)
+_RAW_TASK_PREFIX_RE = re.compile(r"\[oh-bros\s+task=", re.IGNORECASE | re.ASCII)
+
+
+def _scan_prompt_managed_tokens(prompt: str) -> tuple[bool, list[str], str | None]:
+    """Raw-text-first scanner for `[oh-bros task=t-xxxxxxxxxx]` tokens (R2-02 / S2-07).
+
+    Returns `(has_raw_token, valid_header_tids, violation_reason)`:
+    - If NO `_TASK_TOKEN_RE` or `[oh-bros task=` appears anywhere in raw text -> `(False, [], None)`.
+    - Once ANY token/prefix appears in raw text, fail-open is FORBIDDEN:
+      * tokens inside fenced code blocks or unclosed fences -> violation;
+      * malformed/unclosed `[oh-bros task=...` prefix -> violation;
+      * conflicting duplicate task IDs in one prompt -> violation;
+      * token placed outside the leading control header -> violation.
+    """
+    if not _TASK_TOKEN_RE.search(prompt) and not _RAW_TASK_PREFIX_RE.search(prompt):
+        return False, [], None
+
+    fence: str | None = None
+    header_open = True
+    header_tids: list[str] = []
+    all_tids: list[str] = []
+    in_fence_token = False
+    outside_header_token = False
+
+    for raw_line in prompt.splitlines():
+        stripped = raw_line.strip()
+        fence_match = re.match(r"(`{3,}|~{3,})(.*)$", stripped)
+        if fence_match:
+            delim, rest = fence_match.groups()
+            if fence is None:
+                fence = delim[0] * len(delim)
+            elif delim[0] == fence[0] and len(delim) >= len(fence) and not rest.strip():
+                fence = None
+            header_open = False
+            continue
+
+        line_has_prefix = bool(_RAW_TASK_PREFIX_RE.search(raw_line))
+        line_tids = [m.lower() for m in _TASK_TOKEN_RE.findall(raw_line)]
+        if fence is not None:
+            if line_has_prefix or line_tids:
+                in_fence_token = True
+            continue
+
+        if line_has_prefix and len(line_tids) < len(_RAW_TASK_PREFIX_RE.findall(raw_line)):
+            return True, [], "Malformed or unclosed `[oh-bros task=...]` token in prompt."
+
+        if line_tids:
+            all_tids.extend(line_tids)
+            if header_open:
+                header_tids.extend(line_tids)
+            else:
+                outside_header_token = True
+
+        if stripped:
+            if stripped.startswith("[Oh-Bros Worktree Boundary]"):
+                continue
+            if line_tids and header_open:
+                header_open = False
+                continue
+            header_open = False
+
+    if in_fence_token:
+        return True, [], "Managed `[oh-bros task=...]` token appeared inside a fenced code block."
+    if fence is not None:
+        return True, [], "Unclosed fenced code block alongside managed `[oh-bros task=...]` token."
+    unique_all = list(dict.fromkeys(all_tids))
+    if len(unique_all) > 1:
+        return True, [], f"Conflicting managed task tokens in one prompt: {unique_all}."
+    if outside_header_token or not header_tids:
+        return True, [], "Managed `[oh-bros task=...]` token must appear in the leading control header."
+    return True, list(dict.fromkeys(header_tids)), None
 _SAFE_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE | re.ASCII)
@@ -129,6 +200,7 @@ _LINE_COUNT_SCAN_CAP = 1_048_576
 _RO_SQLITE_TIMEOUT_S = 0.25
 _TRANSCRIPT_POLL_CHUNK_BYTES = 4 * 1024 * 1024
 _TRANSCRIPT_POLL_SKIP_LIMIT_BYTES = 64 * 1024 * 1024
+_TRANSCRIPT_POLL_LOCK_BUDGET_S = 1.0
 
 
 def _utc_now_iso() -> str:
@@ -3669,7 +3741,7 @@ def _check_readonly_dispatch(
     row: dict[str, Any], *, args: dict[str, Any], target: dict[str, Any], prompt: str, runs_dir: Path,
 ) -> str | None:
     from oh_bros.quality.arena_delivery import read_workspace_record, verify_arena_view
-    from oh_bros.workspace.isolation import verify_readonly_integration_view
+    from oh_bros.workspace.isolation import verify_readonly_integration_view, verify_readonly_source_view
 
     work = str(row.get("worktree_path") or "")
     if not work:
@@ -3693,6 +3765,18 @@ def _check_readonly_dispatch(
         record = read_workspace_record(run_dir, meta)
         if record.get("view_kind") == "arena" or row.get("arena_review"):
             binding = verify_arena_view(run_dir=run_dir, task_id=row["task_id"], attempt=attempt, view=Path(work))
+        elif record.get("view_kind") == "readonly_source" or Path(work).name.startswith("readonly-src-"):
+            source_dir = Path(row["project_root"])
+            if row.get("integration_worktree") and row.get("is_integration_review"):
+                source_dir = Path(str(row["integration_worktree"]))
+            binding = verify_readonly_source_view(
+                run_dir=run_dir,
+                task_id=row["task_id"],
+                attempt=attempt,
+                project_root=Path(row["project_root"]),
+                source=source_dir,
+                view=Path(work),
+            )
         else:
             binding = verify_readonly_integration_view(
                 run_dir=run_dir, task_id=row["task_id"], attempt=attempt, project_root=Path(row["project_root"]),
@@ -3707,6 +3791,7 @@ def _check_readonly_dispatch(
 
 def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     targets: list[tuple[int | None, str, list[str]]] = []
+    violation_decision = "deny" if _scope.get().card else "ask"
     subagents = args.get("Subagents")
     if isinstance(subagents, list):
         for idx, item in enumerate(subagents):
@@ -3714,13 +3799,17 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
                 continue
             prompt = item.get("Prompt")
             if isinstance(prompt, str):
-                tids = [m.lower() for m in _TASK_TOKEN_RE.findall(prompt)]
-                if tids:
+                has_raw, tids, violation = _scan_prompt_managed_tokens(prompt)
+                if violation is not None:
+                    return {"decision": violation_decision, "reason": violation}
+                if has_raw and tids:
                     targets.append((idx, prompt, tids))
     elif isinstance(args.get("Prompt"), str):
         prompt = args["Prompt"]
-        tids = [m.lower() for m in _TASK_TOKEN_RE.findall(prompt)]
-        if tids:
+        has_raw, tids, violation = _scan_prompt_managed_tokens(prompt)
+        if violation is not None:
+            return {"decision": violation_decision, "reason": violation}
+        if has_raw and tids:
             targets.append((None, prompt, tids))
 
     # Unmanaged subagent invocations (ordinary research/browser/etc.) fail open.
@@ -3767,6 +3856,11 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
                 if info.get("brief_json"):
                     with suppress(TypeError, ValueError):
                         data = json.loads(info["brief_json"])
+                        if isinstance(data, dict):
+                            info["protocol_version"] = str(data.get("protocol_version") or "")
+                            info["is_integration_review"] = (
+                                data.get("role") == "verify_review" and data.get("review_target") == "integration"
+                            )
                         info["arena_review"] = (
                             isinstance(data, dict) and data.get("role") == "verify_review" and not data.get("files")
                             and str(data.get("review_target")).startswith("competing_group:")
@@ -3821,6 +3915,14 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
                 return {
                     "decision": "deny",
                     "reason": f"Task `{tid}` is in state `{state}` and cannot be dispatched via `invoke_subagent`.",
+                }
+            if row.get("protocol_version") == "native_ack_v2" and state == "prepared":
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Task `{tid}` uses protocol_version=native_ack_v2 and must call `oh_bros_native_ack` "
+                        "before `invoke_subagent` dispatch."
+                    ),
                 }
             if workspace_root is not None:
                 raw_norm = row.get("norm_project_root")
@@ -3884,17 +3986,17 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
 
 
 def _invoke_subagent_requests_managed_task(args: dict[str, Any]) -> bool:
-    """True when `invoke_subagent` args carry `[oh-bros task=t-...]` (managed dispatch)."""
+    """True when `invoke_subagent` args carry any raw `[oh-bros task=...` marker (managed dispatch)."""
     subagents = args.get("Subagents")
     if isinstance(subagents, list):
         return any(
             isinstance(item, dict)
             and isinstance(item.get("Prompt"), str)
-            and bool(_TASK_TOKEN_RE.search(item["Prompt"]))
+            and _scan_prompt_managed_tokens(item["Prompt"])[0]
             for item in subagents
         )
     prompt = args.get("Prompt")
-    return isinstance(prompt, str) and bool(_TASK_TOKEN_RE.search(prompt))
+    return isinstance(prompt, str) and _scan_prompt_managed_tokens(prompt)[0]
 
 
 def _live_ledger_task_workspace(
@@ -4261,18 +4363,18 @@ def _payload_task_id(payload: dict[str, Any]) -> str | None:
         raw = payload.get(key)
         if not isinstance(raw, str):
             continue
-        token = _TASK_TOKEN_RE.search(raw)
-        if token is not None:
-            return token.group(1).lower()
+        has_raw, tids, violation = _scan_prompt_managed_tokens(raw)
+        if has_raw:
+            return tids[0] if (violation is None and tids) else None
         direct = _TASK_ID_RE.fullmatch(raw.strip())
         if direct is not None:
             return direct.group(0).lower()
     for key in ("prompt", "userPrompt", "initialPrompt", "message"):
         raw = payload.get(key)
         if isinstance(raw, str):
-            token = _TASK_TOKEN_RE.search(raw)
-            if token is not None:
-                return token.group(1).lower()
+            has_raw, tids, violation = _scan_prompt_managed_tokens(raw)
+            if has_raw:
+                return tids[0] if (violation is None and tids) else None
     return None
 
 
@@ -4300,12 +4402,15 @@ def _active_native_review_tasks(
             conditions.append("tasks.task_id = ?")
             parameters.append(task_id)
         where, params = _run_filter(conn, workspace_root, purpose="bind")
-        if (workspace_root and not _scope.get().card and Path(workspace_root).name.startswith("arena-view-")
+        if (workspace_root and not _scope.get().card
+                and (Path(workspace_root).name.startswith("arena-view-") or Path(workspace_root).name.startswith("readonly-src-"))
                 and {"worktree_path", "brief_json"} <= task_cols):
-            # A judge may report its private cwd as the workspace root. Retain the
+            # A judge/reviewer may report its private cwd as the workspace root. Retain the
             # owner predicate and require this exact task view instead of the project.
             where, params = _run_filter(conn, None, purpose="bind", exact=True)
-            conditions.extend(["normalize_root(COALESCE(tasks.worktree_path,'')) = ?", "review_target LIKE 'competing_group:%'"])
+            conditions.append("normalize_root(COALESCE(tasks.worktree_path,'')) = ?")
+            if Path(workspace_root).name.startswith("arena-view-"):
+                conditions.append("review_target LIKE 'competing_group:%'")
             parameters.append(workspace_root)
         conditions.append(where)
         parameters.extend(params)
@@ -4633,17 +4738,28 @@ def _resolve_host_billing_target(
 def _poll_host_transcript(
     paths: OhBrosPaths, *, conversation_id: str, transcript_path: str | Path,
     bound_run_ids: Sequence[str], ledger: Any = None, allow_inject: bool = False,
+    lock_budget_s: float = _TRANSCRIPT_POLL_LOCK_BUDGET_S,
 ) -> str | None:
-    """Consume complete JSONL records only. Persist counters and digests, never transcript text."""
+    """Consume complete JSONL records only. Persist counters and digests, never transcript text.
+
+    Bounded by a single monotonic deadline (`<= 1.0s` default lock wait). Marks bound runs
+    `pending` before reading, marks `backlog` when unread data exceeds 4 MiB or skips an
+    overlong line, and retains the ENTIRE old cursor if any run invalidation fails.
+    """
     if not conversation_id.strip() or not transcript_path or not _host_transcript_polling_enabled(paths):
         return None
     from oh_bros.host_usage import (
         _check_usage_lifecycle, antigravity_host_call_id, build_antigravity_host_usage_event, transcript_reasoning,
     )
     from oh_bros.storage.host_context import (
-        load_conversation_cursor, record_checkpoint_invalidation, record_host_projection_bytes, save_conversation_cursor,
+        load_conversation_cursor,
+        mark_runs_poll_status,
+        record_checkpoint_invalidation,
+        record_host_projection_bytes,
+        save_conversation_cursor,
     )
 
+    deadline = time.monotonic() + min(max(0.05, float(lock_budget_s)), _TRANSCRIPT_POLL_LOCK_BUDGET_S)
     path = Path(transcript_path)
     try:
         if _is_symlink_or_reparse(path) or not path.is_file():
@@ -4673,6 +4789,11 @@ def _poll_host_transcript(
                 if info.st_size == offset and not (
                     allow_inject and bound_run_ids and checkpoint >= 0 and checkpoint > injected
                 ):
+                    return None
+            unread_bytes = max(0, info.st_size - offset)
+            # Persist `pending` BEFORE parsing unread bytes so a mid-poll kill forces full text.
+            if bound_run_ids and (unread_bytes > 0 or rotated):
+                if not mark_runs_poll_status(paths, bound_run_ids, "pending", deadline_monotonic=deadline):
                     return None
             scan_budget = _TRANSCRIPT_POLL_SKIP_LIMIT_BYTES
             chunk = b""
@@ -4706,7 +4827,7 @@ def _poll_host_transcript(
     except (OSError, ValueError, RuntimeError):
         return None
 
-    retry_from: tuple[int, int] | None = None
+    retry_from: tuple[int, int, int, int] | None = None
     write_usage = None
     usage_v2 = None
     complete_bytes = 0
@@ -4724,6 +4845,7 @@ def _poll_host_transcript(
         step = _int_field(event.get("step_index"), -1)
         if step < 0:
             continue
+        step_before = last_step
         last_step = max(last_step, step)
         event_type = event.get("type")
         if event_type not in ("PLANNER_RESPONSE", "CHECKPOINT"):
@@ -4780,8 +4902,8 @@ def _poll_host_transcript(
                                 reasoning_output_tokens=transcript_reasoning(event.get("thinking_tokens"), outputs),
                             ))
             except sqlite3.OperationalError:
-                # Don't wait for a busy ledger on every row. Retry from this line with its original input baseline.
-                retry_from = (complete_bytes - len(line), last_input)
+                # Don't wait for a busy ledger on every row. Retry from this line with its original cursor baseline.
+                retry_from = (complete_bytes - len(line), last_input, step_before, checkpoint)
             except Exception:
                 # Telemetry failure must not prevent checkpoint recovery.
                 pass
@@ -4799,7 +4921,13 @@ def _poll_host_transcript(
 
     message = None
     if bound_run_ids and checkpoint > previous_checkpoint:
-        record_checkpoint_invalidation(paths, conversation_id, checkpoint, bound_run_ids)
+        invalidation_ok = record_checkpoint_invalidation(
+            paths, conversation_id, checkpoint, bound_run_ids, deadline_monotonic=deadline
+        )
+        if not invalidation_ok:
+            # Any single run failure MUST retain the ENTIRE old conversation cursor untouched
+            # (never advancing offset, last_step_index, last_checkpoint_step, or injected step).
+            return None
     if not bound_run_ids:
         injected = max(injected, checkpoint)
     elif allow_inject and checkpoint >= 0 and checkpoint > injected:
@@ -4809,13 +4937,30 @@ def _poll_host_transcript(
             paths, bound_run_ids[0], channel="hook_inject", byte_count=len(message.encode("utf-8")),
         )
     if retry_from is not None:
-        complete_bytes, last_input = retry_from
-    save_conversation_cursor(paths, conversation_id, {
-        "path_sha256": path_sha256, "file_ino": info.st_ino, "file_size": info.st_size,
-        "byte_offset": offset + complete_bytes, "last_step_index": last_step, "last_checkpoint_step": checkpoint,
-        "last_injected_checkpoint_step": injected, "last_input_total": last_input,
-        **({"skipping_oversized_line": True} if skipping else {}),
-    })
+        complete_bytes, last_input, last_step, checkpoint = retry_from
+    final_offset = offset + complete_bytes
+    still_behind = skipping or (info.st_size - final_offset > _TRANSCRIPT_POLL_CHUNK_BYTES) or retry_from is not None
+    if bound_run_ids:
+        target_status = "backlog" if still_behind else "ok"
+        if not mark_runs_poll_status(paths, bound_run_ids, target_status, deadline_monotonic=deadline):
+            return None
+    save_conversation_cursor(
+        paths,
+        conversation_id,
+        {
+            "path_sha256": path_sha256,
+            "file_ino": info.st_ino,
+            "file_size": info.st_size,
+            "byte_offset": final_offset,
+            "last_step_index": last_step,
+            "last_checkpoint_step": checkpoint,
+            "last_injected_checkpoint_step": injected,
+            "last_input_total": last_input,
+            **({"skipping_oversized_line": True} if skipping else {}),
+            **({"poll_status": "backlog"} if still_behind else {}),
+        },
+        deadline_monotonic=deadline,
+    )
     return message
 
 
@@ -5288,9 +5433,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                         }
                     )
 
-            anchor = _poll_hook_transcript(paths, payload, state, allow_inject=True)
-            if anchor:
-                steps.append({"systemMessage": {"systemMessage": anchor}})
+            poll_state_snapshot = dict(state)
             if not has_token:
                 with suppress(OSError, ValueError, sqlite3.Error):
                     bound_run_ids = _bound_run_ids(paths.db_path, state.get("workspace_root"))
@@ -5314,6 +5457,11 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     changed |= hint_changed
             if changed:
                 _write_session(session_path, state)
+
+        # Transcript poll runs strictly OUT of `_session_lock` under `<= 1.0s` monotonic budget.
+        anchor = _poll_hook_transcript(paths, payload, poll_state_snapshot, allow_inject=True)
+        if anchor:
+            steps.append({"systemMessage": {"systemMessage": anchor}})
 
         if steps:
             return {"injectSteps": steps}
@@ -6527,7 +6675,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 _write_session(session_path, state)
                 return {"decision": "allow"}
 
-            _poll_hook_transcript(paths, payload, state, allow_inject=False)
+            stop_poll_state_snapshot = dict(state)
             turn_started_at = state.get("turn_started_at")
             if not isinstance(turn_started_at, str) or not turn_started_at:
                 turn_started_at = state["started_at"]
@@ -6563,8 +6711,9 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 else turn_started_at
             )
 
-        # Phase 2: Out of lock — ALWAYS union session core_files with git-truth dirty/untracked core files
+        # Phase 2: Out of lock — transcript poll + union session core_files with git-truth dirty/untracked core files
         # (mixed tool+shell edits & post-review shell writes), track content fingerprints, then count lines + verify review.
+        _poll_hook_transcript(paths, payload, stop_poll_state_snapshot, allow_inject=False)
         scope = _scope.get()
         workspace_clocks = None
         if scope.card:

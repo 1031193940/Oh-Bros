@@ -8,7 +8,9 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -23,6 +25,9 @@ _CHANNELS = ("status", "artifact", "hook_inject")
 INTENT_ACTIONS = ("add", "supersede", "tighten", "relax")
 SUBSTANTIAL_INTENT_ACTIONS = frozenset(INTENT_ACTIONS)
 STOPPING_INTENT_ACTIONS = frozenset({"supersede", "tighten"})
+FORCE_FULL_CHECKPOINT_EPOCH = -1
+_POLL_STATUS_VALUES = frozenset({"ok", "pending", "backlog"})
+_HOST_CONTEXT_LOCK_DEFAULT_TIMEOUT_S = 1.0
 
 
 def host_context_dir(paths: OhBrosPaths) -> Path:
@@ -172,20 +177,101 @@ def append_intent_log_entry(run_dir: Path, entry: Mapping[str, Any]) -> Path:
     return path
 
 
+@contextmanager
+def _host_context_lock(path: Path, *, deadline_monotonic: float | None = None) -> Iterator[None]:
+    """Cross-process blocking mutex for host_context cursor/run state bounded by a monotonic deadline."""
+    if _is_link(path.parent):
+        raise OSError(f"Refusing to lock linked host_context dir: {path.parent}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".lock")
+    if _is_link(lock_path):
+        raise OSError(f"Refusing to open linked host_context lock: {lock_path}")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "r+b") as lock_file:
+            fd = -1
+            if sys.platform == "win32":
+                import msvcrt
+
+                lock_file.seek(0)
+                if lock_file.read(1) == b"":
+                    lock_file.write(b"\x00")
+                    lock_file.flush()
+
+                def _try_lock() -> None:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+
+                def _unlock() -> None:
+                    try:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+
+                def _try_lock() -> None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def _unlock() -> None:
+                    try:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+
+            limit = (
+                deadline_monotonic
+                if deadline_monotonic is not None
+                else time.monotonic() + _HOST_CONTEXT_LOCK_DEFAULT_TIMEOUT_S
+            )
+            while True:
+                try:
+                    _try_lock()
+                    break
+                except OSError:
+                    if time.monotonic() >= limit:
+                        raise TimeoutError(f"host_context lock deadline exceeded: {lock_path}")
+                    time.sleep(0.005)
+            try:
+                yield
+            finally:
+                _unlock()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_strict(path: Path) -> tuple[dict[str, Any], bool]:
+    """Return `(state, is_corrupt)`. Missing file is `( {}, False )`; link/invalid JSON is `( {}, True )`."""
+    try:
+        if _is_link(path.parent) or _is_link(path):
+            return {}, True
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, False
+    except OSError:
+        return {}, True
+    try:
+        data = json.loads(raw)
+        return (data, False) if isinstance(data, dict) else ({}, True)
+    except (ValueError, RecursionError):
+        return {}, True
+
+
 def _read(path: Path) -> dict[str, Any]:
-    try:
-        if _is_link(path.parent) or _is_link(path):
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, RecursionError):
-        return {}
+    data, _ = _read_strict(path)
+    return data
 
 
-def _write(path: Path, state: dict[str, Any]) -> None:
+def _write(path: Path, state: dict[str, Any]) -> bool:
     try:
         if _is_link(path.parent) or _is_link(path):
-            return
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(dir=path.parent)
         try:
@@ -193,10 +279,11 @@ def _write(path: Path, state: dict[str, Any]) -> None:
                 json.dump(state, stream, allow_nan=False)
                 stream.write("\n")
             os.replace(temporary, path)
+            return True
         finally:
             Path(temporary).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError, RecursionError):
-        pass
+        return False
 
 
 def _cursor_metadata(state: dict[str, Any]) -> dict[str, Any]:
@@ -206,6 +293,8 @@ def _cursor_metadata(state: dict[str, Any]) -> dict[str, Any]:
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}", name):
             continue
         if value is None or isinstance(value, (int, float)):
+            metadata[name] = value
+        elif name == "poll_status" and isinstance(value, str) and value in _POLL_STATUS_VALUES:
             metadata[name] = value
         elif name.endswith(("hash", "sha256", "digest", "fingerprint")):
             if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{1,64}", value):
@@ -217,8 +306,19 @@ def load_conversation_cursor(paths: OhBrosPaths, conversation_id: str) -> dict[s
     return _cursor_metadata(_read(host_context_dir(paths) / f"conv-{_key(conversation_id)}.json"))
 
 
-def save_conversation_cursor(paths: OhBrosPaths, conversation_id: str, state: dict[str, Any]) -> None:
-    _write(host_context_dir(paths) / f"conv-{_key(conversation_id)}.json", _cursor_metadata(state))
+def save_conversation_cursor(
+    paths: OhBrosPaths,
+    conversation_id: str,
+    state: dict[str, Any],
+    *,
+    deadline_monotonic: float | None = None,
+) -> bool:
+    target = host_context_dir(paths) / f"conv-{_key(conversation_id)}.json"
+    try:
+        with _host_context_lock(target, deadline_monotonic=deadline_monotonic):
+            return _write(target, _cursor_metadata(state))
+    except (OSError, TimeoutError):
+        return False
 
 
 def _run_path(paths: OhBrosPaths, run_id: str) -> Path:
@@ -231,39 +331,101 @@ def _epoch(state: dict[str, Any]) -> int:
 
 
 def get_run_checkpoint_epoch(paths: OhBrosPaths, run_id: str) -> int:
-    return _epoch(_read(_run_path(paths, run_id))) if run_id.strip() else 0
+    """Return current checkpoint epoch (`>= 0`), or `FORCE_FULL_CHECKPOINT_EPOCH` (`-1`)
+    when the run state is `pending`, `backlog`, or corrupt/unreadable (never folding to `0`).
+    """
+    if not run_id.strip():
+        return 0
+    state, corrupt = _read_strict(_run_path(paths, run_id))
+    if corrupt:
+        return FORCE_FULL_CHECKPOINT_EPOCH
+    if state.get("poll_status") in ("pending", "backlog"):
+        return FORCE_FULL_CHECKPOINT_EPOCH
+    return _epoch(state)
 
 
-def record_checkpoint_invalidation(
-    paths: OhBrosPaths, conversation_id: str, checkpoint_step: int, run_ids: Sequence[str]
-) -> None:
-    conversation_key = _key(conversation_id)
+def is_run_checkpoint_force_full(paths: OhBrosPaths, run_id: str) -> bool:
+    """Return True when pending/backlog/corrupt checkpoint state requires forced full-text delivery."""
+    return get_run_checkpoint_epoch(paths, run_id) < 0
+
+
+def mark_runs_poll_status(
+    paths: OhBrosPaths,
+    run_ids: Sequence[str],
+    status: str,
+    *,
+    deadline_monotonic: float | None = None,
+) -> bool:
+    """Persist `poll_status` (`ok`/`pending`/`backlog`) across all bound runs under blocking mutex."""
+    if status not in _POLL_STATUS_VALUES:
+        raise ValueError(f"Invalid poll_status: {status!r}")
+    all_ok = True
     for run_id in dict.fromkeys(run_ids):
         if not run_id.strip():
             continue
         path = _run_path(paths, run_id)
-        state = _read(path)
-        checkpoints = state.get("last_checkpoints")
-        if not isinstance(checkpoints, dict):
-            checkpoints = {}
-        previous = checkpoints.get(conversation_key)
-        if type(previous) is int:
-            if previous == checkpoint_step:
-                continue
-            # A replay may arrive out of order. Keep earlier step numbers without transcript content.
-            history = state.get("prior_checkpoints")
-            if not isinstance(history, dict):
-                history = {}
-            prior_steps = history.get(conversation_key)
-            if not isinstance(prior_steps, list):
-                prior_steps = []
-            if checkpoint_step in prior_steps:
-                continue
-            history[conversation_key] = [*prior_steps, previous]
-            state["prior_checkpoints"] = history
-        checkpoints[conversation_key] = checkpoint_step
-        state.update(last_checkpoints=checkpoints, checkpoint_epoch=_epoch(state) + 1)
-        _write(path, state)
+        try:
+            with _host_context_lock(path, deadline_monotonic=deadline_monotonic):
+                state, corrupt = _read_strict(path)
+                if corrupt:
+                    all_ok = False
+                    continue
+                if status == "ok":
+                    state.pop("poll_status", None)
+                else:
+                    state["poll_status"] = status
+                if not _write(path, state):
+                    all_ok = False
+        except (OSError, TimeoutError):
+            all_ok = False
+    return all_ok
+
+
+def record_checkpoint_invalidation(
+    paths: OhBrosPaths,
+    conversation_id: str,
+    checkpoint_step: int,
+    run_ids: Sequence[str],
+    *,
+    deadline_monotonic: float | None = None,
+) -> bool:
+    conversation_key = _key(conversation_id)
+    all_ok = True
+    for run_id in dict.fromkeys(run_ids):
+        if not run_id.strip():
+            continue
+        path = _run_path(paths, run_id)
+        try:
+            with _host_context_lock(path, deadline_monotonic=deadline_monotonic):
+                state, corrupt = _read_strict(path)
+                if corrupt:
+                    all_ok = False
+                    continue
+                checkpoints = state.get("last_checkpoints")
+                if not isinstance(checkpoints, dict):
+                    checkpoints = {}
+                previous = checkpoints.get(conversation_key)
+                if type(previous) is int:
+                    if previous == checkpoint_step:
+                        continue
+                    # A replay may arrive out of order. Keep earlier step numbers without transcript content.
+                    history = state.get("prior_checkpoints")
+                    if not isinstance(history, dict):
+                        history = {}
+                    prior_steps = history.get(conversation_key)
+                    if not isinstance(prior_steps, list):
+                        prior_steps = []
+                    if checkpoint_step in prior_steps:
+                        continue
+                    history[conversation_key] = [*prior_steps, previous]
+                    state["prior_checkpoints"] = history
+                checkpoints[conversation_key] = checkpoint_step
+                state.update(last_checkpoints=checkpoints, checkpoint_epoch=_epoch(state) + 1)
+                if not _write(path, state):
+                    all_ok = False
+        except (OSError, TimeoutError):
+            all_ok = False
+    return all_ok
 
 
 def _projection_bytes(state: dict[str, Any]) -> dict[str, int]:

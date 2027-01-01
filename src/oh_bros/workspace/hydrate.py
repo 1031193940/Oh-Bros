@@ -171,7 +171,14 @@ def _hydrate_trust_path(work_dir: Path) -> Path:
     except OSError:
         resolved = os.path.abspath(str(work_dir))
     key = hashlib.sha256(resolved.encode("utf-8", "surrogatepass")).hexdigest()[:24]
-    return resolve_paths().cache_dir / "hydrate_trust" / f"{key}.json"
+    paths = resolve_paths()
+    try:
+        from oh_bros.paths import validate_lexical_dir_safe
+
+        validate_lexical_dir_safe(paths.lexical_cache_dir())
+    except ValueError:
+        pass
+    return paths.cache_dir / "hydrate_trust" / f"{key}.json"
 def _read_hydrate_trust(work_dir: Path, core_payload: dict[str, str]) -> dict[str, Any] | None:
     """Hub trust record, accepted ONLY while its `core_digest` matches the live invalidation keys."""
     trust_path = _hydrate_trust_path(work_dir)

@@ -141,13 +141,21 @@ from oh_bros.execution.sandbox_policy import (
     SANDBOX_WORKTREE_UNCONFINED,
     detect_sandbox_error_signature,
     diff_critical_host_metadata,
+    read_stop_dispatch_record,
     resolve_sandbox_mode,
     snapshot_critical_host_metadata,
 )
 from oh_bros.execution.arena_admission import admit_arena_context_and_budget
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.host_family import resolve_host_native_family
-from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.paths import (
+    OhBrosPaths,
+    ensure_dirs,
+    host_config_lock,
+    load_yaml_file,
+    resolve_paths,
+    resolve_worktree_root,
+)
 from oh_bros.quality.arena_delivery import (
     ArenaDeliveryEvaluation, ArenaDeliveryObserver, ArenaDeliveryPlan, build_symmetric_arena_preview,
     _select_arena_pack as _select_arena_pack, kimi_prompt_read, prepare_arena_chunks,
@@ -4006,7 +4014,8 @@ def execute_task(
 
     # ── Step 1: Per-attempt execution fence (decoupled from model-channel quota) ─
     initial_attempt = int(task_row.get("attempt") or 0)
-    cfg = load_concurrency_config(paths)
+    with host_config_lock(paths.config_dir):
+        cfg = load_concurrency_config(paths)
     bucket_key = resolve_bucket_key(task_row, agent, agent_id)
     chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
     max_writers = load_project_contract(project_root).verification.max_parallel_writers
@@ -6567,10 +6576,12 @@ def _run_claimed_attempt(
         sandbox_fast_fail = False
         rc0_sandbox_degraded = False
         last_message_file: Path | None = None
-        pre_host_meta = (
-            snapshot_critical_host_metadata(project_root=host_root, paths=paths)
-            if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else None
-        )
+        pre_host_meta: dict[str, str] | None = None
+        pre_stop_record: dict[str, Any] | None = None
+        if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED:
+            with host_config_lock(paths.config_dir):
+                pre_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
+                pre_stop_record = read_stop_dispatch_record(paths)
         worker_error: Exception | None = None
         acp_result: ACPTurnResult | None = None
         io_state: _RoundIOState | None = None
@@ -7322,8 +7333,15 @@ def _run_claimed_attempt(
                                  "transport": arena_plan.transport, "transport_ok": confirmed, "session_id": session_id})
 
         if pre_host_meta is not None:
-            post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
-            if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
+            with host_config_lock(paths.config_dir):
+                post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
+                post_stop_record = read_stop_dispatch_record(paths)
+            if host_tampered := diff_critical_host_metadata(
+                pre_host_meta,
+                post_host_meta,
+                before_stop_record=pre_stop_record,
+                after_stop_record=post_stop_record,
+            ):
                 poisoned_workspace = True
                 obs = _observed(
                     agent_id=agent.agent_id,

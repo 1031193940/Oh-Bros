@@ -29,7 +29,7 @@ from oh_bros.workspace.snapshot_evidence import (
     _resolve_non_git_integration_snapshot, _snapshot_diff, _checked_worktree, _git, export_task_patch_git,
 )
 from oh_bros.contracts import (
-    AcceptanceCriterion, AccessMode, ContextMeasurement, ContextObservation, EffectiveContextPolicy,
+    NATIVE_PROTOCOL_ACK_V2, AcceptanceCriterion, AccessMode, ContextMeasurement, ContextObservation, EffectiveContextPolicy,
     FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskRole, TaskState,
     load_context_budget_config_with_diagnostics, resolve_effective_context_policy,
 )
@@ -53,6 +53,7 @@ from oh_bros.workspace.isolation import (
     compute_diff_budget_stats, compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename,
     observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
     allocate_readonly_integration_view, verify_readonly_integration_view,
+    allocate_readonly_source_view, verify_readonly_source_view, cleanup_readonly_source_view,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.ps_transcript import cleanup_windows_powershell_transcripts
@@ -1785,6 +1786,44 @@ def prepare_native_read_workspace(task: dict, run: dict, brief: TaskBrief, *, le
             raise
     seq = _native_read_seq(task, run, brief, ledger)
     if seq is None:
+        if brief.access == AccessMode.READ_ONLY and brief.protocol_version == NATIVE_PROTOCOL_ACK_V2:
+            project = Path(run["project_root"])
+            contract = load_project_contract(project)
+            ro_source = project
+            review_proof = ""
+            if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target == "integration":
+                integ = str(run.get("integration_worktree") or "").strip()
+                if integ and Path(integ).is_dir():
+                    ro_source = Path(integ)
+                    try:
+                        head_sha = _git(ro_source, "rev-parse", "HEAD").decode("utf-8", errors="ignore").strip()
+                        if head_sha:
+                            review_proof = f"git:{head_sha}"
+                    except (OSError, RuntimeError, SubprocessError):
+                        pass
+            ws = allocate_readonly_source_view(
+                run_dir=run_dir,
+                task_id=task["task_id"],
+                attempt=attempt,
+                project_root=project,
+                source=ro_source,
+                review_binding_proof=review_proof,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+            )
+            try:
+                binding = verify_readonly_source_view(
+                    run_dir=run_dir,
+                    task_id=task["task_id"],
+                    attempt=attempt,
+                    project_root=project,
+                    source=ro_source,
+                    view=ws.work_dir,
+                )
+                return publish(binding)
+            except BaseException:
+                cleanup_workspace(ws)
+                raise
         return task
     source = _resolve_non_git_integration_snapshot(run, run_dir, paths=paths)
     if source is None:
@@ -1830,6 +1869,24 @@ def verify_native_read_workspace(
         if str(meta) != task.get("prompt_path") or recorded != dict(binding, attempt=attempt, readonly=True):
             raise WorkspaceSnapshotError("Native arena workspace metadata mismatch")
         return binding
+    if recorded.get("view_kind") == "readonly_source" or Path(task.get("worktree_path") or "").name.startswith("readonly-src-"):
+        project = Path(run["project_root"])
+        ro_source = project
+        if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target == "integration":
+            integ = str(run.get("integration_worktree") or "").strip()
+            if integ and Path(integ).is_dir():
+                ro_source = Path(integ)
+        binding = verify_readonly_source_view(
+            run_dir=run_dir,
+            task_id=task["task_id"],
+            attempt=attempt,
+            project_root=project,
+            source=ro_source,
+            view=Path(task.get("worktree_path") or ""),
+        )
+        if str(meta) != task.get("prompt_path") or recorded != dict(binding, attempt=attempt, readonly=True):
+            raise WorkspaceSnapshotError("Native read-only source workspace metadata mismatch")
+        return binding
     seq = _native_read_seq(task, run, brief, ledger)
     if seq is None and not task.get("worktree_path"):
         return {}
@@ -1852,12 +1909,93 @@ def cleanup_native_read_workspace(task: dict, run: dict, paths: OhBrosPaths) -> 
     if work.name.startswith("arena-view-"):
         cleanup_arena_view(task_dir, work)
         return
+    if work.name.startswith("readonly-src-"):
+        cleanup_readonly_source_view(task_dir, work)
+        return
     if (work.parent.parent != task_dir or not re.fullmatch(r"a[1-9][0-9]*", work.parent.name)
             or not work.name.startswith("readonly-")):
         return
     cleanup_workspace(PreparedWorkspace(
         "dir_snapshot", work, Path(run["project_root"]), disposable=True, readonly_manifest=work.parent / "readonly_view.json",
     ))
+
+
+def _recovery_record_path(run_dir: Path, task_id: str) -> Path:
+    return run_dir / "tasks" / task_id / "native_recovery.json"
+
+
+def stage_native_ack_rollback_recovery(
+    task: dict[str, Any],
+    run: dict[str, Any],
+    brief: TaskBrief | None,
+    *,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+    failed_attempt: int,
+    next_attempt: int,
+    reason: str,
+) -> dict[str, Any]:
+    """Staged `a1 -> a2` recovery after `release_native_ack_claim` keeps `issued_attempts(task_id, 1)`.
+
+    Writes `native_recovery.json` first, revokes the superseded `a1` view, rebuilds and atomically
+    publishes the `a2` view (`native_workspace.json` + `tasks.worktree_path`), then clears the
+    recovery marker. If interrupted mid-way, `finalize_pending_native_recovery` completes it before
+    replay or ACK preflight.
+    """
+    run_dir = paths.runs_dir / task["run_id"]
+    rec_path = _recovery_record_path(run_dir, task["task_id"])
+    old_work = str(task.get("worktree_path") or "")
+    if is_reparse_or_symlink(rec_path):
+        raise WorkspaceSnapshotError("Unsafe native_recovery.json path")
+    recovery_payload = {
+        "run_id": task["run_id"],
+        "task_id": task["task_id"],
+        "failed_attempt": failed_attempt,
+        "target_attempt": next_attempt,
+        "old_worktree_path": old_work,
+        "reason": reason,
+        "status": "pending",
+    }
+    write_text_atomic(rec_path, json.dumps(recovery_payload, ensure_ascii=False))
+    return finalize_pending_native_recovery(task, run, brief, ledger=ledger, paths=paths)
+
+
+def finalize_pending_native_recovery(
+    task: dict[str, Any],
+    run: dict[str, Any] | None,
+    brief: TaskBrief | None,
+    *,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> dict[str, Any]:
+    """Complete any valid interrupted `native_recovery.json` before replay or ACK preflight."""
+    if run is None:
+        return task
+    run_dir = paths.runs_dir / task["run_id"]
+    rec_path = _recovery_record_path(run_dir, task["task_id"])
+    if not rec_path.exists() or is_reparse_or_symlink(rec_path):
+        return task
+    try:
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorkspaceSnapshotError(f"Corrupt native_recovery.json: {exc}") from exc
+    if not isinstance(rec, dict) or rec.get("task_id") != task["task_id"] or rec.get("run_id") != task["run_id"]:
+        raise WorkspaceSnapshotError("Invalid native_recovery.json binding")
+    target_attempt = rec.get("target_attempt")
+    expected_next = int(task["attempt"]) + 1
+    if str(task.get("state")) != TaskState.PREPARED.value or target_attempt != expected_next:
+        raise WorkspaceSnapshotError("Stale native_recovery.json target_attempt mismatch")
+
+    old_work = str(rec.get("old_worktree_path") or task.get("worktree_path") or "")
+    if old_work:
+        cleanup_native_read_workspace({**task, "worktree_path": old_work}, run, paths)
+
+    updated = dict(task)
+    if brief is not None and brief.access == AccessMode.READ_ONLY:
+        rebuilt = prepare_native_read_workspace(updated, run, brief, ledger=ledger, paths=paths)
+        updated.update(rebuilt)
+    rec_path.unlink(missing_ok=True)
+    return updated
 
 
 def _native_checks_and_frozen(brief: TaskBrief, contract: ProjectContract) -> tuple[list[AcceptanceCriterion], list[str]]:

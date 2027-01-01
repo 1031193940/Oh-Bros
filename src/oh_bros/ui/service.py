@@ -46,7 +46,14 @@ from oh_bros.discovery.engine import (
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
 )
-from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.paths import (
+    OhBrosPaths,
+    ensure_dirs,
+    host_config_lock,
+    load_yaml_file,
+    resolve_paths,
+    resolve_worktree_root,
+)
 from oh_bros.routing.circuit_breaker import account_breaker_key, channel_breaker_key, mode_breaker_key, model_breaker_key
 from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesLoader, load_routing_policy_safe
@@ -2388,7 +2395,14 @@ def toggle_disabled(agent_id: Any, *, paths: OhBrosPaths) -> dict[str, Any]:
     try:
         agent = _clean_agent_id(agent_id)
         path = paths.config_dir / "preferences.yaml"
-        with _PREFERENCES_LOCK, _file_mutex(paths.config_dir / ".preferences.lock"):
+        with _PREFERENCES_LOCK, host_config_lock(paths.config_dir), _file_mutex(paths.config_dir / ".preferences.lock"):
+            active = active_unconfined_task_ids(Ledger(paths.db_path), paths)
+            if active:
+                return {
+                    "ok": False,
+                    "error": f"Cannot modify preferences.yaml while unconfined worker(s) are running: {', '.join(active[:10])}",
+                    "active_unconfined_task_ids": active,
+                }
             data = parse_yaml_strict(read_config_text(path), "preferences.yaml")
             current = data.get("disabled_agents")
             if current is not None and not isinstance(current, list):
@@ -3062,7 +3076,14 @@ def config_save(target: str, data: dict[str, Any] | None = None, raw_yaml: str |
             return {"ok": False, "error": "preset cannot be combined with data or raw_yaml."}
         path = paths.config_dir / "preferences.yaml"
         try:
-            with _PREFERENCES_LOCK, _file_mutex(paths.config_dir / ".preferences.lock"):
+            with _PREFERENCES_LOCK, host_config_lock(paths.config_dir), _file_mutex(paths.config_dir / ".preferences.lock"):
+                active = active_unconfined_task_ids(Ledger(paths.db_path), paths)
+                if active:
+                    return {
+                        "ok": False,
+                        "error": f"Cannot modify preferences.yaml while unconfined worker(s) are running: {', '.join(active[:10])}",
+                        "active_unconfined_task_ids": active,
+                    }
                 if preset is not None and preset not in ROUTING_PRESETS:
                     return {"ok": False, "error": f"Unknown routing preset '{preset}'. "
                                                   f"Allowed: {', '.join(sorted(ROUTING_PRESETS))}."}
@@ -3099,21 +3120,27 @@ def config_save(target: str, data: dict[str, Any] | None = None, raw_yaml: str |
         unconfined = validate_machine(parsed)
     except (ValueError, yaml.YAMLError) as exc:
         return {"ok": False, "error": str(exc)}
-    active = active_unconfined_task_ids(Ledger(paths.db_path), paths)
-    if active:
-        return {"ok": False, "error": f"Cannot modify machine.yaml while unconfined worker(s) are running: "
-                                      f"{', '.join(active[:10])}", "active_unconfined_task_ids": active}
-    if unconfined and confirm_unconfined is not True:
-        return {"ok": False, "error": "Explicit confirm_unconfined=True required to enable worktree_unconfined.",
-                "unconfined_agents": unconfined}
     path = paths.config_dir / "machine.yaml"
     try:
-        backup = _backup(path)
-        write_text_atomic(path, text)
-    except OSError as exc:
+        with _PREFERENCES_LOCK, host_config_lock(paths.config_dir), _file_mutex(paths.config_dir / ".preferences.lock"):
+            active = active_unconfined_task_ids(Ledger(paths.db_path), paths)
+            if active:
+                return {"ok": False, "error": f"Cannot modify machine.yaml while unconfined worker(s) are running: "
+                                              f"{', '.join(active[:10])}", "active_unconfined_task_ids": active}
+            if expected_sha256 is not None:
+                raw = _read_config_bytes(path)
+                if expected_sha256 != hashlib.sha256(raw).hexdigest():
+                    return {"ok": False, "conflict": True, "error": "配置文件已被其他操作更新，请刷新后重试。"}
+            if unconfined and confirm_unconfined is not True:
+                return {"ok": False, "error": "Explicit confirm_unconfined=True required to enable worktree_unconfined.",
+                        "unconfined_agents": unconfined}
+            backup = _backup(path)
+            write_text_atomic(path, text)
+            new_sha256 = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    except (OSError, sqlite3.Error) as exc:
         return {"ok": False, "error": f"Failed to save machine.yaml: {exc}"}
     clear_worktree_summary_cache()
-    return {"ok": True, "path": str(path), "backup_path": backup}
+    return {"ok": True, "path": str(path), "backup_path": backup, "raw_sha256": new_sha256}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

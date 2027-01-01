@@ -494,6 +494,8 @@ class TaskBrief(BaseModel):
     # M2 Wave 1: timeout salvage and cross-attempt author-family attribution.
     salvage_on_timeout: bool = True
     carried_author_families: list[str] = Field(default_factory=list)
+    # Phase 1 R2-02: task-level native dispatch protocol version ("" = legacy compat, "native_ack_v2" = mandatory ACK).
+    protocol_version: str = ""
 
     _validate_stage_round = field_validator("stage_round", mode="before")(_reject_bool)
 
@@ -523,6 +525,8 @@ class TaskBrief(BaseModel):
 # Per-attempt tool-budget/timeout knobs of `TaskBrief` that a DAG slice may pin. `None` means "inherit
 # the DAG-level default", so `0` / `False` overrides are never swallowed. Shared by the slice specs
 # and the DAG materializer, hence defined at the contract layer.
+NATIVE_PROTOCOL_ACK_V2 = "native_ack_v2"
+
 TOOL_BUDGET_FIELDS: tuple[str, ...] = (
     "max_tool_calls",
     "timeout_s",

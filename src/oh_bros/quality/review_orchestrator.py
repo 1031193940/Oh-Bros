@@ -754,6 +754,7 @@ def resolve_expected_read_roots(
     reviewer_worktree: Path | None = None,
     reviewer_base_commit: str | None = None,
     integration_state_id: str | None = None,
+    readonly_source_binding: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Expected tree roots that host-observed read receipts must resolve inside.
 
@@ -763,9 +764,25 @@ def resolve_expected_read_roots(
     - ``workspace_diff`` (and legacy empty targets) -> the live ``project_root`` only;
     - ``competing_group:`` -> only the reviewer's worktree, when available;
     - ``integration`` -> integration worktree and a verified checkout of the same commit;
-    - a task id -> that task's ``worktree_path``, else its host-observed ``cwd``, only.
+    - a task id -> that task's ``worktree_path``, else its host-observed ``cwd``, only;
+    - ``readonly_source`` -> included ONLY when cryptographically bound via a non-empty
+      ``review_binding_proof`` matching the target state digest (ordinary explore views never count).
     """
     target = str(review_target or "").strip()
+
+    def _verified_readonly_source_root(expected_proof: str) -> str | None:
+        if not isinstance(readonly_source_binding, Mapping):
+            return None
+        if readonly_source_binding.get("view_kind") != "readonly_source":
+            return None
+        proof = str(readonly_source_binding.get("review_binding_proof") or "").strip()
+        work = str(readonly_source_binding.get("worktree_path") or "").strip()
+        if not proof or not work or not expected_proof:
+            return None
+        if not Path(work).name.startswith("readonly-src-"):
+            return None
+        return work if proof == expected_proof else None
+
     if target.startswith("competing_group:"):
         return [str(reviewer_worktree)] if reviewer_worktree is not None else []
     if target == "integration":
@@ -781,16 +798,31 @@ def resolve_expected_read_roots(
                 top, _, sha = head.stdout.strip().partition("\n")
                 if Path(top).resolve() == reviewer_worktree.resolve() and sha.strip() == reviewer_base_commit:
                     roots.append(str(reviewer_worktree))
+        if integration_state_id:
+            if bound_ro := _verified_readonly_source_root(integration_state_id):
+                roots.append(bound_ro)
         return list(dict.fromkeys(roots))
     if target and target != "workspace_diff":
         if target_row is None:
             return []
+        roots = []
         worktree = str(target_row.get("worktree_path") or "").strip()
         if worktree:
-            return [worktree]
-        observed_cwd = _observed_cwd_from_row(target_row)
-        return [observed_cwd] if observed_cwd else []
-    return [str(project_root)]
+            roots.append(worktree)
+        else:
+            observed_cwd = _observed_cwd_from_row(target_row)
+            if observed_cwd:
+                roots.append(observed_cwd)
+        target_state = str(target_row.get("diff_sha256") or target_row.get("state_digest") or "").strip()
+        if target_state:
+            if bound_ro := _verified_readonly_source_root(target_state):
+                roots.append(bound_ro)
+        return list(dict.fromkeys(roots))
+    roots = [str(project_root)]
+    if integration_state_id:
+        if bound_ro := _verified_readonly_source_root(integration_state_id):
+            roots.append(bound_ro)
+    return list(dict.fromkeys(roots))
 
 
 def evaluate_review_evidence(
