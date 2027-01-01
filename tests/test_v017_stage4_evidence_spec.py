@@ -202,7 +202,7 @@ def prepare(lab, monkeypatch, slices, **kwargs):
     assert receipt["ok"], receipt
     saved = json.loads((lab.paths.runs_dir / "stage4" / "dag_plan.json").read_bytes())
     plan = PartitionPlan.model_validate(saved["plan"])
-    rows = [r for r in lab.db.list_evidence_deliveries("stage4") if r["strategy"] == "S8-B"]
+    rows = [r for r in lab.db.list_evidence_deliveries("stage4") if r["strategy"] == "S8-B-plan"]
     return receipt, saved, plan, rows
 
 
@@ -227,7 +227,7 @@ def test_plan_publication_failure_rolls_back_receipts(lab, monkeypatch):
     monkeypatch.setattr(task_ops, "write_text_atomic", fail_plan)
     receipt = prepare_receipt(lab, monkeypatch, [micro("a", 10), micro("b", 20)])
     assert not receipt["ok"] and "simulated plan failure" in receipt["error"]
-    assert [r["strategy"] for r in inserted] == ["S8-B", "S8-B"]
+    assert [r["strategy"] for r in inserted] == ["S8-B-plan", "S8-B-plan"]
     assert not lab.db.list_tasks("stage4") and not lab.db.list_evidence_deliveries("stage4")
     assert not (lab.paths.runs_dir / "stage4" / "dag_plan.json").exists()
 

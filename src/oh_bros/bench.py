@@ -4813,16 +4813,451 @@ def run_bench(
     return rc, report
 
 
+# ── Phase 4: Code Indexing Four-Arm Paired Non-Inferiority Evaluator ─────────
+
+CODE_INDEXING_ARMS: dict[str, dict[str, bool]] = {
+    "I0": {
+        "usage_v2": True,
+        "context_pack_v5": False,
+        "code_index": False,
+        "prefix_cache": False,
+        "micro_coalescing": False,
+    },
+    "Is": {
+        "usage_v2": True,
+        "context_pack_v5": True,
+        "code_index": False,
+        "prefix_cache": False,
+        "micro_coalescing": False,
+    },
+    "I1": {
+        "usage_v2": True,
+        "context_pack_v5": True,
+        "code_index": True,
+        "prefix_cache": False,
+        "micro_coalescing": False,
+    },
+    "I2": {
+        "usage_v2": True,
+        "context_pack_v5": True,
+        "code_index": True,
+        "prefix_cache": True,
+        "micro_coalescing": False,
+    },
+}
+
+CODE_INDEXING_ARM_DESCRIPTIONS: dict[str, str] = {
+    "I0": "Frozen baseline (usage_v2=True, v4 ContextPack, code_index=False, prefix_cache=False, micro_coalescing=False)",
+    "Is": "Structured V5 projection only (I0 -> Is isolates ContextPackV5 IR & skeleton preservation)",
+    "I1": "V5 projection + Zero-Daemon WAL code index (Is -> I1 isolates incremental indexing & snapshots)",
+    "I2": "Full indexing stack with S8-C prefix stability (I1 -> I2 isolates prefix_cache; I0 -> I2 end-to-end)",
+}
+
+_BENCH_TO_AUDIT_STRATUM: dict[str, str] = {
+    "cold": "cold",
+    "warm": "hot",
+}
+
+_CODE_INDEXING_RED_LINE_FIELDS: tuple[str, ...] = (
+    "safety_regression",
+    "critical_ac_regression",
+    "unauthorized_access",
+    "false_omission",
+    "false_confirmation",
+)
+
+
+def map_bench_stratum_to_audit(stratum: str) -> str:
+    """Losslessly map bench stratum ('cold'|'warm') to audit cache_state ('cold'|'hot')."""
+    normalized = str(stratum).strip().lower()
+    if normalized not in _BENCH_TO_AUDIT_STRATUM:
+        raise ValueError(f"unsupported bench stratum: {stratum!r} (expected 'cold' or 'warm')")
+    return _BENCH_TO_AUDIT_STRATUM[normalized]
+
+
+def _normal_quantile(p: float) -> float:
+    """Compute standard normal quantile Phi^-1(p) for p in (0, 1) via bisection on math.erfc."""
+    if not (0.0 < p < 1.0):
+        raise ValueError(f"probability must be in (0, 1), got {p}")
+    lo, hi = -10.0, 10.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        cdf = 0.5 * math.erfc(-mid / math.sqrt(2.0))
+        if cdf < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _wilson_interval(successes: int, n: int, z: float) -> tuple[float, float]:
+    if n <= 0:
+        return (0.0, 1.0)
+    p = successes / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def _paired_newcombe_and_mcnemar(
+    n11: int, n10: int, n01: int, n00: int, *, alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Paired Newcombe score CI (Method 10) for p_cand - p_base plus exact two-sided McNemar test.
+
+    - n11: both pass; n10: candidate pass & baseline fail; n01: candidate fail & baseline pass; n00: both fail.
+    """
+    n = n11 + n10 + n01 + n00
+    if n <= 0:
+        return {
+            "n": 0,
+            "n11": 0,
+            "n10": 0,
+            "n01": 0,
+            "n00": 0,
+            "baseline_rate": None,
+            "candidate_rate": None,
+            "diff": None,
+            "newcombe_lower": None,
+            "newcombe_upper": None,
+            "mcnemar_exact_p": None,
+        }
+    z = _normal_quantile(1.0 - alpha / 2.0)
+    cand_pass = n11 + n10
+    base_pass = n11 + n01
+    p_cand = cand_pass / n
+    p_base = base_pass / n
+    diff = p_cand - p_base
+    l_c, u_c = _wilson_interval(cand_pass, n, z)
+    l_b, u_b = _wilson_interval(base_pass, n, z)
+
+    # Paired correlation phi_hat per Newcombe (1998) Method 10 with continuity correction.
+    denom_sq = float(cand_pass * (n - cand_pass) * base_pass * (n - base_pass))
+    if denom_sq <= 0.0:
+        phi = 0.0
+    else:
+        ad_bc = float(n11 * n00 - n10 * n01)
+        if ad_bc > 0.0:
+            num = max(0.0, ad_bc - n / 2.0)
+        elif ad_bc < 0.0:
+            num = -max(0.0, -ad_bc - n / 2.0)
+        else:
+            num = 0.0
+        phi = max(-1.0, min(1.0, num / math.sqrt(denom_sq)))
+
+    dl_sq = max(
+        0.0,
+        (p_cand - l_c) ** 2 - 2.0 * phi * (p_cand - l_c) * (u_b - p_base) + (u_b - p_base) ** 2,
+    )
+    du_sq = max(
+        0.0,
+        (u_c - p_cand) ** 2 - 2.0 * phi * (u_c - p_cand) * (p_base - l_b) + (p_base - l_b) ** 2,
+    )
+    lower = max(-1.0, diff - math.sqrt(dl_sq))
+    upper = min(1.0, diff + math.sqrt(du_sq))
+
+    discordant = n10 + n01
+    if discordant == 0:
+        mcnemar_p = 1.0
+    else:
+        smaller = min(n10, n01)
+        tail = sum(math.comb(discordant, k) for k in range(smaller + 1)) * (0.5 ** discordant)
+        mcnemar_p = min(1.0, 2.0 * tail)
+
+    return {
+        "n": n,
+        "n11": n11,
+        "n10": n10,
+        "n01": n01,
+        "n00": n00,
+        "baseline_rate": round(p_base, 6),
+        "candidate_rate": round(p_cand, 6),
+        "diff": round(diff, 6),
+        "newcombe_lower": round(lower, 6),
+        "newcombe_upper": round(upper, 6),
+        "mcnemar_exact_p": round(mcnemar_p, 8),
+    }
+
+
+def _code_indexing_metric_thresholds(comparison: str, stratum_label: str) -> dict[str, float]:
+    """Return pre-registered one-sided upper ratio ceilings (candidate/baseline) for (T, N, W)."""
+    if comparison == "I0->Is":
+        return {"total_tokens": 0.95, "net_tokens": 0.95, "wall_s": 1.01}
+    if comparison == "Is->I1":
+        w_limit = 0.95 if stratum_label == "warm" else 1.10
+        return {"total_tokens": 1.01, "net_tokens": 1.01, "wall_s": w_limit}
+    if comparison == "I1->I2":
+        n_limit = 0.95 if stratum_label == "warm" else 1.01
+        return {"total_tokens": 1.01, "net_tokens": n_limit, "wall_s": 1.01}
+    if comparison == "I0->I2":
+        w_limit = 0.95 if stratum_label == "warm" else 1.10
+        return {"total_tokens": 0.95, "net_tokens": 0.95, "wall_s": w_limit}
+    return {"total_tokens": 1.01, "net_tokens": 1.01, "wall_s": 1.10 if stratum_label == "cold" else 1.01}
+
+
+def _stratified_ratio_bootstrap_ucb(
+    stratified_pairs: Mapping[str, Sequence[tuple[float, float]]],
+    *,
+    alpha_one_sided: float,
+    bootstrap_samples: int,
+    rng: random.Random,
+) -> tuple[float, float]:
+    """Compute observed ratio-of-totals and one-sided upper CI bound by stratified whole-pair resampling."""
+    base_sum = sum(b for bucket in stratified_pairs.values() for b, _ in bucket)
+    cand_sum = sum(c for bucket in stratified_pairs.values() for _, c in bucket)
+    if base_sum <= 0.0:
+        raise ValueError("baseline total must be positive for ratio-of-totals")
+    observed = cand_sum / base_sum
+    if bootstrap_samples <= 0:
+        return (observed, observed)
+    strata = [list(bucket) for bucket in stratified_pairs.values() if bucket]
+    ratios: list[float] = []
+    for _ in range(bootstrap_samples):
+        rb = 0.0
+        rc = 0.0
+        for bucket in strata:
+            m = len(bucket)
+            for _ in range(m):
+                b_val, c_val = bucket[rng.randrange(m)]
+                rb += b_val
+                rc += c_val
+        if rb <= 0.0:
+            ratios.append(float("inf"))
+        else:
+            ratios.append(rc / rb)
+    ratios.sort()
+    idx = min(len(ratios) - 1, max(0, math.ceil((1.0 - alpha_one_sided) * len(ratios)) - 1))
+    return (observed, ratios[idx])
+
+
+def evaluate_code_indexing_paired_experiment(
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    comparison: str = "I0->I2",
+    seed: int = 42,
+    bootstrap_samples: int = 2000,
+    alpha: float = 0.05,
+    quality_non_inferiority_margin: float = -0.02,
+    min_pairs: int = 1,
+    require_dispatch_reconciled: bool = True,
+) -> dict[str, Any]:
+    """Independent Phase 4 paired non-inferiority evaluator for code-indexing arms (I0/Is/I1/I2).
+
+    Preserves existing `summarize_paired_experiment` and nine-run lifecycle gates untouched.
+    - Applies Bonferroni-adjusted one-sided ratio-of-totals stratified pair bootstrap across `(T, N, W)`.
+    - Evaluates binary quality non-inferiority via paired Newcombe score lower bound + exact McNemar test.
+    - Zero tolerance for safety, critical AC, unauthorized access, false omission, or false confirmation.
+    - Marks verdict `"inconclusive"` whenever usage is partial/incomplete, dispatch reconciliation fails,
+      or pair count is below `min_pairs` (unless a hard zero-tolerance red-line failure already occurred).
+    """
+    if comparison not in ("I0->Is", "Is->I1", "I1->I2", "I0->I2", "custom"):
+        raise ValueError(f"unsupported comparison: {comparison!r}")
+
+    red_line_failures: list[str] = []
+    inconclusive_reasons: list[str] = []
+    gate_failures: list[str] = []
+    seen_units: set[str] = set()
+    strata_map: dict[str, str] = {}
+
+    if not pairs:
+        return {
+            "ok": False,
+            "verdict": "inconclusive",
+            "comparison": comparison,
+            "pair_count": 0,
+            "strata_audit_map": {},
+            "bonferroni_alpha_one_sided": round(alpha / 3.0, 8),
+            "metrics": {},
+            "quality": _paired_newcombe_and_mcnemar(0, 0, 0, 0, alpha=alpha),
+            "red_line_failures": [],
+            "gate_failures": [],
+            "inconclusive_reasons": ["no_pairs"],
+        }
+
+    metric_buckets: dict[str, dict[str, list[tuple[float, float]]]] = {
+        "total_tokens": defaultdict(list),
+        "net_tokens": defaultdict(list),
+        "wall_s": defaultdict(list),
+    }
+    n11 = n10 = n01 = n00 = 0
+    metric_keys = ("total_tokens", "net_tokens", "wall_s")
+
+    for idx, pair in enumerate(pairs):
+        pair_id = str(pair.get("pair_id") or f"pair-{idx}")
+        unit_id = str(pair.get("delivery_unit_id") or pair_id)
+        if unit_id in seen_units:
+            inconclusive_reasons.append(f"duplicate_delivery_unit:{unit_id}")
+        seen_units.add(unit_id)
+
+        raw_stratum = str(pair.get("stratum") or "cold")
+        audit_stratum = map_bench_stratum_to_audit(raw_stratum)
+        strata_map[raw_stratum.strip().lower()] = audit_stratum
+
+        base = pair.get("baseline")
+        cand = pair.get("candidate")
+        if not isinstance(base, Mapping) or not isinstance(cand, Mapping):
+            inconclusive_reasons.append(f"{pair_id}:missing_arm")
+            continue
+
+        # Zero-tolerance hard red-line checks on candidate arm.
+        for flag in _CODE_INDEXING_RED_LINE_FIELDS:
+            if bool(cand.get(flag)):
+                red_line_failures.append(f"{pair_id}:{flag}")
+
+        # Usage completeness & dispatch reconciliation checks -> inconclusive if unmet.
+        pair_complete = True
+        for side_name, arm in (("baseline", base), ("candidate", cand)):
+            if arm.get("usage_complete", True) is not True or bool(arm.get("partial_usage", False)):
+                inconclusive_reasons.append(f"{pair_id}:{side_name}:incomplete_or_partial_usage")
+                pair_complete = False
+            if require_dispatch_reconciled and arm.get("dispatch_reconciled", True) is not True:
+                inconclusive_reasons.append(f"{pair_id}:{side_name}:dispatch_not_reconciled")
+                pair_complete = False
+
+        # Validate positive finite numeric totals.
+        for mkey in metric_keys:
+            b_raw, c_raw = base.get(mkey), cand.get(mkey)
+            if (
+                not isinstance(b_raw, (int, float))
+                or isinstance(b_raw, bool)
+                or not isinstance(c_raw, (int, float))
+                or isinstance(c_raw, bool)
+                or not math.isfinite(float(b_raw))
+                or not math.isfinite(float(c_raw))
+                or float(b_raw) <= 0.0
+                or float(c_raw) < 0.0
+            ):
+                inconclusive_reasons.append(f"{pair_id}:invalid_{mkey}")
+                pair_complete = False
+        if not pair_complete:
+            continue
+
+        for mkey in metric_keys:
+            metric_buckets[mkey][raw_stratum.strip().lower()].append((float(base[mkey]), float(cand[mkey])))
+
+        b_pass = bool(base.get("passed", False))
+        c_pass = bool(cand.get("passed", False))
+        if b_pass and c_pass:
+            n11 += 1
+        elif (not b_pass) and c_pass:
+            n10 += 1
+        elif b_pass and (not c_pass):
+            n01 += 1
+        else:
+            n00 += 1
+
+    if len(pairs) < min_pairs:
+        inconclusive_reasons.append(f"insufficient_pairs:{len(pairs)}<{min_pairs}")
+
+    distinct_strata = sorted(strata_map)
+    stratum_label = distinct_strata[0] if len(distinct_strata) == 1 else "mixed"
+    thresholds = _code_indexing_metric_thresholds(
+        comparison,
+        "warm" if stratum_label == "warm" else "cold",
+    )
+    num_stratum_checks = len(metric_keys) * (len(distinct_strata) if len(distinct_strata) > 1 else 1)
+    bonf_alpha = alpha / float(num_stratum_checks)
+    rng = random.Random(seed)
+    metrics_report: dict[str, Any] = {}
+    by_stratum_report: dict[str, dict[str, Any]] = {}
+
+    if not inconclusive_reasons:
+        for mkey in metric_keys:
+            obs, ucb = _stratified_ratio_bootstrap_ucb(
+                metric_buckets[mkey],
+                alpha_one_sided=bonf_alpha,
+                bootstrap_samples=bootstrap_samples,
+                rng=rng,
+            )
+            ceiling = thresholds[mkey]
+            passed_gate = math.isfinite(ucb) and ucb <= ceiling
+            if not passed_gate:
+                gate_failures.append(f"{mkey}:ucb={ucb:.4f}>ceiling={ceiling:.4f}")
+            metrics_report[mkey] = {
+                "baseline_total": round(sum(b for bk in metric_buckets[mkey].values() for b, _ in bk), 6),
+                "candidate_total": round(sum(c for bk in metric_buckets[mkey].values() for _, c in bk), 6),
+                "ratio": round(obs, 6),
+                "upper_ci_bonferroni": round(ucb, 6) if math.isfinite(ucb) else None,
+                "ceiling": ceiling,
+                "passed": passed_gate,
+            }
+        if len(distinct_strata) > 1:
+            for s_name in distinct_strata:
+                s_thresholds = _code_indexing_metric_thresholds(comparison, s_name)
+                s_entry: dict[str, Any] = {"audit_cache_state": strata_map[s_name], "metrics": {}}
+                for mkey in metric_keys:
+                    s_bucket = {s_name: metric_buckets[mkey][s_name]}
+                    obs, ucb = _stratified_ratio_bootstrap_ucb(
+                        s_bucket,
+                        alpha_one_sided=bonf_alpha,
+                        bootstrap_samples=bootstrap_samples,
+                        rng=rng,
+                    )
+                    ceiling = s_thresholds[mkey]
+                    passed_gate = math.isfinite(ucb) and ucb <= ceiling
+                    if not passed_gate:
+                        gate_failures.append(f"{s_name}.{mkey}:ucb={ucb:.4f}>ceiling={ceiling:.4f}")
+                    s_entry["metrics"][mkey] = {
+                        "baseline_total": round(sum(b for b, _ in metric_buckets[mkey][s_name]), 6),
+                        "candidate_total": round(sum(c for _, c in metric_buckets[mkey][s_name]), 6),
+                        "ratio": round(obs, 6),
+                        "upper_ci_bonferroni": round(ucb, 6) if math.isfinite(ucb) else None,
+                        "ceiling": ceiling,
+                        "passed": passed_gate,
+                    }
+                by_stratum_report[s_name] = s_entry
+
+    quality = _paired_newcombe_and_mcnemar(n11, n10, n01, n00, alpha=alpha)
+    if not inconclusive_reasons and quality["n"] > 0:
+        if quality["newcombe_lower"] is not None and quality["newcombe_lower"] < quality_non_inferiority_margin:
+            gate_failures.append(
+                f"quality_newcombe_lower:{quality['newcombe_lower']}<{quality_non_inferiority_margin}"
+            )
+        if quality["n01"] > quality["n10"] and (quality["mcnemar_exact_p"] or 1.0) < alpha:
+            gate_failures.append(
+                f"quality_mcnemar_regression:n01={quality['n01']}>n10={quality['n10']},p={quality['mcnemar_exact_p']}"
+            )
+
+    if red_line_failures:
+        verdict = "fail"
+    elif inconclusive_reasons:
+        verdict = "inconclusive"
+    elif gate_failures:
+        verdict = "fail"
+    else:
+        verdict = "pass"
+
+    return {
+        "ok": verdict == "pass",
+        "verdict": verdict,
+        "comparison": comparison,
+        "pair_count": len(pairs),
+        "strata_audit_map": dict(sorted(strata_map.items())),
+        "bonferroni_alpha_one_sided": round(bonf_alpha, 8),
+        "metrics": metrics_report,
+        "by_stratum": by_stratum_report,
+        "quality": quality,
+        "red_line_failures": sorted(set(red_line_failures)),
+        "gate_failures": sorted(set(gate_failures)),
+        "inconclusive_reasons": sorted(set(inconclusive_reasons)),
+    }
+
+
 __all__ = [
+    "CODE_INDEXING_ARMS",
+    "CODE_INDEXING_ARM_DESCRIPTIONS",
     "CONTEXT_GOVERNANCE_ARMS",
     "CONTEXT_GOVERNANCE_ARM_DESCRIPTIONS",
     "PairedArmEnv",
     "VALID_SUITES",
     "calibrate_context_budget_thresholds",
     "create_isolated_arm_workspace",
+    "evaluate_code_indexing_paired_experiment",
     "evaluate_context_governance_promotion",
     "extract_context_governance_report",
     "evaluate_delivery_unit_success",
+    "map_bench_stratum_to_audit",
     "observe_paired_apply",
     "run_bench",
     "run_benchmark1_suite",

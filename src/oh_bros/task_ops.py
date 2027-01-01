@@ -2297,7 +2297,7 @@ def prepare_dag_operation(
                 with ledger._tx() as conn:
                     recorded = {row[0] for row in conn.execute(
                         """SELECT source_digest FROM evidence_delivery
-                           WHERE run_id=? AND task_id=? AND session_key=? AND strategy='S8-B'""",
+                           WHERE run_id=? AND task_id=? AND session_key=? AND strategy='S8-B-plan'""",
                         (run_id, task_id, session_key),
                     )}
                 for orig_sid in orig_sids:
@@ -2306,7 +2306,7 @@ def prepare_dag_operation(
                         continue
                     ledger.record_evidence_delivery(
                         run_id=run_id, task_id=task_id, attempt=0, role="implement",
-                        session_key=session_key, strategy="S8-B", delivered_mode="merged", source_digest=digest,
+                        session_key=session_key, strategy="S8-B-plan", delivered_mode="merged", source_digest=digest,
                         transport_confirmed=True,
                         metadata={"original_slice_id": orig_sid, "owner_slice_id": owner_sid,
                                   "coalesced_count": len(orig_sids)},

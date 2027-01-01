@@ -426,9 +426,22 @@ def compute_evidence_delivery_savings(
         original = meta.get("original_task_id", row["task_id"])
         if not isinstance(original, str) or not original:
             continue
+        # Phase 4 R2-09: ignore S8-B planning rows (`strategy="S8-B-plan"` or legacy `attempt == 0`).
+        if row["strategy"] == "S8-B-plan" or (row["strategy"] == "S8-B" and int(row.get("attempt") or 0) == 0):
+            continue
         row["meta"] = meta
         row["event"] = event
-        key = (row["strategy"], meta["pair_id"], original, event["adapter"], event["phase_id"],
+        # Support cross-run stable experiment key `(pair_id, delivery_unit_id, logical_slice_id, attempt)`
+        # so distinct runs with distinct global `tasks.task_id` primary keys still pair cleanly!
+        unit_id = meta.get("delivery_unit_id")
+        slice_id = meta.get("logical_slice_id")
+        if isinstance(unit_id, str) and unit_id and isinstance(slice_id, str) and slice_id:
+            stable_entity: Any = ("exp", unit_id, slice_id, int(row["attempt"]))
+            row["_stable_key"] = stable_entity
+        else:
+            stable_entity = original
+            row["_stable_key"] = None
+        key = (row["strategy"], meta["pair_id"], stable_entity, event["adapter"], event["phase_id"],
                row["source_digest"], row["rel_path"], row["start_line"], row["end_line"])
         pairs[key].append(row)
 
@@ -442,17 +455,25 @@ def compute_evidence_delivery_savings(
         strategy, _, original, *_ = key
         if strategy == "S8-B":
             proof = a["meta"].get("proof_digest")
-            if (a["task_id"] == original and isinstance(proof, str) and proof and proof == b["meta"].get("proof_digest")
+            entity_ok = (a["_stable_key"] is not None and a["_stable_key"] == b["_stable_key"]) or (a["task_id"] == original)
+            if (entity_ok and isinstance(proof, str) and proof and proof == b["meta"].get("proof_digest")
                     and a["delivered_mode"] == "full" and b["delivered_mode"] == "merged"):
                 matched += 2
                 for r in rows:
                     trajectories[r["run_id"]].add(r["task_id"])
-        elif (a["task_id"] == b["task_id"] == original and a["attempt"] == b["attempt"]
-              and strategy in ("S8-A", "S8-C")):
-            spans.append((a, b))
+        elif strategy in ("S8-A", "S8-C"):
+            stable_ok = (
+                (a["_stable_key"] is not None and a["_stable_key"] == b["_stable_key"])
+                or (a["task_id"] == b["task_id"] == original and a["attempt"] == b["attempt"])
+            )
+            if stable_ok:
+                spans.append((a, b))
 
     claimed: set[int] = set()
-    if (matched == sum(r["strategy"] == "S8-B" for r in receipts)
+    s8_b_exec_total = sum(
+        r["strategy"] == "S8-B" and int(r.get("attempt") or 0) > 0 for r in receipts
+    )
+    if (matched == s8_b_exec_total
             and len(trajectories[baseline_run_id]) > len(trajectories[candidate_run_id]) > 0):
         trace = [u for u in usage if u["task_id"] in trajectories[u["run_id"]]]
         if sum(1 if u["run_id"] == baseline_run_id else -1 for u in trace) > 0:
@@ -708,3 +729,62 @@ def _evaluate_lifecycle_pairs(ledger: _AuditSource, pairs: Sequence[Mapping[str,
     status = "unverified" if missing else "failed" if any(r["errors"] for r in reports) else "certified"
     return dict(status=status, certified=status == "certified", pairs=reports, missing=missing,
                 conditions={k: v for k, v in fixed.items() if k in (*_FIXED_LABELS, "cache_state")})
+
+
+def reconcile_expected_dispatches(
+    ledger: _AuditSource,
+    run_dir: Path,
+    run_id: str,
+) -> dict[str, Any]:
+    """Bidirectionally reconcile `<run_dir>/dispatch_journal.jsonl` against ledger usage/spans (R2-09).
+
+    - Proven `pre_dispatch_abort` records are excluded from the expected sent denominator.
+    - Missing terminal state (dangling `intent`), conflicting terminal states, `unknown`,
+      corrupt journal lines, sent dispatches missing usage, or worker usage lacking a sent
+      dispatch record all set `certifiable = False`.
+    """
+    from oh_bros.storage.dispatch_journal import build_expected_dispatches
+
+    journal = build_expected_dispatches(run_dir)
+    errors = list(journal["errors"])
+    with _audit_connection(ledger) as conn:
+        usage_rows = _query_rows(
+            conn,
+            "SELECT id, task_id, attempt, source, completeness, isolation_reason FROM usage_events WHERE run_id = ?",
+            (run_id,),
+        )
+    worker_usage_keys: set[tuple[str, int]] = set()
+    partial_usage_ids: list[int] = []
+    for row in usage_rows:
+        if row.get("source") == "worker" and row.get("task_id") and row.get("attempt") is not None:
+            worker_usage_keys.add((str(row["task_id"]), int(row["attempt"])))
+        if row.get("completeness") != "complete" or row.get("isolation_reason"):
+            partial_usage_ids.append(int(row["id"]))
+
+    sent_keys = {(str(d["task_id"]), int(d["attempt"])) for d in journal["expected_sent"]}
+    missing_usage = sorted(sent_keys - worker_usage_keys)
+    unlogged_usage = sorted(worker_usage_keys - sent_keys) if journal["exists"] else []
+    if missing_usage:
+        errors.append(f"sent_without_usage:{missing_usage}")
+    if unlogged_usage:
+        errors.append(f"usage_without_sent_dispatch:{unlogged_usage}")
+    if partial_usage_ids:
+        errors.append(f"partial_or_isolated_usage:{partial_usage_ids}")
+
+    certifiable = (
+        bool(journal["certifiable"])
+        and not missing_usage
+        and not unlogged_usage
+        and not partial_usage_ids
+    )
+    return {
+        "run_id": run_id,
+        "journal_exists": journal["exists"],
+        "certifiable": certifiable,
+        "expected_sent_count": len(journal["expected_sent"]),
+        "aborted_pre_dispatch_count": len(journal["aborted_pre_dispatch"]),
+        "missing_usage": missing_usage,
+        "unlogged_usage": unlogged_usage,
+        "partial_usage_ids": partial_usage_ids,
+        "errors": errors,
+    }
