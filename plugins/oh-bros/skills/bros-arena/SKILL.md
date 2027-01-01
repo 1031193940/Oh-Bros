@@ -102,7 +102,7 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
 - If candidates converge on one shape, ship the consensus (no graft needed). If they
   wildly diverge, Phase A was under-specified — re-frame and re-run instead of
   averaging incompatible shapes.
-- Otherwise harvest 1–2 genuine strengths per losing candidate and integrate them
+- Otherwise harvest only what the base lacks from each losing candidate and integrate it
   coherently under one mental model (never mechanical copy-paste).
 - For code tasks: `oh_bros_decide(decision="accept")` the winning base and `cancel`
   all losing `competing_group` tasks (at most one accepted task per

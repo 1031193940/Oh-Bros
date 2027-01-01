@@ -282,7 +282,7 @@ _SECTION_AUDIT_SPEC: dict[tuple[str, str], dict[str, dict[str, str]]] = {
     ("bros-arena", "## Phase E — Graft"): {
         "f7720a7fbd4d": {"Competition": "O-ARENA-4"},
         "7c4bd2191166": {"Progress": "O-ARENA-4"},
-        "8cb56f0fbf9b": {"Competition": "O-ARENA-4"},
+        "eb086204aa64": {"Competition": "O-ARENA-4"},
         "cc9f3dd30508": {"Dispatch": "O-ARENA-1", "Competition": "O-ARENA-1"},
     },
     ("bros-arena", "## Phase F — Verify & Output"): {
