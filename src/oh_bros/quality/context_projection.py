@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
@@ -20,7 +21,12 @@ _REWORK_MARKED = re.compile(
     rf"(?ms)^\[Rework Reason\][^\S\n]*\r?\n{re.escape(_REWORK_START)}\r?\n"
     rf"(.*?)\r?\n{re.escape(_REWORK_END)}[^\S\n]*(?:\r?\n|$)"
 )
-_GRADING = "Effective Grading Checks"
+_GRADING_TITLES = frozenset({"Effective Grading Checks", "Grading Checks"})
+_CALLER_TITLES = frozenset({"1-Hop Reverse Callers", "Indexed 1-Hop References"})
+_BASELINE_TITLES = frozenset({"Baseline", "Baseline Excerpts"})
+_MANDATORY_PACK_TITLES = _GRADING_TITLES | frozenset({"L1 Compact Skeletons"})
+_NOTICE_KINDS = ("outline", "omitted", "unavailable", "ranges")
+_NOTICE_PREFIX = "Partial/omitted files (use Read/Grep for exact code): "
 _CHECK = re.compile(r"(?m)^- `([^\r\n`]+)` \(([^)\r\n]*)\): `.*`(?=\r?$)")
 _TRUNCATED = "\n...[truncated]"
 
@@ -53,30 +59,31 @@ def deduplicate_context_pack_checks(context_pack_markdown: str, ac_ids: Collecti
         return f"- `{match[1]}` ({match[2]}): (see Acceptance Criteria above)"
 
     return "".join(
-        _CHECK.sub(replace, body) if title == _GRADING else body
+        _CHECK.sub(replace, body) if title in _GRADING_TITLES else body
         for title, body in _pack_sections(context_pack_markdown)
     )
 
 
-def format_delivery_notice(deliveries: Sequence[FileDelivery]) -> str:
+def format_delivery_notice(deliveries: Sequence[FileDelivery], max_path_bytes: int = 256) -> str:
+    def display(path: str) -> str:
+        raw = path.encode()
+        return path if len(raw) <= max_path_bytes else raw[:max(0, max_path_bytes)].decode(errors="ignore") + "..."
+
     groups = []
-    for kind in ("outline", "omitted", "unavailable"):
-        paths = [item.path for item in deliveries if item.representation == kind]
+    for kind in _NOTICE_KINDS:
+        paths = [item.path for item in deliveries if item.representation == kind
+                 and (kind != "ranges" or (item.reason == "v5_targeted_range" and item.path.strip()))]
         if paths:
             more = f" +{len(paths) - 16} more" if len(paths) > 16 else ""
-            groups.append(f"{kind}=[{', '.join(paths[:16])}]{more}")
-    return "Partial/omitted files (use Read/Grep for exact code): " + "; ".join(groups) if groups else ""
+            groups.append(f"{kind}=[{', '.join(map(display, paths[:16]))}]{more}")
+    return _NOTICE_PREFIX + "; ".join(groups) if groups else ""
 
 
 def worst_case_delivery_notice_bytes(max_path_bytes: int = 256) -> int:
-    """Upper bound $B_{\\text{notice,max}}$ for `format_delivery_notice()`: 3 kinds x 16 worst-case paths."""
-    sample_path = "p" * max(16, int(max_path_bytes))
-    worst = [
-        FileDelivery(path=sample_path, representation=kind)
-        for kind in ("outline", "omitted", "unavailable")
-        for _ in range(17)
-    ]
-    return len(format_delivery_notice(worst).encode("utf-8"))
+    """Allow for every ellipsis and the largest possible sequence length."""
+    group_bytes = 16 * (max(0, max_path_bytes) + 3) + 15 * len(", ")
+    framing = "; ".join(f"{kind}=[] +{sys.maxsize} more" for kind in _NOTICE_KINDS)
+    return len((_NOTICE_PREFIX + framing).encode()) + len(_NOTICE_KINDS) * group_bytes
 
 
 def compute_mandatory_budget_bound(
@@ -237,7 +244,7 @@ def compose_worker_prompt(
 
     text = render()
     size = len(text.encode())
-    for section in ("reverse_callers", "background", "file_bodies"):
+    for section in ("reverse_callers", "background", "baseline", "file_bodies"):
         if max_utf8_bytes is None or size <= max_utf8_bytes:
             break
         if section == "background":
@@ -245,18 +252,23 @@ def compose_worker_prompt(
                 continue
             brief = brief.model_copy(update={"background": ""})
         else:
-            if section == "reverse_callers":
-                reduced = "".join(body for title, body in _pack_sections(pack) if title != "1-Hop Reverse Callers")
+            if section == "file_bodies":
+                reduced = "".join(body for title, body in _pack_sections(pack) if title in _MANDATORY_PACK_TITLES)
             else:
-                reduced = "".join(body for title, body in _pack_sections(pack) if title == _GRADING)
+                titles = _CALLER_TITLES if section == "reverse_callers" else _BASELINE_TITLES
+                reduced = "".join(body for title, body in _pack_sections(pack) if title not in titles)
             if reduced.strip() == pack.strip():
                 continue
             pack = reduced
             if section == "file_bodies":
-                # Only grading checks remain. Re-render and charge the new notice, leaving the cache intact.
+                outlines = {
+                    match[1] for title, body in _pack_sections(pack) if title == "L1 Compact Skeletons"
+                    for match in re.finditer(r"(?m)^#### `([^\r\n]+)` \(L1 skeleton\)\r?$", _mask_fenced_blocks(body))
+                }
                 projected = tuple(
                     item.model_copy(update={
-                        "representation": "omitted", "rendered_bytes": 0, "reason": "prompt_budget_trimmed",
+                        "representation": "outline" if item.path in outlines else "omitted",
+                        "rendered_bytes": 0, "reason": "prompt_budget_trimmed",
                     }) if item.representation in ("full", "ranges", "outline") else item
                     for item in projected
                 )

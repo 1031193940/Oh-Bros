@@ -906,6 +906,9 @@ def _evidence_command(args: argparse.Namespace) -> int:
     isolated_state_path = os.environ.get(EVIDENCE_STATE_ENV, "").strip()
     if isolated_state_path:
         return _evidence_command_isolated(args, isolated_state_path)
+    token = os.environ.get("OH_BROS_EVIDENCE_ROUND", "").strip()
+    if not token:
+        raise ValueError("evidence_round_token_required")
 
     import hashlib
 
@@ -931,8 +934,7 @@ def _evidence_command(args: argparse.Namespace) -> int:
     rows = [r for r in ledger.list_evidence_deliveries(run, task_id=args.task) if r["attempt"] == task["attempt"]]
     scope = next((r for r in reversed(rows) if r["strategy"] == "context"), None)
     context = json.loads(scope["metadata_json"]) if scope else {}
-    token = os.environ.get("OH_BROS_EVIDENCE_ROUND")
-    active = bool(checkpoint >= 0 and scope and token and context.get("round") == token and scope["delivered_mode"] == "active"
+    active = bool(checkpoint >= 0 and scope and context.get("round") == token and scope["delivered_mode"] == "active"
                   and scope["source_digest"] == evidence_tree_key(root))
     reason = evidence_bypass_reason(brief, rel, context.get("protected", []))
     prior: list[DeliveredInterval] = []
@@ -1099,6 +1101,9 @@ def main(argv: list[str] | None = None) -> int:
             run_dir = paths.runs_dir / rid
             expected_root = Path(args.project_root) if args.project_root else None
             auth = verify_query_auth(paths, run_dir, run_id=rid, expected_root=expected_root)
+            auth_tree_key = str(auth.get("tree_key") or "").strip()
+            if not auth_tree_key:
+                raise PermissionError("code_query_auth_tree_key_missing")
             target_root = Path(auth["project_root"])
             guard_target_err = check_code_query_host_guard(target_root)
             if guard_target_err:
@@ -1109,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
                 query,
                 cursor_token=args.cursor,
                 policy_digest=str(auth.get("policy_digest") or ""),
+                expected_tree_key=auth_tree_key,
             )
             # Re-verify cross-process authorization after query (detect revocation/rotation).
             verify_query_auth(
@@ -1116,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_dir,
                 run_id=rid,
                 expected_root=target_root,
-                expected_tree_key=str(auth.get("tree_key") or ""),
+                expected_tree_key=auth_tree_key,
                 expected_policy_digest=str(auth.get("policy_digest") or ""),
             )
             print(json.dumps(result, ensure_ascii=False))

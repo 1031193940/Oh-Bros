@@ -371,22 +371,24 @@ def _evidence_pack(markdown: str, brief: TaskBrief, manifest: Sequence[Delivered
     offset = 0
     for entry in manifest:
         path = entry.rel_path
-        header = f"#### `{path}`\n```{Path(path).suffix.lstrip('.').lower()}\n"
-        if markdown.count(header) != 1:
+        if entry.start_line != 1 or entry.ref.endswith(f":{path}:{entry.start_line}-{entry.end_line}"):
+            continue  # V5 excerpts can themselves contain Markdown resembling a full-file block.
+        lang = Path(path).suffix.lstrip(".").lower()
+        header = re.compile(rf"(?m)^#### `{re.escape(path)}`\n(`{{3,}}){re.escape(lang)}\n")
+        match = header.search(markdown)
+        if not match or match.start() < offset or header.search(markdown, match.end()):
             continue
-        pos = markdown.find(header, offset)
-        if pos < 0:
-            continue
-        start = pos + len(header)
+        pos, start, fence = match.start(), match.end(), match[1]
         end = start
         for _ in range(entry.end_line - entry.start_line + 1):
             end = markdown.find("\n", end) + 1
             if not end:
                 break
-        if not end or not markdown.startswith("```", end):
+        after = end + len(fence)
+        if not end or not markdown.startswith(fence, end) or markdown[after:after + 1] not in ("", "\n"):
             continue
         parts.extend((markdown[offset:pos], f"#### `{path}`\n", entry.model_dump_json(), "\n"))
-        offset = end + 3
+        offset = after
         key = entry.content_sha256, markdown[start:end]
         bypass = evidence_bypass_reason(brief, path, protected)
         if not bypass and key in seen:
@@ -552,13 +554,13 @@ def render_worker_prompt(
             scope = f" [{target}]" if target and target != "run" else ""
             lines.append(f"- [rev {revision}] ({action}){scope} {text}")
 
-    if delivery_notice.strip() and not context_pack_markdown.strip():
-        lines.append("\n" + delivery_notice.strip())
-    elif delivery_notice.strip():
+    if delivery_notice.strip():
+        if context_pack_markdown.strip():
+            lines.append("\n## Pre-Hydrated Workspace Context (Host-Verified)")
         lines.append(
-            "\n## Pre-Hydrated Workspace Context (Host-Verified)\n"
-            "Only files delivered in full are embedded verbatim; inspect any outline/omitted/unavailable "
-            "paths with Read/Grep.\n" + delivery_notice.strip()
+            "Only files delivered in full are embedded verbatim. Inspect outline/omitted/unavailable paths "
+            "with Read/Grep. ranges=[...] lists partial physical-line excerpts only. For read-only tasks, "
+            "you must inspect unseen lines and callers via Read/Grep before concluding.\n" + delivery_notice.strip()
         )
         if context_pack_markdown.strip():
             lines.append(context_pack_markdown.strip())
@@ -655,7 +657,7 @@ def render_worker_prompt(
             "```",
         ]
     )
-    if evidence and supports_native_prefix_cache:
+    if (brief.role not in (TaskRole.VERIFY_REVIEW, TaskRole.VERIFY_UI) and not has_blind_pack) and supports_native_prefix_cache:
         lines = [*lines[:prefix_end], *lines[format_start:], "", *lines[prefix_end:format_start]]
     return "\n".join(lines).strip() + "\n"
 

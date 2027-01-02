@@ -41,7 +41,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import KW_ONLY, asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -106,8 +106,9 @@ from oh_bros.contracts import (
     TaskState,
     ToolBudgetObservation,
     VerificationCheckResult,
-    AdapterUsageSemantics, CodeIndexingConfig, PerfRolloutConfig, UsageEvent,
-    load_code_indexing_config, load_context_budget_config_with_diagnostics, load_perf_rollout_config_with_diagnostics,
+    AdapterUsageSemantics, PerfRolloutConfig, UsageEvent,
+    load_code_indexing_config_with_diagnostics, load_context_budget_config_with_diagnostics,
+    load_perf_rollout_config_with_diagnostics,
     resolve_effective_context_policy,
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
@@ -185,7 +186,7 @@ from oh_bros.quality.blind_review import (
     parse_competing_group_target,
     render_arena_mode_p_prompt,
     render_blind_pack_for_prompt,
-    sanitize_blind_review_text,
+    sanitize_blind_review_preserving_paths,
 )
 from oh_bros.quality.context_projection import (
     ComposedPrompt,
@@ -237,6 +238,7 @@ from oh_bros.routing.ratchet import (
 )
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
+from oh_bros.storage.code_index import open_pinned_sealed_snapshot, publish_query_auth, verify_query_auth
 from oh_bros.storage.evidence_state import (
     EVIDENCE_STATE_ENV,
     cleanup_evidence_state_dir,
@@ -574,29 +576,84 @@ def _static_prompt_prefix(prompt_text: str) -> tuple[str, str, int]:
 
 
 @dataclass
-class _EvidenceRound:
+class _PrefixCacheRound:
+    """Observe one CLI turn without opening an evidence channel or changing the worker environment."""
+
     ledger: Ledger
     run_id: str
     task_id: str
     attempt: int
     epoch: int
     brief: TaskBrief
-    protected: list[str]
-    tree: str
-    checkpoint: int
-    prompt: list[DeliveredInterval]
+    _: KW_ONLY
     round_id: str = field(default_factory=lambda: os.urandom(16).hex())
     session: str = ""
-    cursor: int = 0
     bound_epoch: int | None = None
     prefix_cache_enabled: bool = False
     prefix_sha256: str = ""
     prefix_bytes: int = 0
+    closed: bool = False
+
+    def _observe_session(self, event: NormalizedEvent) -> bool:
+        raw = event.raw or {}
+        item_type = raw["item"].get("type") if isinstance(raw.get("item"), dict) else None
+        compacted = any("compact" in str(k).lower() for k in
+                        (event.kind, raw.get("type"), raw.get("subtype"), raw.get("method"), item_type))
+        changed = bool(event.session_id and self.session and self.session != event.session_id)
+        reset = compacted or changed or event.transport_error or self.bound_epoch not in (None, self.epoch)
+        if reset or event.kind == "error":
+            self.prefix_cache_enabled = False
+        self.session = _clean_uid(event.session_id, self.session)
+        self.bound_epoch = self.epoch
+        return reset
+
+    def observe(self, event: NormalizedEvent) -> None:
+        self._observe_session(event)
+
+    def _record_prefix(self, usage: Sequence[UsageEvent], transport_ok: bool, checkpoint: int | None = None) -> None:
+        if not transport_ok or self.bound_epoch not in (None, self.epoch):
+            self.prefix_cache_enabled = False
+        if not (self.prefix_cache_enabled and self.prefix_sha256 and self.session and usage):
+            return
+        # A cumulative provider snapshot is not a turn receipt. Read only the persisted final delta.
+        event = usage[-1]
+        if event.session_key != self.session or event.counter_epoch != self.epoch:
+            return
+        with self.ledger._tx() as conn:
+            row = conn.execute("""SELECT id, cached_input_tokens FROM usage_events
+                WHERE source=? AND adapter=? AND session_key=? AND counter_epoch=?
+                AND counter_stream=? AND event_id=? AND run_id=? AND task_id=? AND attempt=?
+                AND isolation_reason IS NULL AND completeness='complete' AND cached_input_tokens IS NOT NULL""",
+                (event.source, event.adapter, self.session, self.epoch, event.counter_stream, event.event_id,
+                 self.run_id, self.task_id, self.attempt)).fetchone()
+        if row is not None:
+            self.ledger.record_evidence_delivery(
+                run_id=self.run_id, task_id=self.task_id, attempt=self.attempt, role=self.brief.role.value,
+                session_key=self.session, counter_epoch=self.epoch, strategy="S8-C", source_digest=self.prefix_sha256,
+                delivered_mode="cache_hit" if row["cached_input_tokens"] > 0 else "miss",
+                transport_confirmed=True, usage_event_id=row["id"],
+                metadata={"round": self.round_id, "checkpoint": checkpoint, "enabled": True,
+                          "prefix_bytes": self.prefix_bytes},
+            )
+
+    def close(self, usage: Sequence[UsageEvent], *, transport_ok: bool = False) -> list[dict[str, Any]]:
+        if not self.closed:
+            self.closed = True
+            self._record_prefix(usage, transport_ok)
+        return []
+
+
+@dataclass
+class _EvidenceRound(_PrefixCacheRound):
+    protected: list[str]
+    tree: str
+    checkpoint: int
+    prompt: list[DeliveredInterval]
+    cursor: int = 0
     state_dir: Path | None = None
     state_path: Path | None = None
     snapshot_seq: int = 1
     s8_a_unavailable_reason: str | None = None
-    closed: bool = False
 
     def publish_isolated_state(self, *, confirmed: Sequence[DeliveredInterval] = ()) -> None:
         if self.state_dir is None or self.s8_a_unavailable_reason is not None:
@@ -623,22 +680,14 @@ class _EvidenceRound:
             revoke_evidence_state(self.state_path, reason=reason)
 
     def observe(self, event: NormalizedEvent) -> None:
-        raw = event.raw or {}
-        item_type = raw["item"].get("type") if isinstance(raw.get("item"), dict) else None
-        compacted = any("compact" in str(k).lower() for k in
-                        (event.kind, raw.get("type"), raw.get("subtype"), raw.get("method"), item_type))
-        changed = bool(event.session_id and self.session and self.session != event.session_id)
-        if compacted or changed or event.transport_error or self.bound_epoch not in (None, self.epoch):
+        if self._observe_session(event):
             self.prompt = []
             self.cursor = 0
-            self.prefix_cache_enabled = False
             self.revoke_isolated_state(reason="compacted_or_session_changed")
-        self.session = _clean_uid(event.session_id, self.session)
         if not self.session:
             return
         meta = {"round": self.round_id, "checkpoint": self.checkpoint}
         if not self.cursor:
-            self.bound_epoch = self.epoch
             self.cursor = self.ledger.record_evidence_delivery(
                 run_id=self.run_id, task_id=self.task_id, attempt=self.attempt, role=self.brief.role.value,
                 session_key=self.session, counter_epoch=self.epoch, strategy="context", source_digest=self.tree,
@@ -691,7 +740,7 @@ class _EvidenceRound:
                         AND json_extract(metadata_json,'$.output_sha256')=?""",
                         (self.run_id, self.task_id, self.attempt, self.cursor, self.round_id, digest))
 
-    def close(self, usage: Sequence[UsageEvent]) -> list[dict[str, Any]]:
+    def close(self, usage: Sequence[UsageEvent], *, transport_ok: bool = False) -> list[dict[str, Any]]:
         if self.closed:
             return []
         self.closed = True
@@ -701,7 +750,6 @@ class _EvidenceRound:
                 conn.execute("""UPDATE evidence_delivery SET delivered_mode='closed'
                     WHERE run_id=? AND task_id=? AND attempt=? AND json_extract(metadata_json,'$.round')=?
                     AND strategy='context'""", identity)
-                usage_row = None
                 for event in usage:
                     usage_row = conn.execute("""SELECT id FROM usage_events
                         WHERE source=? AND adapter=? AND session_key=? AND counter_epoch=?
@@ -714,13 +762,6 @@ class _EvidenceRound:
                             WHERE run_id=? AND task_id=? AND attempt=? AND json_extract(metadata_json,'$.round')=?
                             AND session_key=? AND counter_epoch=? AND usage_event_id IS NULL""",
                             (usage_row["id"], *identity, event.session_key, event.counter_epoch))
-                # Keep S8-A links even when the last snapshot cannot substantiate a cache receipt.
-                final_usage = None
-                if self.prefix_cache_enabled and self.prefix_sha256 and self.session and usage_row is not None:
-                    final_usage = conn.execute("""SELECT id, cached_input_tokens FROM usage_events
-                        WHERE id=? AND isolation_reason IS NULL AND completeness='complete'
-                        AND cached_input_tokens IS NOT NULL AND session_key=? AND counter_epoch=?""",
-                        (usage_row["id"], self.session, self.epoch)).fetchone()
                 # Separate active-round omissible manifest (filtered by round/cursor/session/epoch/checkpoint)
                 # from historical cross-round audit records.
                 manifest = [dict(row) for row in conn.execute("""SELECT id, session_key, counter_epoch, usage_event_id,
@@ -733,15 +774,7 @@ class _EvidenceRound:
                     ORDER BY id""",
                     (self.run_id, self.task_id, self.attempt, self.round_id, self.cursor,
                      self.session, self.epoch, self.checkpoint))]
-            if final_usage is not None:
-                self.ledger.record_evidence_delivery(
-                    run_id=self.run_id, task_id=self.task_id, attempt=self.attempt, role=self.brief.role.value,
-                    session_key=self.session, counter_epoch=self.epoch, strategy="S8-C", source_digest=self.prefix_sha256,
-                    delivered_mode="cache_hit" if final_usage["cached_input_tokens"] > 0 else "miss",
-                    transport_confirmed=True, usage_event_id=final_usage["id"],
-                    metadata={"round": self.round_id, "checkpoint": self.checkpoint, "enabled": True,
-                              "prefix_bytes": self.prefix_bytes},
-                )
+            self._record_prefix(usage, transport_ok, self.checkpoint)
             return manifest
         finally:
             self.revoke_isolated_state(reason="round_closed")
@@ -788,7 +821,7 @@ class _RoundIOState:
     first_content_ts: float | None = None
     tool_open: dict[str, float] = field(default_factory=dict)
     tool_intervals: list[tuple[float, float]] = field(default_factory=list)
-    evidence: _EvidenceRound | None = None
+    evidence: _PrefixCacheRound | None = None
 
 
 def _normalize_parsed_events(parsed: Any) -> list[NormalizedEvent]:
@@ -1416,6 +1449,44 @@ def _prepare_context_pack_brief(
     return brief if _extract_check_referenced_files(
         work_dir, resolved, all_checks, exclude=set(), allowed_paths=[]
     ) else None
+
+
+def _publish_pack_query_auth(
+    paths: OhBrosPaths, run_dir: Path, *, run_id: str, project_root: Path, brief: TaskBrief,
+    pack: ContextPack | None, use_resume_delta: bool, code_index_enabled: bool,
+) -> None:
+    """Bind host queries to the pack's tree, or renew a short-lived grant on a packless delta."""
+    if not code_index_enabled or brief.role == TaskRole.VERIFY_REVIEW or _has_blind_pack(brief):
+        return
+    policy_digest = hashlib.sha256(json.dumps(
+        {"network_policy": str(brief.network_policy or "auto"), "code_index": code_index_enabled},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()[:32]
+    try:
+        if use_resume_delta:
+            try:
+                auth = verify_query_auth(
+                    paths, run_dir, run_id=run_id, expected_root=project_root, expected_policy_digest=policy_digest,
+                )
+                if str(auth.get("tree_key") or "").strip() and auth["expires_at"] - time.time() >= 600:
+                    return
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                pass  # Missing, expired or invalid grants must be rebuilt from a sealed host snapshot.
+            with open_pinned_sealed_snapshot(paths, project_root) as pinned:
+                if pinned is None or pinned[1].coverage != "complete":
+                    return
+                tree_key = pinned[1].tree_key
+        else:
+            tree_key = getattr(pack, "code_index_tree_key", "")
+            root = getattr(pack, "code_index_root", "")
+            if not root or os.path.normcase(str(Path(root).resolve())) != os.path.normcase(str(project_root.resolve())):
+                return
+        if tree_key and tree_key.strip():
+            publish_query_auth(
+                paths, run_dir, run_id=run_id, project_root=project_root, tree_key=tree_key, policy_digest=policy_digest,
+            )
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("Could not publish code query authorization for run %s: %s", run_id, exc)
 
 
 def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
@@ -3076,6 +3147,22 @@ def _ev_counters(ev: NormalizedEvent) -> dict[str, Any]:
     }
 
 
+def _codex_ev_counters(ev: NormalizedEvent) -> dict[str, Any]:
+    counters = _ev_counters(ev)
+    raw = ev.raw or {}
+    usage = raw.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
+        if counters[key] is None:
+            counters[key] = _ucount(usage.get(key))
+    if counters["cost_usd"] is None:
+        counters["cost_usd"] = _ucost(raw.get("total_cost_usd"))
+    if counters["cost_usd"] is None:
+        counters["cost_usd"] = _ucost(usage.get("cost_usd"))
+    return counters
+
+
 def _sum_v2_frames(frames: Sequence[Mapping[str, Any]], sem: AdapterUsageSemantics | None) -> dict[str, Any]:
     req = {"input_tokens", "cached_input_tokens", "output_tokens"}
     if sem is not None and not sem.input_includes_cache_write:
@@ -3125,29 +3212,31 @@ def _extract_v2_snapshot(
             return steps, "turn_delta", ("partial" if step_inc else "complete"), "step_delta"
         return (dict(snap), "session_cumulative", ("partial" if has_step_wm else "complete"), "usage") if has_res else None
 
-    if adapter_kind in ("codex", "cursor-agent"):
+    if adapter_kind == "codex":
+        # The newest terminal supersedes all prior snapshots, even when its counters are incomplete.
+        fallback = None
+        for ev in reversed(events):
+            c = _codex_ev_counters(ev)
+            has_pair = c["input_tokens"] is not None and c["output_tokens"] is not None
+            if (ev.raw or {}).get("type") in ("turn.completed", "result", "turn_end"):
+                return c, "session_cumulative", "complete" if has_pair else "partial", "usage"
+            if fallback is None:
+                if any(v is not None for v in c.values()):
+                    fallback = c
+            elif has_pair and (fallback["input_tokens"] is None or fallback["output_tokens"] is None):
+                fallback = c
+        return (fallback, "session_cumulative", "partial", "usage") if fallback is not None else None
+
+    if adapter_kind == "cursor-agent":
         last, saw_term = None, False
-        scope: _V2Scope = "session_cumulative" if adapter_kind == "codex" else "turn_delta"
         for ev in events:
             raw = ev.raw or {}
-            if adapter_kind == "cursor-agent":
-                if raw.get("type") != "result" and ev.kind not in ("final", "error"):
-                    continue
-                saw_term, c = True, _ev_counters(ev)
-            else:
-                c = _ev_counters(ev)
-                if not any(v is not None for v in c.values()):
-                    if raw.get("type") not in ("turn.completed", "result", "turn_end"):
-                        continue
-                    saw_term = True
-                    if isinstance(u := raw.get("usage"), dict):
-                        c = {"input_tokens": _ucount(u.get("input_tokens")), "cached_input_tokens": _ucount(u.get("cached_input_tokens")),
-                             "cache_write_tokens": None, "output_tokens": _ucount(u.get("output_tokens")),
-                             "reasoning_output_tokens": _ucount(u.get("reasoning_output_tokens")),
-                             "cost_usd": _ucost(raw.get("total_cost_usd", u.get("cost_usd")))}
+            if raw.get("type") != "result" and ev.kind not in ("final", "error"):
+                continue
+            saw_term, c = True, _ev_counters(ev)
             if any(v is not None for v in c.values()):
                 last = c
-        return (last, scope, "complete", "usage") if last else (({}, scope, "partial", "usage") if saw_term else None)
+        return (last, "turn_delta", "complete", "usage") if last else (({}, "turn_delta", "partial", "usage") if saw_term else None)
 
     if adapter_kind in ("claude-code", "deepseek-harness", "omp"):
         frames: list[dict[str, Any]] = []
@@ -5369,9 +5458,18 @@ def _run_claimed_attempt(
         frozen_paths = list(dict.fromkeys([*brief.frozen_paths, *project_frozen]))
         evidence_enabled = (perf_rollout.evidence_delivery and not is_read_only
                             and brief.role not in (TaskRole.VERIFY_REVIEW, TaskRole.VERIFY_UI))
+        s8a_shell_disabled = disable_shell_tools or (
+            adapter_kind == "omp" and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
+        )
+        s8a_capability = partial(
+            s8_a_capability_status, access=brief.access.value, role=brief.role.value, adapter_kind=adapter_kind,
+            is_wrapup=False, is_native=False, shell_disabled=s8a_shell_disabled,
+        )
+        s8a_ok, s8a_unavail = s8a_capability(is_acp=_kimi_acp_eligible(adapter_kind, agent.selected_binary, False))
+        s8a_active = evidence_enabled and s8a_ok
         delivered: list[DeliveredInterval] = []
         protected = frozen_paths
-        if evidence_enabled:
+        if s8a_active:
             protected = [*frozen_paths, *_extract_check_referenced_files(
                 ws.work_dir, ws.work_dir.resolve(), all_checks, exclude=set(), allowed_paths=[])]
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
@@ -5820,7 +5918,9 @@ def _run_claimed_attempt(
                 included_count = sum(1 for delivery in deliveries if delivery.representation in ("full", "ranges"))
             else:
                 included_count = len(getattr(pack, "included_files", ()) or ())
-            truncated = bool(getattr(pack, "truncated", False)) or "reverse_callers" in dropped or "file_bodies" in dropped
+            truncated = bool(getattr(pack, "truncated", False)) or "file_bodies" in dropped
+            if getattr(pack, "pack_version", None) != "v5":
+                truncated = truncated or "reverse_callers" in dropped
             return included_count, truncated
 
         def _make_budget_ctx(pack: ContextPack | None, *, is_delta: bool, prompt_char_len: int) -> ToolBudgetContext:
@@ -5948,9 +6048,19 @@ def _run_claimed_attempt(
             # hit may keep the worktree pristine-by-construction.
             and not getattr(hydration, "editable_probe_ran", False)
         )
-        code_idx_cfg: CodeIndexingConfig = load_code_indexing_config(paths)
+        code_idx_cfg, code_idx_diag = load_code_indexing_config_with_diagnostics(paths)
+        if code_idx_diag is not None:
+            logger.warning("Disabling code indexing and prefix caching: %s", code_idx_diag)
+            prefix_cache_requested = False
+        elif "prefix_cache" in code_idx_cfg.model_fields_set:
+            prefix_cache_requested = code_idx_cfg.prefix_cache
+        else:
+            prefix_cache_requested = evidence_enabled
         composer_disabled_by_arm = os.environ.get("OH_BROS_CTX_ARM_DISABLE_COMPOSER") == "1"
+        use_composer = ctx_cfg.mode != "off" and not composer_disabled_by_arm
+        prompt_budget_bytes = ctx_cfg.worker.prompt_bytes_by_role.get(brief.role.value) if use_composer else None
         use_v5_pack = code_idx_cfg.context_pack_v5 and not composer_disabled_by_arm
+        code_index_enabled = code_idx_cfg.code_index and not composer_disabled_by_arm
         if not use_resume_delta and pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
             ctx_pack = build_context_pack(
@@ -5965,23 +6075,37 @@ def _run_claimed_attempt(
                 allowed_paths=(brief.review_paths or None) if brief.role == TaskRole.VERIFY_REVIEW else None,
                 assume_clean=assume_clean,
                 pack_version="v5" if use_v5_pack else "v4",
-                code_index_enabled=code_idx_cfg.code_index and not composer_disabled_by_arm,
+                code_index_enabled=code_index_enabled,
+                max_utf8_bytes=prompt_budget_bytes,
                 paths=paths,
             )
             if brief.role != TaskRole.VERIFY_REVIEW or (ctx_pack.included_files and ctx_pack.rendered_markdown.strip()):
                 context_pack_markdown = ctx_pack.rendered_markdown
                 if brief.role == TaskRole.VERIFY_REVIEW:
-                    context_pack_markdown = sanitize_blind_review_text(context_pack_markdown)
+                    context_pack_markdown = sanitize_blind_review_preserving_paths(
+                        context_pack_markdown, kind="pack", paths=ctx_pack.included_files,
+                    )
                 common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
                 common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
-        prefix_cache_enabled = False
+        _publish_pack_query_auth(
+            paths, run_dir, run_id=run_id, project_root=project_root, brief=effective_brief,
+            pack=ctx_pack, use_resume_delta=use_resume_delta, code_index_enabled=code_index_enabled,
+        )
+        prefix_role_eligible = (
+            not use_resume_delta and brief.role not in (TaskRole.VERIFY_REVIEW, TaskRole.VERIFY_UI)
+            and not _has_blind_pack(effective_brief)
+        )
+        prefix_caps = resolve_adapter_capabilities(adapter)
+        prefix_cache_enabled = bool(
+            prefix_role_eligible and prefix_cache_requested and not composer_disabled_by_arm
+            and prefix_caps and prefix_caps.supports_native_prefix_cache
+        )
         if not use_resume_delta:
-            if evidence_enabled:
-                prefix_caps = resolve_adapter_capabilities(adapter)
-                prefix_cache_enabled = bool(prefix_caps and prefix_caps.supports_native_prefix_cache)
+            if prefix_cache_enabled:
+                renderer = partial(renderer, supports_native_prefix_cache=True)
+            if s8a_active:
                 renderer = partial(renderer, evidence_delivery_enabled=True, run_id=run_id,
-                    supports_native_prefix_cache=prefix_cache_enabled,
                     evidence_manifest=getattr(ctx_pack, "delivered_manifest", ()),
                     protected_paths=protected, delivered_manifest_out=delivered)
             full_feedback = effective_feedback
@@ -5991,8 +6115,6 @@ def _run_claimed_attempt(
                 full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
 
             deliveries = tuple(getattr(ctx_pack, "deliveries", ()) or ())
-            use_composer = ctx_cfg.mode != "off" and not composer_disabled_by_arm
-            prompt_budget_bytes = ctx_cfg.worker.prompt_bytes_by_role.get(brief.role.value) if use_composer else None
             # Match the actual dispatch after delta fallback or a forced workspace takeover.
             if requires_takeover_bundle:
                 full_mode = "fresh_epoch"
@@ -6119,7 +6241,7 @@ def _run_claimed_attempt(
         logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
         summary_ref = None
-        if requires_takeover_bundle or composed_prompt is not None or evidence_enabled:
+        if requires_takeover_bundle or composed_prompt is not None or s8a_active:
             summary_payload: dict[str, Any] = {
                 "task_id": task_id, "attempt": attempt, "intent_revision": current_intent_rev,
                 "epoch_id": active_epoch_id, "epoch_reason": epoch_reason, "epoch_card": epoch_card_text,
@@ -6128,7 +6250,7 @@ def _run_claimed_attempt(
                 "workspace_action": continuation_plan.workspace_action,
                 "workspace_reused": workspace_reused, "workspace_binding": workspace_binding,
             }
-            if evidence_enabled:
+            if s8a_active:
                 summary_payload["delivered_manifest"] = [item.model_dump() for item in delivered]
             if composed_prompt is not None:
                 summary_payload.update(
@@ -6476,7 +6598,7 @@ def _run_claimed_attempt(
         usage_frames: list[NormalizedEvent] = []
         measure_usage = partial(_execution_usage, adapter_kind=adapter_kind, semantics=budget_semantics,
                                 is_resume=bool(resume_sid), previous=previous_usage)
-        evidence_round = None
+        evidence_round: _PrefixCacheRound | None = None
         accepting = True
         breaker_snapshot.clear()
         budget_tracker.begin_round()
@@ -6922,6 +7044,8 @@ def _run_claimed_attempt(
                     f"({pre_turn_fallback_reason}).",
                 )
             acp_disabled_for_attempt = True
+            s8a_ok, s8a_unavail = s8a_capability(is_acp=False)
+            s8a_active = s8a_active and s8a_ok
             if selfcheck_portal:
                 selfcheck_portal.isolated = False
                 if receipts:
@@ -6964,29 +7088,17 @@ def _run_claimed_attempt(
             if arena_plan is not None and adapter_kind == "codex" and spec.stdin_bytes == b"":
                 spec.stdin_bytes = prompt_text.encode("utf-8")
             spec.env.update(hydration.extra_env)
-            if evidence_enabled:
-                s8a_ok, s8a_unavail = s8_a_capability_status(
-                    access=brief.access.value,
-                    role=brief.role.value,
-                    adapter_kind=adapter_kind,
-                    is_acp=False,
-                    is_wrapup=False,
-                    is_native=False,
-                    shell_disabled=disable_shell_tools,
-                )
+            if s8a_active:
                 ev_state_dir: Path | None = None
-                if s8a_ok:
-                    with suppress(OSError, ValueError):
-                        ev_state_dir = create_isolated_evidence_root(
-                            forbidden_roots=(paths.data_dir, paths.cache_dir, paths.config_dir, project_root, ws.work_dir)
-                        )
-                        preparation.callback(cleanup_evidence_state_dir, ev_state_dir)
+                with suppress(OSError, ValueError):
+                    ev_state_dir = create_isolated_evidence_root(
+                        forbidden_roots=(paths.data_dir, paths.cache_dir, paths.config_dir, project_root, ws.work_dir)
+                    )
+                    preparation.callback(cleanup_evidence_state_dir, ev_state_dir)
                 evidence_round = _EvidenceRound(
                     ledger, run_id, task_id, attempt, active_epoch_id, brief, protected, evidence_tree_key(ws.work_dir),
                     get_run_checkpoint_epoch(paths, run_id),
                     delivered if prompt_text == initial_prompt_text and spec.stdin_bytes == prompt_text.encode() else [],
-                    prefix_cache_enabled=bool(prefix) and prompt_text.startswith(prefix),
-                    prefix_sha256=prefix_sha256, prefix_bytes=prefix_bytes,
                     state_dir=ev_state_dir,
                     s8_a_unavailable_reason=s8a_unavail,
                 )
@@ -6995,6 +7107,12 @@ def _run_claimed_attempt(
                     evidence_round.publish_isolated_state(confirmed=evidence_round.prompt)
                     if evidence_round.state_path is not None:
                         spec.env[EVIDENCE_STATE_ENV] = str(evidence_round.state_path)
+            elif prefix_cache_enabled:
+                evidence_round = _PrefixCacheRound(ledger, run_id, task_id, attempt, active_epoch_id, brief)
+            if evidence_round is not None and prefix_cache_enabled and prefix and prompt_text == initial_prompt_text:
+                evidence_round.prefix_cache_enabled = True
+                evidence_round.prefix_sha256 = prefix_sha256
+                evidence_round.prefix_bytes = prefix_bytes
             last_message_file = spec.last_message_file
             if agent_id == "codex":
                 argv_tokens = spec.argv if isinstance(spec.argv, list) else [spec.argv]
@@ -7226,7 +7344,7 @@ def _run_claimed_attempt(
                                 # mutate round N+1 or the shared tracker even if teardown raised.
                                 with io_state.delivery_lock:
                                     io_state.stop_delivery.set()
-                        if (arena_plan is not None and mp.poll() is not None
+                        if ((arena_plan is not None or prefix_cache_enabled) and mp.poll() is not None
                                 and not any(reader.is_alive() for reader in (t_out, t_err))):
                             collect = getattr(mp, "collect_stdin_receipt", None)
                             if callable(collect):
@@ -7462,7 +7580,7 @@ def _run_claimed_attempt(
             )
             cold_audit_failed = _write_context_summary(attempt_dir, summary_payload) is None
         round_events: list[UsageEvent] = []
-        if perf_rollout.usage_v2 or evidence_enabled:
+        if perf_rollout.usage_v2 or evidence_enabled or prefix_cache_requested:
             if acp_result is None:
                 round_events = record_round_usage_v2(
                     ledger, events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id, task_id=task_id,
@@ -7470,7 +7588,7 @@ def _run_claimed_attempt(
                     phase_id=str(brief.role.value), session_id=session_id or resume_sid, is_resume=bool(resume_sid),
                     counter_epoch=active_epoch_id, round_label=f"round:{_spawn_round}",
                 )
-            elif perf_rollout.usage_v2:
+            else:
                 round_events = record_acp_round_usage_v2(
                     ledger,
                     input_tokens=getattr(acp_result, "input_tokens", None),
@@ -7490,10 +7608,16 @@ def _run_claimed_attempt(
                     counter_epoch=active_epoch_id,
                     round_label=f"acp_round:{_spawn_round}",
                 )
-        # Always close and clean up `evidence_round` (even when `usage_v2=False`!).
-        if evidence_round:
-            summary_payload["confirmed_manifest"] = evidence_round.close(round_events)
-            _write_context_summary(attempt_dir, summary_payload)
+        if evidence_round is not None:
+            prefix_transport_ok = (
+                evidence_round.prefix_cache_enabled and worker_error is None and cli_process_spawned
+                and (not resume_sid or evidence_round.session == resume_sid)
+                and _arena_cli_transport_ok(agent_transport, prompt_text, spec, attempt_dir, stdin_receipt, events)
+            )
+            confirmed_manifest = evidence_round.close(round_events, transport_ok=prefix_transport_ok)
+            if isinstance(evidence_round, _EvidenceRound):
+                summary_payload["confirmed_manifest"] = confirmed_manifest
+                _write_context_summary(attempt_dir, summary_payload)
         # A crash after this point must still persist the tokens already observed for this attempt.
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:
@@ -8110,7 +8234,7 @@ def _run_claimed_attempt(
                     agent_start=wrapup_start_ts, agent_end=wrap_agent_end, exit_ts=wrap_exit_ts,
                 )
                 _accumulate_round_usage(common_obs, wrapup_usage)
-                if perf_rollout.usage_v2:
+                if perf_rollout.usage_v2 or evidence_enabled or prefix_cache_requested:
                     if wrap_io is not None:
                         record_round_usage_v2(
                             ledger, wrapup_events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id,

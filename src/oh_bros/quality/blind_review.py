@@ -22,7 +22,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, TypeGuard
+from typing import Any, BinaryIO, Literal, TypeGuard
 
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -40,8 +40,9 @@ from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
 from oh_bros.quality.independence import collect_target_author_families
 from oh_bros.quality.report_parser import ARENA_REVIEW_INSTRUCTIONS, REVIEW_CRITERION_INSTRUCTIONS, _escape_upstream_close
 from oh_bros.quality.review_pack_meta import (
-    AC_INLINE_BYTES, ApprovedCheckSpec, _reject_duplicate_json_keys, _sanitize_spec_text,
-    _sanitize_text, ac_metadata, blinded_criteria_with_source, build_delta_rereview_pack,
+    AC_INLINE_BYTES, ApprovedCheckSpec, _redact_secrets, _reject_duplicate_json_keys, _sanitize_spec_text,
+    _render_delta_rereview_pack, _sanitize_text, ac_metadata, blinded_criteria_with_source,
+    build_delta_rereview_pack as build_delta_rereview_pack,
     parse_ac_check_map_state, verified_ac_body, write_ac_sidecar,
     sanitize_blind_review_text as sanitize_blind_review_text,
 )
@@ -3004,6 +3005,125 @@ def _find_related_test_files(modified_files: Sequence[str], safe_files: Sequence
     return matched[:_MAX_CONTEXT_RELATED_TESTS], len(matched) > _MAX_CONTEXT_RELATED_TESTS
 
 
+_PACK_PATH_HEADER = re.compile(
+    r"#### `([^`]+)`( \(L1 skeleton\)| \((?:preview|targeted physical lines L\d+-L\d+ of \d+)"
+    r" — partial excerpt, inspect unseen lines via Read/Grep\)|)"
+)
+_GIT_PATH_PAIR = re.compile(r'diff --git ("a/(?:[^"\\]|\\.)*"|a/[^"]+?) ("b/(?:[^"\\]|\\.)*"|b/[^"]+)')
+
+
+def _decode_review_path(token: str) -> str | None:
+    if not token.startswith('"'):
+        return token if '"' not in token else None
+    # escape_decode works on bytes, so consecutive octal escapes form a single UTF-8 character.
+    if not re.fullmatch(r'"(?:[^"\\]|\\(?:[abtnvfr"\\]|[0-3][0-7]{2}))*"', token):
+        return None
+    try:
+        return codecs.escape_decode(token[1:-1].encode())[0].decode()
+    except UnicodeError:
+        return None
+
+
+def _review_path_allowed(path: str, allowed: set[str] | None) -> bool:
+    if (re.match(r"[A-Za-z]:", path) or re.search(r"[\\\x00-\x1f\x7f]", path)
+            or any(part in ("", ".", "..") for part in path.split("/"))):
+        return False
+    if allowed is not None:
+        return path in allowed
+    return bool(re.fullmatch(r"[\w./+-]+", path)) and ("/" in path or "." in path)
+
+
+def _review_diff_header(body: str, in_hunk: bool) -> tuple[str, list[str]] | None:
+    """Return decoded header text for secret detection and the repository-relative names."""
+    if pair := _GIT_PATH_PAIR.fullmatch(body):
+        old, new = map(_decode_review_path, pair.groups())
+        if old is not None and new is not None:
+            return f"diff --git {old} {new}", [old[2:], new[2:]]
+    if in_hunk:
+        return None
+    for prefix, side in (("--- ", "a/"), ("+++ ", "b/"), ("rename from ", ""), ("rename to ", "")):
+        if body.startswith(prefix):
+            token = body[len(prefix):]
+            if side and token == "/dev/null":
+                return body, []
+            decoded = _decode_review_path(token)
+            if decoded is not None and decoded.startswith(side):
+                return prefix + decoded, [decoded[len(side):]]
+    return None
+
+
+def _review_patch_paths(name: str, patch: str) -> set[str]:
+    paths = {_normalize_target_path(name)}
+    metadata = patch.partition("\n@@ ")[0]
+    if match := re.search(r"(?m)^(?:rename|copy) from ([^\r\n]+)", metadata):
+        if old := _decode_review_path(match[1]):
+            paths.add(_normalize_target_path(old))
+    return paths
+
+
+def sanitize_blind_review_preserving_paths(
+    text: str, *, kind: Literal["auto", "diff", "pack"] = "auto", paths: Collection[str] | None = None,
+) -> str:
+    """Exempt only structural file names outside fenced bodies and unified diff hunks."""
+    allowed = None if paths is None else {p.replace("\\", "/") for p in paths}
+    pending_body: list[str] = []
+    out: list[str] = []
+    fence_ch: str | None = None
+    fence_len = 0
+    in_diff_file = in_hunk = False
+
+    def flush() -> None:
+        if pending_body:
+            out.append(_sanitize_text("".join(pending_body)))
+            pending_body.clear()
+
+    # An author-prefixed PEM can also cross an otherwise exempt header.
+    if "-----BEGIN " in text:
+        text = _redact_secrets(text)
+    for line in re.findall(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+", text):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        if kind != "diff" and not in_hunk:
+            stripped = body.strip(" \t")
+            if fence_ch is not None:
+                pending_body.append(line)
+                if len(stripped) >= fence_len and not stripped.strip(fence_ch):
+                    fence_ch, fence_len = None, 0
+                continue
+            if opener := re.fullmatch(r"(`{3,})[^`]*|(~{3,}).*", stripped):
+                fence_ch, fence_len = stripped[0], len(opener[1] or opener[2])
+                pending_body.append(line)
+                continue
+
+        header = None
+        suffix = ""
+        if kind != "pack":
+            if body.startswith("@@ ") and (in_diff_file or kind == "diff"):
+                in_hunk = True
+            header = _review_diff_header(body, in_hunk)
+        if kind != "diff" and not in_hunk and (heading := _PACK_PATH_HEADER.fullmatch(body)):
+            header, suffix = (body, [heading[1]]), heading[2]
+        if header is None:
+            pending_body.append(line)
+            continue
+
+        decoded, names = header
+        raw_secret = _redact_secrets(body) != body
+        dec_secret = _redact_secrets(decoded) != decoded
+        if dec_secret and not raw_secret:
+            flush()
+            out.append(_sanitize_text(decoded) + ending)
+        elif raw_secret or not all(_review_path_allowed(p, allowed) for p in names):
+            pending_body.append(line)
+        else:
+            if body.startswith(("diff --git ", "--- ", "+++ ")):
+                in_diff_file, in_hunk = True, False
+            flush()
+            out.append(body.removesuffix(suffix) + _sanitize_text(suffix) + ending)
+    flush()
+    return _redact_secrets("".join(out))
+
+
 def _build_self_contained_context(
     context_root: Path | None,
     ordered_patches: Sequence[tuple[str, str]],
@@ -3084,7 +3204,7 @@ def _build_self_contained_context(
     if enclosing_blocks:
         body_parts = ["### Enclosing Symbol Bodies"]
         for b in enclosing_blocks:
-            hdr = _sanitize_text(f"#### `{b['file']}` (`{b['name']}`, L{b['start_line']}-L{b['end_line']})")
+            hdr = f"#### `{b['file']}` (`{_sanitize_text(str(b['name']))}`, L{b['start_line']}-L{b['end_line']})"
             body_parts.append(f"{hdr}\n```python\n{_sanitize_text(str(b['body']))}\n```")
         sections.append("\n\n".join(body_parts))
     if callers:
@@ -3107,7 +3227,7 @@ def _build_self_contained_context(
             body = "\n".join(lines[:_MAX_CONTEXT_TEST_LINES]) + (
                 f"\n# ... [truncated {len(lines) - _MAX_CONTEXT_TEST_LINES} more lines]" if line_trimmed else ""
             )
-            test_parts.append(f"{_sanitize_text(f'#### `{rel}`')}\n```{Path(rel).suffix.lstrip('.').lower()}\n{_sanitize_text(body)}\n```")
+            test_parts.append(f"#### `{rel}`\n```{Path(rel).suffix.lstrip('.').lower()}\n{_sanitize_text(body)}\n```")
         if len(test_parts) > 1:
             sections.append("\n\n".join(test_parts))
     truncated = truncated or ctx_state["truncated"]
@@ -3458,9 +3578,9 @@ def _git_delta_pack_payload(
         max_chars_override: int | None = None,
     ) -> str:
         omitted_sorted = sorted(omitted_files)
-        return build_delta_rereview_pack(
+        return _render_delta_rereview_pack(
             prior_findings=open_findings,
-            delta_diff=delta_diff,
+            sanitized_delta=delta_diff,
             cumulative_hunks=None,
             regression_proof=regression_proof,
             max_chars=max_chars if max_chars_override is None else max_chars_override,
@@ -3504,7 +3624,7 @@ def _git_delta_pack_payload(
     delta_parts: list[str] = []
     shown_patches: list[tuple[str, str]] = []
     for name, patch in ordered_patches:
-        section = _sanitize_text(patch)
+        section = sanitize_blind_review_preserving_paths(patch, kind="diff", paths=_review_patch_paths(name, patch))
         if remaining and section:
             shown_patches.append((name, patch))
         delta_parts.append(section[:remaining])
@@ -3521,7 +3641,7 @@ def _git_delta_pack_payload(
         max_chars_override=1_000_000_000,
     )
     if content != expected_uncapped:
-        # `build_delta_rereview_pack` still truncated (only possible when the wrapper overhead
+        # The delta renderer still truncated (only possible when the wrapper overhead
         # leaves no room at `max_chars`). Fail closed: surface every shown file as omitted and
         # re-render the header so no `.md`, manifest, or bundle field claims a complete delta.
         omitted = sorted({*omitted_set, *(name for name, _ in shown_patches)})
@@ -4363,7 +4483,7 @@ def build_blind_review_pack(
     )
     shown_patches = []
     for name, patch in ordered_patches:
-        section = _sanitize_text(patch)
+        section = sanitize_blind_review_preserving_paths(patch, kind="diff", paths=_review_patch_paths(name, patch))
         if remaining and section:
             shown_patches.append((name, patch))
         diff_parts.append(section[:remaining])

@@ -360,7 +360,7 @@ def s8_a_capability_status(
     if shell_disabled:
         return False, "s8_a_unavailable:shell_disabled"
     low = (adapter_kind or "").strip().lower()
-    if low in ("kimi_code", "kimi-cli", "kimi", "kimi_acp", "kimi-acp"):
+    if low in ("kimi_code", "kimi-code", "kimi-cli", "kimi", "kimi_acp", "kimi-acp"):
         return False, "s8_a_unavailable:kimi_no_shell_exit"
     return True, None
 

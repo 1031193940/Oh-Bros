@@ -20,7 +20,7 @@ import stat
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -149,7 +149,7 @@ def _load_or_create_host_query_secret(paths: OhBrosPaths, *, create: bool = True
     if _is_link(paths.data_dir) or _is_link(secret_path):
         raise PermissionError("unsafe_host_query_secret_path")
     if secret_path.is_file():
-        data = secret_path.read_bytes().strip()
+        data = secret_path.read_bytes()
         if len(data) < 32:
             raise ValueError("corrupt_host_query_secret")
         return data
@@ -169,9 +169,13 @@ def _load_or_create_host_query_secret(paths: OhBrosPaths, *, create: bool = True
                 os.fsync(stream.fileno())
             except OSError:
                 pass
+        # Windows rename refuses an existing destination. POSIX needs link for that guarantee.
         try:
-            os.replace(tmp, secret_path)
-        except OSError:
+            if os.name == "nt":
+                os.rename(tmp, secret_path)
+            else:
+                os.link(tmp, secret_path)
+        except FileExistsError:
             pass
     finally:
         if fd >= 0:
@@ -180,7 +184,7 @@ def _load_or_create_host_query_secret(paths: OhBrosPaths, *, create: bool = True
             except OSError:
                 pass
         tmp.unlink(missing_ok=True)
-    return secret_path.read_bytes().strip()
+    return _load_or_create_host_query_secret(paths, create=False)
 
 
 def _query_digest(query: Mapping[str, Any]) -> str:
@@ -283,6 +287,8 @@ def publish_query_auth(
     isolation_path: str = "",
 ) -> dict[str, Any]:
     """Publish a host HMAC-authenticated cross-process query authorization record for `run_id`."""
+    if not str(tree_key or "").strip():
+        raise ValueError("tree_key_required")
     secret = _load_or_create_host_query_secret(paths, create=True)
     run_path = Path(run_dir)
     if _is_link(run_path):
@@ -452,11 +458,10 @@ def _try_writer_lock(index_dir: Path) -> Iterator[bool]:
             if sys.platform == "win32":
                 import msvcrt
 
-                lock_file.seek(0)
-                if lock_file.read(1) == b"":
-                    lock_file.write(b"\x00")
-                    lock_file.flush()
                 try:
+                    if os.fstat(lock_file.fileno()).st_size == 0:
+                        lock_file.write(b"\x00")
+                        lock_file.flush()
                     lock_file.seek(0)
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
                     acquired = True
@@ -510,7 +515,8 @@ CREATE TABLE IF NOT EXISTS l1_blobs (
     byte_size INTEGER NOT NULL,
     skeleton_text TEXT NOT NULL,
     symbols_json TEXT NOT NULL,
-    raw_imports_json TEXT NOT NULL
+    raw_imports_json TEXT NOT NULL,
+    refs_json TEXT
 );
 CREATE TABLE IF NOT EXISTS l2_files (
     tree_key TEXT NOT NULL,
@@ -557,12 +563,36 @@ CREATE INDEX IF NOT EXISTS idx_l2_refs_path ON l2_refs (tree_key, rel_path);
 """
 
 
+def _has_refs_column(conn: sqlite3.Connection) -> bool:
+    return any(row[1] == "refs_json" for row in conn.execute("PRAGMA table_info(l1_blobs)"))
+
+
+class IndexReadError(RuntimeError):
+    """A sync cannot safely determine the state of an existing index."""
+
+
+def _is_valid_refs_json(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    try:
+        refs = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(refs, list) and all(
+        isinstance(ref, list) and len(ref) == 3
+        and isinstance(ref[0], str) and bool(ref[0])
+        and type(ref[1]) is int and 1 <= ref[1] <= (1 << 63) - 1
+        and isinstance(ref[2], str) and bool(ref[2])
+        for ref in refs
+    )
+
+
 def make_l1_key(
     raw_sha256: str,
     language: str,
     *,
     parser_version: str = PARSER_VERSION,
-    decoding_policy: str = "utf-8-replace-lf",
+    decoding_policy: str = "utf-8-strict-lf",
 ) -> str:
     """Path-independent content key for L1 blobs (reusable across branches, worktrees, and renames)."""
     return hashlib.sha256(
@@ -587,30 +617,48 @@ class CodeIndexStore:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.executescript(_SCHEMA_SQL)
+        if not _has_refs_column(conn):
+            conn.execute("ALTER TABLE l1_blobs ADD COLUMN refs_json TEXT")
         return conn
 
-    def read_meta(self) -> IndexGenerationMeta:
-        if not self.db_path.is_file() or _is_link(self.db_path):
-            return IndexGenerationMeta()
+    def _check_db_for_read(self) -> bool:
         try:
+            st = os.lstat(self.db_path)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise IndexReadError(str(exc)) from exc
+        if (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)
+                or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise IndexReadError("index db path is not a regular file")
+        return True
+
+    def read_meta(self, *, strict: bool = False) -> IndexGenerationMeta:
+        try:
+            if not self._check_db_for_read():
+                return IndexGenerationMeta()
             with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
                 rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError, ValueError, TypeError, IndexReadError) as exc:
+            if strict:
+                raise IndexReadError(str(exc)) from exc
             return IndexGenerationMeta()
-        return _meta_from_kv(rows)
+        return _meta_from_kv(rows, strict=strict)
 
-    def existing_file_stamps(self, tree_key: str) -> dict[str, tuple[int, int, str, str]]:
+    def existing_file_stamps(self, tree_key: str, *, strict: bool = False) -> dict[str, tuple[int, int, str, str]]:
         """Return `{rel_path: (mtime_ns, file_size, raw_sha256, l1_key)}` for fast incremental diffing."""
-        if not self.db_path.is_file() or _is_link(self.db_path):
-            return {}
         try:
+            if not self._check_db_for_read():
+                return {}
             with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
                 rows = conn.execute(
                     "SELECT rel_path, mtime_ns, file_size, raw_sha256, l1_key FROM l2_files WHERE tree_key = ?",
                     (tree_key,),
                 ).fetchall()
                 return {str(r[0]): (int(r[1]), int(r[2]), str(r[3]), str(r[4])) for r in rows}
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError, IndexReadError) as exc:
+            if strict:
+                raise IndexReadError(str(exc)) from exc
             return {}
 
     def has_l1_blob(self, l1_key: str) -> bool:
@@ -621,6 +669,54 @@ class CodeIndexStore:
                 return conn.execute("SELECT 1 FROM l1_blobs WHERE l1_key = ?", (l1_key,)).fetchone() is not None
         except sqlite3.Error:
             return False
+
+    def get_l1_blob(self, l1_key: str) -> L1BlobRecord | None:
+        """Read only complete, strict-decoded blobs. Old or malformed entries are cache misses."""
+        if not self.db_path.is_file() or _is_link(self.db_path):
+            return None
+        try:
+            with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
+                if not _has_refs_column(conn):
+                    return None
+                conn.row_factory = sqlite3.Row
+                row = conn.execute("SELECT * FROM l1_blobs WHERE l1_key = ?", (l1_key,)).fetchone()
+            if row is None or row["decoding_policy"] != "utf-8-strict-lf" or not _is_valid_refs_json(row["refs_json"]):
+                return None
+            symbols, imports, refs = (json.loads(row[k]) for k in ("symbols_json", "raw_imports_json", "refs_json"))
+            if not isinstance(symbols, list) or not isinstance(imports, list):
+                return None
+            if not all(isinstance(name, str) for name in imports):
+                return None
+            return L1BlobRecord(
+                l1_key=l1_key, raw_sha256=row["raw_sha256"], language=row["language"],
+                parser_version=row["parser_version"], decoding_policy=row["decoding_policy"],
+                rendered_sha256=row["rendered_sha256"], line_count=row["line_count"], byte_size=row["byte_size"],
+                skeleton_text=row["skeleton_text"], symbols=tuple(ExtractedSymbol(**s) for s in symbols),
+                raw_imports=tuple(imports), refs=tuple(ExtractedRef(*ref) for ref in refs),
+            )
+        except (sqlite3.Error, OSError, ValueError, TypeError, IndexError, RecursionError):
+            return None
+
+    def legacy_or_missing_refs_paths(self, tree_key: str) -> set[str]:
+        """Find L2 rows needing one-time re-extraction without migrating on a read."""
+        if not self._check_db_for_read():
+            return set()
+        try:
+            with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
+                if not _has_refs_column(conn):
+                    sql = "SELECT f.rel_path FROM l2_files f WHERE f.tree_key = ?"
+                    return {str(row[0]) for row in conn.execute(sql, (tree_key,))}
+                rows = conn.execute(
+                    """SELECT f.rel_path, b.l1_key, b.decoding_policy, b.refs_json
+                       FROM l2_files f LEFT JOIN l1_blobs b ON b.l1_key = f.l1_key WHERE f.tree_key = ?""",
+                    (tree_key,),
+                )
+                return {
+                    str(rel) for rel, key, policy, refs in rows
+                    if key is None or policy != "utf-8-strict-lf" or not _is_valid_refs_json(refs)
+                }
+        except (sqlite3.Error, OSError) as exc:
+            raise IndexReadError(str(exc)) from exc
 
     def commit_generation(
         self,
@@ -635,6 +731,7 @@ class CodeIndexStore:
         coverage: str = "complete",
         negative_result_authoritative: bool = True,
         reset_tree: bool = False,
+        expected_base_generation: int | None = None,
     ) -> tuple[bool, IndexGenerationMeta]:
         """Commit one incremental generation under non-blocking writer mutex and publish a sealed snapshot.
 
@@ -647,11 +744,22 @@ class CodeIndexStore:
                 fallback.coverage = "partial"
                 fallback.negative_result_authoritative = False
                 return False, fallback
+            # Recheck under the writer lock before SQLite can follow a link or recreate a lost base.
+            try:
+                if not self._check_db_for_read() and expected_base_generation not in (None, 0):
+                    return False, IndexGenerationMeta()
+            except IndexReadError:
+                return False, IndexGenerationMeta()
             try:
                 with closing(self._connect_rw()) as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     kv = dict(conn.execute("SELECT key, value FROM meta").fetchall())
                     cur_meta = _meta_from_kv(kv)
+                    if expected_base_generation is not None and cur_meta.generation != expected_base_generation:
+                        conn.rollback()
+                        cur_meta.coverage = "partial"
+                        cur_meta.negative_result_authoritative = False
+                        return False, cur_meta
                     next_gen = cur_meta.generation + 1
 
                     if reset_tree:
@@ -671,8 +779,8 @@ class CodeIndexStore:
                         conn.execute(
                             """INSERT OR REPLACE INTO l1_blobs
                                (l1_key, raw_sha256, language, parser_version, decoding_policy, rendered_sha256,
-                                line_count, byte_size, skeleton_text, symbols_json, raw_imports_json)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                line_count, byte_size, skeleton_text, symbols_json, raw_imports_json, refs_json)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (
                                 blob.l1_key,
                                 blob.raw_sha256,
@@ -702,6 +810,10 @@ class CodeIndexStore:
                                     separators=(",", ":"),
                                 ),
                                 json.dumps(list(blob.raw_imports), ensure_ascii=False, separators=(",", ":")),
+                                json.dumps(
+                                    [[r.target_name, r.line, r.ref_kind] for r in blob.refs],
+                                    ensure_ascii=False, separators=(",", ":"),
+                                ),
                             ),
                         )
                         conn.execute(
@@ -794,7 +906,7 @@ class CodeIndexStore:
                     self._publish_sealed_snapshot(conn, snap_path)
                     self._prune_old_snapshots(keep_path=snap_path)
                     return True, _meta_from_kv(new_kv)
-            except (sqlite3.Error, OSError):
+            except (sqlite3.Error, OSError, OverflowError):
                 fallback = self.read_meta()
                 fallback.coverage = "partial"
                 fallback.negative_result_authoritative = False
@@ -835,20 +947,27 @@ class CodeIndexStore:
                 pass
 
 
-def _meta_from_kv(kv: Mapping[str, str]) -> IndexGenerationMeta:
+def _meta_from_kv(kv: Mapping[str, str], *, strict: bool = False) -> IndexGenerationMeta:
     def _load_list(key: str) -> list[str]:
         raw = kv.get(key, "[]")
         try:
             parsed = json.loads(raw)
+            if strict and (not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed)):
+                raise IndexReadError(f"invalid {key}")
             return [str(x) for x in parsed] if isinstance(parsed, list) else []
-        except ValueError:
+        except (ValueError, TypeError, RecursionError) as exc:
+            if strict:
+                raise IndexReadError(f"invalid {key}") from exc
             return []
 
-    gen = 0
     try:
-        gen = int(kv.get("generation", "0"))
-    except ValueError:
+        gen = int(kv["generation"]) if kv else 0
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        if strict:
+            raise IndexReadError("invalid generation") from exc
         gen = 0
+    if strict and kv and (gen < 0 or kv.get("coverage") not in ("complete", "partial")):
+        raise IndexReadError("invalid generation or coverage")
     coverage = str(kv.get("coverage") or "partial")
     neg_auth = kv.get("negative_result_authoritative") == "1" and coverage == "complete"
     return IndexGenerationMeta(
@@ -867,40 +986,74 @@ def _meta_from_kv(kv: Mapping[str, str]) -> IndexGenerationMeta:
 
 def find_latest_sealed_snapshot(paths: OhBrosPaths, project_root: Path) -> Path | None:
     """Locate the newest valid WAL-free sealed snapshot for `project_root` without touching WAL DB."""
-    snap_dir = repo_snapshots_dir(paths, project_root, create=False)
-    if not snap_dir.is_dir() or _is_link(snap_dir):
-        return None
-    snaps = sorted(
-        (
-            p
-            for p in snap_dir.iterdir()
-            if p.is_file() and not _is_link(p) and p.name.startswith("gen-") and p.name.endswith(".sqlite")
-        ),
-        key=lambda p: p.name,
-        reverse=True,
-    )
-    for snap in snaps:
-        # Sealed snapshots MUST NOT have any live WAL/SHM sidecar.
-        if Path(f"{snap}-wal").exists() or Path(f"{snap}-shm").exists():
-            continue
-        return snap
-    return None
+    with open_pinned_sealed_snapshot(paths, project_root) as pinned:
+        return pinned[2] if pinned is not None else None
 
 
 @contextmanager
 def _open_sealed_immutable(snapshot_path: Path) -> Iterator[sqlite3.Connection]:
-    """Open ONLY a WAL-free sealed snapshot with `mode=ro&immutable=1` (zero writes, zero WAL locks)."""
-    if not snapshot_path.is_file() or _is_link(snapshot_path):
+    """Open only sealed snapshots without sidecars, including dangling sidecar links."""
+    if _is_link(snapshot_path.parent) or _is_link(snapshot_path) or not snapshot_path.is_file():
         raise FileNotFoundError(f"sealed_snapshot_missing: {snapshot_path}")
-    if Path(f"{snapshot_path}-wal").exists() or Path(f"{snapshot_path}-shm").exists():
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            Path(f"{snapshot_path}{suffix}").lstat()
+        except FileNotFoundError:
+            continue
         raise ValueError(f"refusing_immutable_on_active_wal: {snapshot_path}")
     uri = f"{snapshot_path.resolve().as_uri()}?mode=ro&immutable=1"
-    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-    conn.row_factory = sqlite3.Row
-    try:
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+        conn.row_factory = sqlite3.Row
         yield conn
-    finally:
-        conn.close()
+
+
+def _snapshot_meta(conn: sqlite3.Connection) -> IndexGenerationMeta:
+    meta = _meta_from_kv(dict(conn.execute("SELECT key, value FROM meta")))
+    if not meta.tree_key or meta.generation < 1:
+        raise ValueError("invalid_snapshot_meta")
+    return meta
+
+
+def is_valid_sealed_snapshot(
+    snap_path: Path, *, expected_tree_key: str | None = None, expected_generation: int | None = None,
+    require_refs_json: bool = False,
+) -> bool:
+    """Validate the seal and optional generation, tree and cache requirements without writing."""
+    try:
+        with _open_sealed_immutable(snap_path) as conn:
+            meta = _snapshot_meta(conn)
+            return (
+                (expected_tree_key is None or meta.tree_key == expected_tree_key)
+                and (expected_generation is None or meta.generation == expected_generation)
+                and (not require_refs_json or _has_refs_column(conn))
+            )
+    except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+        return False
+
+
+@contextmanager
+def open_pinned_sealed_snapshot(
+    paths: OhBrosPaths, project_root: Path, *, expected_tree_key: str | None = None,
+) -> Iterator[tuple[sqlite3.Connection, IndexGenerationMeta, Path] | None]:
+    """Keep one immutable generation open for the lifetime of the caller's queries."""
+    snap_dir = repo_snapshots_dir(paths, project_root)
+    try:
+        snaps = [] if _is_link(snap_dir) else sorted(snap_dir.glob("gen-*.sqlite"), reverse=True)
+    except OSError:
+        snaps = []
+    for snap in snaps:
+        with ExitStack() as stack:
+            # Only retry opening/reading metadata. Exceptions from the caller must propagate.
+            try:
+                conn = stack.enter_context(_open_sealed_immutable(snap))
+                meta = _snapshot_meta(conn)
+            except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+                continue
+            if expected_tree_key and meta.tree_key != expected_tree_key:
+                raise ValueError("code_index_tree_mismatch")
+            yield conn, meta, snap
+            return
+    yield None
 
 
 def query_sealed_snapshot(
@@ -910,18 +1063,34 @@ def query_sealed_snapshot(
     *,
     cursor_token: str | None = None,
     policy_digest: str = "",
+    expected_tree_key: str | None = None,
 ) -> dict[str, Any]:
-    """Execute a read-only zero-write query against the latest sealed immutable snapshot."""
-    snap_path = find_latest_sealed_snapshot(paths, project_root)
-    if snap_path is None:
-        return {
-            "ok": False,
-            "error": "code_index_unavailable",
-            "coverage": "partial",
-            "negative_result_authoritative": False,
-            "items": [],
-        }
+    """Execute a read-only query against the latest sealed immutable snapshot."""
+    with open_pinned_sealed_snapshot(paths, project_root) as pinned:
+        if pinned is None:
+            return {
+                "ok": False,
+                "error": "code_index_unavailable",
+                "coverage": "partial",
+                "negative_result_authoritative": False,
+                "items": [],
+            }
+        conn, meta, snap_path = pinned
+        if expected_tree_key and meta.tree_key != expected_tree_key:
+            return {
+                "ok": False, "error": "code_index_tree_mismatch",
+                "generation": meta.generation, "tree_key": meta.tree_key, "items": [],
+            }
+        return query_pinned_connection(
+            conn, meta, snap_path, paths, query, cursor_token=cursor_token, policy_digest=policy_digest,
+        )
 
+
+def query_pinned_connection(
+    conn: sqlite3.Connection, meta: IndexGenerationMeta, snap_path: Path, paths: OhBrosPaths,
+    query: Mapping[str, Any], *, cursor_token: str | None = None, policy_digest: str = "",
+) -> dict[str, Any]:
+    """Query a caller-owned pinned snapshot, leaving its connection open."""
     op = str(query.get("op") or "").strip()
     if op not in _VALID_QUERY_OPS:
         return {"ok": False, "error": f"unsupported_code_query_op:{op}", "items": []}
@@ -930,10 +1099,8 @@ def query_sealed_snapshot(
     limit = max(1, min(int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 50, MAX_QUERY_LIMIT))
     q_digest = _query_digest(query)
 
-    with _open_sealed_immutable(snap_path) as conn:
-        kv = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        meta = _meta_from_kv(kv)
-
+    with closing(conn.cursor()) as cursor:
+        cursor.row_factory = sqlite3.Row
         after_key: list[Any] | None = None
         if cursor_token:
             try:
@@ -959,10 +1126,10 @@ def query_sealed_snapshot(
         has_more = False
 
         if op == "index_stats":
-            file_count = int(conn.execute("SELECT COUNT(*) FROM l2_files WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
-            sym_count = int(conn.execute("SELECT COUNT(*) FROM l2_symbols WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
-            ref_count = int(conn.execute("SELECT COUNT(*) FROM l2_refs WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
-            l1_count = int(conn.execute("SELECT COUNT(*) FROM l1_blobs").fetchone()[0])
+            file_count = int(cursor.execute("SELECT COUNT(*) FROM l2_files WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
+            sym_count = int(cursor.execute("SELECT COUNT(*) FROM l2_symbols WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
+            ref_count = int(cursor.execute("SELECT COUNT(*) FROM l2_refs WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
+            l1_count = int(cursor.execute("SELECT COUNT(*) FROM l1_blobs").fetchone()[0])
             return {
                 "ok": True,
                 "op": op,
@@ -1007,7 +1174,7 @@ def query_sealed_snapshot(
             if after_key is not None and len(after_key) == 3:
                 where.append("(rel_path, start_line, symbol_id) > (?, ?, ?)")
                 params.extend([str(after_key[0]), int(after_key[1]), str(after_key[2])])
-            rows = conn.execute(
+            rows = cursor.execute(
                 f"""SELECT rel_path, symbol_id, name, qualified_name, kind, signature,
                            start_line, end_line, start_byte, end_byte
                     FROM l2_symbols
@@ -1038,7 +1205,7 @@ def query_sealed_snapshot(
             if after_key is not None and len(after_key) == 4:
                 where.append("(rel_path, line, target_name, ref_kind) > (?, ?, ?, ?)")
                 params.extend([str(after_key[0]), int(after_key[1]), str(after_key[2]), str(after_key[3])])
-            rows = conn.execute(
+            rows = cursor.execute(
                 f"""SELECT target_name, rel_path, line, ref_kind
                     FROM l2_refs
                     WHERE {' AND '.join(where)}
@@ -1065,13 +1232,15 @@ def query_sealed_snapshot(
             where = ["f.tree_key = ?"]
             params = [meta.tree_key]
             if target_paths:
+                if "limit" not in query:
+                    limit = min(MAX_QUERY_LIMIT, max(limit, len(target_paths)))
                 placeholders = ",".join("?" for _ in target_paths)
                 where.append(f"f.rel_path IN ({placeholders})")
                 params.extend(target_paths)
             if after_key is not None and len(after_key) == 1:
                 where.append("f.rel_path > ?")
                 params.append(str(after_key[0]))
-            rows = conn.execute(
+            rows = cursor.execute(
                 f"""SELECT f.rel_path, f.module_name, f.raw_sha256, f.rendered_sha256, f.coverage,
                            b.language, b.line_count, b.byte_size, b.skeleton_text, b.symbols_json, b.raw_imports_json
                     FROM l2_files f
@@ -1112,7 +1281,7 @@ def query_sealed_snapshot(
             if after_key is not None and len(after_key) == 1:
                 where.append("rel_path > ?")
                 params.append(str(after_key[0]))
-            rows = conn.execute(
+            rows = cursor.execute(
                 f"""SELECT rel_path, module_name, raw_sha256, rendered_sha256, file_size, coverage
                     FROM l2_files
                     WHERE {' AND '.join(where)}
@@ -1172,6 +1341,7 @@ __all__ = [
     "ExtractedSymbol",
     "INDEX_SCHEMA_VERSION",
     "IndexGenerationMeta",
+    "IndexReadError",
     "L1BlobRecord",
     "L2FileUpsert",
     "PARSER_VERSION",
@@ -1180,10 +1350,13 @@ __all__ = [
     "encode_code_query_token",
     "encode_signed_cursor",
     "find_latest_sealed_snapshot",
+    "is_valid_sealed_snapshot",
     "make_l1_key",
+    "open_pinned_sealed_snapshot",
     "publish_query_auth",
     "purge_repo_code_index",
     "query_auth_path",
+    "query_pinned_connection",
     "query_sealed_snapshot",
     "repo_index_db_path",
     "repo_index_dir",

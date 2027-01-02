@@ -5108,10 +5108,10 @@ def evaluate_code_indexing_paired_experiment(
         # Usage completeness & dispatch reconciliation checks -> inconclusive if unmet.
         pair_complete = True
         for side_name, arm in (("baseline", base), ("candidate", cand)):
-            if arm.get("usage_complete", True) is not True or bool(arm.get("partial_usage", False)):
+            if arm.get("usage_complete") is not True or bool(arm.get("partial_usage", False)):
                 inconclusive_reasons.append(f"{pair_id}:{side_name}:incomplete_or_partial_usage")
                 pair_complete = False
-            if require_dispatch_reconciled and arm.get("dispatch_reconciled", True) is not True:
+            if require_dispatch_reconciled and arm.get("dispatch_reconciled") is not True:
                 inconclusive_reasons.append(f"{pair_id}:{side_name}:dispatch_not_reconciled")
                 pair_complete = False
 

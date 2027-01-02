@@ -25,9 +25,8 @@ _REDACT_PATTERNS = [
     re.compile(r"(?i)\b(claude[- ]?code|claude[- ]?opus[^\s]*|claude[- ]?sonnet[^\s]*|codex|gpt-6[^\s]*|"
                r"deepseek[- ]?harness|antigravity|agy|gemini[- ]?\d[\w.-]*)\b"),
     re.compile(r"(?i)\b(?:oh[- ]?my[- ]?pi|omp[- ]?glm|zhipu(?:ai)?(?:[- ]?coding[- ]?plan)?|z\.ai|glm[- ]?[45](?:\.\d+)?(?:[- ]?(?:flashx?|turbo|air|highspeed|v))?)\b"),
-    re.compile(r"(?im)^Author:.*$"),
-    re.compile(r"(?im)^Co-Authored-By:.*$"),
-    re.compile(r"(?im)^(?:Agent|Model|Family|Implementer|Generated[- ]By|Claimed[- ]Summary)\s*:.*$"),
+    re.compile(r"(?i)(?<![^\r\n])(?:Author|Co-Authored-By):[^\r\n]*"),
+    re.compile(r"(?i)(?<![^\r\n])(?:Agent|Model|Family|Implementer|Generated[- ]By|Claimed[- ]Summary)[ \t]*:[^\r\n]*"),
 ]
 
 _SECRET_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
@@ -75,14 +74,20 @@ def _redact_quoted_secret(match: re.Match[str]) -> str:
     return f"{match.group('key')}{match.group('sep')}{quote}[REDACTED_SECRET]{quote}"
 
 
-def _sanitize_text(text: str) -> str:
+def _redact_secrets(text: str) -> str:
     out = text
-    for pat in _REDACT_PATTERNS:
-        out = pat.sub("[REDACTED_AUTHOR]", out)
     for pat, replacement in _SECRET_REDACTIONS:
         out = pat.sub(replacement, out)
     out = _SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, out)
     return _SECRET_QUOTED_KEY_RE.sub(_redact_quoted_secret, out)
+
+
+def _sanitize_text(text: str) -> str:
+    # An author line can contain the opening delimiter of a multiline key.
+    out = _redact_secrets(text)
+    for pat in _REDACT_PATTERNS:
+        out = pat.sub("[REDACTED_AUTHOR]", out)
+    return out
 
 
 def sanitize_blind_review_text(text: str) -> str:
@@ -139,10 +144,31 @@ def build_delta_rereview_pack(
     accepted_risks: Sequence[str] = (),
 ) -> str:
     """Build a self-contained, author-sanitized stateless delta re-review pack."""
+    return _render_delta_rereview_pack(
+        prior_findings=prior_findings, sanitized_delta=_sanitize_text(delta_diff.strip()),
+        cumulative_hunks=cumulative_hunks, regression_proof=regression_proof, max_chars=max_chars,
+        run_id=run_id, review_target=review_target, diff_sha256=diff_sha256, spec_digest=spec_digest,
+        contract_spec_digest=contract_spec_digest, integration_state_id=integration_state_id,
+        truncated=truncated, target_diff_files=target_diff_files, omitted_files=omitted_files,
+        p0_p1_omitted_files=p0_p1_omitted_files, approved_checks=approved_checks,
+        approved_check_specs=approved_check_specs, contract_sha256=contract_sha256, threat_model=threat_model,
+        out_of_scope_assumptions=out_of_scope_assumptions, accepted_risks=accepted_risks,
+    )
+
+
+def _render_delta_rereview_pack(
+    *, prior_findings: Sequence[str], sanitized_delta: str, cumulative_hunks: str | None, regression_proof: str,
+    max_chars: int, run_id: str, review_target: str, diff_sha256: str, spec_digest: str, contract_spec_digest: str,
+    integration_state_id: str, truncated: bool, target_diff_files: Sequence[str], omitted_files: Sequence[str],
+    p0_p1_omitted_files: Sequence[str], approved_checks: Mapping[str, str] | None,
+    approved_check_specs: Mapping[str, Mapping[str, Any]] | None, contract_sha256: str, threat_model: str,
+    out_of_scope_assumptions: Sequence[str], accepted_risks: Sequence[str],
+) -> str:
+    """Keep validated path tokens intact when assembling already sanitized Git patches."""
     findings_body = "\n".join(f"- {finding}" for finding in prior_findings) or "- *(none)*"
     findings_text = _sanitize_text(findings_body)
     proof_text = _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)"
-    delta_text = _sanitize_text(delta_diff.strip()) or "(empty delta)"
+    delta_text = _redact_secrets(sanitized_delta.strip()) or "(empty delta)"
 
     has_metadata = bool(
         review_target

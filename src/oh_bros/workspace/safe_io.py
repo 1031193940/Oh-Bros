@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
 import re
@@ -507,6 +508,7 @@ class StableReadResult:
     mtime_ns: int
     ctime_ns: int
     unstable_source: bool = False
+    oversized: bool = False
 
 
 def read_file_stable_dual_digest(
@@ -517,6 +519,8 @@ def read_file_stable_dual_digest(
     max_bytes: int | None = None,
     require_single_link: bool = True,
     max_retries: int = 2,
+    strict_utf8_no_nul: bool = False,
+    report_oversized: bool = False,
     is_link_fn: Callable[[Path], bool] | None = None,
     final_path_fn: Callable[[int], str | None] | None = None,
     is_secret_fn: Callable[[str], bool] | None = None,
@@ -524,16 +528,69 @@ def read_file_stable_dual_digest(
     """Descriptor-bound tear-free file read with pre/post `fstat` verification and dual SHA-256 digests.
 
     Returns:
-    - `None` if path policy rejects, symlink/reparse detected, hardlink rejected, or file missing/overflowed;
+    - None for unsafe paths, missing files, rejected text, or overflow unless explicitly reported.
+    - A metadata-only result with oversized=True for reported overflow.
     - `StableReadResult(..., unstable_source=True)` if file metadata drifted across all `max_retries + 1` attempts;
     - `StableReadResult(..., unstable_source=False)` on verified stable read.
     """
+    return _read_stable(
+        work_dir, work_resolved, rel, limit=_MAX_FILE_BYTES if max_bytes is None else max_bytes,
+        require_single_link=require_single_link, max_retries=max_retries, is_link_fn=is_link_fn,
+        final_path_fn=final_path_fn, is_secret_fn=is_secret_fn, strict_utf8_no_nul=strict_utf8_no_nul,
+        report_oversized=report_oversized, preview=False,
+    )
+
+
+def read_file_stable_oversized_preview(
+    work_dir: Path,
+    work_resolved: Path,
+    rel: str,
+    *,
+    max_preview_bytes: int = _MAX_FILE_BYTES,
+    require_single_link: bool = True,
+    max_retries: int = 2,
+    is_link_fn: Callable[[Path], bool] | None = None,
+    final_path_fn: Callable[[int], str | None] | None = None,
+    is_secret_fn: Callable[[str], bool] | None = None,
+) -> StableReadResult | None:
+    """Hash and validate the entire file. Only the preview is rendered and line-indexed."""
+    return _read_stable(
+        work_dir, work_resolved, rel, limit=max(0, max_preview_bytes),
+        require_single_link=require_single_link, max_retries=max_retries, is_link_fn=is_link_fn,
+        final_path_fn=final_path_fn, is_secret_fn=is_secret_fn, strict_utf8_no_nul=True,
+        report_oversized=True, preview=True,
+    )
+
+
+def _stream_preview(fd: int, limit: int) -> tuple[bytes, int, str] | None:
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    preview = bytearray()
+    total = 0
+    while chunk := os.read(fd, 65536):
+        if b"\x00" in chunk:
+            return None
+        decoder.decode(chunk)
+        digest.update(chunk)
+        total += len(chunk)
+        # A valid UTF-8 code point can extend at most three bytes past the cut.
+        if len(preview) < limit + 3:
+            preview.extend(chunk[:limit + 3 - len(preview)])
+    decoder.decode(b"", final=True)
+    while limit < len(preview) and (preview[limit] & 0xC0) == 0x80:
+        limit += 1
+    return bytes(preview[:limit]), total, digest.hexdigest()
+
+
+def _read_stable(
+    work_dir: Path, work_resolved: Path, rel: str, *, limit: int, require_single_link: bool,
+    max_retries: int, is_link_fn: Callable[[Path], bool] | None, final_path_fn: Callable[[int], str | None] | None,
+    is_secret_fn: Callable[[str], bool] | None, strict_utf8_no_nul: bool, report_oversized: bool, preview: bool,
+) -> StableReadResult | None:
     outcome = validate_index_rel_path(rel, is_secret_fn=is_secret_fn)
     if not outcome.allowed or outcome.rel_path is None:
         return None
     norm_rel = outcome.rel_path
-    limit = _MAX_FILE_BYTES if max_bytes is None else max_bytes
-
     last_st: os.stat_result | None = None
     for _ in range(max(0, int(max_retries)) + 1):
         try:
@@ -550,9 +607,22 @@ def read_file_stable_dual_digest(
                     return None
                 before = os.fstat(fd)
                 last_st = before
-                if before.st_size > limit:
-                    return None
-                data = _read_fd_bounded(fd, limit, reject_overflow=False)
+                if preview:
+                    streamed = _stream_preview(fd, limit)
+                    if streamed is None:
+                        return None
+                    data, total, raw_sha = streamed
+                else:
+                    if before.st_size > limit:
+                        if not report_oversized:
+                            return None
+                        return StableReadResult(
+                            rel_path=norm_rel, raw_bytes=b"", rendered_text="", raw_sha256="", rendered_sha256="",
+                            line_table=PhysicalLineTable((), (), 0), size=before.st_size,
+                            mtime_ns=before.st_mtime_ns, ctime_ns=before.st_ctime_ns, oversized=True,
+                        )
+                    data = _read_fd_bounded(fd, limit, reject_overflow=False)
+                    total = len(data)
                 after = os.fstat(fd)
                 last_st = after
                 stable = (
@@ -561,11 +631,16 @@ def read_file_stable_dual_digest(
                     and before.st_size == after.st_size
                     and before.st_mtime_ns == after.st_mtime_ns
                     and before.st_ctime_ns == after.st_ctime_ns
-                    and len(data) == after.st_size
+                    and total == after.st_size
                 )
                 if stable:
+                    if not preview:
+                        if strict_utf8_no_nul:
+                            if b"\x00" in data:
+                                return None
+                            data.decode("utf-8", "strict")
+                        raw_sha = hashlib.sha256(data).hexdigest()
                     rendered = normalize_physical_lf(data)
-                    raw_sha = hashlib.sha256(data).hexdigest()
                     ren_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
                     table = build_physical_line_table(data)
                     return StableReadResult(
@@ -579,8 +654,9 @@ def read_file_stable_dual_digest(
                         mtime_ns=after.st_mtime_ns,
                         ctime_ns=after.st_ctime_ns,
                         unstable_source=False,
+                        oversized=preview,
                     )
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
 
     return StableReadResult(
@@ -594,4 +670,5 @@ def read_file_stable_dual_digest(
         mtime_ns=last_st.st_mtime_ns if last_st is not None else 0,
         ctime_ns=last_st.st_ctime_ns if last_st is not None else 0,
         unstable_source=True,
+        oversized=preview,
     )

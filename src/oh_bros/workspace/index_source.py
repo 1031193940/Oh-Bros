@@ -24,13 +24,16 @@ from oh_bros.storage.code_index import (
     ExtractedRef,
     ExtractedSymbol,
     IndexGenerationMeta,
+    IndexReadError,
     L1BlobRecord,
     L2FileUpsert,
+    is_valid_sealed_snapshot,
     make_l1_key,
 )
 from oh_bros.workspace import perforce
 from oh_bros.workspace.safe_io import (
     _MAX_FILE_BYTES,
+    _open_file_fd_safe,
     PhysicalLineTable,
     is_reparse_or_symlink,
     read_file_stable_dual_digest,
@@ -355,7 +358,7 @@ def extract_l1_blob(
 ) -> L1BlobRecord:
     """Build a path-independent L1 blob record from a verified stable file read."""
     language = detect_language(rel_path)
-    l1_key = make_l1_key(raw_sha256, language, parser_version=PARSER_VERSION)
+    l1_key = make_l1_key(raw_sha256, language, parser_version=PARSER_VERSION, decoding_policy="utf-8-strict-lf")
     if language == "python":
         symbols, raw_imports, refs, skeleton = _extract_python_l1(rendered_text, line_table)
     else:
@@ -365,7 +368,7 @@ def extract_l1_blob(
         raw_sha256=raw_sha256,
         language=language,
         parser_version=PARSER_VERSION,
-        decoding_policy="utf-8-replace-lf",
+        decoding_policy="utf-8-strict-lf",
         rendered_sha256=rendered_sha256,
         line_count=line_table.line_count,
         byte_size=byte_size,
@@ -482,19 +485,24 @@ def parse_git_status_porcelain_z(stdout: bytes) -> tuple[set[str], set[str], set
                 path_old = tokens[i].decode("utf-8", errors="surrogateescape")
                 i += 1
                 all_dirty.add(path_old)
-                deleted.add(path_old)
+                if x_code == "R" or y_code == "R":
+                    deleted.add(path_old)
         if y_code == "D" or (x_code == "D" and y_code == " "):
             deleted.add(path1)
         else:
             present.add(path1)
+    deleted.difference_update(present)
     return present, deleted, all_dirty
 
 
-def _collect_git_tracked_paths(project_root: Path, head_commit: str) -> set[str]:
-    res = _run_git_readonly(project_root, ["ls-tree", "-r", "-z", "--full-tree", head_commit])
+def _collect_git_tracked_paths(project_root: Path, head_commit: str) -> tuple[dict[str, str], bool]:
+    try:
+        res = _run_git_readonly(project_root, ["ls-tree", "-r", "-z", "--full-tree", head_commit])
+    except (OSError, subprocess.SubprocessError):
+        return {}, False
     if res.returncode != 0:
-        return set()
-    tracked: set[str] = set()
+        return {}, False
+    tracked: dict[str, str] = {}
     for entry in res.stdout.split(b"\x00"):
         if not entry:
             continue
@@ -502,9 +510,9 @@ def _collect_git_tracked_paths(project_root: Path, head_commit: str) -> set[str]
         if not path_part:
             continue
         meta_fields = meta_part.decode("ascii", errors="replace").split()
-        if meta_fields and meta_fields[0] in _REGULAR_GIT_MODES:
-            tracked.add(path_part.decode("utf-8", errors="surrogateescape"))
-    return tracked
+        if len(meta_fields) >= 3 and meta_fields[0] in _REGULAR_GIT_MODES:
+            tracked[path_part.decode("utf-8", errors="surrogateescape")] = meta_fields[2]
+    return tracked, True
 
 
 def _is_git_repo(project_root: Path) -> bool:
@@ -616,6 +624,13 @@ class IndexSyncResult:
     meta: IndexGenerationMeta = field(default_factory=IndexGenerationMeta)
 
 
+def _read_abort_result(source_kind: str, tree_key: str) -> IndexSyncResult:
+    return IndexSyncResult(
+        ok=False, committed=False, source_kind=source_kind, tree_key=tree_key,
+        generation=0, coverage="partial", negative_result_authoritative=False,
+    )
+
+
 def _compute_tree_key(project_root: Path, source_kind: str, head_commit: str) -> str:
     canonical = str(Path(project_root).resolve())
     if sys.platform == "win32":
@@ -624,22 +639,32 @@ def _compute_tree_key(project_root: Path, source_kind: str, head_commit: str) ->
     return hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
 
 
+_ExtractAudit = dict[str, tuple[int, int, int, str, str]]
+
+
+def _git_blob_oid(data: bytes) -> str:
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
 def _extract_candidates(
     project_root: Path,
     work_resolved: Path,
     candidate_paths: set[str],
     existing_stamps: dict[str, tuple[int, int, str, str]],
     store: CodeIndexStore,
-) -> tuple[list[L2FileUpsert], list[str], int, int, int]:
-    """Read, validate, and extract L1/L2 records for candidate paths.
-
-    Returns `(upserts, extra_tombstones, reused_l1_count, isolated_backslash_count, unstable_count)`.
-    """
+    force_rehash_paths: set[str] | None = None,
+    legacy_or_missing_refs: set[str] | None = None,
+) -> tuple[list[L2FileUpsert], list[str], int, int, int, int, _ExtractAudit]:
+    """Return L2 changes, extraction counters and the in-memory pre-commit audit."""
     upserts: list[L2FileUpsert] = []
     extra_tombstones: list[str] = []
     reused_l1 = 0
     isolated_bs = 0
     unstable = 0
+    oversized_count = 0
+    extract_audit: _ExtractAudit = {}
+    legacy = legacy_or_missing_refs or set()
+    rehash = (force_rehash_paths or set()) | legacy
 
     for raw_rel in sorted(candidate_paths):
         outcome = validate_index_rel_path(raw_rel)
@@ -662,14 +687,20 @@ def _extract_candidates(
                 continue
             st = os.lstat(disk_path)
             prev_stamp = existing_stamps.get(rel)
-            if prev_stamp is not None and prev_stamp[0] == st.st_mtime_ns and prev_stamp[1] == st.st_size:
+            if rel not in rehash and prev_stamp is not None and prev_stamp[:2] == (st.st_mtime_ns, st.st_size):
                 continue
         except OSError:
             extra_tombstones.append(rel)
             continue
 
-        read_res = read_file_stable_dual_digest(project_root, work_resolved, rel, require_single_link=True)
+        read_res = read_file_stable_dual_digest(
+            project_root, work_resolved, rel, require_single_link=True, strict_utf8_no_nul=True, report_oversized=True,
+        )
         if read_res is None:
+            extra_tombstones.append(rel)
+            continue
+        if read_res.oversized:
+            oversized_count += 1
             extra_tombstones.append(rel)
             continue
         if read_res.unstable_source:
@@ -678,17 +709,27 @@ def _extract_candidates(
             continue
 
         lang = detect_language(rel)
-        l1_key = make_l1_key(read_res.raw_sha256, lang, parser_version=PARSER_VERSION)
-        if store.has_l1_blob(l1_key):
-            reused_l1 += 1
-        blob = extract_l1_blob(
-            rel_path=rel,
-            raw_sha256=read_res.raw_sha256,
-            rendered_sha256=read_res.rendered_sha256,
-            rendered_text=read_res.rendered_text,
-            line_table=read_res.line_table,
-            byte_size=read_res.size,
+        l1_key = make_l1_key(read_res.raw_sha256, lang, parser_version=PARSER_VERSION, decoding_policy="utf-8-strict-lf")
+        raw = read_res.raw_bytes
+        oid = _git_blob_oid(raw)
+        extract_audit[rel] = (
+            read_res.size, read_res.mtime_ns, read_res.ctime_ns, oid,
+            _git_blob_oid(raw.replace(b"\r\n", b"\n")) if b"\r\n" in raw else oid,
         )
+        if prev_stamp is not None and prev_stamp[2:] == (read_res.raw_sha256, l1_key) and rel not in legacy:
+            continue
+        blob = None if rel in legacy else store.get_l1_blob(l1_key)
+        if blob is not None:
+            reused_l1 += 1
+        else:
+            blob = extract_l1_blob(
+                rel_path=rel,
+                raw_sha256=read_res.raw_sha256,
+                rendered_sha256=read_res.rendered_sha256,
+                rendered_text=read_res.rendered_text,
+                line_table=read_res.line_table,
+                byte_size=read_res.size,
+            )
         mod_name, pkg_root = _module_name_for_path(rel)
         upserts.append(
             L2FileUpsert(
@@ -702,7 +743,65 @@ def _extract_candidates(
             )
         )
 
-    return upserts, extra_tombstones, reused_l1, isolated_bs, unstable
+    return upserts, extra_tombstones, reused_l1, isolated_bs, unstable, oversized_count, extract_audit
+
+
+def _git_status(root: Path) -> tuple[set[str], set[str], set[str]] | None:
+    try:
+        res = _run_git_readonly(root, ["status", "--porcelain=v1", "-z", "-uall"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_git_status_porcelain_z(res.stdout) if res.returncode == 0 else None
+
+
+def _git_drift(
+    root: Path, work_resolved: Path, head_commit: str, curr_dirty: set[str], head_tracked: dict[str, str],
+    audit: _ExtractAudit,
+) -> tuple[bool, set[str]]:
+    """Recheck the inputs used for this generation, including edits within an unchanged dirty set."""
+    try:
+        new_head, _ = _git_head_commit(root)
+    except (OSError, subprocess.SubprocessError):
+        new_head = ""
+    status = _git_status(root)
+    changed = curr_dirty ^ status[2] if status is not None else set()
+    mismatched: list[str] = []
+    for rel, (size, mtime, ctime, raw_oid, lf_oid) in audit.items():
+        if rel in curr_dirty:
+            try:
+                st = os.lstat(root / rel)
+                if (st.st_size, st.st_mtime_ns) != (size, mtime):
+                    changed.add(rel)
+                    continue
+                if sys.platform == "win32":
+                    # Windows lstat can report birth time as ctime while fstat reports change time.
+                    # Compare the same descriptor metadata used by the original stable read.
+                    with _open_file_fd_safe(root, work_resolved, rel, require_single_link=True) as fd:
+                        if fd is None:
+                            changed.add(rel)
+                            continue
+                        st = os.fstat(fd)
+                if (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (size, mtime, ctime):
+                    changed.add(rel)
+            except OSError:
+                changed.add(rel)
+        elif rel in head_tracked and head_tracked[rel] not in (raw_oid, lf_oid):
+            mismatched.append(rel)
+    if mismatched:
+        # Git understands ident expansion and other clean filters that a raw blob hash cannot.
+        try:
+            if _run_git_readonly(root, ["diff-files", "--quiet", "--", *mismatched]).returncode:
+                changed.update(mismatched)
+        except (OSError, subprocess.SubprocessError):
+            changed.update(mismatched)
+    return new_head != head_commit or status is None or bool(changed), changed
+
+
+def _snapshot_matches(meta: IndexGenerationMeta) -> bool:
+    return bool(meta.latest_snapshot_path) and is_valid_sealed_snapshot(
+        Path(meta.latest_snapshot_path), expected_tree_key=meta.tree_key,
+        expected_generation=meta.generation, require_refs_json=True,
+    )
 
 
 def sync_code_index(
@@ -721,80 +820,87 @@ def sync_code_index(
     root = Path(project_root)
     work_resolved = root.resolve()
     store = CodeIndexStore(paths, root)
-    prev_meta = store.read_meta()
-
-    # 1. Git incremental source
-    if _is_git_repo(root):
-        head_commit, unborn = _git_head_commit(root)
+    retry = False
+    while True:
+        try:
+            head_commit, unborn = _git_head_commit(root)
+        except (OSError, subprocess.SubprocessError):
+            head_commit, unborn = "", True
+        try:
+            prev_meta = store.read_meta(strict=True)
+        except IndexReadError:
+            return _read_abort_result("", "")
+        if unborn and not _is_git_repo(root):
+            break
         tree_key = _compute_tree_key(root, "git", head_commit or "unborn")
         same_tree_base = (
-            not force_full
-            and prev_meta.generation > 0
-            and prev_meta.source_kind == "git"
-            and prev_meta.head_commit
-            and not unborn
-            and _git_commit_reachable(root, prev_meta.head_commit)
+            not force_full and not unborn and prev_meta.generation > 0
+            and prev_meta.source_kind == "git" and prev_meta.coverage == "complete"
+            and bool(prev_meta.head_commit)
         )
         reset_tree = not same_tree_base or prev_meta.tree_key != tree_key
         candidates: set[str] = set()
         tombstones: set[str] = set()
-
-        if unborn:
-            # Unborn HEAD: index all non-deleted dirty/untracked files cleanly.
+        if same_tree_base and prev_meta.head_commit != head_commit:
+            # A changed HEAD has a new tree key. Keep the delta tombstones and load its full base.
             reset_tree = True
-        elif same_tree_base and prev_meta.head_commit != head_commit:
-            # Two-endpoint diff-tree across commits / merge / branch switch.
-            diff_res = _run_git_readonly(
-                root,
-                ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", prev_meta.head_commit, head_commit],
-            )
-            if diff_res.returncode == 0:
-                changed, removed = parse_git_diff_tree_raw_z(diff_res.stdout)
-                candidates.update(changed)
-                tombstones.update(removed)
-                if prev_meta.tree_key != tree_key:
-                    # Tree key changed due to HEAD move: carry full tracked set cleanly on new tree_key.
-                    candidates.update(_collect_git_tracked_paths(root, head_commit))
-                    reset_tree = True
-            else:
-                candidates.update(_collect_git_tracked_paths(root, head_commit))
-                reset_tree = True
-        elif not same_tree_base:
-            candidates.update(_collect_git_tracked_paths(root, head_commit))
-            reset_tree = True
+            try:
+                if _git_commit_reachable(root, prev_meta.head_commit):
+                    diff_res = _run_git_readonly(
+                        root, ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev",
+                               prev_meta.head_commit, head_commit],
+                    )
+                    if diff_res.returncode == 0:
+                        candidates, tombstones = parse_git_diff_tree_raw_z(diff_res.stdout)
+            except (OSError, subprocess.SubprocessError):
+                pass  # The full tree scan below does not rely on the delta.
 
-        # Overlay working-tree dirty files (two-column XY) + dirty-to-clean reconciliation `(prev_dirty - curr_dirty)`.
-        status_res = _run_git_readonly(root, ["status", "--porcelain=v1", "-z", "-uall"])
-        curr_dirty: set[str] = set()
-        partial = False
-        if status_res.returncode == 0:
-            dirty_present, dirty_deleted, curr_dirty = parse_git_status_porcelain_z(status_res.stdout)
+        try:
+            existing_stamps = {} if reset_tree else store.existing_file_stamps(tree_key, strict=True)
+            legacy = set() if reset_tree else store.legacy_or_missing_refs_paths(tree_key)
+        except IndexReadError:
+            return _read_abort_result("git", tree_key)
+        status = _git_status(root)
+        partial = status is None
+        curr_dirty = set(prev_meta.prev_dirty_paths)
+        cleaned_paths: set[str] = set()
+        if status is not None:
+            dirty_present, dirty_deleted, curr_dirty = status
             candidates.update(dirty_present)
+            tombstones.difference_update(dirty_present)
             tombstones.update(dirty_deleted)
-            # Dirty-to-clean reconciliation: any path that WAS dirty in previous generation and is
-            # NO LONGER dirty MUST be re-read from clean HEAD/disk (or tombstoned if untracked file vanished).
             cleaned_paths = set(prev_meta.prev_dirty_paths) - curr_dirty
-            for cleaned in cleaned_paths:
-                if (root / cleaned).is_file() and not is_reparse_or_symlink(root / cleaned):
-                    candidates.add(cleaned)
-                else:
-                    tombstones.add(cleaned)
-        else:
-            partial = True
 
-        existing_stamps = {} if reset_tree else store.existing_file_stamps(tree_key)
-        # Force re-read of dirty-to-clean paths even if mtime/size happened to collide.
-        for cleaned in set(prev_meta.prev_dirty_paths) - curr_dirty:
-            existing_stamps.pop(cleaned, None)
-        # Never index paths marked deleted in working tree.
+        head_tracked: dict[str, str] = {}
+        if not unborn and (reset_tree or cleaned_paths or legacy):
+            head_tracked, tracked_ok = _collect_git_tracked_paths(root, head_commit)
+            partial |= not tracked_ok
+            if reset_tree:
+                candidates.update(head_tracked)
+        # A formerly untracked file can disappear from status merely because it became ignored.
+        for rel in cleaned_paths:
+            if rel in head_tracked and (root / rel).is_file() and not is_reparse_or_symlink(root / rel):
+                candidates.add(rel)
+            else:
+                tombstones.add(rel)
+        candidates.update(legacy)
         candidates.difference_update(tombstones)
-
-        upserts, extra_tombs, reused_l1, isolated_bs, unstable = _extract_candidates(
-            root, work_resolved, candidates, existing_stamps, store
+        upserts, extra_tombs, reused_l1, isolated_bs, unstable, oversized, audit = _extract_candidates(
+            root, work_resolved, candidates, existing_stamps, store,
+            force_rehash_paths=curr_dirty | cleaned_paths | legacy, legacy_or_missing_refs=legacy,
         )
         tombstones.update(extra_tombs)
-        if isolated_bs > 0 or unstable > 0:
-            partial = True
+        if not reset_tree:
+            tombstones.intersection_update(existing_stamps)
+        partial |= bool(isolated_bs or unstable or oversized)
+        if (upserts or tombstones or reset_tree) and not partial and not unborn:
+            drift, changed = _git_drift(root, work_resolved, head_commit, curr_dirty, head_tracked, audit)
+            if drift:
+                if not retry:
+                    retry = True
+                    continue
+                curr_dirty.update(changed)
+                partial = True
         coverage = "partial" if partial else "complete"
         if (
             not reset_tree
@@ -805,8 +911,8 @@ def sync_code_index(
             and prev_meta.head_commit == head_commit
             and prev_meta.coverage == coverage
             and sorted(curr_dirty) == prev_meta.prev_dirty_paths
-            and prev_meta.latest_snapshot_path
-            and Path(prev_meta.latest_snapshot_path).is_file()
+            and not legacy
+            and _snapshot_matches(prev_meta)
         ):
             return IndexSyncResult(
                 ok=True,
@@ -835,6 +941,7 @@ def sync_code_index(
             coverage=coverage,
             negative_result_authoritative=(coverage == "complete"),
             reset_tree=reset_tree,
+            expected_base_generation=prev_meta.generation,
         )
         return IndexSyncResult(
             ok=True,
@@ -853,106 +960,61 @@ def sync_code_index(
             meta=new_meta,
         )
 
-    # 2. Perforce (P4) incremental source — MUST short-circuit ALL RPCs BEFORE `detect_p4_workspace()` when offline!
-    if str(network_policy or "").strip().lower() != "offline":
-        p4_info = perforce.detect_p4_workspace(root)
-        if p4_info is not None and p4_info.is_p4:
-            client_name = p4_info.client_name or "default"
-            tree_key = _compute_tree_key(root, "p4", client_name)
-            partial = False
-            overlay_paths: set[str] = set()
-            tombstones = set()
-            p4_local_candidates, local_partial = _bounded_local_scan(root)
-            if local_partial:
-                partial = True
-            cand_set = set(p4_local_candidates)
-
-            opened_entries, opened_ok = perforce.list_p4_opened(root)
-            if not opened_ok:
-                partial = True
-            for entry in opened_entries:
-                if not entry.rel_path:
-                    # `clientRoot == "null"` or missing `where` mapping -> degrade to partial!
-                    partial = True
-                    continue
-                overlay_paths.add(entry.rel_path)
-                if entry.action in ("delete", "move/delete"):
-                    tombstones.add(entry.rel_path)
-                else:
-                    cand_set.add(entry.rel_path)
-
-            # Reconcile `(prev_overlay - curr_overlay)` for reverted/submitted P4 files.
-            reconciled_overlay = set(prev_meta.prev_overlay_paths) - overlay_paths
-            for rel in reconciled_overlay:
-                if (root / rel).is_file() and not is_reparse_or_symlink(root / rel):
-                    cand_set.add(rel)
-                else:
-                    tombstones.add(rel)
-
-            existing_stamps = {} if force_full or prev_meta.tree_key != tree_key else store.existing_file_stamps(tree_key)
-            for rel in overlay_paths | reconciled_overlay:
-                existing_stamps.pop(rel, None)
-            cand_set.difference_update(tombstones)
-
-            upserts, extra_tombs, reused_l1, isolated_bs, unstable = _extract_candidates(
-                root, work_resolved, cand_set, existing_stamps, store
-            )
-            tombstones.update(extra_tombs)
-            if isolated_bs > 0 or unstable > 0:
-                partial = True
-            coverage = "partial" if partial else "complete"
-            committed, new_meta = store.commit_generation(
-                tree_key=tree_key,
-                head_commit=client_name,
-                source_kind="p4",
-                upserts=upserts,
-                tombstones=sorted(tombstones),
-                prev_dirty_paths=[],
-                prev_overlay_paths=sorted(overlay_paths),
-                coverage=coverage,
-                negative_result_authoritative=(coverage == "complete"),
-                reset_tree=(force_full or prev_meta.tree_key != tree_key),
-            )
-            return IndexSyncResult(
-                ok=True,
-                committed=committed,
-                source_kind="p4",
-                tree_key=new_meta.tree_key or tree_key,
-                generation=new_meta.generation,
-                coverage=new_meta.coverage,
-                negative_result_authoritative=new_meta.negative_result_authoritative,
-                indexed_files=len(upserts),
-                tombstoned_files=len(tombstones),
-                reused_l1_blobs=reused_l1,
-                isolated_backslash_files=isolated_bs,
-                unstable_files=unstable,
-                snapshot_path=new_meta.latest_snapshot_path,
-                meta=new_meta,
-            )
-
-    # 3. Non-Git local bounded scan (also reached when `network_policy == "offline"` on P4 — zero P4 RPCs!)
-    offline_p4_fallback = str(network_policy or "").strip().lower() == "offline"
-    tree_key = _compute_tree_key(root, "local", "")
-    local_candidates, local_partial = _bounded_local_scan(root)
+    # Short-circuit all P4 RPCs offline. Local and P4 both start from the bounded disk scan.
+    offline = str(network_policy or "").strip().lower() == "offline"
+    p4_info = None if offline else perforce.detect_p4_workspace(root)
+    source_kind, client_name = "local", ""
+    local_candidates, partial = _bounded_local_scan(root)
     cand_set = set(local_candidates)
-    existing_stamps = {} if (force_full or prev_meta.tree_key != tree_key) else store.existing_file_stamps(tree_key)
-    tombstones = set(existing_stamps) - cand_set
+    overlay_paths: set[str] = set()
+    rehash: set[str] = set()
+    tombstones = set()
+    if p4_info is not None and p4_info.is_p4:
+        source_kind, client_name = "p4", p4_info.client_name or "default"
+        opened_entries, opened_ok = perforce.list_p4_opened(root)
+        partial |= not opened_ok
+        for entry in opened_entries:
+            if not entry.rel_path:
+                partial = True
+                continue
+            overlay_paths.add(entry.rel_path)
+            if entry.action in ("delete", "move/delete"):
+                tombstones.add(entry.rel_path)
+            else:
+                cand_set.add(entry.rel_path)
+        reconciled_overlay = set(prev_meta.prev_overlay_paths) - overlay_paths
+        for rel in reconciled_overlay:
+            if (root / rel).is_file() and not is_reparse_or_symlink(root / rel):
+                cand_set.add(rel)
+            else:
+                tombstones.add(rel)
+        rehash = overlay_paths | reconciled_overlay
 
-    upserts, extra_tombs, reused_l1, isolated_bs, unstable = _extract_candidates(
-        root, work_resolved, cand_set, existing_stamps, store
+    tree_key = _compute_tree_key(root, source_kind, client_name)
+    reset_tree = force_full or prev_meta.tree_key != tree_key
+    try:
+        existing_stamps = {} if reset_tree else store.existing_file_stamps(tree_key, strict=True)
+        legacy = set() if reset_tree else store.legacy_or_missing_refs_paths(tree_key)
+    except IndexReadError:
+        return _read_abort_result(source_kind, tree_key)
+    cand_set.difference_update(tombstones)
+    tombstones.update(set(existing_stamps) - cand_set)
+    upserts, extra_tombs, reused_l1, isolated_bs, unstable, oversized, _ = _extract_candidates(
+        root, work_resolved, cand_set, existing_stamps, store,
+        force_rehash_paths=rehash | legacy, legacy_or_missing_refs=legacy,
     )
     tombstones.update(extra_tombs)
-    partial = local_partial or offline_p4_fallback or isolated_bs > 0 or unstable > 0
+    partial |= offline or bool(isolated_bs or unstable or oversized)
     coverage = "partial" if partial else "complete"
     if (
-        not force_full
+        source_kind == "local"
+        and not reset_tree
         and not upserts
         and not tombstones
+        and not legacy
         and prev_meta.generation > 0
-        and prev_meta.tree_key == tree_key
         and prev_meta.coverage == coverage
-        and prev_meta.latest_snapshot_path
-        and Path(prev_meta.latest_snapshot_path).is_file()
+        and _snapshot_matches(prev_meta)
     ):
         return IndexSyncResult(
             ok=True,
@@ -972,20 +1034,21 @@ def sync_code_index(
         )
     committed, new_meta = store.commit_generation(
         tree_key=tree_key,
-        head_commit="",
-        source_kind="local",
+        head_commit=client_name,
+        source_kind=source_kind,
         upserts=upserts,
         tombstones=sorted(tombstones),
         prev_dirty_paths=[],
-        prev_overlay_paths=[],
+        prev_overlay_paths=sorted(overlay_paths),
         coverage=coverage,
         negative_result_authoritative=(coverage == "complete"),
-        reset_tree=(force_full or prev_meta.tree_key != tree_key),
+        reset_tree=reset_tree,
+        expected_base_generation=prev_meta.generation,
     )
     return IndexSyncResult(
         ok=True,
         committed=committed,
-        source_kind="local",
+        source_kind=source_kind,
         tree_key=new_meta.tree_key or tree_key,
         generation=new_meta.generation,
         coverage=new_meta.coverage,

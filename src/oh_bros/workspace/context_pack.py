@@ -9,21 +9,26 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from oh_bros.check_rules import resolve_check_mode
-from oh_bros.contracts import AcceptanceCriterion, FileDelivery, TaskBrief
+from oh_bros.contracts import AcceptanceCriterion, FileDelivery, TaskBrief, TaskRole
+from oh_bros.paths import OhBrosPaths
+from oh_bros.storage import code_index
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace import safe_io
+from oh_bros.workspace import index_source, safe_io
 from oh_bros.workspace.isolation import (
     _dir_could_match_paths,
     _run_git,
@@ -115,6 +120,10 @@ class ContextPack(BaseModel):
     cache_hit: bool = False
     code_index_used: bool = False
     code_index_generation: int = 0
+    mandatory_skeleton_bytes: int = 0
+    code_index_tree_key: str = ""
+    code_index_root: str = ""
+    callers_partial: bool = False
 
     def delivered_body_files(self) -> list[str]:
         """Return paths actually delivered as full text or partial ranges (excluding outline/omitted/unavailable)."""
@@ -365,6 +374,11 @@ def _read_text_safe(
     return result[0] if result is not None else None
 
 
+def _physical_lines(text: str) -> list[str]:
+    """Keep physical terminators, treating Unicode separators as ordinary content."""
+    return re.findall(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z", text)
+
+
 def read_evidence_interval(
     work_dir: Path, rel_path: str, *, delivered_manifest: Sequence[DeliveredInterval],
     start_line: int | None = None, end_line: int | None = None, force_full: bool = False,
@@ -385,7 +399,7 @@ def read_evidence_interval(
     if body is None:
         raise ValueError("unavailable evidence")
     text, digest, _ = body
-    lines = text.splitlines(keepends=True)
+    lines = _physical_lines(text)
     end = min(end_line or len(lines), len(lines))
     sent: list[DeliveredInterval] = []
     omitted: list[DeliveredInterval] = []
@@ -457,6 +471,7 @@ def _compute_pack_id(
     grading_checks: list[dict[str, Any]], baseline_map: Mapping[str, Any], max_chars: int, max_lines_per_file: int,
     include_callers: bool = False, allowed_paths: Sequence[str] | None = None,
     omit_grading_check_ids: Collection[str] | None = None,
+    v5_extra: Mapping[str, Any] | None = None,
 ) -> str:
     try:
         repo_norm = str(project_root.resolve())
@@ -474,6 +489,8 @@ def _compute_pack_id(
         "max_lines_per_file": int(max_lines_per_file),
         "include_callers": bool(include_callers),
     }
+    if v5_extra:
+        payload.update(v5_extra)
     if allowed_paths:
         payload["allowed_paths"] = sorted({normalize_pattern(p) for p in allowed_paths})
     if omit_grading_check_ids:
@@ -571,12 +588,13 @@ def _format_file_body(
     symbols: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, bool]:
     """Render small files in full and large files as a compact line-count + symbol outline."""
-    lines = text.splitlines()
+    lines = [line.rstrip("\r\n") for line in _physical_lines(text)]
     limit = max(1, int(max_lines))
     lang = Path(rel).suffix.lstrip(".").lower()
     if len(lines) <= limit:
         body = "\n".join(lines)
-        return f"#### `{rel}`\n```{lang}\n{body}\n```", False
+        fence = _fence(body)
+        return f"#### `{rel}`\n{fence}{lang}\n{body}\n{fence}", False
 
     signatures = [
         str(sym.get("signature") or "").strip()
@@ -588,7 +606,8 @@ def _format_file_body(
         f"`{len(lines)} lines` — compact outline (body omitted to keep the prompt small; use Read/Grep for exact ranges).",
     ]
     if signatures:
-        outline.extend([f"```{lang}", *signatures, "```"])
+        fence = _fence("\n".join(signatures))
+        outline.extend([f"{fence}{lang}", *signatures, fence])
     return "\n".join(outline), True
 
 
@@ -716,6 +735,7 @@ def _extract_check_referenced_files(
     *,
     exclude: set[str],
     allowed_paths: list[str],
+    defer_read: bool = False,
 ) -> list[str]:
     """Extract safe, non-secret, non-binary relative repo files referenced by grading check commands."""
     if not all_checks:
@@ -751,7 +771,7 @@ def _extract_check_referenced_files(
                 continue
             if _safe_entry(work_dir, work_resolved, norm) is None:
                 continue
-            if _read_text_safe(work_dir, work_resolved, norm) is None:
+            if not defer_read and _read_text_safe(work_dir, work_resolved, norm) is None:
                 continue
             found.add(norm)
     return sorted(found)
@@ -760,161 +780,454 @@ def _extract_check_referenced_files(
 def _resolve_pack_files(
     work_dir: Path, work_resolved: Path, brief: TaskBrief,
     all_checks: Sequence[AcceptanceCriterion] | None, allowed_paths: list[str],
-) -> tuple[list[str], list[str], list[str] | None]:
+    *, defer_read: bool = False,
+) -> tuple[list[str], list[str], list[str], list[str] | None]:
     ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, None)
     raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
     if allowed_paths:
         ws_files = [p for p in ws_files if path_matches_any(p, allowed_paths)]
         raw_extra = [p for p in raw_extra if path_matches_any(p, allowed_paths)]
     ws_set = set(ws_files)
-    extra_files = [f for f in raw_extra if f not in ws_set]
+    brief_extra_files = [f for f in raw_extra if f not in ws_set]
     check_files = _extract_check_referenced_files(
-        work_dir, work_resolved, all_checks, exclude=ws_set | set(extra_files), allowed_paths=allowed_paths,
+        work_dir, work_resolved, all_checks, exclude=ws_set | set(brief_extra_files), allowed_paths=allowed_paths,
+        defer_read=defer_read,
     )
-    if check_files:
-        extra_files = [*extra_files, *check_files]
-    return ws_files, extra_files, walk_cache
+    return ws_files, brief_extra_files, check_files, walk_cache
+
+
+_INDEX_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
+_IDENTIFIER = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
+_Symbols = dict[str, list[dict[str, Any]]]
+
+
+def _resolve_index_workspace_mode(work_dir: Path, project_root: Path) -> str:
+    def normalized(path: Path) -> str:
+        return os.path.normcase(str(path.resolve()))
+
+    def probe(root: Path) -> tuple[str, str]:
+        result = index_source._run_git_readonly(
+            root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], timeout=3.0,
+        )
+        result.check_returncode()
+        top, common = result.stdout.decode().splitlines()
+        return normalized(Path(top)), normalized(Path(common))
+
+    work, project = normalized(work_dir), normalized(project_root)
+    if work == project:
+        return "host_direct"
+    try:
+        wt_top, wt_common = probe(work_dir)
+        proj_top, proj_common = probe(project_root)
+        if wt_top == work and proj_top == project and wt_common == proj_common:
+            return "linked_worktree"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "local_direct"
+
+
+def _worktree_delta(
+    root: Path, meta: code_index.IndexGenerationMeta, assume_clean: bool,
+) -> tuple[set[str], dict[str, str]]:
+    # The donor may include uncommitted host edits even at identical HEADs.
+    delta = set(meta.prev_dirty_paths)
+    head, unborn = index_source._git_head_commit(root)
+    if unborn or not meta.head_commit:
+        raise ValueError("missing worktree or donor HEAD")
+    if head != meta.head_commit:
+        if not index_source._git_commit_reachable(root, meta.head_commit):
+            raise ValueError("unreachable donor HEAD")
+        diff = index_source._run_git_readonly(
+            root, ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", meta.head_commit, head],
+        )
+        diff.check_returncode()
+        delta.update(*index_source.parse_git_diff_tree_raw_z(diff.stdout))
+    present: set[str] = set()
+    if not assume_clean:
+        status = index_source._git_status(root)
+        if status is None:
+            raise ValueError("incomplete worktree status")
+        present, deleted, dirty = status
+        delta.update(present, deleted, dirty)
+    canonical: dict[str, str] = {}
+    if sys.platform == "win32" and delta:
+        buckets = {os.path.normcase(p): p for p in sorted(delta)}
+        for rel in sorted(present):
+            canonical.setdefault(os.path.normcase(rel), rel)
+        if buckets.keys() - canonical.keys():
+            tracked, ok = index_source._collect_git_tracked_paths(root, head)
+            if not ok:
+                raise ValueError("incomplete HEAD paths")
+            for rel in sorted(tracked):
+                if (key := os.path.normcase(rel)) in buckets:
+                    canonical.setdefault(key, rel)
+        resolved = root.resolve()
+        for key in sorted(buckets.keys() - canonical.keys()):
+            with _open_file_fd_safe(root, resolved, buckets[key], require_single_link=True) as fd:
+                final = _win32_final_path_for_fd(fd) if fd is not None else None
+                if final:
+                    canonical[key] = Path(final).relative_to(resolved).as_posix()
+        delta.update(canonical.values())
+    return delta, canonical
+
+
+@dataclass
+class _PackIndex:
+    paths: OhBrosPaths
+    root: str
+    connection: sqlite3.Connection
+    meta: code_index.IndexGenerationMeta
+    snapshot: Path
+    donor_identity: str = ""
+
+    def query(self, query: dict[str, Any], cursor: str | None = None) -> dict[str, Any]:
+        page = code_index.query_pinned_connection(
+            self.connection, self.meta, self.snapshot, self.paths, query, cursor_token=cursor,
+        )
+        if not page.get("ok"):
+            raise ValueError("incomplete pinned query")
+        return page
+
+
+def _pin_pack_index(
+    stack: ExitStack, paths: OhBrosPaths, work_dir: Path, project_root: Path, network_policy: str, assume_clean: bool,
+) -> tuple[_PackIndex, set[str], dict[str, str]]:
+    mode = _resolve_index_workspace_mode(work_dir, project_root)
+    root = work_dir if mode == "local_direct" else project_root
+    linked = mode == "linked_worktree"
+    pin = stack.enter_context(code_index.open_pinned_sealed_snapshot(paths, root)) if linked else None
+    if pin is None:
+        result = index_source.sync_code_index(root, paths=paths, network_policy=network_policy)
+        if not result.ok or not result.committed:
+            raise ValueError("index sync unavailable")
+        pin = stack.enter_context(code_index.open_pinned_sealed_snapshot(paths, root))
+        if pin is None or pin[1].generation != result.generation or pin[1].tree_key != result.tree_key:
+            raise ValueError("index generation unavailable")
+    index = _PackIndex(paths, str(root.resolve()), *pin)
+    if not linked:
+        return index, set(), {}
+    meta = index.meta
+    if meta.coverage != "complete" or not meta.negative_result_authoritative:
+        raise ValueError("partial donor")
+    index.donor_identity = f"donor:{meta.tree_key}:g{meta.generation}"
+    delta, canonical = _worktree_delta(work_dir, meta, assume_clean)
+    return index, delta, canonical
+
+
+def _observe_files(
+    root: Path, resolved: Path, included: set[str], delta: set[str], canonical: dict[str, str],
+) -> tuple[dict[str, safe_io.StableReadResult], str]:
+    reads: dict[str, safe_io.StableReadResult] = {}
+    digest = hashlib.sha256()
+    for rel in sorted(included | delta):
+        sr = None
+        if canonical.get(os.path.normcase(rel), rel) == rel:
+            sr = safe_io.read_file_stable_dual_digest(
+                root, resolved, rel, max_bytes=_MAX_FILE_BYTES, require_single_link=True,
+                strict_utf8_no_nul=True, report_oversized=True,
+            )
+            if sr and sr.oversized and rel in included:
+                sr = safe_io.read_file_stable_oversized_preview(
+                    root, resolved, rel, max_preview_bytes=_MAX_FILE_BYTES, require_single_link=True,
+                )
+        marker = "UNREADABLE" if rel in included else "TOMB"
+        if sr and not sr.unstable_source and sr.raw_sha256:
+            reads[rel] = sr
+            marker = sr.raw_sha256
+        digest.update(json.dumps([rel, marker]).encode())
+    return reads, digest.hexdigest()
+
+
+def _rank(name: str, goal: set[str], background: set[str]) -> int:
+    return 0 if name in goal else 1 if name in background else 2
+
+
+def _pack_symbols(
+    index: _PackIndex | None, reads: dict[str, safe_io.StableReadResult], included: list[str], delta: set[str],
+    seeds: list[str], goal: set[str], background: set[str], scope: list[str],
+) -> tuple[_Symbols, list[dict[str, Any]], bool]:
+    symbols: _Symbols = {}
+    masked = {os.path.normcase(p) for p in delta}
+    if index:
+        targets = [p for p in included if p in reads and not reads[p].oversized and os.path.normcase(p) not in masked]
+        for start in range(0, len(targets), 60):
+            batch = targets[start:start + 60]
+            page = index.query({"op": "file_outline", "paths": batch, "limit": len(batch)})
+            for row in page["items"]:
+                rel = row["rel_path"]
+                if rel in batch and row["raw_sha256"] == reads[rel].raw_sha256:
+                    symbols[rel] = row["symbols"]
+    # A missing or stale outline (including an explicit ignored file) also shadows donor references.
+    local = set(included) - symbols.keys()
+    masked.update(os.path.normcase(p) for p in local)
+    refs: dict[str, dict[tuple[str, int], str]] = defaultdict(dict)
+    for rel in sorted((local | delta) & reads.keys()):
+        sr = reads[rel]
+        if sr.oversized or (rel not in local and not seeds):
+            continue
+        try:
+            blob = index_source.extract_l1_blob(
+                rel_path=rel, raw_sha256=sr.raw_sha256, rendered_sha256=sr.rendered_sha256,
+                rendered_text=sr.rendered_text, line_table=sr.line_table, byte_size=sr.size,
+            )
+        except (ValueError, RecursionError):
+            # Even the uncached fallback may encounter a file too deeply nested for ast.parse.
+            if index:
+                raise
+            continue
+        if rel in local:
+            symbols[rel] = [vars(sym) for sym in blob.symbols]
+        if seeds and (not scope or path_matches_any(rel, scope)):
+            for ref in blob.refs:
+                refs[ref.target_name].setdefault((rel, ref.line), ref.ref_kind)
+
+    callers: list[dict[str, Any]] = []
+    partial = False
+    names = dict.fromkeys(s["name"] for p in seeds if p in reads for s in symbols.get(p, []) if s["name"])
+    for name in sorted(names, key=lambda n: _rank(n, goal, background))[:20]:
+        matches = refs[name]
+        if index:
+            cursor = None
+            query = {"op": "find_references", "symbol": name, "limit": code_index.MAX_QUERY_LIMIT}
+            for page_no in range(4):
+                page = index.query(query, cursor)
+                for row in page["items"]:
+                    rel = row["rel_path"]
+                    if os.path.normcase(rel) not in masked and (not scope or path_matches_any(rel, scope)):
+                        matches.setdefault((rel, row["line"]), row["ref_kind"])
+                if not page["has_more"]:
+                    break
+                if page_no == 3:
+                    partial = True
+                if len(matches) >= 20:
+                    break
+                cursor = page["next_cursor"]
+        for (rel, line), kind in sorted(matches.items())[:20]:
+            callers.append({"symbol": name, "file": rel, "line": line, "snippet": f"{kind} {name}"})
+            if len(callers) == _MAX_TOTAL_CALLERS:
+                return symbols, callers, partial
+    return symbols, callers, partial
+
+
+def _fence(text: str) -> str:
+    return "`" * max(3, 1 + max(map(len, re.findall(r"`+", text)), default=0))
+
+
+def _skeletons(
+    symbols: _Symbols, goal: set[str], background: set[str], avail_chars: int, avail_bytes: int | None,
+) -> tuple[str, set[str], bool]:
+    """Charge file framing only on first use, and both fences whenever a later line widens them."""
+    heading = "### L1 Compact Skeletons"
+    ranked = {p: sorted(rows, key=lambda s: _rank(s["name"], goal, background))
+              for p, rows in sorted(symbols.items()) if rows}
+    count = sum(map(len, ranked.values()))
+    if not count:
+        return "", set(), False
+
+    def footer(n: int, files: int) -> str:
+        return f"\n... (+{n} more symbols across {files} files; use Read/Grep or file_outline)"
+
+    # Leave room for excerpts even when the outline alone could consume the entire pack.
+    char_cap = min(avail_chars, max(300, avail_chars // 3), 6000)
+    byte_cap = min(avail_bytes, max(300, avail_bytes // 3), 12000) if avail_bytes is not None else sys.maxsize
+    soft_cap = min(1800, max(300, char_cap // len(ranked)))
+    reserve = len(heading + footer(count, len(ranked)))
+    chars, byte_room = char_cap - reserve, byte_cap - reserve
+    groups: dict[str, list[str]] = defaultdict(list)
+    widths: dict[str, int] = defaultdict(int)
+    lengths: dict[str, int] = defaultdict(int)
+    active = list(ranked)
+    position = 0
+    while active and min(chars, byte_room) > 0:
+        following = []
+        for rel in active:
+            sym = ranked[rel][position]
+            name = sym["qualified_name"] or sym["name"]
+            line = f"L{sym['start_line']}-{sym['end_line']}: {sym['kind']} {name}"[:140]
+            width = max(widths[rel], len(_fence(line)))
+            framing = "" if position else f"\n#### `{rel}` (L1 skeleton)\n\n"
+            charge = framing + line + "\n" + "`" * (2 * (width - widths[rel]))
+            if lengths[rel] + len(line) > soft_cap or len(charge) > chars or len(charge.encode()) > byte_room:
+                continue
+            chars -= len(charge)
+            byte_room -= len(charge.encode())
+            groups[rel].append(line)
+            widths[rel] = width
+            lengths[rel] += len(line) + 1
+            count -= 1
+            if position + 1 < len(ranked[rel]):
+                following.append(rel)
+        position += 1
+        active = following
+    if not groups:
+        return heading + "\n... (elided)", set(), True
+    sections = [heading]
+    for rel, lines in groups.items():
+        fence = "`" * widths[rel]
+        sections.extend((f"#### `{rel}` (L1 skeleton)", fence, *lines, fence))
+    remaining_files = sum(len(groups.get(p, [])) < len(rows) for p, rows in ranked.items())
+    return "\n".join(sections) + (footer(count, remaining_files) if count else ""), set(groups), bool(count)
+
+
+def _targeted_ranges(
+    lines: list[str], symbols: list[dict[str, Any]], goal: set[str], background: set[str], limit: int,
+) -> list[tuple[int, int]]:
+    total = len(lines)
+    unmatched = goal.copy()
+    hits, secondary, generic = [], [], []
+    for sym in sorted(symbols, key=lambda s: _rank(s["name"], goal, background)):
+        lo, hi = sym["start_line"], sym["end_line"]
+        if sym["name"] in goal:
+            hits.append((lo, hi))
+            unmatched.discard(sym["name"])
+        elif sym["name"] in background:
+            secondary.append((lo, hi))
+        if lo == hi:
+            generic.append((max(1, lo - 5), min(total, lo + 45)))
+    # Nested definitions may not be represented by L1. Give each unmatched identifier one vote.
+    for ln, line in enumerate(lines, 1):
+        if not unmatched or len(hits) >= limit:
+            break
+        found = unmatched.intersection(_IDENTIFIER.findall(line))
+        if found:
+            unmatched.difference_update(found)
+            hits.append((ln, min(total, ln + 45)))
+
+    chosen: set[int] = set()
+
+    def take(spans: list[tuple[int, int]], share: int) -> None:
+        for start, end in spans:
+            if len(chosen) >= limit:
+                break
+            for n in range(start, min(end, total, start + share - 1) + 1):
+                if len(chosen) >= limit:
+                    break
+                chosen.add(n)
+
+    take(hits, max(1, min(20, limit // max(1, len(hits)))))
+    for pool in (hits, secondary, generic, [(1, limit)]):
+        take(pool, limit)
+    merged: list[tuple[int, int]] = []
+    for n in sorted(chosen):
+        if merged and n == merged[-1][1] + 1:
+            merged[-1] = merged[-1][0], n
+        else:
+            merged.append((n, n))
+    return merged
+
+
+def _body_block(
+    rel: str, sr: safe_io.StableReadResult, symbols: list[dict[str, Any]], goal: set[str], background: set[str],
+    limit: int, pack_id: str,
+) -> tuple[ContextBlock, FileDelivery, list[DeliveredInterval]]:
+    total = sr.line_table.line_count
+    lang = Path(rel).suffix.lstrip(".").lower()
+    body = sr.rendered_text.removesuffix("\n")
+    reason = None
+    spans = [(1, total)] if total else []
+    if sr.oversized:
+        reason = f"bytes>{_MAX_FILE_BYTES}"
+        fence = _fence(body)
+        content = f"#### `{rel}` (preview — partial excerpt, inspect unseen lines via Read/Grep)\n{fence}{lang}\n{body}\n{fence}"
+        spans = []  # The preview can end within a physical line. Never issue full-line receipts for it.
+    elif total <= limit:
+        fence = _fence(body)
+        content = f"#### `{rel}`\n{fence}{lang}\n{body}\n{fence}"
+    else:
+        reason = "v5_targeted_range"
+        lines = body.split("\n")
+        spans = _targeted_ranges(lines, symbols, goal, background, limit)
+        chunks = []
+        for lo, hi in spans:
+            chunk = "\n".join(lines[lo - 1:hi])
+            fence = _fence(chunk)
+            chunks.append(f"#### `{rel}` (targeted physical lines L{lo}-L{hi} of {total} "
+                          f"— partial excerpt, inspect unseen lines via Read/Grep)\n{fence}{lang}\n{chunk}\n{fence}")
+        content = "\n\n".join(chunks)
+
+    block = ContextBlock(
+        id=f"blk:range:{rel}" if reason else f"blk:body:{rel}", kind="targeted_range" if reason else "file_body",
+        priority=3, path=rel, source_range=spans[0] if spans else None, raw_sha256=sr.raw_sha256,
+        rendered_sha256=sr.rendered_sha256, representation="ranges" if reason else "full",
+        content=content, provenance=reason or "stable_read",
+    )
+    delivery = FileDelivery(path=rel, representation="ranges" if reason else "full", reason=reason,
+                            rendered_bytes=len(content.encode()), content_sha256=sr.raw_sha256)
+    manifest = [
+        DeliveredInterval(rel_path=rel, start_line=lo, end_line=hi, content_sha256=sr.raw_sha256,
+                          ref=f"{pack_id}:{rel}" + (f":{lo}-{hi}" if reason else ""))
+        for lo, hi in spans
+    ]
+    return block, delivery, manifest
 
 
 def _build_context_pack_v5(
-    *,
-    work_dir: Path,
-    work_resolved: Path,
-    project_root: Path,
-    base_commit: str | None,
-    brief: TaskBrief,
-    grading_checks: list[dict[str, Any]],
-    baseline_dict: dict[str, Any],
-    ws_files: list[str],
-    extra_files: list[str],
-    commit_or_fp: str,
-    cache_dir: Path | None,
-    max_chars: int,
-    max_lines_per_file: int,
-    scope: list[str],
-    include_callers: bool,
-    omit_grading_check_ids: Collection[str] | None,
-    code_index_enabled: bool,
-    paths: Any | None,
-    network_policy: str = "auto",
+    *, work_dir: Path, work_resolved: Path, project_root: Path, base_commit: str | None, brief: TaskBrief,
+    grading_checks: list[dict[str, Any]], baseline_dict: dict[str, Any], ws_files: list[str],
+    brief_extra_files: list[str], check_files: list[str], cache_dir: Path | None, max_chars: int,
+    max_lines_per_file: int, max_utf8_bytes: int | None, scope: list[str], include_callers: bool,
+    omit_grading_check_ids: Collection[str] | None, code_index_enabled: bool, paths: OhBrosPaths | None, assume_clean: bool,
 ) -> ContextPack:
-    """Build a `ContextPackV5` structured block IR with L1 skeletons + targeted physical-line ranges.
-
-    - Uses the Zero-Daemon incremental code index when `code_index_enabled=True` to pull compact L1
-      skeletons, symbol spans, and 1-hop references without blind regex repo walks.
-    - Uses `safe_io.read_file_stable_dual_digest` + `build_physical_line_table` for tear-free dual
-      digests (`raw_sha256`/`rendered_sha256`) and exact 1-based physical lines.
-    - Distinguishes intentional targeted ranges (`reason="v5_targeted_range"`, `truncated=False`)
-      from genuine budget truncation (`truncated=True`), preventing false +25% tool-budget inflation.
-    """
-    from oh_bros.storage.code_index import query_sealed_snapshot
-    from oh_bros.workspace.index_source import sync_code_index
-
-    index_gen = 0
-    index_tree_key = ""
-    index_used = False
-    indexed_outlines: dict[str, dict[str, Any]] = {}
-    indexed_callers: list[dict[str, Any]] = []
-
-    if code_index_enabled and paths is not None:
-        try:
-            sync_res = sync_code_index(work_dir, paths=paths, network_policy=network_policy)
-            if sync_res.ok and sync_res.generation > 0:
-                index_gen = sync_res.generation
-                index_tree_key = sync_res.tree_key
-                index_used = True
-                all_targets = list(dict.fromkeys([*ws_files, *extra_files]))
-                if all_targets:
-                    outline_res = query_sealed_snapshot(
-                        paths, work_dir, {"op": "file_outline", "paths": all_targets[:60], "limit": 60}
-                    )
-                    if outline_res.get("ok"):
-                        for item in outline_res.get("items", []):
-                            rel_p = str(item.get("rel_path") or "")
-                            if rel_p:
-                                indexed_outlines[rel_p] = item
-                # Prioritize goal-relevant symbols when resolving 1-hop references.
-                if include_callers and indexed_outlines:
-                    goal_toks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", f"{brief.goal} {brief.background}"))
-                    sym_names: list[str] = []
-                    fallback_syms: list[str] = []
-                    for rel_p in ws_files:
-                        ol = indexed_outlines.get(rel_p)
-                        if ol:
-                            for sym in ol.get("symbols", []):
-                                name = str(sym.get("name") or "")
-                                if not name:
-                                    continue
-                                if name in goal_toks:
-                                    if name not in sym_names:
-                                        sym_names.append(name)
-                                elif name not in fallback_syms:
-                                    fallback_syms.append(name)
-                    for name in fallback_syms:
-                        if len(sym_names) >= 20:
-                            break
-                        if name not in sym_names:
-                            sym_names.append(name)
-                    seen_c: set[tuple[str, str, int]] = set()
-                    for sym_name in sym_names[:20]:
-                        ref_res = query_sealed_snapshot(
-                            paths, work_dir, {"op": "find_references", "symbol": sym_name, "limit": 20}
-                        )
-                        if ref_res.get("ok"):
-                            for ritem in ref_res.get("items", []):
-                                rpath = str(ritem.get("rel_path") or "")
-                                rline = int(ritem.get("line") or 0)
-                                if scope and not path_matches_any(rpath, scope):
-                                    continue
-                                if (sym_name, rpath, rline) in seen_c:
-                                    continue
-                                seen_c.add((sym_name, rpath, rline))
-                                indexed_callers.append(
-                                    {
-                                        "symbol": sym_name,
-                                        "file": rpath,
-                                        "line": rline,
-                                        "snippet": f"{ritem.get('ref_kind', 'ref')} {sym_name}",
-                                    }
-                                )
-                                if len(indexed_callers) >= _MAX_TOTAL_CALLERS:
-                                    break
-                        if len(indexed_callers) >= _MAX_TOTAL_CALLERS:
-                            break
-        except (OSError, ValueError, RuntimeError):
-            index_used = False
-
-    v5_fp = f"v5:{commit_or_fp}:idx={index_gen}:{index_tree_key}:ci={int(code_index_enabled)}"
-    pack_id = _compute_pack_id(
-        project_root=project_root,
-        commit_or_fp=v5_fp,
-        write_scope=brief.write_scope,
-        files=brief.files,
-        grading_checks=grading_checks,
-        baseline_map=baseline_dict,
-        max_chars=max_chars,
-        max_lines_per_file=max_lines_per_file,
-        include_callers=include_callers,
-        allowed_paths=scope,
-        omit_grading_check_ids=omit_grading_check_ids,
-    )
-    if cache_dir is not None:
-        cache_path = cache_dir / f"{pack_id}.json"
-        if cache_path.is_file() and not is_reparse_or_symlink(cache_path):
+    goal = set(_IDENTIFIER.findall(brief.goal))
+    background = set(_IDENTIFIER.findall(brief.background))
+    index = None
+    delta: set[str] = set()
+    canonical: dict[str, str] = {}
+    with ExitStack() as stack:
+        if code_index_enabled and paths is not None:
             try:
-                cached = ContextPack.model_validate_json(cache_path.read_text(encoding="utf-8"))
-                if cached.pack_id == pack_id and cached.pack_version == _PACK_FORMAT_VERSION_V5:
-                    return cached.model_copy(update={"cache_hit": True})
-            except (OSError, ValueError):
-                pass
+                index, delta, canonical = _pin_pack_index(
+                    stack, paths, work_dir, project_root, str(brief.network_policy or "auto"), assume_clean,
+                )
+            except _INDEX_ERRORS:
+                index = None
+        if code_index_enabled and (not index or index.meta.coverage != "complete"):
+            cache_dir = None
 
-    included_files = [*ws_files, *extra_files]
+        def spelling(rel: str) -> str:
+            return canonical.get(os.path.normcase(rel), rel)
+
+        primary = list(dict.fromkeys(map(spelling, [*ws_files, *brief_extra_files])))
+        included_files = list(dict.fromkeys([*primary, *map(spelling, check_files)]))
+        reads, digest = _observe_files(work_dir, work_resolved, set(included_files), delta, canonical)
+        pack_id = _compute_pack_id(
+            project_root=project_root, commit_or_fp=base_commit or digest, write_scope=brief.write_scope,
+            files=brief.files, grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars,
+            max_lines_per_file=max_lines_per_file, include_callers=include_callers, allowed_paths=scope,
+            omit_grading_check_ids=omit_grading_check_ids,
+            v5_extra={
+                "v": "v5.1", "goal_sha256": hashlib.sha256(brief.goal.encode()).hexdigest(),
+                "background_sha256": hashlib.sha256(brief.background.encode()).hexdigest(),
+                "role": brief.role, "access": brief.access, "effective_include_callers": include_callers,
+                "code_index_enabled": code_index_enabled, "index_gen": index.meta.generation if index else 0,
+                "index_tree_key": index.meta.tree_key if index else "", "donor_identity": index.donor_identity if index else "",
+                "worktree_overlay_digest": digest, "max_utf8_bytes": max_utf8_bytes, "included_files": included_files,
+            },
+        )
+        if cache_dir is not None:
+            cache_path = cache_dir / f"{pack_id}.json"
+            if cache_path.is_file() and not is_reparse_or_symlink(cache_path):
+                try:
+                    cached = ContextPack.model_validate_json(cache_path.read_text(encoding="utf-8"))
+                    if cached.pack_id == pack_id and cached.pack_version == _PACK_FORMAT_VERSION_V5:
+                        return cached.model_copy(update={"cache_hit": True})
+                except (OSError, ValueError):
+                    pass
+        try:
+            symbols, indexed_callers, partial = _pack_symbols(
+                index, reads, included_files, delta, primary if include_callers and index else [], goal, background, scope,
+            )
+        except _INDEX_ERRORS:
+            # A failed query invalidates the entire pin. Reuse the same observations, never re-open files.
+            cache_dir = index = None
+            symbols, indexed_callers, partial = _pack_symbols(
+                None, reads, included_files, set(), [], goal, background, scope,
+            )
+
+    index_gen = index.meta.generation if index else 0
     blocks: list[ContextBlock] = []
-    deliveries: list[FileDelivery] = []
+    deliveries: dict[str, FileDelivery] = {}
     delivered_manifest: list[DeliveredInterval] = []
-    symbol_definitions: list[dict[str, Any]] = []
-
-    # Priority 1 (mandatory): grading checks & baseline summary
     omitted_ids = set(omit_grading_check_ids or ())
     if grading_checks:
         check_lines = ["### Grading Checks"]
@@ -934,190 +1247,81 @@ def _build_context_pack_v5(
                 provenance="host:checks",
             )
         )
-    if baseline_dict:
-        base_lines = ["### Baseline"]
-        for cid, b in sorted(baseline_dict.items()):
-            base_lines.append(f"- `{cid}`: exit={b.get('exit_code')} passed={b.get('passed')}")
-        blocks.append(
-            ContextBlock(
-                id="blk:baseline",
-                kind="baseline",
-                priority=1,
-                mandatory=False,
-                content="\n".join(base_lines),
-                provenance="host:baseline",
-            )
-        )
 
-    # Priority 2 (mandatory skeleton): L1 compact signature skeletons
-    skeleton_entries: list[str] = []
-    stable_reads: dict[str, safe_io.StableReadResult] = {}
-    for rel in included_files:
-        sr = safe_io.read_file_stable_dual_digest(
-            work_dir, work_resolved, rel, max_bytes=_MAX_FILE_BYTES, require_single_link=False
-        )
-        if sr is not None and not sr.unstable_source:
-            stable_reads[rel] = sr
-
-        ol = indexed_outlines.get(rel)
-        if ol and ol.get("skeleton_text"):
-            skeleton_entries.append(f"#### `{rel}` (L1 skeleton, {ol.get('line_count', 0)} lines)\n```\n{ol['skeleton_text']}\n```")
-            for sym in ol.get("symbols", []):
-                symbol_definitions.append(
-                    {
-                        "file": rel,
-                        "line": int(sym.get("start_line") or 1),
-                        "kind": str(sym.get("kind") or "symbol"),
-                        "name": str(sym.get("qualified_name") or sym.get("name") or ""),
-                    }
-                )
-        elif rel in stable_reads:
-            syms = _extract_symbols(rel, stable_reads[rel].rendered_text)
-            symbol_definitions.extend(syms)
-            if syms:
-                sig_lines = [f"L{s['line']}: {s['kind']} {s['name']}" for s in syms[:40]]
-                skeleton_entries.append(f"#### `{rel}` (outline, {stable_reads[rel].line_table.line_count} lines)\n```\n" + "\n".join(sig_lines) + "\n```")
-
-    if skeleton_entries:
+    grading = blocks[0].content + "\n\n" if blocks else ""
+    skeleton, rendered_paths, elided = _skeletons(
+        symbols, goal, background, max_chars - len(grading),
+        max_utf8_bytes - len(grading.encode()) if max_utf8_bytes is not None else None,
+    )
+    if skeleton:
         blocks.append(
             ContextBlock(
                 id="blk:skeletons",
                 kind="skeleton",
                 priority=2,
                 mandatory=True,
-                content="### L1 Compact Skeletons\n" + "\n".join(skeleton_entries),
-                provenance=f"code_index:gen={index_gen}" if index_used else "direct:outline",
+                content=skeleton,
+                provenance=f"code_index:gen={index_gen}" if index else "direct:outline",
             )
         )
+    mandatory = "\n\n".join(b.content for b in blocks)
+    char_room = max_chars - len(mandatory)
+    byte_room = max_utf8_bytes - len(mandatory.encode()) if max_utf8_bytes is not None else sys.maxsize
+    mandatory_overflow = min(char_room, byte_room) < 0
+    truncated = mandatory_overflow or elided
+    needs_heading = True
 
-    # Priority 3: targeted physical-line ranges & write_scope file bodies
-    goal_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", f"{brief.goal} {brief.background}"))
-    ws_set = set(ws_files)
-    for rel in included_files:
-        sr = stable_reads.get(rel)
+    def keep(block: ContextBlock) -> bool:
+        nonlocal char_room, byte_room, needs_heading
+        header = "### Targeted Code Excerpts" if block.path and needs_heading else ""
+        extra = ("\n\n" if blocks else "") + (header + "\n\n" if header else "") + block.content
+        extra_bytes = len(extra.encode())
+        if len(extra) > char_room or extra_bytes > byte_room:
+            return False
+        char_room -= len(extra)
+        byte_room -= extra_bytes
+        if header:
+            blocks.append(ContextBlock(id="blk:excerpts", kind="notice", priority=3, content=header))
+            needs_heading = False
+        blocks.append(block)
+        return True
+
+    ws_set = set(map(spelling, ws_files))
+
+    def body_tier(rel: str) -> int:
+        if rel in ws_set:
+            return 0
+        return 1 if (Path(rel).stem in goal or any(s["name"] in goal for s in symbols.get(rel, []))) else 2
+
+    for rel in sorted(included_files, key=body_tier):
+        sr = reads.get(rel)
         if sr is None:
-            deliveries.append(FileDelivery(path=rel, representation="unavailable", reason="unreadable_or_excluded"))
+            deliveries[rel] = FileDelivery(path=rel, representation="unavailable", reason="unreadable")
             continue
-        lines = sr.rendered_text.split("\n")
-        total_lines = sr.line_table.line_count
-        lang = Path(rel).suffix.lstrip(".").lower()
-        is_ws = rel in ws_set
-        if total_lines <= max_lines_per_file:
-            body_md = f"#### `{rel}`\n```{lang}\n{sr.rendered_text}\n```"
-            blocks.append(
-                ContextBlock(
-                    id=f"blk:body:{rel}",
-                    kind="file_body",
-                    priority=3 if is_ws else 4,
-                    mandatory=False,
-                    path=rel,
-                    source_range=(1, max(1, total_lines)),
-                    raw_sha256=sr.raw_sha256,
-                    rendered_sha256=sr.rendered_sha256,
-                    representation="full",
-                    content=body_md,
-                    provenance="stable_read",
-                )
-            )
-            deliveries.append(
-                FileDelivery(
-                    path=rel,
-                    representation="full",
-                    rendered_bytes=len(body_md.encode("utf-8")),
-                    content_sha256=sr.raw_sha256,
-                )
-            )
-            if sr.rendered_text:
-                delivered_manifest.append(
-                    DeliveredInterval(
-                        rel_path=rel,
-                        start_line=1,
-                        end_line=max(1, total_lines),
-                        content_sha256=sr.raw_sha256,
-                        ref=f"{pack_id}:{rel}",
-                    )
-                )
+        block, delivery, manifest = _body_block(
+            rel, sr, symbols.get(rel, []), goal, background, max(1, max_lines_per_file), pack_id,
+        )
+        if sr.oversized:
+            truncated = True
+        if keep(block):
+            delivered_manifest.extend(manifest)
         else:
-            # Intentional targeted physical-line ranges around goal-relevant symbols (NOT truncation!).
-            ol = indexed_outlines.get(rel)
-            chosen_ranges: list[tuple[int, int]] = []
-            if ol and ol.get("symbols"):
-                matched_syms = [
-                    s for s in ol["symbols"]
-                    if str(s.get("name") or "") in goal_tokens or str(s.get("qualified_name") or "") in goal_tokens
-                ]
-                pick_syms = matched_syms[:6] if matched_syms else ol["symbols"][:4]
-                for s in pick_syms:
-                    s_lo = max(1, int(s.get("start_line") or 1))
-                    s_hi = min(total_lines, max(s_lo, int(s.get("end_line") or s_lo)))
-                    if s_hi - s_lo + 1 > max_lines_per_file:
-                        s_hi = s_lo + max_lines_per_file - 1
-                    chosen_ranges.append((s_lo, s_hi))
-            if not chosen_ranges:
-                chosen_ranges = [(1, min(total_lines, max_lines_per_file))]
-            # Merge overlapping ranges and cap total delivered lines to `max_lines_per_file`.
-            chosen_ranges.sort()
-            merged: list[tuple[int, int]] = []
-            budget_left = max_lines_per_file
-            for lo, hi in chosen_ranges:
-                if budget_left <= 0:
-                    break
-                if merged and lo <= merged[-1][1] + 2:
-                    prev_lo, prev_hi = merged[-1]
-                    add = max(0, hi - prev_hi)
-                    take = min(add, budget_left)
-                    merged[-1] = (prev_lo, prev_hi + take)
-                    budget_left -= take
-                else:
-                    span = min(hi - lo + 1, budget_left)
-                    merged.append((lo, lo + span - 1))
-                    budget_left -= span
-            snippet_parts = [f"#### `{rel}` (targeted physical lines)"]
-            for lo, hi in merged:
-                chunk = "\n".join(lines[lo - 1 : hi])
-                snippet_parts.append(f"Lines {lo}-{hi}:\n```{lang}\n{chunk}\n```")
-            range_content = "\n".join(snippet_parts)
-            blocks.append(
-                ContextBlock(
-                    id=f"blk:range:{rel}",
-                    kind="targeted_range",
-                    priority=3 if is_ws else 4,
-                    mandatory=False,
-                    path=rel,
-                    source_range=merged[0],
-                    raw_sha256=sr.raw_sha256,
-                    rendered_sha256=sr.rendered_sha256,
-                    representation="ranges",
-                    content=range_content,
-                    provenance=f"v5_targeted_range:gen={index_gen}" if index_used else "v5_targeted_range",
-                )
-            )
-            deliveries.append(
-                FileDelivery(
-                    path=rel,
-                    representation="ranges",
-                    rendered_bytes=len(range_content.encode("utf-8")),
-                    content_sha256=sr.raw_sha256,
-                    reason="v5_targeted_range",
-                )
-            )
-            for lo, hi in merged:
-                delivered_manifest.append(
-                    DeliveredInterval(
-                        rel_path=rel,
-                        start_line=lo,
-                        end_line=hi,
-                        content_sha256=sr.raw_sha256,
-                        ref=f"{pack_id}:{rel}:{lo}-{hi}",
-                    )
-                )
-
-    # Priority 4: optional 1-hop indexed callers
+            truncated = True
+            delivery.representation = "outline" if rel in rendered_paths else "omitted"
+            delivery.rendered_bytes = 0
+            delivery.reason = "budget_exceeded"
+        deliveries[rel] = delivery
+    if baseline_dict:
+        base_lines = ["### Baseline"]
+        for cid, b in sorted(baseline_dict.items()):
+            base_lines.append(f"- `{cid}`: exit={b.get('exit_code')} passed={b.get('passed')}")
+        keep(ContextBlock(id="blk:baseline", kind="baseline", priority=4, content="\n".join(base_lines),
+                          provenance="host:baseline"))
     if indexed_callers:
         caller_lines = ["### Indexed 1-Hop References"]
         for c in indexed_callers[:40]:
             caller_lines.append(f"- `{c['symbol']}` <- `{c['file']}:{c['line']}` ({c['snippet']})")
-        blocks.append(
+        keep(
             ContextBlock(
                 id="blk:callers",
                 kind="callers",
@@ -1128,59 +1332,19 @@ def _build_context_pack_v5(
             )
         )
 
-    # Monotonic priority projection within `max_chars` (never cuts mandatory blocks mid-fence).
-    blocks_ordered = sorted(blocks, key=lambda b: (b.priority, not b.mandatory, b.id))
-    kept_blocks: list[ContextBlock] = []
-    used_chars = 0
-    truncated = False
-    mandatory_overflow = False
-    dropped_paths: set[str] = set()
-
-    for blk in blocks_ordered:
-        add_len = len(blk.content) + (2 if kept_blocks else 0)
-        if blk.mandatory:
-            if used_chars + add_len > max_chars:
-                mandatory_overflow = True
-                truncated = True
-            kept_blocks.append(blk)
-            used_chars += add_len
-        elif used_chars + add_len <= max_chars:
-            kept_blocks.append(blk)
-            used_chars += add_len
-        else:
-            truncated = True
-            if blk.path:
-                dropped_paths.add(blk.path)
-
-    # Reflect any budget-dropped optional file bodies back onto `deliveries` and `delivered_manifest`.
-    if dropped_paths:
-        updated_deliveries: list[FileDelivery] = []
-        for d in deliveries:
-            if d.path in dropped_paths:
-                has_outline = d.path in indexed_outlines or any(s["file"] == d.path for s in symbol_definitions)
-                updated_deliveries.append(
-                    FileDelivery(
-                        path=d.path,
-                        representation="outline" if has_outline else "omitted",
-                        rendered_bytes=0,
-                        content_sha256=d.content_sha256,
-                        reason="budget_exceeded",
-                    )
-                )
-            else:
-                updated_deliveries.append(d)
-        deliveries = updated_deliveries
-        delivered_manifest = [m for m in delivered_manifest if m.rel_path not in dropped_paths]
-
-    rendered = "\n\n".join(b.content for b in kept_blocks)
+    rendered = "\n\n".join(b.content for b in blocks)
+    symbol_definitions = [
+        {"file": p, "line": s["start_line"], "kind": s["kind"], "name": s["qualified_name"] or s["name"]}
+        for p, rows in symbols.items() for s in rows
+    ]
     pack = ContextPack(
         pack_id=pack_id,
         base_commit=str(base_commit or ""),
         pack_version=_PACK_FORMAT_VERSION_V5,
         included_files=included_files,
-        deliveries=deliveries,
+        deliveries=[deliveries[p] for p in included_files],
         delivered_manifest=delivered_manifest,
-        blocks=kept_blocks,
+        blocks=blocks,
         symbol_definitions=sorted(symbol_definitions, key=lambda d: (d["file"], d["line"], d["name"])),
         symbol_callers=indexed_callers,
         grading_checks=grading_checks,
@@ -1190,8 +1354,12 @@ def _build_context_pack_v5(
         truncated=truncated,
         mandatory_overflow=mandatory_overflow,
         cache_hit=False,
-        code_index_used=index_used,
+        code_index_used=index is not None,
         code_index_generation=index_gen,
+        code_index_tree_key=index.meta.tree_key if index else "",
+        code_index_root=index.root if index else "",
+        mandatory_skeleton_bytes=len(skeleton.encode()),
+        callers_partial=partial or (include_callers and (not index or index.meta.coverage != "complete")),
     )
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1208,6 +1376,7 @@ def build_context_pack(
     pack_version: str = _PACK_FORMAT_VERSION,
     code_index_enabled: bool = False,
     paths: Any | None = None,
+    max_utf8_bytes: int | None = None,
 ) -> ContextPack:
     """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`.
 
@@ -1223,6 +1392,21 @@ def build_context_pack(
     ]
     baseline_dict: dict[str, Any] = {str(k): dict(v) for k, v in (baseline_map or {}).items()}
     scope = list(allowed_paths or ())
+
+    if pack_version == _PACK_FORMAT_VERSION_V5:
+        ws_files, brief_extra_files, check_files, _ = _resolve_pack_files(
+            work_dir, work_resolved, brief, all_checks, scope, defer_read=True,
+        )
+        return _build_context_pack_v5(
+            work_dir=work_dir, work_resolved=work_resolved, project_root=project_root, base_commit=base_commit,
+            brief=brief, grading_checks=grading_checks, baseline_dict=baseline_dict, cache_dir=cache_dir,
+            ws_files=ws_files, brief_extra_files=brief_extra_files, check_files=check_files, scope=scope,
+            max_chars=max_chars, max_lines_per_file=max_lines_per_file, max_utf8_bytes=max_utf8_bytes,
+            include_callers=bool((include_callers or code_index_enabled) and brief.role != TaskRole.VERIFY_REVIEW
+                                 and code_index_enabled),
+            omit_grading_check_ids=omit_grading_check_ids, code_index_enabled=code_index_enabled,
+            paths=paths, assume_clean=assume_clean,
+        )
 
     def caller_files(walk_cache: list[str] | None) -> list[str]:
         candidates = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
@@ -1241,40 +1425,14 @@ def build_context_pack(
         commit_or_fp = base_commit
     else:
         resolved_files = _resolve_pack_files(work_dir, work_resolved, brief, all_checks, scope)
-        ws_files, extra_files, walk_cache = resolved_files
+        ws_files, brief_extra_files, check_files, walk_cache = resolved_files
+        extra_files = [*brief_extra_files, *check_files]
         if base_commit:
             fingerprint = _content_fingerprint(work_dir, work_resolved, [*dirty_paths, *ws_files, *extra_files])
             commit_or_fp = f"{base_commit}:dirty:{fingerprint}"
         else:
             callers = caller_files(walk_cache) if include_callers else []
             commit_or_fp = _content_fingerprint(work_dir, work_resolved, [*ws_files, *extra_files, *callers])
-
-    if pack_version == _PACK_FORMAT_VERSION_V5:
-        if resolved_files is None:
-            resolved_files = _resolve_pack_files(work_dir, work_resolved, brief, all_checks, scope)
-        ws_files_v5, extra_files_v5, _ = resolved_files
-        net_policy = str(brief.network_policy or "auto")
-        return _build_context_pack_v5(
-            work_dir=work_dir,
-            work_resolved=work_resolved,
-            project_root=project_root,
-            base_commit=base_commit,
-            brief=brief,
-            grading_checks=grading_checks,
-            baseline_dict=baseline_dict,
-            ws_files=ws_files_v5,
-            extra_files=extra_files_v5,
-            commit_or_fp=commit_or_fp,
-            cache_dir=cache_dir,
-            max_chars=max_chars,
-            max_lines_per_file=max_lines_per_file,
-            scope=scope,
-            include_callers=include_callers or code_index_enabled,
-            omit_grading_check_ids=omit_grading_check_ids,
-            code_index_enabled=code_index_enabled,
-            paths=paths,
-            network_policy=net_policy,
-        )
 
     pack_id = _compute_pack_id(
         project_root=project_root, commit_or_fp=commit_or_fp, write_scope=brief.write_scope, files=brief.files,
@@ -1294,7 +1452,8 @@ def build_context_pack(
 
     if resolved_files is None:
         resolved_files = _resolve_pack_files(work_dir, work_resolved, brief, all_checks, scope)
-    ws_files, extra_files, walk_cache = resolved_files
+    ws_files, brief_extra_files, check_files, walk_cache = resolved_files
+    extra_files = [*brief_extra_files, *check_files]
 
     included_files = [*ws_files, *extra_files]
     file_bodies: dict[str, tuple[str, str, bool]] = {}
@@ -1324,7 +1483,7 @@ def build_context_pack(
         pack_id=pack_id, base_commit=str(base_commit or ""), included_files=included_files,
         deliveries=deliveries,
         delivered_manifest=[
-            DeliveredInterval(rel_path=d.path, start_line=1, end_line=len(file_bodies[d.path][0].splitlines()),
+            DeliveredInterval(rel_path=d.path, start_line=1, end_line=len(_physical_lines(file_bodies[d.path][0])),
                               content_sha256=d.content_sha256, ref=f"{pack_id}:{d.path}")
             for d in deliveries if d.representation == "full" and d.content_sha256 and file_bodies[d.path][0]
         ],
