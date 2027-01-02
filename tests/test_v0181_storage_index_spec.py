@@ -375,7 +375,7 @@ def test_index_read_failure_never_becomes_cold_or_warm_success(indexed_file, met
 
 @pytest.mark.parametrize("key,value", [
     ("prev_dirty_paths_json", "{"), ("prev_overlay_paths_json", "[1]"), ("prev_dirty_paths_json", "{}"),
-    ("generation", "-1"), ("generation", "bad"), ("coverage", "unknown"),
+    ("generation", "-1"), ("generation", "bad"), ("coverage", "unknown"), ("source_coverage", "unknown"),
     ("mtime_ns", "bad"), ("file_size", "bad"),
 ])
 def test_invalid_sync_metadata_or_stamps_abort(indexed_file, key, value):
@@ -609,3 +609,282 @@ def test_git_crlf_and_ident_filters_are_clean(paths, repo):
     assert [c.args[1] for c in run.call_args_list if c.args[1][0] == "diff-files"] == [
         ["diff-files", "--quiet", "--", "id.py"]
     ]
+
+
+@pytest.mark.parametrize("path,content,state", [
+    ("b.py", b"if :\nrecoverable()\n", "fallback"),
+    ("b.py", b"if :\n" + b"invoke()\n" * 8193, "fallback_overflow"),
+    ("b.py", b"invoke()\n" * 8193, "overflow"),
+    ("b.js", b"invoke()\n" * 8193, "overflow"),
+])
+def test_git_partial_extraction_warm_reuse_and_last_file_recovery(paths, repo, git_view, path, content, state):
+    target = repo / path
+    target.write_bytes(content)
+    git_view.tree += f"100644 blob {source._git_blob_oid(content)}\t{path}\0".encode()
+    first = source.sync_code_index(repo, paths=paths)
+    assert first.ok and first.committed and first.indexed_files == 2
+    assert first.source_coverage == first.meta.source_coverage == "complete"
+    assert first.coverage == first.meta.coverage == "partial" and not first.negative_result_authoritative
+    assert first.parser_version == first.meta.parser_version == "v2"
+    assert first.schema_version == first.meta.schema_version == 2
+    store = index.CodeIndexStore(paths, repo)
+    key = store.existing_file_stamps(first.tree_key)[path][3]
+    blob = store.get_l1_blob(key)
+    assert blob.refs_state == state and not store.legacy_or_missing_refs_paths(first.tree_key)
+    assert len(blob.refs) == (1 if state == "fallback" else 8192)
+    stats = index.query_sealed_snapshot(paths, repo, {"op": "index_stats"})
+    assert stats["stats"]["incomplete_files"] == 1
+    outline = index.query_sealed_snapshot(paths, repo, {"op": "file_outline", "path": path})
+    item, = outline["items"]
+    assert item["refs_state"] == state and item["coverage"] == "partial"
+    missing = index.query_sealed_snapshot(paths, repo, {"op": "find_references", "symbol": "absent"})
+    assert missing["items"] == []
+    for response in (stats, outline, missing):
+        assert response["ok"] and response["source_coverage"] == "complete"
+        assert response["parser_version"] == "v2" and response["schema_version"] == 2
+        assert response["coverage"] == "partial" and not response["negative_result_authoritative"]
+
+    git_view.calls.clear()
+    with patch.object(source, "extract_l1_blob", side_effect=AssertionError("unexpected parse")):
+        warm = source.sync_code_index(repo, paths=paths)
+        assert warm.generation == first.generation and warm.indexed_files == 0
+        assert warm.coverage == "partial" and not warm.negative_result_authoritative
+        assert warm.source_coverage == "complete" and not any(cmd[0] == "ls-tree" for cmd in git_view.calls)
+        reset = source.sync_code_index(repo, paths=paths, force_full=True)
+        assert reset.reused_l1_blobs == 2 and reset.coverage == "partial"
+        assert not reset.negative_result_authoritative
+
+    # An unrelated incremental edit must account for the untouched incomplete row.
+    (repo / "a.py").write_bytes(b"other()\n")
+    git_view.status = b" M a.py\0"
+    edited = source.sync_code_index(repo, paths=paths)
+    assert edited.indexed_files == 1 and edited.coverage == "partial"
+    assert not edited.negative_result_authoritative and edited.source_coverage == "complete"
+    if state.startswith("fallback"):
+        target.write_bytes(b"repaired()\n")
+        git_view.status += f" M {path}\0".encode()
+    else:
+        target.unlink()
+        git_view.status += f" D {path}\0".encode()
+    recovered = source.sync_code_index(repo, paths=paths)
+    assert recovered.generation == edited.generation + 1
+    assert recovered.coverage == "complete" and recovered.negative_result_authoritative
+    stats = index.query_sealed_snapshot(paths, repo, {"op": "index_stats"})
+    assert stats["stats"]["incomplete_files"] == 0 and stats["negative_result_authoritative"]
+
+
+def test_local_exact_budget_overflow_warm_noop_and_repair(paths, repo):
+    target = repo / "calls.js"
+    text = b"invoke()\n" * 8191 + b"last(); last(); print();\n"
+    target.write_bytes(text)
+    exact = source.sync_code_index(repo, paths=paths)
+    assert exact.coverage == "complete" and exact.negative_result_authoritative
+    refs = index.query_sealed_snapshot(paths, repo, {"op": "find_references", "symbol": "last"})
+    assert [r["line"] for r in refs["items"]] == [8192]
+    target.write_bytes(text + b"missing();\n")
+    overflow = source.sync_code_index(repo, paths=paths)
+    assert overflow.coverage == "partial" and overflow.source_coverage == "complete"
+    warm = source.sync_code_index(repo, paths=paths)
+    assert warm.generation == overflow.generation and warm.meta == overflow.meta
+    assert warm.coverage == "partial" and not warm.negative_result_authoritative
+    target.write_bytes(text)
+    fixed = source.sync_code_index(repo, paths=paths)
+    assert fixed.reused_l1_blobs == 1 and fixed.coverage == "complete" and fixed.negative_result_authoritative
+
+
+def test_stop_name_only_disables_authority_for_its_reference_query(paths, repo):
+    (repo / "a.py").write_bytes(b"print(len([]))\n")
+    assert source.sync_code_index(repo, paths=paths).negative_result_authoritative
+    assert index.STOP_REF_NAMES is source._STOP_REF_NAMES
+    result = index.query_sealed_snapshot(paths, repo, {"op": "find_references", "symbol": " len "})
+    assert result["ok"] and result["coverage"] == "complete" and not result["negative_result_authoritative"]
+    with index.open_pinned_sealed_snapshot(paths, repo) as pinned:
+        for op, name, expected in [
+            ("find_references", "print", False), ("find_references", "other", True), ("find_symbol", "len", True),
+        ]:
+            page = index.query_pinned_connection(*pinned, paths, {"op": op, "name": name})
+            assert page["ok"] and page["items"] == [] and page["negative_result_authoritative"] is expected
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "oversized", "rejected"])
+def test_acquisition_failures_force_git_rescan(paths, repo, git_view, failure):
+    target = repo / "a.py"
+    original = target.read_bytes()
+    if failure == "oversized":
+        target.write_bytes(b"x" * (safe_io._MAX_FILE_BYTES + 1))
+    elif failure == "rejected":
+        target.write_bytes(b"\xff")
+    with patch.object(source, "read_file_stable_dual_digest", wraps=source.read_file_stable_dual_digest) as read:
+        if failure == "unreadable":
+            read.side_effect = PermissionError
+        skipped = source.sync_code_index(repo, paths=paths)
+    assert skipped.committed and skipped.coverage == skipped.source_coverage == "partial"
+    assert not skipped.negative_result_authoritative and skipped.indexed_files == 0
+    target.write_bytes(original)
+    git_view.calls.clear()
+    recovered = source.sync_code_index(repo, paths=paths)
+    assert recovered.coverage == recovered.source_coverage == "complete" and recovered.negative_result_authoritative
+    assert any(cmd[0] == "ls-tree" for cmd in git_view.calls)
+
+
+def test_v1_seal_is_structural_only_and_upgrade_rebuilds_active_tree(indexed_file):
+    store, first = indexed_file
+    paths, repo, snap = store.paths, store.project_root, Path(first.snapshot_path)
+    stamps = store.existing_file_stamps(first.tree_key)
+    raw_sha, current_key = stamps["a.py"][2:]
+    legacy_key = index.make_l1_key(raw_sha, "python", parser_version="v1")
+    assert current_key != legacy_key and index.RESOLVER_VERSION == "v1"
+    for database in (store.db_path, snap):
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+            db.execute("DELETE FROM meta WHERE key IN ('parser_version','source_coverage')")
+            db.execute("ALTER TABLE l1_blobs DROP COLUMN refs_state")
+            db.execute("UPDATE l1_blobs SET parser_version = 'v1', l1_key = ?, refs_json = '[]'", (legacy_key,))
+            db.execute("UPDATE l2_files SET l1_key = ?", (legacy_key,))
+            db.execute("UPDATE l2_symbols SET l1_key = ?", (legacy_key,))
+            db.execute("DELETE FROM l2_refs")
+            db.commit()
+
+    before = _db_image(store)
+    legacy = store.read_meta(strict=True)
+    assert legacy.schema_version == 1 and not legacy.is_current and not legacy.negative_result_authoritative
+    assert store.get_l1_blob(legacy_key) is None
+    assert store.legacy_or_missing_refs_paths(first.tree_key) == {"a.py"}
+    assert index.is_valid_sealed_snapshot(snap) and not index.is_valid_sealed_snapshot(snap, require_refs_json=True)
+    assert not source._snapshot_matches(legacy) and not source._snapshot_matches(first.meta)
+    assert index.find_latest_sealed_snapshot(paths, repo) is None
+    query = {"op": "find_references", "symbol": "invoke"}
+    unavailable = {
+        "ok": False, "error": "code_index_unavailable", "items": [], "coverage": "partial",
+        "negative_result_authoritative": False,
+    }
+    assert index.query_sealed_snapshot(paths, repo, query) == unavailable
+    with index._open_sealed_immutable(snap) as conn:
+        for meta in (legacy, first.meta):
+            assert index.query_pinned_connection(conn, meta, snap, paths, query) == unavailable
+    assert _db_image(store) == before
+
+    with patch.object(index.CodeIndexStore, "existing_file_stamps", side_effect=AssertionError("stamp shortcut")):
+        rebuilt = source.sync_code_index(repo, paths=paths)
+    assert rebuilt.generation == first.generation + 1 and rebuilt.indexed_files == 1 and rebuilt.reused_l1_blobs == 0
+    assert rebuilt.tree_key == first.tree_key and rebuilt.meta.head_commit == first.meta.head_commit
+    assert rebuilt.meta == store.read_meta(strict=True) and rebuilt.meta.is_current
+    assert store.existing_file_stamps(first.tree_key) == stamps
+    assert [r["rel_path"] for r in index.query_sealed_snapshot(paths, repo, query)["items"]] == ["a.py"]
+    with closing(sqlite3.connect(store.db_path)) as db:
+        rows = dict(db.execute("SELECT l1_key, refs_state FROM l1_blobs"))
+        assert rows == {legacy_key: None, current_key: "complete"}
+        meta = dict(db.execute("SELECT key, value FROM meta"))
+        assert meta["schema_version"] == "2" and meta["parser_version"] == "v2"
+        assert meta["coverage"] == meta["source_coverage"] == "complete"
+        assert meta["negative_result_authoritative"] == "1"
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE l1_blobs SET refs_state = 'invalid'")
+    assert source.sync_code_index(repo, paths=paths).generation == rebuilt.generation
+
+
+@pytest.mark.parametrize("kind", ["git", "local", "p4"])
+def test_missing_parser_metadata_reconstructs_l2_before_stamp_checks(paths, repo, kind, monkeypatch, request):
+    if kind == "git":
+        request.getfixturevalue("git_view")
+    if kind == "p4":
+        p4 = perforce.P4WorkspaceInfo(is_p4=True, client_name="client", client_root=repo)
+        monkeypatch.setattr(perforce, "detect_p4_workspace", lambda root: p4)
+        monkeypatch.setattr(perforce, "list_p4_opened", lambda root: ([], True))
+    (repo / "a.py").write_bytes(b"invoke()\n")
+    first = source.sync_code_index(repo, paths=paths)
+    assert first.source_kind == kind
+    store = index.CodeIndexStore(paths, repo)
+    with closing(sqlite3.connect(store.db_path)) as db:
+        db.execute("DELETE FROM meta WHERE key='parser_version'")
+        db.execute("DELETE FROM l2_refs")
+        db.commit()
+    rebuilt = source.sync_code_index(repo, paths=paths)
+    assert rebuilt.generation == first.generation + 1 and rebuilt.indexed_files == 1
+    assert rebuilt.meta.is_current and rebuilt.negative_result_authoritative
+    refs = index.query_sealed_snapshot(paths, repo, {"op": "find_references", "symbol": "invoke"})
+    assert [r["rel_path"] for r in refs["items"]] == ["a.py"]
+
+
+def test_future_schema_rejected_before_wal_or_ddl(indexed_file):
+    store, first = indexed_file
+    with closing(sqlite3.connect(store.db_path)) as db:
+        db.execute("PRAGMA journal_mode=DELETE")
+        db.execute("ALTER TABLE l1_blobs DROP COLUMN refs_state")
+        db.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
+        db.commit()
+    _assert_sync_aborts(store, first, meta_error=True)
+    before = _db_image(store)
+    committed, meta = store.commit_generation(
+        tree_key=first.tree_key, head_commit="", source_kind=first.source_kind, upserts=[], tombstones=[],
+        prev_dirty_paths=[], prev_overlay_paths=[], reset_tree=True, expected_base_generation=first.generation,
+    )
+    assert not committed and not meta.negative_result_authoritative
+    assert _db_image(store) == before
+    assert index.find_latest_sealed_snapshot(store.paths, store.project_root) == Path(first.snapshot_path)
+
+
+@pytest.mark.parametrize("fault", ["absent", "null", "invalid", "parser", "key", "l2", "l1"])
+def test_invalid_ref_metadata_heals_without_stamp_changes(paths, repo, git_view, fault):
+    first = source.sync_code_index(repo, paths=paths)
+    store = index.CodeIndexStore(paths, repo)
+    key = store.existing_file_stamps(first.tree_key)["a.py"][3]
+    with closing(sqlite3.connect(store.db_path)) as db:
+        if fault == "invalid":
+            db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute({
+            "absent": "ALTER TABLE l1_blobs DROP COLUMN refs_state",
+            "null": "UPDATE l1_blobs SET refs_state=NULL",
+            "invalid": "UPDATE l1_blobs SET refs_state='unknown'",
+            "parser": "UPDATE l1_blobs SET parser_version='v1'",
+            "key": "UPDATE l1_blobs SET language='javascript'",
+            "l2": "UPDATE l2_files SET coverage='partial'",
+            "l1": "UPDATE l1_blobs SET refs_state='fallback'",
+        }[fault])
+        db.commit()
+    before = _db_image(store)
+    if fault not in ("l1", "l2"):
+        assert store.get_l1_blob(key) is None
+    assert store.legacy_or_missing_refs_paths(first.tree_key) == {"a.py"}
+    assert _db_image(store) == before
+    fixed = source.sync_code_index(repo, paths=paths)
+    assert fixed.generation == first.generation + 1 and fixed.indexed_files == 1 and fixed.negative_result_authoritative
+    assert store.get_l1_blob(key).refs_state == "complete" and not store.legacy_or_missing_refs_paths(first.tree_key)
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE meta SET value='1' WHERE key='schema_version'",
+    "UPDATE meta SET value='v1' WHERE key='parser_version'",
+    "DELETE FROM meta WHERE key='source_coverage'",
+    "ALTER TABLE l1_blobs DROP COLUMN refs_state",
+    "ALTER TABLE l1_blobs DROP COLUMN refs_json",
+    "ALTER TABLE l2_files DROP COLUMN coverage",
+    "ALTER TABLE l2_symbols DROP COLUMN signature",
+    "ALTER TABLE l2_refs RENAME COLUMN ref_kind TO legacy_kind",
+])
+def test_incompatible_seal_alone_prevents_warm_noop_and_queries(paths, repo, git_view, change):
+    first = source.sync_code_index(repo, paths=paths)
+    snap = Path(first.snapshot_path)
+    with closing(sqlite3.connect(snap)) as db:
+        db.execute(change)
+        db.commit()
+    assert index.is_valid_sealed_snapshot(snap) and not source._snapshot_matches(first.meta)
+    result = index.query_sealed_snapshot(paths, repo, {"op": "index_stats"})
+    assert result["error"] == "code_index_unavailable" and not result["negative_result_authoritative"]
+    resealed = source.sync_code_index(repo, paths=paths)
+    assert resealed.generation == first.generation + 1 and source._snapshot_matches(resealed.meta)
+
+
+def test_warm_noop_preserves_explicitly_withheld_authority(indexed_file):
+    store, first = indexed_file
+    committed, meta = store.commit_generation(
+        tree_key=first.tree_key, head_commit=first.meta.head_commit, source_kind=first.source_kind,
+        upserts=[], tombstones=[], prev_dirty_paths=[], prev_overlay_paths=[],
+        source_coverage="complete", negative_result_authoritative=False, expected_base_generation=first.generation,
+    )
+    assert committed and meta.coverage == "complete" and not meta.negative_result_authoritative
+    warm = source.sync_code_index(store.project_root, paths=store.paths)
+    assert warm.meta == meta and warm.coverage == "complete" and not warm.negative_result_authoritative
+    query = {"op": "find_references", "symbol": "absent"}
+    result = index.query_sealed_snapshot(store.paths, store.project_root, query)
+    assert result["ok"] and not result["items"] and not result["negative_result_authoritative"]
