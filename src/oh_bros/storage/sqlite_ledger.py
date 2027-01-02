@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -63,7 +63,8 @@ from oh_bros.check_rules import (
     parse_task_dependency_ids, unmet_transitive_dependencies,
     classify_check_kind, evaluate_refactor_behavioral_pin, normalize_pattern,
     path_matches_any, resolve_check_mode, scopes_overlap, compute_spec_digest,
-    collect_target_author_families, evaluate_reviewer_independence, integration_review_evidence_trusted,
+    collect_target_author_families, disjoint_review_pairs, evaluate_reviewer_independence,
+    integration_review_evidence_trusted, reviewer_family_union,
     extract_task_author_families as extract_task_author_families, normalize_family,
 )
 from oh_bros.paths import OhBrosPaths
@@ -1284,6 +1285,7 @@ def _autoresolve_prior_review_findings_in_tx(
     current = evaluate_reviewer_independence(
         task_family=task_dict.get("family"), observed_family=obs.family,
         author_families=writer_families, observed_independence=obs.review_independence,
+        reviewer_families=obs.author_families,
         require_non_empty_authors=True,
     )
     task_fam = current.normalized_family
@@ -1340,7 +1342,7 @@ def _autoresolve_prior_review_findings_in_tx(
         key=_review_task_order_key,
         reverse=True,
     )
-    latest_by_family: dict[str, tuple[str, str, str]] = {}
+    latest_by_family: dict[str, tuple[str, str, frozenset[str]]] = {}
     for rev_dict in ordered_reviews:
         rev_created_at = str(rev_dict.get("created_at") or "")
         if not rev_created_at or rev_created_at < min_review_created_at:
@@ -1375,11 +1377,10 @@ def _autoresolve_prior_review_findings_in_tx(
         reviewer = evaluate_reviewer_independence(
             task_family=rev_dict.get("family"), observed_family=rev_obs.get("family"),
             author_families=writer_families, observed_independence=rev_obs.get("review_independence", "independent"),
+            reviewer_families=rev_obs.get("author_families"),
         )
         rev_fam = reviewer.normalized_family
-        if not reviewer.independent:
-            continue
-        if rev_fam in latest_by_family:
+        if not rev_fam or rev_fam in writer_families or rev_fam in latest_by_family:
             continue
         rev_verdict = str(rev_obs.get("review_verdict") or "").strip().casefold() or "unknown"
         if rev_verdict == "pass":
@@ -1396,20 +1397,28 @@ def _autoresolve_prior_review_findings_in_tx(
                 or rev_contract_sha != cur_contract_sha
             ):
                 rev_verdict = "unverified"
-        latest_by_family[rev_fam] = (str(rev_dict["task_id"]), rev_verdict, rev_created_at)
+        if not reviewer.independent:
+            if reviewer.reason == "author_family" or (rev_verdict == "pass" and reviewer.reason != "degraded"):
+                continue
+            # A newer external veto must not expose an older pass from this family.
+            return 0
+        if rev_verdict != "pass":
+            return 0
+        union, _ = reviewer_family_union(
+            task_family=rev_fam, observed_family=rev_obs.get("family"), reviewer_families=rev_obs.get("author_families"),
+        )
+        latest_by_family[rev_fam] = (str(rev_dict["task_id"]), rev_created_at, union)
 
     current_entry = latest_by_family.get(task_fam)
-    if current_entry is None or current_entry[0] != task_id or current_entry[1] != "pass":
+    if current_entry is None or current_entry[0] != task_id:
         return 0
-    if any(verdict != "pass" for _, verdict, _ in latest_by_family.values()):
-        return 0
-    passing_timestamps = sorted(
-        (created_at for _, verdict, created_at in latest_by_family.values() if verdict == "pass"),
-        reverse=True,
-    )
-    if len(passing_timestamps) < required_families:
-        return 0
-    cutoff_ts = min(task_created_at, passing_timestamps[required_families - 1])
+    cutoff_ts = task_created_at
+    if required_families >= 2:
+        items = list(latest_by_family.values())
+        pairs = disjoint_review_pairs([entry[2] for entry in items])
+        if not pairs:
+            return 0
+        cutoff_ts = min(task_created_at, max(min(items[i][1], items[j][1]) for i, j in pairs))
 
     # [9] Surgical UPDATE on prior-state unresolved findings updated at/before cutoff_ts.
     cur = conn.execute(
@@ -1932,13 +1941,30 @@ def proven_successful_closure(
 
 class Ledger:
     _integration_job: dict[str, Any] | None = None  # Bound only on a drain's private ledger.
+    _read_only_tables: set[str] | None = None  # Some connection adapters bypass __init__.
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
+        if read_only:
+            self._read_only_tables = set()
+            if db_path.exists():
+                with closing(self._connect_readonly()) as conn:
+                    self._read_only_tables = {row[0] for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )}
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    def _connect_readonly(self) -> sqlite3.Connection:
+        uri = self.db_path.absolute().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        return conn
+
     def _connect(self) -> sqlite3.Connection:
+        if self._read_only_tables is not None:
+            return self._connect_readonly()
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -2942,6 +2968,7 @@ class Ledger:
         family: str,
         model: str | None,
         effort: str | None,
+        agent_family: str | None = None,
         objective: str = "",
         base_commit: str | None = None,
         provider: str | None = None,
@@ -2975,9 +3002,7 @@ class Ledger:
             if existing is not None:
                 # Semantic (not byte) comparison: a pre-upgrade serialization lacks newer default fields.
                 stored = _brief_from_json(existing["brief_json"])
-                if stored is None or stored.model_dump(mode="json", exclude={"summary"}) != brief.model_dump(
-                    mode="json", exclude={"summary"}
-                ):
+                if stored is None or stored.idempotency_view() != brief.idempotency_view():
                     raise ConflictError(
                         f"Idempotency conflict: request_id '{request_id}' already exists in run '{run_id}' with different brief."
                     )
@@ -2998,7 +3023,7 @@ class Ledger:
             author_families = _merge_author_families(
                 [],
                 brief.carried_author_families,
-                [family] if brief.access == AccessMode.WRITE else [],
+                [family, agent_family] if brief.access == AccessMode.WRITE or competing_group else [],
             )
             conn.execute(
                 """
@@ -4311,6 +4336,7 @@ class Ledger:
         new_brief: TaskBrief | None = None,
         new_agent_id: str | None = None,
         new_family: str | None = None,
+        new_agent_family: str | None = None,
         new_model: str | None = None,
         new_effort: str | None = None,
         new_provider: str | None = None,
@@ -4475,27 +4501,15 @@ class Ledger:
 
             author_families_json_update: str | None = None
             if decision == DecisionKind.REROUTE:
-                stored_brief = _brief_from_json(task["brief_json"])
-                if new_brief is not None and new_brief.handoff_mode == "carry_diff":
-                    families = _merge_author_families(
-                        task["author_families_json"],
-                        task["family"],
-                        new_brief.carried_author_families,
-                        [new_family] if new_family else [],
-                    )
-                else:
-                    source_brief = new_brief if new_brief is not None else stored_brief
-                    if source_brief is not None:
-                        is_write = source_brief.access == AccessMode.WRITE
-                        carried = source_brief.carried_author_families
-                    else:
-                        is_write = str(task["access"] or "").casefold() == AccessMode.WRITE.value
-                        carried = []
-                    families = _merge_author_families(
-                        [],
-                        carried,
-                        [new_family] if (is_write and new_family) else [],
-                    )
+                source_brief = new_brief or _brief_from_json(task["brief_json"])
+                is_write = (source_brief.access if source_brief else task["access"]) == AccessMode.WRITE
+                carry_diff = new_brief is not None and new_brief.handoff_mode == "carry_diff"
+                families = _merge_author_families(
+                    task["author_families_json"] if carry_diff else [],
+                    task["family"] if carry_diff else None,
+                    source_brief.carried_author_families if source_brief else [],
+                    [new_family, new_agent_family] if is_write or group else [],
+                )
                 author_families_json_update = json.dumps(families)
 
             if is_retry and (new_brief is not None or state == "accepted"):
@@ -4958,6 +4972,8 @@ class Ledger:
             )
 
     def get_agent_record(self, agent_id: str) -> AgentRecord | None:
+        if self._read_only_tables is not None and "agents_cache" not in self._read_only_tables:
+            return None
         conn = self._connect()
         try:
             row = conn.execute(
@@ -5002,11 +5018,33 @@ class Ledger:
 
     def breaker_snapshot(self, keys: Sequence[str]) -> dict[str, str]:
         """Capture existing records in one read, preserving the exact JSON for comparison."""
+        if self._read_only_tables is not None and "circuit_breakers" not in self._read_only_tables:
+            return {}
         with self._tx() as conn:
             return dict(conn.execute(
                 "SELECT breaker_key, record_json FROM circuit_breakers WHERE breaker_key IN (SELECT value FROM json_each(?))",
                 (json.dumps(keys),),
             ))
+
+    def active_half_open_probe_keys(self, keys: Sequence[str], *, now: str | None = None) -> set[str]:
+        """Observe live leases without claiming a slot or expiring any rows."""
+        if not keys or not self.db_path.exists():
+            return set()
+        with closing(self._connect_readonly()) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'half_open_probes'"
+            ).fetchone():
+                return set()
+            # Probe leases use Unix seconds (REAL), unlike the ledger's ISO timestamps.
+            cutoff = time.time()
+            if now is not None:
+                instant = _parse_iso(now)
+                cutoff = instant.timestamp() if instant is not None else float(now)
+            return {row[0] for row in conn.execute(
+                """SELECT breaker_key FROM half_open_probes
+                   WHERE expires_at > ? AND breaker_key IN (SELECT value FROM json_each(?))""",
+                (cutoff, json.dumps(keys)),
+            )}
 
     def close_unchanged_breakers(self, snapshot: Mapping[str, str]) -> None:
         """Recover only rows unchanged since the request began, even on a coarse clock."""
@@ -5031,6 +5069,8 @@ class Ledger:
             conn.close()
 
     def list_breakers(self) -> list[CircuitBreakerRecord]:
+        if self._read_only_tables is not None and "circuit_breakers" not in self._read_only_tables:
+            return []
         conn = self._connect()
         try:
             rows = conn.execute("SELECT record_json FROM circuit_breakers").fetchall()
@@ -5261,6 +5301,8 @@ class Ledger:
             ), context_json=context_json)
 
     def get_scorecard(self, agent_id: str) -> dict[str, Any]:
+        if self._read_only_tables is not None and "telemetry" not in self._read_only_tables:
+            return {}
         conn = self._connect()
         try:
             rows = conn.execute(

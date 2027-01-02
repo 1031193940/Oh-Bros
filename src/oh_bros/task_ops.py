@@ -36,7 +36,7 @@ from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_path
 from oh_bros.quality.arena_delivery import is_arena_review, resolve_bound_arena_pack
 from oh_bros.quality.blind_review import (
     _arena_rubric, build_competing_group_blind_pack, mark_arena_snapshots_superseded, parse_competing_group_target,
-    publish_latest_arena_binding,
+    pack_spec_redacted, publish_latest_arena_binding,
 )
 from oh_bros.quality.context_projection import replace_rework_reason_block
 from oh_bros.quality.handoff import (
@@ -344,7 +344,10 @@ def _replay_dispatch_receipt(
             meta_path = paths.runs_dir / run_id / "arena" / "snapshots" / binding / "meta.json"
             existing_receipt.update(
                 review_pack_mode="arena", blind_review_pack=str(arena_pack),
-                arena_meta_ref=str(meta_path),
+                arena_meta_ref=str(meta_path), spec_redacted=pack_spec_redacted(
+                    arena_pack, run_dir=paths.runs_dir / run_id, binding=binding,
+                    objective=str((bound_run or {}).get("objective") or ""),
+                ),
             )
         else:
             existing_receipt["review_pack_mode"] = (
@@ -1194,6 +1197,7 @@ def _cap_dispatch_receipt(
             "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
             "exec_command", "worktree_path", "integration_seq", "state_digest", "native_invocation_hint", "lease_token", "expected_attempt",
             "expected_revision", "stale_base_warning", "view_kind", "view_id", "delivery_id", "pack_sha256",
+            "spec_redacted",
         )})
     return serialized
 
@@ -1648,7 +1652,7 @@ def prepare_task_operation(
     if existing and stored:
         if (
             existing["revision"] == 1
-            and stored.model_dump(mode="json", exclude={"summary"}) != brief.model_dump(mode="json", exclude={"summary"})
+            and stored.idempotency_view() != brief.idempotency_view()
         ) or _spec_view(stored) != _spec_view(brief):
             return _err(f"Idempotency conflict: request_id '{request_id}' already exists with a different brief.")
         # A replay is only valid when the caller is in the SAME project the run is bound to.
@@ -1805,6 +1809,11 @@ def prepare_task_operation(
             return reviewed
         brief, review_info = reviewed
         blind_pack_ref = review_info["blind_review_pack"]
+        if parse_competing_group_target(review_target) is not None and "spec_redacted" not in review_info:
+            review_info["spec_redacted"] = pack_spec_redacted(
+                blind_pack_ref, run_dir=paths.runs_dir / run_id,
+                objective=str((ledger.get_run(run_id) or {}).get("objective") or ""),
+            )
 
     # Phase 2 static pre-triage (S1-S7) & decoupled process-lane selection
     triage_root = contract_root if contract_root.is_dir() else None
@@ -1943,6 +1952,7 @@ def prepare_task_operation(
         except Exception:
             dirty_workspace_warning = None
 
+    brief = brief.model_copy(update={"prepared_adapter": chosen.adapter or chosen.agent_id})
     try:
         task_row, created_new = ledger.prepare_task(
             run_id=run_id,
@@ -1956,6 +1966,7 @@ def prepare_task_operation(
             base_commit=base_commit,
             **_supported_kwargs(
                 ledger.prepare_task,
+                agent_family=chosen.family,
                 logical_workspace_root=resolve_logical_workspace_root(proj, detected_root=detected_root),
                 objective=desired_run_objective,
                 provider=meta["provider"],
@@ -1991,10 +2002,11 @@ def prepare_task_operation(
             pass
 
     if not created_new:
+        stored_brief = TaskBrief.model_validate_json(task_row["brief_json"])
         try:
             _ensure_replay_triage_snapshot(
                 task_row,
-                brief,
+                stored_brief,
                 ledger=ledger,
                 project_root=proj,
                 policy=policy,
@@ -2008,7 +2020,7 @@ def prepare_task_operation(
                 revision=task_row["revision"],
             )
         replay_receipt = _replay_dispatch_receipt(
-            task_row, TaskBrief.model_validate_json(task_row["brief_json"]), ledger.get_run(run_id), ledger=ledger, paths=paths,
+            task_row, stored_brief, ledger.get_run(run_id), ledger=ledger, paths=paths,
         )
         if isinstance(replay_receipt, str):
             return replay_receipt
@@ -3208,6 +3220,7 @@ def decide_task_operation(
     new_brief: TaskBrief | None = None
     new_agent_id: str | None = None
     new_family: str | None = None
+    new_agent_family: str | None = None
     new_model: str | None = None
     new_effort: str | None = None
     new_meta: dict[str, Any] = {}
@@ -3646,6 +3659,7 @@ def decide_task_operation(
             sel_family = _route_meta(routed)["family"] or routed.selected_agent.family
             verdict = evaluate_reviewer_independence(
                 task_family=sel_family, observed_family=sel_family, author_families=plan.hard_exclude,
+                agent_family=routed.selected_agent.family,
                 observed_independence=getattr(routed, "review_independence", "independent"),
                 require_non_empty_authors=bool(target),
             )
@@ -3665,8 +3679,9 @@ def decide_task_operation(
             ):
                 discard_unpublished_handoff()
                 return _err(error)
-        new_brief = brief
         new_agent_id = routed.selected_agent.agent_id
+        new_agent_family = routed.selected_agent.family
+        new_brief = brief.model_copy(update={"prepared_adapter": routed.selected_agent.adapter or new_agent_id})
         new_family = new_meta["family"] or routed.selected_agent.family
         new_model = routed.selected_model
         new_effort = routed.selected_effort
@@ -3717,6 +3732,7 @@ def decide_task_operation(
         )
         extra_kwargs = _supported_kwargs(
             ledger.record_decision,
+            new_agent_family=new_agent_family,
             new_provider=new_meta.get("provider"),
             new_provider_channel=new_meta.get("channel"),
             new_account_fingerprint=new_meta.get("account"),
@@ -3932,6 +3948,8 @@ def decide_task_operation(
         budget = _run_retry_budget(ledger, run_id)
         if budget and int(budget.get("max_run_retries") or 0) > 0:
             response["run_retry_budget"] = budget
+    if rebind is not None:
+        response["spec_redacted"] = pack.spec_redacted
     if marker_error:
         response["arena_marker_error"] = marker_error
     tool_budget_hint = _decision_tool_budget_hint(task_row)

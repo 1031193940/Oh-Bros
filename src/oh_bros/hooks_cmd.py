@@ -6497,10 +6497,9 @@ def _has_fresh_passing_external_review(
     except (OSError, ValueError, sqlite3.Error):
         return False
 
+    from oh_bros.check_rules import evaluate_reviewer_independence
+
     for row in rows:
-        fam = str(row["family"] or "").strip().casefold()
-        if not fam or fam in (host_fam_cf, "unknown"):
-            continue
         created_dt = _parse_utc_dt(row["created_at"])
         if created_dt is None or created_dt < cutoff_dt:
             continue
@@ -6516,9 +6515,6 @@ def _has_fresh_passing_external_review(
             continue
         observed = result.get("observed")
         if not isinstance(observed, dict):
-            continue
-        obs_fam = str(observed.get("family") or fam).strip().casefold()
-        if not obs_fam or obs_fam in (host_fam_cf, "unknown"):
             continue
 
         verdict = observed.get("review_verdict")
@@ -6552,7 +6548,15 @@ def _has_fresh_passing_external_review(
         for w_rowid, fams in prior_run_authors.get(str(row["run_id"]), ()):
             if w_rowid < int(row["task_rowid"]):
                 excluded.update(fams)
-        if {fam, obs_fam} & excluded:
+        if not evaluate_reviewer_independence(
+            task_family=row["family"],
+            observed_family=(observed["family"] if isinstance(observed["family"], str) else "")
+            if "family" in observed else None,
+            author_families={host_fam_cf} | excluded,
+            observed_independence=observed.get("review_independence", "independent"),
+            reviewer_families=observed.get("author_families"),
+            strict_family_match=False, allow_legacy_alias=True,
+        ).independent:
             continue
 
         review_target = observed.get("review_target")

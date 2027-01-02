@@ -16,6 +16,9 @@ RULES = "rules/AGENTS.md"
 BACKSTAGE = (
     "task_id", "lane", "risk_static", "ratchet_events", "lease_token", "worktree_path",
     "S7", "A1", "A3", "A8", "T4", "flagship", "xhigh",
+    "host_cli_used", "host_cli_stage", "host_cli_agent_id", "host_cli_won_base",
+    "f_ext_count", "h_cli_count", "f_tot_count", "judge_excluded_families",
+    "s2_non_host_completed", "s2_unseen_external_count", "depth_clamped_reason", "spec_redacted",
 )
 # ASCII boundaries catch identifiers adjacent to Chinese without matching "plane" or "A10".
 FORBIDDEN = re.compile(r"\b(?:" + "|".join(BACKSTAGE) + r")\b", re.ASCII | re.IGNORECASE)

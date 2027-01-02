@@ -24,6 +24,37 @@ from oh_bros.contracts import (
 
 _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
+_READ_LINE_RANGE_RE = re.compile(r":([1-9][0-9]*(?:-[1-9][0-9]*)?(?:,[1-9][0-9]*(?:-[1-9][0-9]*)?)*)\Z", re.ASCII)
+
+
+def is_virtual_read_uri(raw: str) -> bool:
+    return re.match(r"^[A-Za-z][A-Za-z0-9+.-]+://", raw, re.ASCII) is not None
+
+
+def is_windows_drive_relative(raw: str) -> bool:
+    return re.match(r"^[A-Za-z]:(?![/\\])", raw, re.ASCII) is not None
+
+
+def strip_read_line_range(raw: str) -> str:
+    """Remove one OMP line selector, preserving ambiguous or malformed file names."""
+    text = raw.strip()
+    if not text or is_virtual_read_uri(text) or is_windows_drive_relative(text):
+        return text
+    match = _READ_LINE_RANGE_RE.search(text)
+    if match is None:
+        return text
+    base = text[:match.start()]
+    trimmed = base.replace("\\", "/")
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    if len(trimmed) <= 1 or trimmed.rsplit("/", 1)[-1] in {"", ".", ".."}:
+        return text
+    for token in match[1].split(","):
+        lo, _, hi = token.partition("-")
+        # Positive decimal numbers without leading zeros can be compared without an int size limit.
+        if hi and (len(lo), lo) > (len(hi), hi):
+            return text
+    return base
 
 
 _INTAKE = {"intake", "host_intake", "host", "host_prepare", "host/prepare", "prepare", "mcp_prepare"}
@@ -1556,7 +1587,7 @@ def compute_spec_digest(briefs: list[TaskBrief]) -> str:
 
 def normalize_family(raw: object) -> str:
     family = raw.strip().casefold() if isinstance(raw, str) else ""
-    return "" if family in {"unknown", "none"} else family
+    return "" if family in {"unknown", "none", "null"} else family
 
 
 def _families(values: Iterable[object]) -> frozenset[str]:
@@ -1644,21 +1675,90 @@ _KNOWN_REVIEW_FAMILIES = {
 }
 
 
+def validate_reviewer_families(reviewer_families: object) -> tuple[frozenset[str], bool]:
+    if reviewer_families is None:
+        return frozenset(), True
+    if not isinstance(reviewer_families, (list, tuple, set, frozenset)):
+        return frozenset(), False
+    families = frozenset(map(normalize_family, reviewer_families))
+    return (frozenset(), False) if "" in families else (families, True)
+
+
+def reviewer_family_union(
+    *, task_family: object, observed_family: object, agent_family: object = None,
+    reviewer_families: object = None, strict_family_match: bool = True, allow_legacy_alias: bool = False,
+) -> tuple[frozenset[str], str]:
+    family, observed = normalize_family(task_family), normalize_family(observed_family)
+    agent = normalize_family(agent_family)
+    extra, ok = validate_reviewer_families(reviewer_families)
+    if (
+        not family or not ok or (agent_family is not None and not agent)
+        or (not observed and (strict_family_match or observed_family is not None))
+    ):
+        return frozenset(), "unknown_family"
+    if observed and observed != family and (
+        strict_family_match or not allow_legacy_alias or observed in _KNOWN_REVIEW_FAMILIES
+    ):
+        return frozenset(), "family_mismatch"
+    return frozenset(x for x in (family, observed, agent, *extra) if x), ""
+
+
+def validate_delivery_unions(families: Sequence[str], raw: object) -> list[frozenset[str]] | None:
+    """Explicit evidence must bind every union to its own delivered family."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)) or len(raw) != len(families):
+        return None
+    unions = []
+    for family, item in zip(families, raw, strict=True):
+        union, ok = validate_reviewer_families(item)
+        if not ok or not union or normalize_family(family) not in union:
+            return None
+        unions.append(union)
+    return unions
+
+
+def disjoint_review_pairs(unions: Sequence[frozenset[str]]) -> list[tuple[int, int]]:
+    return [
+        (i, j) for i, left in enumerate(unions) if left
+        for j in range(i + 1, len(unions)) if unions[j] and left.isdisjoint(unions[j])
+    ]
+
+
+def max_disjoint_review_families(unions: Sequence[object]) -> int:
+    """Exact maximum independent set of the reviewer intersection graph."""
+    groups = {u for raw in unions for u, ok in [validate_reviewer_families(raw)] if ok and u}
+    conflicts = {u: frozenset(v for v in groups if v != u and not u.isdisjoint(v)) for u in groups}
+
+    @lru_cache(maxsize=None)
+    def solve(remaining: frozenset[frozenset[str]]) -> int:
+        if not remaining:
+            return 0
+        pivot = max(remaining, key=lambda u: len(conflicts[u] & remaining))
+        if not conflicts[pivot] & remaining:
+            return len(remaining)
+        others = remaining - {pivot}
+        return max(solve(others), 1 + solve(others - conflicts[pivot]))
+
+    return solve(frozenset(groups))
+
+
 def evaluate_reviewer_independence(
     *, task_family: object, observed_family: object, author_families: Iterable[str],
     observed_independence: object = "independent", require_non_empty_authors: bool = False,
-    strict_family_match: bool = True, allow_legacy_alias: bool = False,
+    strict_family_match: bool = True, allow_legacy_alias: bool = False, agent_family: object = None,
+    reviewer_families: object = None,
 ) -> IndependenceVerdict:
     family, observed = normalize_family(task_family), normalize_family(observed_family)
     authors = _families(author_families)
+    agent = normalize_family(agent_family) if agent_family is not None and (authors or require_non_empty_authors) else None
+    extra, extra_ok = validate_reviewer_families(reviewer_families)
     reason = ""
     if observed_independence != "independent":
         reason = "degraded"
-    elif not family or (not observed and (strict_family_match or observed_family is not None)):
+    elif not extra_ok or not family or agent == "" or (not observed and (strict_family_match or observed_family is not None)):
         reason = "unknown_family"
     elif require_non_empty_authors and not authors:
         reason = "missing_authors"
-    elif family in authors or observed in authors:
+    elif family in authors or observed in authors or agent in authors or extra & authors:
         reason = "author_family"
     elif observed and observed != family and (
         strict_family_match or not allow_legacy_alias or observed in _KNOWN_REVIEW_FAMILIES

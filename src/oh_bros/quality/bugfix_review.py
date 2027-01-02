@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from oh_bros.contracts import RiskLevel
-from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family
+from oh_bros.quality.independence import evaluate_reviewer_independence, normalize_family, reviewer_family_union
 from oh_bros.quality.review_orchestrator import evaluate_review_convergence
 from oh_bros.routing.ratchet import check_delivery_gate
 
@@ -61,6 +61,7 @@ def evaluate_bugfix_review(
     remaining = []
     reported = []
     families = []
+    unions = []
     verdicts = []
     efforts = ("xhigh", "max") if effective_risk == RiskLevel.CRITICAL else ("high", "xhigh", "max")
     unresolved_finding = False
@@ -68,12 +69,18 @@ def evaluate_bugfix_review(
     for review in reviews:
         if review.get("candidate_id") != candidate_id:
             continue
+        task_family = review.get("task_family", review.get("family"))
+        extra = review.get("reviewer_families")
         eligibility = evaluate_reviewer_independence(
-            task_family=review.get("task_family", review.get("family")), observed_family=review.get("family"),
+            task_family=task_family, observed_family=review.get("family"), reviewer_families=extra,
             author_families=authors, observed_independence=review.get("review_independence", "independent"),
             require_non_empty_authors=True,
         )
         families.append(eligibility.normalized_family)
+        union, _ = reviewer_family_union(
+            task_family=task_family, observed_family=review.get("family"), reviewer_families=extra,
+        )
+        unions.append(union)
         verdicts.append(_text(review.get("verdict")).casefold())
         if (
             not eligibility.independent
@@ -105,6 +112,7 @@ def evaluate_bugfix_review(
 
     gate = check_delivery_gate(
         risk_effective_final=effective_risk, delivered_review_families=families,
+        delivered_review_family_unions=unions,
         primary_author_families=authors, review_verdicts=verdicts,
     )
     reasons.extend(gate.missing_requirements)

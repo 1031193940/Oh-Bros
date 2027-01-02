@@ -45,8 +45,10 @@ from typing import Any, Callable, Literal, cast
 import yaml
 from pydantic import StrictBool, StrictInt, ValidationError
 
+from oh_bros.adapters.base import env_override_has_value
+from oh_bros.adapters.registry import agent_adapter_supports_read_only_offline, resolve_custom_env_overrides
 from oh_bros.check_rules import compute_ready_task_ids as _compute_ready_tasks, dep_is_write, parse_task_dependency_ids
-from oh_bros.check_rules import path_matches_any
+from oh_bros.check_rules import normalize_family, path_matches_any
 from oh_bros import native_verify, runner, task_ops
 from oh_bros.task_ops import (
     _validated_run_id as _validated_run_id,
@@ -119,6 +121,7 @@ from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
     BreakerState,
+    CircuitBreakerRecord,
     ContextBudgetConfig,
     CredentialStatus,
     FailureKind,
@@ -137,6 +140,7 @@ from oh_bros.contracts import (
 )
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.hooks_cmd import load_host_read_files
+from oh_bros.host_family import resolve_host_native_family_status
 from oh_bros.native_verify import prepare_native_write_workspace, verify_native_write_submission
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
@@ -187,11 +191,15 @@ from oh_bros.recursion_guard import (
     _cwd_inside_worker_worktree as _cwd_inside_worker_worktree,
     check_recursion_guard as check_recursion_guard,
 )
-from oh_bros.routing.circuit_breaker import project_breakers_for_display
-from oh_bros.routing.policy import RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
+from oh_bros.routing.circuit_breaker import (
+    account_breaker_key, channel_breaker_key, liveness_breaker_key, mode_breaker_key,
+    model_breaker_key, project_breakers_for_display,
+)
+from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
+from oh_bros.runtime_primitives import resolve_model_binding
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.host_context import get_run_checkpoint_epoch, record_host_projection_bytes
 from oh_bros.storage.host_state import _host_state_exists, host_state_rel_ref, inspect_host_state
@@ -229,6 +237,7 @@ from oh_bros.storage.sqlite_ledger import (
     ConflictError,
     Ledger,
     compute_task_logged_state_digest,
+    normalize_project_root,
 )
 from oh_bros.workspace.feature_partitioner import (
     ContractStageSpec,
@@ -482,25 +491,152 @@ def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) 
     return envelope
 
 
+def _s0_breaker_keys(r: AgentRecord, *, options: list[ModelOption] | None = None) -> list[str]:
+    keys = {
+        account_breaker_key(r.vendor, r.account_fingerprint),
+        channel_breaker_key(resolve_model_binding(r)[1]),
+        mode_breaker_key(r.agent_id, r.version or "unknown", "read_only"),
+    }
+    for option in [*_agent_options(r), *(options or [])]:
+        _, channel, _ = resolve_model_binding(r, option)
+        keys.add(channel_breaker_key(channel))
+        keys.add(model_breaker_key(channel, option.slug))
+        for effort in option.efforts or r.efforts or ["default"]:
+            keys.add(liveness_breaker_key(r.agent_id, r.version, option.slug, effort))
+    return sorted(keys)
+
+
+def _s0_breaker_health(
+    r: AgentRecord, options: list[ModelOption], states: dict[str, str], occupied: set[str],
+) -> dict[str, Any]:
+    account = account_breaker_key(r.vendor, r.account_fingerprint)
+    mode = mode_breaker_key(r.agent_id, r.version or "unknown", "read_only")
+    seen: set[tuple[str, str]] = set()
+    by_option: dict[str, dict[str, Any]] = {}
+    flagship: list[bool] = []
+    other: list[bool] = []
+    for opt in options:
+        _, channel, _ = resolve_model_binding(r, opt)
+        identity = (channel, opt.slug.casefold())
+        if identity in seen:
+            continue
+        seen.add(identity)
+        base = (account, mode, channel_breaker_key(channel), model_breaker_key(channel, opt.slug))
+        liveness = {
+            effort: liveness_breaker_key(r.agent_id, r.version, opt.slug, effort)
+            for effort in opt.efforts or r.efforts or ["default"]
+        }
+        efforts = {
+            effort: all(
+                states.get(k, BreakerState.CLOSED) == BreakerState.CLOSED and k not in occupied
+                for k in (*base, key)
+            )
+            for effort, key in liveness.items()
+        }
+        required = [e for e in efforts if EFFORT_RANK.get(e, -1) >= EFFORT_RANK["high"]]
+        healthy = all(efforts[e] for e in required) if required else all(efforts.values())
+        busy = sorted(occupied.intersection((*base, *liveness.values())))
+        by_option[f"{channel}#{opt.slug}"] = {
+            "slug": opt.slug, "provider_channel": channel, "tier": opt.tier.value,
+            "family": opt.family or r.family, "credential": opt.credential.value, "healthy": healthy,
+            "half_open_probe_busy": bool(busy), "occupied_keys": busy, "efforts": efforts,
+        }
+        if opt.credential in (CredentialStatus.MISSING, CredentialStatus.INVALID):
+            continue
+        if r.model_options and opt.credential == CredentialStatus.UNKNOWN:
+            continue
+        (flagship if opt.tier == ModelTier.FLAGSHIP else other).append(healthy)
+    return {
+        "states": states, "half_open_probe_busy": bool(occupied), "occupied_keys": sorted(occupied),
+        "by_option": by_option, "healthy": any(flagship or other),
+    }
+
+
+def _roster_agent(
+    r: AgentRecord, paths: OhBrosPaths, project_root: str | None,
+    states: dict[str, str], occupied: set[str], *, routable_options: list[ModelOption] | None = None,
+) -> dict[str, Any]:
+    adapter = r.adapter or r.agent_id
+    offline = agent_adapter_supports_read_only_offline(r.agent_id, r.adapter)
+    cursor_blocked = adapter == "cursor-agent" and any(
+        key.upper() == "CURSOR_CONFIG_DIR" and env_override_has_value(key, value)
+        for key, value in resolve_custom_env_overrides(r.agent_id, paths).items()
+    )
+    blocked = None
+    if project_root is not None:
+        root = Path(project_root)
+        blocked = (
+            runner.kimi_project_config_preflight(root, paths=paths, agent_id=adapter)
+            or runner.omp_project_config_preflight(root, paths=paths, agent_id=adapter)
+            or runner.cursor_agent_project_config_preflight(root, paths=paths, agent_id=adapter)
+        )
+    agent = r.model_dump(mode="json", exclude={"credential_fingerprint"})
+    agent["read_only_offline_enforced"] = offline
+    agent["s0_preflight"] = {
+        "offline_enforced": offline,
+        "cursor_offline_config_blocked": cursor_blocked,
+        "cursor_offline_config_reason": "Custom CURSOR_CONFIG_DIR prevents managed offline rules." if cursor_blocked else None,
+        "project_config_blocked": blocked is not None,
+        "project_config_reason": blocked[1] if blocked else None,
+        "breakers": _s0_breaker_health(
+            r, routable_options if routable_options is not None else _agent_options(r), states, occupied,
+        ),
+    }
+    return agent
+
+
 def _persist_full_roster(
     paths: OhBrosPaths, records: list[AgentRecord], mode: str, policy: RoutingPolicy, policy_err: str | None,
-) -> Path | None:
+    *, ledger: Ledger, project_root: str | None = None, router: Router | None = None, prefs: dict[str, Any] | None = None,
+) -> tuple[Path | None, str | None]:
     """Persist the un-truncated roster (secret-free: only `env_keys`, never env values)."""
     roster_path = paths.runs_dir / _ROSTER_FILE
+    if project_root is not None:
+        project_root = normalize_project_root(project_root)
+        sha12 = hashlib.sha256(project_root.encode("utf-8")).hexdigest()[:12]
+        roster_path = paths.runs_dir / f"_roster_full_{sha12}.json"
+
+    # Standalone callers may omit the discovery context. A failed advisory router
+    # in discover still permits raw diagnostics, but cannot certify any options.
+    if router is None and prefs is None:
+        router = Router(ledger, paths=paths)
+    routable = [
+        [opt for opt in router._options(r, prefs or {}) if not policy.is_model_denied(opt.slug)] if router else []
+        for r in records
+    ]
+    # Shared channels should have the same snapshot across all aliases.
+    by_agent = [_s0_breaker_keys(r, options=opts) for r, opts in zip(records, routable)]
+    keys = sorted({key for group in by_agent for key in group})
+    snapshot = ledger.breaker_snapshot(keys)
+    states = {key: CircuitBreakerRecord.model_validate_json(raw).state.value for key, raw in snapshot.items()}
+    occupied = ledger.active_half_open_probe_keys(keys)
     payload = {
         "generated_at": utc_now_iso(),
         "mode": mode,
         "count": len(records),
+        "host": resolve_host_native_family_status(paths)._asdict(),
+        "project_root": project_root,
         "routing_policy": policy.model_dump(mode="json"),
-        "agents": [r.model_dump(mode="json", exclude={"credential_fingerprint"}) for r in records],
+        "agents": [
+            _roster_agent(
+                r, paths, project_root,
+                {key: states.get(key, BreakerState.CLOSED.value) for key in group},
+                occupied.intersection(group), routable_options=opts,
+            )
+            for r, group, opts in zip(records, by_agent, routable)
+        ],
     }
     if policy_err:
         payload["routing_policy_error"] = policy_err
+    content = json.dumps(payload, ensure_ascii=False, indent=1)
     try:
-        write_text_atomic(roster_path, json.dumps(payload, ensure_ascii=False, indent=1))
+        paths.runs_dir.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(roster_path, content)
     except OSError:
-        return roster_path if roster_path.exists() else None
-    return roster_path
+        if project_root is None and roster_path.exists():
+            return roster_path, None
+        return None, None
+    return roster_path, hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
 
 
 @mcp.tool()
@@ -541,11 +677,13 @@ def oh_bros_discover(
     refresh: bool = False,
     probe: bool = False,
     reset_breaker: str | None = None,
+    project_root: str | None = None,
 ) -> str:
     """Discover all available coding agents (external CLIs + Antigravity native subagents),
     their true model families, compact `tiers` (flagship/workhorse/fast rep + count), provider channels,
     a `fam` index (family -> healthy `agent@provider_channel`), L0-L3 probes, and circuit breakers.
     The full un-truncated roster (every model option) is persisted at `roster_ref` for `oh_bros_artifact`.
+    With project_root and no probe or reset, run a read-only quick preflight even if refresh is set.
     """
     if probe or reset_breaker:
         guard_err = _check_recursion_guard()
@@ -553,26 +691,34 @@ def oh_bros_discover(
             return _err(guard_err)
 
     paths = resolve_paths()
-    ensure_dirs(paths)
-    ledger = Ledger(paths.db_path)
-    engine = DiscoveryEngine(ledger, paths=paths)
-    mode = "probe" if probe else ("full" if refresh else "quick")
-    if refresh or probe or reset_breaker:
-        _invalidate_quick_discovery_cache()
-    records = engine.discover(mode=mode, reset_breaker=reset_breaker)
-    if refresh or probe or reset_breaker:
-        _invalidate_quick_discovery_cache()
+    read_only = project_root is not None and not probe and reset_breaker is None
+    if read_only:
+        ledger = Ledger(paths.db_path, read_only=True)
+        mode = "quick"
+        records = DiscoveryEngine(ledger, paths=paths).discover(mode=mode, reset_breaker=None, read_only=True)
+    else:
+        ensure_dirs(paths)
+        ledger = Ledger(paths.db_path)
+        engine = DiscoveryEngine(ledger, paths=paths)
+        mode = "probe" if probe else ("full" if refresh else "quick")
+        if refresh or probe or reset_breaker:
+            _invalidate_quick_discovery_cache()
+        records = engine.discover(mode=mode, reset_breaker=reset_breaker)
+        if refresh or probe or reset_breaker:
+            _invalidate_quick_discovery_cache()
 
     policy, prefs, policy_err = load_routing_policy_safe(paths)
-    roster_path = _persist_full_roster(paths, records, mode, policy, policy_err)
-    try:
-        open_keys = {b.key for b in ledger.list_breakers() if b.state == BreakerState.OPEN}
-    except Exception:  # advisory only
-        open_keys = set()
     try:
         router: Router | None = Router(ledger, paths=paths)
     except Exception:  # advisory only
         router = None
+    roster_path, roster_sha256 = _persist_full_roster(
+        paths, records, mode, policy, policy_err, ledger=ledger, project_root=project_root, router=router, prefs=prefs,
+    )
+    try:
+        open_keys = {b.key for b in ledger.list_breakers() if b.state == BreakerState.OPEN}
+    except Exception:  # advisory only
+        open_keys = set()
 
     compact_agents: list[dict[str, Any]] = []
     fam: dict[str, list[str]] = {}
@@ -633,6 +779,10 @@ def oh_bros_discover(
         "fam": {k: v for k, v in sorted(fam.items()) if v},
         "agents": compact_agents,
     }
+    if project_root is not None:
+        envelope["roster_sha256"] = roster_sha256
+        if roster_path is None:
+            envelope["roster_write_error"] = True
     summary = {"err": policy_err[:120]} if policy_err else policy.compact_dict()
     if summary:
         envelope["policy"] = summary
@@ -1740,6 +1890,7 @@ def _prepare_targeted_review(
         info["review_convergence"] = convergence.model_dump(exclude={"oscillating_files", "recommended_options"})
     if arena_meta_path is not None:
         info["arena_meta_ref"] = str(arena_meta_path)
+        info["spec_redacted"] = pack.spec_redacted
     if delta_escalation_reason:
         info["delta_escalation_reason"] = _shorten(delta_escalation_reason, 400)
     if suggested_shards:
@@ -3560,7 +3711,17 @@ def oh_bros_report_submit(
                         observed.review_verdict = "fail"
                     elif any(receipt.verdict == "inconclusive" for receipt in receipts):
                         observed.review_verdict = "unverified"
-        runner._stamp_review_independence(ledger, task_row, brief, observed, paths)
+        agent_rec = ledger.get_agent_record(observed.agent_id)
+        sources = [task_row.get("family"), observed.family, *observed.author_families]
+        if agent_rec is not None:
+            sources.append(agent_rec.family)
+        families = {normalize_family(source) for source in sources}
+        if "" in families and (brief.review_target or brief.exclude_families):
+            families.add("unknown")
+        observed.author_families = sorted(families - {""})
+        runner._stamp_review_independence(
+            ledger, task_row, brief, observed, paths, agent_family=agent_rec.family if agent_rec else None,
+        )
 
     if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":
         # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.

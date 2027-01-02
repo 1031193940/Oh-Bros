@@ -15,6 +15,36 @@ from test_m4_state_machine_ledger_spec import RUN, _commit, _observed, _task
 from test_v017_review_findings_autoclose_spec import _AutocloseHarness, _set_review_plan_v2
 
 
+def test_gateway_exclusion_applies_to_filter_flagship_hint_waiver_and_stamp(paths):
+    router = Router(_db(), paths=paths)
+    gateway = _agent("gateway", "anthropic")
+    gateway.family = "openai"
+    review = TaskBrief(goal="review", role="verify_review", tier="flagship", risk="low",
+                       exclude_families=["openai", "google"])
+    denied = router.route(review, [gateway])
+    assert denied.selected_agent is None
+    assert any("excluded family 'openai'" in reason for reason in denied.filtered_out.values())
+    assert "No flagship models in the catalog." in denied.degraded_reason
+
+    waived = review.model_copy(update={"safety_override_reason": "last available reviewer"})
+    fallback = router.route(waived, [gateway])
+    assert fallback.selected_agent == gateway and fallback.selected_family == "anthropic"
+    assert fallback.review_independence == "degraded"
+    outside = _agent("outside", "moonshot")
+    preferred = router.route(waived, [gateway, outside])
+    assert preferred.selected_agent == outside and preferred.review_independence == "independent"
+    assert gateway.agent_id not in preferred.alternatives
+
+
+def test_proxy_with_unknown_agent_family_and_no_authors_still_routes(paths):
+    proxy = _agent("custom-proxy", "openai")
+    proxy.family = "unknown"
+    review = TaskBrief(goal="review", role="verify_review", exclude_families=[])
+    result = Router(_db(), paths=paths).route(review, [proxy])
+    assert result.selected_agent == proxy and result.selected_family == "openai"
+    assert result.review_independence == "independent"
+
+
 def test_only_noncritical_safety_waiver_permits_author(paths):
     router = Router(_db(), paths=paths)
     agents = [_agent("reviewer", "openai")]

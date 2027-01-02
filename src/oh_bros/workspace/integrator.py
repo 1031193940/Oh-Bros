@@ -30,7 +30,10 @@ from threading import TIMEOUT_MAX, Event, Thread
 from typing import Any, Literal
 
 from oh_bros import ports
-from oh_bros.check_rules import classify_check_kind
+from oh_bros.check_rules import (
+    classify_check_kind, collect_target_author_families, evaluate_reviewer_independence, normalize_family,
+    reviewer_family_union, validate_reviewer_families,
+)
 from oh_bros.ports import share_legacy_bindings
 from oh_bros.workspace import snapshot_evidence
 from oh_bros.workspace.snapshot_evidence import (
@@ -79,7 +82,6 @@ from oh_bros.quality.binding import (
 )
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
 from oh_bros.quality.check_plan import build_logical_checks
-from oh_bros.quality.independence import collect_target_author_families, evaluate_reviewer_independence
 from oh_bros.quality.review_pack_meta import has_delta_pack
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
@@ -6177,6 +6179,7 @@ def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
             and evaluate_reviewer_independence(
                 task_family=t.get("family"), observed_family=obs.get("family"), author_families=authors,
                 observed_independence=obs.get("review_independence", "independent"), require_non_empty_authors=True,
+                reviewer_families=obs.get("author_families"),
             ).independent
         ):
             reviews_done.append(done_at)
@@ -6536,7 +6539,11 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
     author_families = sorted(collect_target_author_families(
         tasks, target="integration", merged_log_ids=merged_log_ids,
     ))
+    seen_families: set[str] = set()
     latest_by_family: dict[str, tuple[str, str]] = {}
+    delivered_unions: dict[str, list[str]] = {}
+    non_independent_veto = False
+    author_set = set(author_families)
     list_findings = getattr(ledger, "list_review_findings", None)
     findings = list_findings(run_id) if callable(list_findings) else []
     blocking = [
@@ -6607,15 +6614,33 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                 continue
             if plan_v2 and (not proof_ok or not any(Path(ref).name.startswith("blind-integration-") for ref in refs)):
                 continue
+            raw_task_fam = normalize_family(t.get("family"))
+            raw_obs_fam = normalize_family(obs.get("family"))
+            valid_extra, _ = validate_reviewer_families(obs.get("author_families"))
+            raw_union = valid_extra | ({raw_task_fam, raw_obs_fam} - {""})
+            if raw_union & author_set:
+                continue
             eligibility = evaluate_reviewer_independence(
                 task_family=t.get("family"), observed_family=obs.get("family"), author_families=author_families,
                 observed_independence=obs.get("review_independence", "independent"),
+                reviewer_families=obs.get("author_families"),
                 strict_family_match=plan_v2, allow_legacy_alias=not plan_v2,
             )
-            if not eligibility.independent:
-                continue
             eff_fam = eligibility.normalized_family
-            if eff_fam in latest_by_family:
+            fam_key = eff_fam or raw_task_fam
+            if fam_key and fam_key in seen_families:
+                continue
+            if not eligibility.independent:
+                # Trust checks reject degraded rows by definition. Only a raw failure
+                # or explicitly failed coverage should veto other families' passes.
+                raw_cov_failed = obs.get("review_coverage_ok") is False
+                effective_verdict = "unverified" if verdict == "pass" and raw_cov_failed else verdict
+                if effective_verdict == "pass" and eligibility.reason != "degraded":
+                    continue
+                if fam_key:
+                    seen_families.add(fam_key)
+                if effective_verdict != "pass":
+                    non_independent_veto = True
                 continue
             if verdict == "pass":
                 from oh_bros.quality.review_orchestrator import review_evidence_trusted
@@ -6627,15 +6652,21 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                     )
                 if coverage is False or (plan_v2 and coverage is not True):
                     verdict = "unverified"
+            if not eff_fam:
+                continue
+            seen_families.add(eff_fam)
+            union, _ = reviewer_family_union(
+                task_family=eff_fam, observed_family=obs.get("family"), reviewer_families=obs.get("author_families"),
+                strict_family_match=plan_v2, allow_legacy_alias=not plan_v2,
+            )
+            delivered_unions[eff_fam] = sorted(union)
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)
-    delivered_families = list(latest_by_family.keys())
-    review_verdicts = [verdict for _, verdict in latest_by_family.values()]
+    if non_independent_veto and "non_independent_review_failed" not in active_failures:
+        active_failures.append("non_independent_review_failed")
+    delivered_families = list(delivered_unions)
+    review_verdicts = [latest_by_family[fam][1] for fam in delivered_families]
     passing_review_id: str | None = next(
-        (
-            tid
-            for tid, verdict in latest_by_family.values()
-            if verdict == "pass"
-        ),
+        (latest_by_family[fam][0] for fam in delivered_families if latest_by_family[fam][1] == "pass"),
         None,
     )
     review_pending = _has_pending_native_review(tasks)
@@ -6655,6 +6686,7 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         "verification_deferred": deferred_pending,
         "risk_effective_final": risk_effective_final.value,
         "delivered_review_families": delivered_families,
+        "delivered_review_family_unions": list(delivered_unions.values()),
         "author_families": author_families,
         "review_verdicts": review_verdicts,
         "base": base,

@@ -59,6 +59,12 @@ class GenericCLIAdapter:
 
     def _resolve_effort(self, effort: str | None, agent: AgentRecord) -> tuple[str | None, list[str]]:
         """Map the requested effort onto a declared CLI value, clamping or omitting when unsupported."""
+        wire, _, notes = self._resolve_effort_with_canonical(effort, agent)
+        return wire, notes
+
+    def _resolve_effort_with_canonical(
+        self, effort: str | None, agent: AgentRecord,
+    ) -> tuple[str | None, str | None, list[str]]:
         raw = (effort or "").strip().casefold()
         original = (effort or "").strip()
         if not raw or raw == "default":
@@ -68,7 +74,7 @@ class GenericCLIAdapter:
                 and default_effort.strip()
                 and default_effort.strip().casefold() != "default"
             ):
-                return None, []
+                return None, None, []
             original = default_effort.strip()
             raw = original.casefold()
 
@@ -88,35 +94,39 @@ class GenericCLIAdapter:
             or list(emap)
         )
 
+        def mapped_effort(key: str, notes: list[str]) -> tuple[str | None, str | None, list[str]]:
+            mapped = emap[key]
+            if mapped is None or not str(mapped).strip():
+                return None, None, notes
+            wire = str(mapped).strip()
+            wire_cf = wire.casefold()
+            canonical = wire_cf if wire_cf in EFFORT_RANK else key if key in EFFORT_RANK else None
+            return wire, canonical, notes
+
         # A declared map is authoritative: an explicit blank/null mapping omits the flag.
         if raw in emap:
-            mapped = emap[raw]
-            if mapped is None or not str(mapped).strip():
-                return None, []
-            return str(mapped).strip(), []
+            return mapped_effort(raw, [])
 
         if allowed:
             exact = next((item for item in allowed if item.casefold() == raw), None)
             if exact is not None:
-                return exact, []
+                return exact, raw if raw in EFFORT_RANK else None, []
             canonical_by_lower = {
                 item.casefold(): item for item in allowed if item.casefold() in EFFORT_RANK
             }
             if raw in EFFORT_RANK and canonical_by_lower:
                 picked = resolve_effort_for_option(list(canonical_by_lower), raw, None)[0]
                 if picked is not None:
-                    clamped = canonical_by_lower.get(picked, picked)
+                    picked_cf = picked.casefold()
+                    clamped = canonical_by_lower.get(picked_cf, picked)
                     notes = [f"generic_cli: clamped effort '{original}' -> '{clamped}'."]
-                    if clamped.casefold() in emap:
-                        mapped = emap[clamped.casefold()]
-                        if mapped is None or not str(mapped).strip():
-                            return None, notes
-                        return str(mapped).strip(), notes
-                    return clamped, notes
+                    if picked_cf in emap:
+                        return mapped_effort(picked_cf, notes)
+                    return clamped, picked_cf, notes
             # Never escalate a custom/unknown effort to this adapter's strongest effort.
-            return None, [f"generic_cli: unsupported effort '{original}' omitted."]
+            return None, None, [f"generic_cli: unsupported effort '{original}' omitted."]
 
-        return original or None, []
+        return original or None, raw if raw in EFFORT_RANK else None, []
 
     def build_invocation(
         self,
@@ -154,11 +164,12 @@ class GenericCLIAdapter:
         if model and model != "default" and isinstance(model_flag, str) and model_flag.strip():
             _append_flag(argv, model_flag, model)
 
-        resolved_effort, notes = self._resolve_effort(effort, agent)
-        if resolved_effort is not None:
-            effort_flag = self.config.get("effort_flag")
-            if isinstance(effort_flag, str) and effort_flag.strip():
-                _append_flag(argv, effort_flag, resolved_effort)
+        resolved_effort, canonical_effort, notes = self._resolve_effort_with_canonical(effort, agent)
+        effort_flag = self.config.get("effort_flag")
+        flag_delivered = False
+        if resolved_effort is not None and isinstance(effort_flag, str) and effort_flag.strip():
+            _append_flag(argv, effort_flag, resolved_effort)
+            flag_delivered = True
 
         env = apply_safe_env_overrides(
             os.environ.copy(), env_overrides,
@@ -169,6 +180,7 @@ class GenericCLIAdapter:
         # Inject effort_env after isolation and literally: a ``${env:VAR}`` effort value must
         # never expand a host secret that the isolation step just stripped.
         effort_env = self.config.get("effort_env")
+        delivered_env_key: str | None = None
         if resolved_effort is not None and isinstance(effort_env, str) and effort_env.strip():
             env_key = effort_env.strip()
             explicit_override = any(
@@ -185,6 +197,13 @@ class GenericCLIAdapter:
                     for alias in [name for name in env if name != env_key and name.upper() == env_key.upper()]:
                         env.pop(alias, None)
                 env[env_key] = resolved_effort
+                delivered_env_key = env_key
+            elif explicit_override:
+                actual = env.get(env_key) if os.name != "nt" else next(
+                    (value for key, value in env.items() if key.upper() == env_key.upper()), None,
+                )
+                if actual == resolved_effort:
+                    delivered_env_key = env_key
 
         return InvocationSpec(
             argv=argv,
@@ -192,6 +211,10 @@ class GenericCLIAdapter:
             env=env,
             stdin_bytes=prompt_text.encode("utf-8"),
             notes=notes,
+            effective_effort=canonical_effort if flag_delivered or delivered_env_key else None,
+            effort_reported=True,
+            effort_env_key=delivered_env_key if not flag_delivered else None,
+            effort_env_value=resolved_effort if delivered_env_key and not flag_delivered else None,
         )
 
     def parse_event_line(self, line: str) -> NormalizedEvent | None:

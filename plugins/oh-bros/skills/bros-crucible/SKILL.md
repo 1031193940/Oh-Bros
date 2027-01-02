@@ -21,9 +21,9 @@ O-ALL-2: L1/L2 replaces replies.
 O-ALL-3: Dispatch/V1-V4/Closure govern.
 
 ## S0 Frame
-read_file: pin 4 absolute paths in one skills/, parent plugin.json
-version ("absent" source only), line_count+ordered_atx_headings
-on load. Block pin errors. No shell hashes.
+read_file: pin 4 abs paths in 1 skills/, parent plugin.json ver
+("absent" source only), line_count+ordered_atx_headings.
+Block pin errors; no shell hashes.
 Freeze goal/scope/invariants/non-goals/risk/budget.
 Git: git --no-optional-locks HEAD/index/diff/status --short --untracked-files=all
 + untracked contents (skip .agents/plugins/oh-bros/).
@@ -31,30 +31,29 @@ Else scoped contents/adds/deletes, VCS (P4 opened/CLs).
 Flag unborn HEAD/gaps. Forward deltas. Locked -> bros-forge.
 source_policy: default offline, offline>web, named->scoped,
 web->web, scoped+web->scoped. Clarify conflicts.
-Host scouts pre-S1 (no native:browser/private data, verify cites).
-Workers offline even for web, or tool-isolated scoped
-(files selects context only).
-oh_bros_discover()+page roster_ref. Healthy offline flagship V4 unions.
-Drop native:*,generic_cli,deepseek-harness.
-Require F>=3, unambiguous disjoint panel/judge.
+Host scouts pre-S1 (no native:browser/private data; verify cites).
+Workers offline (even web) or tool-isolated scoped (files=context).
+oh_bros_discover(project_root)+page roster_ref (RO preflight, verified host H).
+Drop native:*,generic_cli,non-offline. Healthy offline flagship CLI V4 unions:
+F=max disjoint nonhost. Need F>=3 or (F=2+isolated {H} CLI), disjoint panel/judge.
 
 ## State and recovery
 
 Zero-worker S0 pauses override Forge: zero run/task rows and zero host_state snapshots (discovery ok); clarify + fresh run_id.
 host_state.json: run_id,skill="crucible",version=1,round=0,max_rounds=2,status="active",
 source_policy,direction,summary,payload(stage,checkpoint,paths,vcs,plugin_version,
-sentinels,groups,rubric,session_summaries,design,findings,gaps). Pin group
+sentinels,groups,rubric,session_summaries,design,findings,gaps,audit). Pin group
 (task,attempt)->report_sha256 + judge task/attempt/binding/gate.
 oh-bros status --run-id <run_id> --project-root <root> --save-state <tmp_json>
-(external UTF-8 no-BOM or - stdin, no PS5.1 pipes). Verify receipt/digest.
+(UTF-8 no-BOM/- stdin, no PS5.1 pipes). Verify receipt/digest.
 Load Arena, prepare #1 run_objective=<direction>. Check receipt+CLI --json
 run.{project_root,objective,base_commit,owner_conversation_id}. Stop mismatch/denial.
 Save S0 before #2/exec/ack, version+1 on transitions/results/pre-continue/checkpoints.
 Fail: cancel pending+stop.
 Recover: oh_bros_status(run_id,view="recovery")+CLI --json. Missing host_state_ref +
 empty/owned attempt=0 only (cancelled drained): cancel owned prepared at rev, fresh S0.
-Block other loss/corruption. Page to null, reread Crucible first. Block path/version/
-loaded sentinel drift (same-line via CI). Reload active sibling, reconcile rows+judge gate.
+Block loss/corrupt. Page to null, reread Crucible first; block path/ver/
+loaded sentinel drift (same-line CI). Reload sibling, reconcile rows+judge.
 
 ## Dispatch
 oh_bros_prepare: run_id,request_id,project_root,goal+cues,role,risk,access="read_only",
@@ -85,14 +84,15 @@ V3: Check raw report first: one col-0 `## Status\ndone` (real newline, sole done
 unquoted/unfenced, no # Status or list nesting) or 1 JSON "status": "done" at root;
 reject conflicts/dupes. Verify evidence; ignore parser defaults+arena boolean.
 V4: Pre-exec match receipt agent/model/tier/effort/family to CLI --json (reroute lacks
-family: use CLI). Need nonempty normalized agent+routed+host families, disjoint non-host
-unions. Post-exec match observed.{agent_id,family,model,effort}. S1/S2 flagship+>=high,
+family: use CLI). Need nonempty normalized agent+routed+host families, disjoint panel/judge unions.
+Host only as F=2 S1 candidate {host} via fresh offline CLI.
+Post-exec match observed.{agent_id,family,model,effort} (actual effort). S1/S2 flagship+>=high,
 critical flagship+xhigh, high request supported xhigh (omit encoded, allow high-max clamp).
 Reject drift/downgrade. Raw tier/effort in L2 only; plain depth/clamp in L1.
 
 ## S1 Arena
 O-ARENA-1: bros-arena A-F design only. 2 candidates (3 Deep if F>=4),
-strict agent+model pins, disjoint non-host unions, same standalone brief
+strict agent+model pins, no N-1 shrink, same standalone brief
 <=14 KiB, competing_group="crucible-a1".
 Known/configured judge window: aim 15k-25k chars/report. Else configure pre-S1 or
 fresh full_inline prompt <=16 KiB total, no history/chunks.
@@ -124,13 +124,13 @@ expected_sha256=report_sha256. Block mismatch/error/stale_artifact.
 Recheck focus. Host scores, reconciles, saves Pick/Graft.
 
 ## S2 Interrogate
-O-INTERR-1: bros-interrogate synthesis via 2-3 distinct verify_review families.
+O-INTERR-1: bros-interrogate synthesis: 2-3 distinct verify_review families (prefer noncandidate).
 No review_target, competing_group, peer outputs or early stop.
 O-INTERR-2: Verify, merge causes, log drops/reasons. Complete = all planned families+full scope.
 Only Complete advances or claims zero survivors.
-O-INTERR-3: Enforce network_policy/stage_round. Exclude host. Read-only probes.
-Only fatal S2 premise + approval+budget at round=0: redo S1 once
-(round=0, crucible-bt1/-r2), then repeat S2.
+O-INTERR-3: Enforce network_policy/stage_round. Exclude host (S2/probes); read-only probes.
+Fatal S2 premise+approval+budget at round=0: recheck S0 (ask if F 3->2), redo S1 once
+(round=0, crucible-bt1/-r2), repeat S2.
 
 ## S3 Forge and Recheck
 O-FORGE-1: bros-forge winner+survivors. S2 Complete, zero survivors+7 checks
@@ -154,9 +154,9 @@ User pivot: status="pivoted", payload.checkpoint="pivoted".
 Both: --save-state version+1, same round. Stop.
 Runtime bars finalized prepare. Host bars pivoted, freezes both. Pivot needs new run.
 
-**Host reply only (user language):** L1 choice/impact, judge limits, coverage,
+**Host reply only (user language):** L1 choice/impact, host overlap/win, judge limits, coverage,
 verified issues, repairs, readiness gaps, policy, plain depth/clamp (no backstage tokens),
 risks, open questions, <=3 ASCII assumption: lines, read-only state, next step.
 Only verified OB- refs, <=1 MISSION.md link.
 No inline code or call chains, path:line, diff, logs or IDs.
-**Worker evidence (internal/L2)**: On request: pins, scores, grafts, probes, sources, dissent, drops, repairs.
+**Worker evidence (internal/L2)**: On request: unions/audit/pins, scores, grafts, probes, sources, dissent, drops, repairs.

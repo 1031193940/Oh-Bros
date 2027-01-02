@@ -30,19 +30,21 @@ PLUGIN_SKILL_NAMES = (
     "bros-bugfix",
     "bros-crucible",
 )
+PLUGIN_GUIDANCE_RELS = (
+    "rules/AGENTS.md",
+    *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
+)
 PLUGIN_REQUIRED_RELS = (
     "plugin.json",
     "hook_shim.py",
     "hooks.json",
-    "rules/AGENTS.md",
-    *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
+    *PLUGIN_GUIDANCE_RELS,
 )
 PACKAGE_REQUIRED_RELS = (
     "assets/ui/dashboard.html",
     "assets/plugin/plugin.json",
     "assets/plugin/hook_shim.py",
-    "assets/plugin/rules/AGENTS.md",
-    *(f"assets/plugin/skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
+    *(f"assets/plugin/{rel}" for rel in PLUGIN_GUIDANCE_RELS),
 )
 
 
@@ -310,7 +312,10 @@ def _install_wheel(python: Path, wheel: Path, cwd: Path, env: dict[str, str], *,
     _run(args, cwd=cwd, env=env)
 
 
-def _assert_installed_identity(python: Path, venv: Path, expected_sha: str, cwd: Path, env: dict[str, str]) -> None:
+def _assert_installed_identity(
+    python: Path, venv: Path, expected_sha: str, cwd: Path, env: dict[str, str]
+) -> dict[str, str]:
+    """Validate the wheel installation and snapshot its guidance before setup."""
     probe = (
         "import hashlib, json, pathlib, oh_bros\n"
         "root = pathlib.Path(oh_bros.__file__).resolve()\n"
@@ -340,6 +345,16 @@ def _assert_installed_identity(python: Path, venv: Path, expected_sha: str, cwd:
         )
     if payload["missing"]:
         raise VerifyError(f"installed package missing bundled assets: {payload['missing']}")
+    assets = installed.parent / "assets" / "plugin"
+    return {rel: _sha256_file(assets / rel) for rel in PLUGIN_GUIDANCE_RELS}
+
+
+def _assert_plugin_skill_hashes(plugin_dir: Path, expected: dict[str, str]) -> None:
+    for rel, digest in expected.items():
+        path = _require_file(plugin_dir / rel, "installed plugin guidance")
+        actual = _sha256_file(path)
+        if actual != digest:
+            raise VerifyError(f"plugin SHA-256 mismatch for {path}: installed={actual} expected={digest}")
 
 
 def _assert_project_plugin(project_dir: Path, venv: Path) -> None:
@@ -400,7 +415,9 @@ def _assert_project_plugin(project_dir: Path, venv: Path) -> None:
             raise VerifyError(f"stale or invalid managed hook command for {event}: {argv}")
 
 
-def _cli_help_setup_doctor(cli: Path, project_dir: Path, cwd: Path, env: dict[str, str]) -> None:
+def _cli_help_setup_doctor(
+    cli: Path, project_dir: Path, cwd: Path, env: dict[str, str], guidance_hashes: dict[str, str]
+) -> None:
     if not cli.is_file():
         raise VerifyError(f"CLI entrypoint missing: {cli}")
     _run([str(cli), "--help"], cwd=cwd, env=env)
@@ -409,8 +426,21 @@ def _cli_help_setup_doctor(cli: Path, project_dir: Path, cwd: Path, env: dict[st
         cwd=cwd,
         env=env,
     )
+    _run([str(cli), "setup", "--scope", "global"], cwd=cwd, env=env)
     _run([str(cli), "doctor"], cwd=cwd, env=env)
     _assert_project_plugin(project_dir, cli.parent.parent)
+    _assert_plugin_skill_hashes(project_dir / ".agents" / "plugins" / "oh-bros", guidance_hashes)
+    _assert_plugin_skill_hashes(Path(env["OH_BROS_GLOBAL_PLUGIN_DIR"]), guidance_hashes)
+
+
+def _uninstall_plugins(cli: Path, project_dir: Path, cwd: Path, env: dict[str, str]) -> None:
+    for scope, plugin_dir, args in (
+        ("project", project_dir / ".agents" / "plugins" / "oh-bros", ["--project-dir", str(project_dir)]),
+        ("global", Path(env["OH_BROS_GLOBAL_PLUGIN_DIR"]), []),
+    ):
+        _run([str(cli), "uninstall", "--scope", scope, *args], cwd=cwd, env=env)
+        if os.path.lexists(plugin_dir):
+            raise VerifyError(f"managed {scope} plugin still present after uninstall: {plugin_dir}")
 
 
 def _seed_v6_history(python: Path, cwd: Path, env: dict[str, str], project_dir: Path) -> dict[str, object]:
@@ -602,8 +632,9 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
         clean_venv = clean_root / "venv"
         clean_python = _create_venv(clean_venv, clean_root, clean_env)
         _install_wheel(clean_python, wheel, clean_root, clean_env)
-        _cli_help_setup_doctor(_venv_cli(clean_venv), clean_project, clean_root, clean_env)
-        _assert_installed_identity(clean_python, clean_venv, expected_dash_sha, clean_root, clean_env)
+        clean_hashes = _assert_installed_identity(clean_python, clean_venv, expected_dash_sha, clean_root, clean_env)
+        _cli_help_setup_doctor(_venv_cli(clean_venv), clean_project, clean_root, clean_env, clean_hashes)
+        _uninstall_plugins(_venv_cli(clean_venv), clean_project, clean_root, clean_env)
 
         upgrade_root = tmp / "upgrade"
         upgrade_project = upgrade_root / "project"
@@ -629,8 +660,11 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
         db_path = upgrade_data / "oh-bros.sqlite"
         _install_wheel(upgrade_python, wheel, upgrade_root, upgrade_env, upgrade=True)
         _install_wheel(upgrade_python, wheel, upgrade_root, upgrade_env, upgrade=True)
-        _cli_help_setup_doctor(_venv_cli(upgrade_venv), upgrade_project, upgrade_root, upgrade_env)
-        _cli_help_setup_doctor(_venv_cli(upgrade_venv), upgrade_project, upgrade_root, upgrade_env)
+        upgrade_hashes = _assert_installed_identity(
+            upgrade_python, upgrade_venv, expected_dash_sha, upgrade_root, upgrade_env
+        )
+        for _ in range(2):
+            _cli_help_setup_doctor(_venv_cli(upgrade_venv), upgrade_project, upgrade_root, upgrade_env, upgrade_hashes)
         after = _history_snapshot(db_path)
         _assert_history_preserved(before, after)
         if user_config.read_text(encoding="utf-8") != "disabled_agents: []\nuser_note: keep-me\n":
@@ -639,23 +673,7 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
             raise VerifyError("user config sentinel was modified during upgrade")
         if sentinel.read_text(encoding="utf-8") != "user-sentinel-keep\n":
             raise VerifyError("user sentinel was modified during upgrade")
-        _assert_installed_identity(upgrade_python, upgrade_venv, expected_dash_sha, upgrade_root, upgrade_env)
-
-        _run(
-            [
-                str(_venv_cli(upgrade_venv)),
-                "uninstall",
-                "--scope",
-                "project",
-                "--project-dir",
-                str(upgrade_project),
-            ],
-            cwd=upgrade_root,
-            env=upgrade_env,
-        )
-        plugin_dir = upgrade_project / ".agents" / "plugins" / "oh-bros"
-        if os.path.lexists(plugin_dir):
-            raise VerifyError(f"managed project plugin still present after uninstall: {plugin_dir}")
+        _uninstall_plugins(_venv_cli(upgrade_venv), upgrade_project, upgrade_root, upgrade_env)
         _run(
             [str(upgrade_python), "-m", "pip", "uninstall", "-y", "oh-bros"],
             cwd=upgrade_root,

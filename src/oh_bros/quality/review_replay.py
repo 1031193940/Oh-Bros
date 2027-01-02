@@ -24,6 +24,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from oh_bros import ports
+from oh_bros.check_rules import is_virtual_read_uri, strip_read_line_range
 from oh_bros.contracts import (
     AcceptanceCriterion,
     AccessMode,
@@ -109,6 +110,7 @@ _READ_TOOL_NAMES = frozenset(
 _READ_PATH_KEYS = ("file_path", "path", "Path", "AbsolutePath", "target_file")
 _TOOL_ARG_KEYS = ("input", "args", "arguments", "rawInput", "raw_input", "parameters")
 _ACP_TOOL_TYPES = frozenset({"tool_call", "tool_call_update"})
+_OMP_TRANSCRIPT_TYPES = frozenset({"message_start", "message_update", "message_end", "turn_end", "agent_end"})
 _EXPLICIT_NON_READ_KINDS = frozenset({"execute", "edit", "write", "delete", "bash", "shell"})
 _READ_TITLE_PREFIXES = ("read ", "view ")
 # Tool-call lifecycle events: a read path is credited ONLY after a clean completion.
@@ -389,6 +391,19 @@ def _has_failure_indicator(node: Mapping[str, Any]) -> bool:
     return False
 
 
+def _omp_is_error(node: Mapping[str, Any]) -> bool:
+    value = node.get("isError")
+    if isinstance(value, str):
+        return value.strip().casefold() not in {"", "false", "0", "no", "none"}
+    return isinstance(value, int) and value != 0
+
+
+def _omp_payload_failed(payload: Any) -> bool:
+    return isinstance(payload, Mapping) and (
+        _has_failure_indicator(payload) or _omp_is_error(payload) or payload.get("success") is False
+    )
+
+
 def _cursor_envelope_failed(
     node: Mapping[str, Any],
     cursor_call: Mapping[str, Any],
@@ -444,6 +459,7 @@ def _collect_read_paths(
     pending: dict[str, list[str]] | None = None,
     depth: int = 0,
     *,
+    omp_pending: dict[str, list[str] | None],
     inherited_phase: str = "single",
     inherited_status: str = "",
     inherited_call_id: str = "",
@@ -467,6 +483,7 @@ def _collect_read_paths(
                 seen,
                 pending,
                 depth + 1,
+                omp_pending=omp_pending,
                 inherited_phase=inherited_phase,
                 inherited_status=inherited_status,
                 inherited_call_id=inherited_call_id,
@@ -475,20 +492,58 @@ def _collect_read_paths(
         return
     if not isinstance(node, Mapping):
         return
+    raw_type = str(node.get("type") or "").strip().casefold()
+    if depth == 0 and raw_type in _OMP_TRANSCRIPT_TYPES:
+        return
     pending = pending if pending is not None else {}
     kind_low = str(node.get("kind") or "").strip().lower()
+    tname = _tool_name(node).casefold()
+    failed = inherited_failed or _has_failure_indicator(node)
+    # OMP returns transcripts and tool output containing arbitrary nested records.
+    # Only a unique start and its own clean end can produce a receipt.
+    if raw_type in {"tool_execution_start", "tool_execution_update", "tool_execution_end"}:
+        cid = _node_call_id(node)
+        if not cid:
+            return
+        failed = failed or _omp_is_error(node)
+        if raw_type == "tool_execution_start":
+            if cid in omp_pending or kind_low in _EXPLICIT_NON_READ_KINDS or tname not in _READ_TOOL_NAMES or failed:
+                omp_pending[cid] = None
+                return
+            args = _node_args(node)
+            raw_path = _path_from_args(args) if args is not None else None
+            if not raw_path or is_virtual_read_uri(raw_path.strip()):
+                omp_pending[cid] = []
+                return
+            normalized = _normalize_read_path(strip_read_line_range(raw_path))
+            omp_pending[cid] = [normalized] if normalized and not is_virtual_read_uri(normalized) else []
+            return
+        if raw_type == "tool_execution_update":
+            if failed or _omp_payload_failed(node.get("partialResult")):
+                omp_pending[cid] = None
+            return
+        if cid not in omp_pending:
+            return
+        stored = omp_pending[cid]
+        omp_pending[cid] = None
+        if not stored or (tname and tname not in _READ_TOOL_NAMES) or failed or _omp_payload_failed(node.get("result")):
+            return
+        for path in stored:
+            if path not in seen:
+                seen.add(path)
+                out.append(path)
+        return
     title_low = str(node.get("title") or "").strip().lower()
     session_update = str(node.get("sessionUpdate") or "").strip().lower()
     is_explicit_non_read = kind_low in _EXPLICIT_NON_READ_KINDS
     is_read_tool = (not is_explicit_non_read) and (
         kind_low == "read"
-        or _tool_name(node).casefold() in _READ_TOOL_NAMES
+        or tname in _READ_TOOL_NAMES
         or (session_update in _ACP_TOOL_TYPES and title_low.startswith(_READ_TITLE_PREFIXES))
     )
 
     status = _node_status(node) or inherited_status
     call_id = _node_call_id(node) or inherited_call_id
-    failed = inherited_failed or _has_failure_indicator(node)
     phase = _state_phase(_node_phase(node, inherited_phase), status)
 
     paths: list[str] = []
@@ -497,8 +552,15 @@ def _collect_read_paths(
         if not isinstance(raw, str):
             return
         normalized = _normalize_read_path(raw)
-        if normalized and normalized not in paths:
+        if normalized and not is_virtual_read_uri(normalized) and normalized not in paths:
             paths.append(normalized)
+
+    def credit_cursor(raw: Any) -> None:
+        if isinstance(raw, str):
+            receipt = _normalize_read_path(raw)
+            if receipt and not is_virtual_read_uri(receipt) and receipt not in seen:
+                seen.add(receipt)
+                out.append(receipt)
 
     cursor_call = node.get("tool_call")
     if node.get("type") == "tool_call" and isinstance(cursor_call, Mapping) and "readToolCall" in cursor_call:
@@ -513,10 +575,7 @@ def _collect_read_paths(
             if (isinstance(args, Mapping) and isinstance(result, Mapping)
                     and status not in _PENDING_STATUSES
                     and (isinstance(result.get("success"), Mapping) or result.get("success") is True)):
-                path = args.get("path")
-                if isinstance(path, str) and (normalized := _normalize_read_path(path)) and normalized not in seen:
-                    seen.add(normalized)
-                    out.append(normalized)
+                credit_cursor(args.get("path"))
         return  # The returned file contents are data, never nested tool receipts.
 
     function_payload = _cursor_function_payload(cursor_call) if (
@@ -538,10 +597,7 @@ def _collect_read_paths(
             if (isinstance(args, Mapping) and isinstance(result, Mapping)
                     and status not in _PENDING_STATUSES
                     and (isinstance(result.get("success"), Mapping) or result.get("success") is True)):
-                path = args.get("path")
-                if isinstance(path, str) and (normalized := _normalize_read_path(path)) and normalized not in seen:
-                    seen.add(normalized)
-                    out.append(normalized)
+                credit_cursor(args.get("path"))
         return  # Function-envelope file contents are data, never nested tool receipts.
 
     # Read receipts are extracted ONLY from confirmed read tools. Execute/edit/write/delete tools
@@ -621,6 +677,7 @@ def _collect_read_paths(
                 seen,
                 pending,
                 depth + 1,
+                omp_pending=omp_pending,
                 inherited_phase=phase,
                 inherited_status=status,
                 inherited_call_id=call_id,
@@ -647,6 +704,7 @@ def extract_cli_read_files(events_path: Path | None) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     pending: dict[str, list[str]] = {}
+    omp_pending: dict[str, list[str] | None] = {}
     for line in lines:
         if not line.strip():
             continue
@@ -662,7 +720,7 @@ def extract_cli_read_files(events_path: Path | None) -> list[str]:
             phase = "end"
         elif event_type in _TOOL_UPDATE_TYPES:
             phase = "update"
-        _collect_read_paths(event, out, seen, pending, inherited_phase=phase)
+        _collect_read_paths(event, out, seen, pending, omp_pending=omp_pending, inherited_phase=phase)
     return out
 
 

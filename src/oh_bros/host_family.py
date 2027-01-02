@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
+
+_UNIDENTIFIED_FAMILIES: frozenset[str] = frozenset({"", "unknown", "none", "null", "default"})
 
 
 def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str:
@@ -67,18 +70,42 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def resolve_host_native_family(paths: OhBrosPaths | None = None) -> tuple[str, str]:
-    """Return the native model family and the source that identified it."""
-    paths = paths or resolve_paths()
+class HostFamilyStatus(NamedTuple):
+    family: str
+    source: str
+    verified: bool
+    conflicts: tuple[str, ...]
+
+
+def _host_sources(paths: OhBrosPaths) -> Iterator[tuple[str, str, bool]]:
+    """Yield configured families in precedence order, with the fallback last."""
     configured = load_yaml_file(paths.config_dir / "machine.yaml").get("host_model_family")
     if isinstance(configured, str):
         family = configured.strip().casefold()
         if family and family != "auto":
-            return infer_model_family(family, fallback=family), "machine.yaml"
+            yield infer_model_family(family, fallback=family), "machine.yaml", True
     model = os.environ.get("OH_BROS_HOST_MODEL", "").strip()
     if model and model.casefold() != "auto":
-        return infer_model_family(model), "env"
-    observed = _read_json_dict(paths.data_dir / "host_model.json").get("modelName")
-    if isinstance(observed, str) and observed.strip() and observed.strip().casefold() != "auto":
-        return infer_model_family(observed), "host_model.json"
-    return "google", "default"
+        yield infer_model_family(model), "env", True
+    observed = _read_json_dict(paths.data_dir / "host_model.json")
+    name = observed.get("modelName")
+    if isinstance(name, str) and name.strip() and name.strip().casefold() != "auto":
+        yield infer_model_family(name), "host_model.json", observed.get("verified", True) is True
+    yield "google", "default", False
+
+
+def resolve_host_native_family(paths: OhBrosPaths | None = None) -> tuple[str, str]:
+    """Return the native model family and the source that identified it."""
+    family, source, _ = next(_host_sources(paths or resolve_paths()))
+    return family, source
+
+
+def resolve_host_native_family_status(paths: OhBrosPaths | None = None) -> HostFamilyStatus:
+    """Keep the winning source but withhold verification when known sources disagree."""
+    sources = list(_host_sources(paths or resolve_paths()))
+    family, source, verified = sources[0]
+    known = {src: fam for fam, src, _ in sources if src != "default" and fam not in _UNIDENTIFIED_FAMILIES}
+    conflicts: tuple[str, ...] = ()
+    if len(set(known.values())) > 1:
+        conflicts = tuple(sorted(f"{src}={fam}" for src, fam in known.items()))
+    return HostFamilyStatus(family, source, verified and family not in _UNIDENTIFIED_FAMILIES and not conflicts, conflicts)
