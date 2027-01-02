@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from oh_bros.check_rules import resolve_check_mode
 from oh_bros.contracts import AcceptanceCriterion, FileDelivery, TaskBrief, TaskRole
@@ -124,6 +124,7 @@ class ContextPack(BaseModel):
     code_index_tree_key: str = ""
     code_index_root: str = ""
     callers_partial: bool = False
+    _cache_persisted: bool = PrivateAttr(default=False)
 
     def delivered_body_files(self) -> list[str]:
         """Return paths actually delivered as full text or partial ranges (excluding outline/omitted/unavailable)."""
@@ -797,8 +798,43 @@ def _resolve_pack_files(
 
 
 _INDEX_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
-_IDENTIFIER = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
+_IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*\b")
+_PATH_HINT = re.compile(
+    r"(?<![\w.-])(?:(?:[\w.-]+[/\\])+[\w-]+(?:\.[\w-]+)*|[\w-]+\.[a-zA-Z0-9]{1,8}\b(?!\s*\())"
+)
+_NESTED_DEF = re.compile(r"^\s+(?:(?:async\s+)?def|class)\s+([A-Za-z_]\w*)\b")
+_CODE_USE = re.compile(
+    r"\b(?:def|class|function|fn|func|interface|struct|const|let|var)\s+([A-Za-z_]\w*)"
+    r"|\b([A-Za-z_]\w*)\s*\("
+)
+_PROSE = frozenset("a an and as at by check for from in inspect of on or output the to verify with".split())
 _Symbols = dict[str, list[dict[str, Any]]]
+
+
+@dataclass
+class _TargetTokens:
+    exact_ids: set[str]
+    path_hints: set[str]
+    fallback_ids: set[str]
+
+
+def _target_tokens(text: str) -> _TargetTokens:
+    paths: set[str] = set()
+
+    def strip_path(match: re.Match[str]) -> str:
+        path = Path(match[0].replace("\\", "/"))
+        paths.update((path.name, path.stem))
+        return " "
+
+    stripped = _PATH_HINT.sub(strip_path, text)
+    exact = set(_IDENTIFIER.findall(stripped))
+    explicit = set(re.findall(r"(?:`|::)([A-Za-z_]\w*)\b", stripped))
+    explicit.update(m[1] or m[2] for m in _CODE_USE.finditer(stripped))
+    fallback = {
+        name for name in exact if name.casefold() not in _PROSE
+        and (name in explicit or re.search(r"[_\d]|[a-z][A-Z]|[A-Z][A-Z][a-z]", name))
+    }
+    return _TargetTokens(exact, paths, fallback)
 
 
 def _resolve_index_workspace_mode(work_dir: Path, project_root: Path) -> str:
@@ -907,7 +943,7 @@ def _pin_pack_index(
     if not linked:
         return index, set(), {}
     meta = index.meta
-    if meta.coverage != "complete" or not meta.negative_result_authoritative:
+    if meta.source_coverage != "complete" or not meta.is_current:
         raise ValueError("partial donor")
     index.donor_identity = f"donor:{meta.tree_key}:g{meta.generation}"
     delta, canonical = _worktree_delta(work_dir, meta, assume_clean)
@@ -948,7 +984,10 @@ def _pack_symbols(
 ) -> tuple[_Symbols, list[dict[str, Any]], bool]:
     symbols: _Symbols = {}
     masked = {os.path.normcase(p) for p in delta}
+    partial = any(p not in reads or reads[p].oversized for p in included)
     if index:
+        partial |= (index.meta.source_coverage != "complete" or index.meta.coverage != "complete"
+                    or not index.meta.negative_result_authoritative)
         targets = [p for p in included if p in reads and not reads[p].oversized and os.path.normcase(p) not in masked]
         for start in range(0, len(targets), 60):
             batch = targets[start:start + 60]
@@ -974,7 +1013,9 @@ def _pack_symbols(
             # Even the uncached fallback may encounter a file too deeply nested for ast.parse.
             if index:
                 raise
+            partial = True
             continue
+        partial |= blob.refs_state != "complete"
         if rel in local:
             symbols[rel] = [vars(sym) for sym in blob.symbols]
         if seeds and (not scope or path_matches_any(rel, scope)):
@@ -982,8 +1023,8 @@ def _pack_symbols(
                 refs[ref.target_name].setdefault((rel, ref.line), ref.ref_kind)
 
     callers: list[dict[str, Any]] = []
-    partial = False
     names = dict.fromkeys(s["name"] for p in seeds if p in reads for s in symbols.get(p, []) if s["name"])
+    partial |= len(names) > 20
     for name in sorted(names, key=lambda n: _rank(n, goal, background))[:20]:
         matches = refs[name]
         if index:
@@ -991,21 +1032,22 @@ def _pack_symbols(
             query = {"op": "find_references", "symbol": name, "limit": code_index.MAX_QUERY_LIMIT}
             for page_no in range(4):
                 page = index.query(query, cursor)
+                partial |= not page["negative_result_authoritative"]
                 for row in page["items"]:
                     rel = row["rel_path"]
                     if os.path.normcase(rel) not in masked and (not scope or path_matches_any(rel, scope)):
                         matches.setdefault((rel, row["line"]), row["ref_kind"])
                 if not page["has_more"]:
                     break
-                if page_no == 3:
+                if page_no == 3 or len(matches) > 20:
                     partial = True
-                if len(matches) >= 20:
                     break
                 cursor = page["next_cursor"]
+        partial |= len(matches) > 20
         for (rel, line), kind in sorted(matches.items())[:20]:
-            callers.append({"symbol": name, "file": rel, "line": line, "snippet": f"{kind} {name}"})
             if len(callers) == _MAX_TOTAL_CALLERS:
-                return symbols, callers, partial
+                return symbols, callers, True
+            callers.append({"symbol": name, "file": rel, "line": line, "snippet": f"{kind} {name}"})
     return symbols, callers, partial
 
 
@@ -1070,43 +1112,58 @@ def _skeletons(
 
 
 def _targeted_ranges(
-    lines: list[str], symbols: list[dict[str, Any]], goal: set[str], background: set[str], limit: int,
+    lines: list[str], symbols: list[dict[str, Any]], goal: _TargetTokens, background: set[str], limit: int,
 ) -> list[tuple[int, int]]:
     total = len(lines)
-    unmatched = goal.copy()
+    unmatched = goal.exact_ids.copy()
     hits, secondary, generic = [], [], []
-    for sym in sorted(symbols, key=lambda s: _rank(s["name"], goal, background)):
+    for sym in symbols:
         lo, hi = sym["start_line"], sym["end_line"]
-        if sym["name"] in goal:
-            hits.append((lo, hi))
+        span = (lo, hi)
+        if lo == hi:
+            span = max(1, lo - 5), min(total, lo + 45)
+            generic.append(span)
+        if sym["name"] in goal.exact_ids:
+            hits.append(span)
             unmatched.discard(sym["name"])
         elif sym["name"] in background:
             secondary.append((lo, hi))
-        if lo == hi:
-            generic.append((max(1, lo - 5), min(total, lo + 45)))
-    # Nested definitions may not be represented by L1. Give each unmatched identifier one vote.
+
+    # A later nested declaration takes precedence over all earlier mentions of the same name.
+    preferred: dict[str, tuple[int, int]] = {}
     for ln, line in enumerate(lines, 1):
-        if not unmatched or len(hits) >= limit:
+        if not unmatched:
             break
-        found = unmatched.intersection(_IDENTIFIER.findall(line))
-        if found:
-            unmatched.difference_update(found)
+        nested = _NESTED_DEF.match(line)
+        if nested and nested[1] in unmatched:
+            unmatched.remove(nested[1])
             hits.append((ln, min(total, ln + 45)))
+        found = unmatched.intersection(_IDENTIFIER.findall(line))
+        if not found:
+            continue
+        header = line.lstrip().startswith(("#", "//", "/*", "*", "import ", "from ", "use "))
+        uses = set() if header else {m[1] or m[2] for m in _CODE_USE.finditer(line)}
+        for name in found:
+            if name in goal.fallback_ids or (name in uses and name.casefold() not in _PROSE):
+                rank = 0 if name in uses else 2 if header else 1
+                preferred[name] = min(preferred.get(name, (3, 0)), (rank, ln))
+    fallback = sorted((ln, min(total, ln + 45)) for name, (_, ln) in preferred.items() if name in unmatched)
 
     chosen: set[int] = set()
-
-    def take(spans: list[tuple[int, int]], share: int) -> None:
-        for start, end in spans:
-            if len(chosen) >= limit:
-                break
-            for n in range(start, min(end, total, start + share - 1) + 1):
+    for active in (hits, fallback, secondary, generic, [(1, min(total, limit))]):
+        while active and len(chosen) < limit:
+            share = max(1, (limit - len(chosen)) // len(active))
+            following = []
+            for start, end in active:
                 if len(chosen) >= limit:
                     break
-                chosen.add(n)
-
-    take(hits, max(1, min(20, limit // max(1, len(hits)))))
-    for pool in (hits, secondary, generic, [(1, limit)]):
-        take(pool, limit)
+                target = min(limit, len(chosen) + share)
+                while start <= min(total, end) and len(chosen) < target:
+                    chosen.add(start)
+                    start += 1
+                if start <= min(total, end):
+                    following.append((start, end))
+            active = following
     merged: list[tuple[int, int]] = []
     for n in sorted(chosen):
         if merged and n == merged[-1][1] + 1:
@@ -1117,7 +1174,7 @@ def _targeted_ranges(
 
 
 def _body_block(
-    rel: str, sr: safe_io.StableReadResult, symbols: list[dict[str, Any]], goal: set[str], background: set[str],
+    rel: str, sr: safe_io.StableReadResult, symbols: list[dict[str, Any]], goal: _TargetTokens, background: set[str],
     limit: int, pack_id: str,
 ) -> tuple[ContextBlock, FileDelivery, list[DeliveredInterval]]:
     total = sr.line_table.line_count
@@ -1161,6 +1218,66 @@ def _body_block(
     return block, delivery, manifest
 
 
+def _v5_cache_path(cache_dir: Path | None, pack_id: str) -> Path | None:
+    if cache_dir is None:
+        return None
+    path = cache_dir / f"{pack_id}.json"
+    try:
+        if is_reparse_or_symlink(cache_dir) or is_reparse_or_symlink(path):
+            return None
+        return path
+    except OSError:
+        return None
+
+
+def _load_v5_cache(
+    cache_dir: Path | None, pack_id: str, index: _PackIndex | None, included: list[str], scope: list[str],
+    *, include_callers: bool, full: bool, max_chars: int, max_utf8_bytes: int | None, baseline: bool,
+) -> ContextPack | None:
+    path = _v5_cache_path(cache_dir, pack_id)
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+        cached = ContextPack.model_validate_json(safe_io._arena_file(path.parent, path, path.stat().st_size))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (
+        cached.pack_id != pack_id or cached.pack_version != _PACK_FORMAT_VERSION_V5
+        or cached.included_files != included or [d.path for d in cached.deliveries] != included
+        or cached.code_index_used != (index is not None)
+        or cached.code_index_root != (index.root if index else "")
+        or cached.code_index_tree_key != (index.meta.tree_key if index else "")
+        or cached.code_index_generation != (index.meta.generation if index else 0)
+        or cached.rendered_markdown != "\n\n".join(b.content for b in cached.blocks)
+        or cached.char_count != len(cached.rendered_markdown)
+    ):
+        return None
+    paths = set(included)
+    if (
+        any(b.path and b.path not in paths for b in cached.blocks)
+        or any(m.rel_path not in paths or not m.ref.startswith(f"{pack_id}:") for m in cached.delivered_manifest)
+        or any(str(s.get("file")) not in paths for s in cached.symbol_definitions)
+        or (scope and any(not path_matches_any(str(c.get("file")), scope) for c in cached.symbol_callers))
+    ):
+        return None
+    has_callers = any(b.id == "blk:callers" or b.kind == "callers" for b in cached.blocks)
+    if (has_callers != bool(cached.symbol_callers) or len(cached.symbol_callers) > 40
+            or (not include_callers and (has_callers or cached.callers_partial))):
+        return None
+    if full and (
+        cached.truncated or cached.mandatory_overflow
+        or any(d.representation != "full" for d in cached.deliveries)
+        or [b.path for b in cached.blocks if b.kind == "file_body"] != included
+        or (baseline and not any(b.id == "blk:baseline" for b in cached.blocks))
+        or len(cached.rendered_markdown) > max_chars
+        or (max_utf8_bytes is not None and len(cached.rendered_markdown.encode()) > max_utf8_bytes)
+    ):
+        return None
+    return cached.model_copy(update={"cache_hit": True})
+
+
 def _build_context_pack_v5(
     *, work_dir: Path, work_resolved: Path, project_root: Path, base_commit: str | None, brief: TaskBrief,
     grading_checks: list[dict[str, Any]], baseline_dict: dict[str, Any], ws_files: list[str],
@@ -1168,8 +1285,8 @@ def _build_context_pack_v5(
     max_lines_per_file: int, max_utf8_bytes: int | None, scope: list[str], include_callers: bool,
     omit_grading_check_ids: Collection[str] | None, code_index_enabled: bool, paths: OhBrosPaths | None, assume_clean: bool,
 ) -> ContextPack:
-    goal = set(_IDENTIFIER.findall(brief.goal))
-    background = set(_IDENTIFIER.findall(brief.background))
+    goal = _target_tokens(brief.goal)
+    background = _target_tokens(brief.background).exact_ids
     index = None
     delta: set[str] = set()
     canonical: dict[str, str] = {}
@@ -1181,53 +1298,70 @@ def _build_context_pack_v5(
                 )
             except _INDEX_ERRORS:
                 index = None
-        if code_index_enabled and (not index or index.meta.coverage != "complete"):
+        if code_index_enabled and (not index or index.meta.source_coverage != "complete"):
             cache_dir = None
 
         def spelling(rel: str) -> str:
             return canonical.get(os.path.normcase(rel), rel)
 
-        primary = list(dict.fromkeys(map(spelling, [*ws_files, *brief_extra_files])))
-        included_files = list(dict.fromkeys([*primary, *map(spelling, check_files)]))
+        ws, extra, checks = (list(map(spelling, group)) for group in (ws_files, brief_extra_files, check_files))
+        primary = list(dict.fromkeys([*ws, *extra]))
+        included_files = list(dict.fromkeys([*primary, *checks]))
         reads, digest = _observe_files(work_dir, work_resolved, set(included_files), delta, canonical)
-        pack_id = _compute_pack_id(
-            project_root=project_root, commit_or_fp=base_commit or digest, write_scope=brief.write_scope,
-            files=brief.files, grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars,
-            max_lines_per_file=max_lines_per_file, include_callers=include_callers, allowed_paths=scope,
-            omit_grading_check_ids=omit_grading_check_ids,
-            v5_extra={
-                "v": "v5.1", "goal_sha256": hashlib.sha256(brief.goal.encode()).hexdigest(),
-                "background_sha256": hashlib.sha256(brief.background.encode()).hexdigest(),
-                "role": brief.role, "access": brief.access, "effective_include_callers": include_callers,
+
+        def pack_key(*, full: bool) -> str:
+            inputs: dict[str, Any] = {
+                "v": "v5.2", "domain": "full" if full else "ranked", "parser_version": code_index.PARSER_VERSION,
+                "access": brief.access, "network_policy": brief.network_policy or "auto",
+                "effective_include_callers": include_callers and not full,
                 "code_index_enabled": code_index_enabled, "index_gen": index.meta.generation if index else 0,
                 "index_tree_key": index.meta.tree_key if index else "", "donor_identity": index.donor_identity if index else "",
-                "worktree_overlay_digest": digest, "max_utf8_bytes": max_utf8_bytes, "included_files": included_files,
-            },
-        )
-        if cache_dir is not None:
-            cache_path = cache_dir / f"{pack_id}.json"
-            if cache_path.is_file() and not is_reparse_or_symlink(cache_path):
-                try:
-                    cached = ContextPack.model_validate_json(cache_path.read_text(encoding="utf-8"))
-                    if cached.pack_id == pack_id and cached.pack_version == _PACK_FORMAT_VERSION_V5:
-                        return cached.model_copy(update={"cache_hit": True})
-                except (OSError, ValueError):
-                    pass
+                "index_root": index.root if index else "", "snapshot": index.snapshot.name if index else "",
+                "worktree_overlay_digest": digest, "max_utf8_bytes": "full_fit" if full else max_utf8_bytes,
+                "included_files": included_files, "ws": ws, "extra": extra, "check": checks,
+            }
+            if not full:
+                inputs.update(role=brief.role, goal_sha256=hashlib.sha256(brief.goal.encode()).hexdigest(),
+                              background_sha256=hashlib.sha256(brief.background.encode()).hexdigest())
+            return _compute_pack_id(
+                project_root=project_root, commit_or_fp=base_commit or digest,
+                write_scope=list(map(normalize_pattern, brief.write_scope)), files=list(map(normalize_pattern, brief.files)),
+                grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars,
+                max_lines_per_file=max_lines_per_file, include_callers=include_callers and not full, allowed_paths=scope,
+                omit_grading_check_ids=omit_grading_check_ids, v5_extra=inputs,
+            )
+
+        def lookup(key: str, *, full: bool) -> ContextPack | None:
+            return _load_v5_cache(
+                cache_dir, key, index, included_files, scope, include_callers=include_callers and not full,
+                full=full, max_chars=max_chars, max_utf8_bytes=max_utf8_bytes, baseline=bool(baseline_dict),
+            )
+
+        ranked_id = pack_key(full=False)
+        if cached := lookup(ranked_id, full=False):
+            return cached
         try:
             symbols, indexed_callers, partial = _pack_symbols(
-                index, reads, included_files, delta, primary if include_callers and index else [], goal, background, scope,
+                index, reads, included_files, delta, primary if include_callers and index else [],
+                goal.exact_ids, background, scope,
             )
         except _INDEX_ERRORS:
             # A failed query invalidates the entire pin. Reuse the same observations, never re-open files.
             cache_dir = index = None
+            ranked_id = pack_key(full=False)
             symbols, indexed_callers, partial = _pack_symbols(
-                None, reads, included_files, set(), [], goal, background, scope,
+                None, reads, included_files, set(), [], goal.exact_ids, background, scope,
             )
 
-    index_gen = index.meta.generation if index else 0
-    blocks: list[ContextBlock] = []
-    deliveries: dict[str, FileDelivery] = {}
-    delivered_manifest: list[DeliveredInterval] = []
+    callers_partial = include_callers and (
+        partial or not index or index.meta.coverage != "complete" or not index.meta.negative_result_authoritative
+        or len(indexed_callers) > 40
+    )
+    limit = max(1, max_lines_per_file)
+    can_share = not indexed_callers and not partial and not callers_partial and all(
+        rel in reads and not reads[rel].oversized and reads[rel].line_table.line_count <= limit for rel in included_files
+    )
+    grading_blocks: list[ContextBlock] = []
     omitted_ids = set(omit_grading_check_ids or ())
     if grading_checks:
         check_lines = ["### Grading Checks"]
@@ -1237,7 +1371,7 @@ def _build_context_pack_v5(
                 check_lines.append(f"- `{cid}` ({c['mode']}): (see Acceptance Criteria above)")
             else:
                 check_lines.append(f"- `{cid}` ({c['mode']}): `{c['cmd']}`")
-        blocks.append(
+        grading_blocks.append(
             ContextBlock(
                 id="blk:grading",
                 kind="grading",
@@ -1248,11 +1382,56 @@ def _build_context_pack_v5(
             )
         )
 
-    grading = blocks[0].content + "\n\n" if blocks else ""
-    skeleton, rendered_paths, elided = _skeletons(
-        symbols, goal, background, max_chars - len(grading),
-        max_utf8_bytes - len(grading.encode()) if max_utf8_bytes is not None else None,
-    )
+    grading = grading_blocks[0].content + "\n\n" if grading_blocks else ""
+    for full in (True, False):
+        if full and not can_share:
+            continue
+        tokens = _TargetTokens(set(), set(), set()) if full else goal
+        secondary = set() if full else background
+        skeleton, rendered_paths, elided = _skeletons(
+            symbols, tokens.exact_ids, secondary, max_chars - len(grading),
+            max_utf8_bytes - len(grading.encode()) if max_utf8_bytes is not None else None,
+        )
+        if full:
+            mandatory = (grading + skeleton).removesuffix("\n\n")
+            if (elided or len(mandatory) > max_chars
+                    or (max_utf8_bytes is not None and len(mandatory.encode()) > max_utf8_bytes)):
+                continue
+            pack_id = pack_key(full=True)
+            if cached := lookup(pack_id, full=True):
+                return cached
+        else:
+            pack_id = ranked_id
+        pack = _render_v5(
+            pack_id=pack_id, base_commit=base_commit, included_files=included_files, ws_set=set(ws),
+            reads=reads, symbols=symbols, goal=tokens, background=secondary, index=index,
+            blocks=grading_blocks.copy(), grading_checks=grading_checks, baseline_dict=baseline_dict,
+            skeleton=skeleton, rendered_paths=rendered_paths, elided=elided,
+            visible_callers=indexed_callers[:40] if include_callers else [], callers_partial=callers_partial,
+            max_chars=max_chars, max_utf8_bytes=max_utf8_bytes, limit=limit,
+        )
+        if not full or (not pack.truncated and (not baseline_dict or any(b.id == "blk:baseline" for b in pack.blocks))):
+            break
+
+    if path := _v5_cache_path(cache_dir, pack.pack_id):
+        try:
+            write_text_atomic(path, pack.model_dump_json(indent=2))
+            pack._cache_persisted = path.is_file()
+        except OSError:
+            pass
+    return pack
+
+
+def _render_v5(
+    *, pack_id: str, base_commit: str | None, included_files: list[str], ws_set: set[str],
+    reads: dict[str, safe_io.StableReadResult], symbols: _Symbols, goal: _TargetTokens, background: set[str],
+    index: _PackIndex | None, blocks: list[ContextBlock], grading_checks: list[dict[str, Any]],
+    baseline_dict: dict[str, Any], skeleton: str, rendered_paths: set[str], elided: bool,
+    visible_callers: list[dict[str, Any]], callers_partial: bool, max_chars: int, max_utf8_bytes: int | None, limit: int,
+) -> ContextPack:
+    index_gen = index.meta.generation if index else 0
+    deliveries: dict[str, FileDelivery] = {}
+    delivered_manifest: list[DeliveredInterval] = []
     if skeleton:
         blocks.append(
             ContextBlock(
@@ -1268,7 +1447,6 @@ def _build_context_pack_v5(
     char_room = max_chars - len(mandatory)
     byte_room = max_utf8_bytes - len(mandatory.encode()) if max_utf8_bytes is not None else sys.maxsize
     mandatory_overflow = min(char_room, byte_room) < 0
-    truncated = mandatory_overflow or elided
     needs_heading = True
 
     def keep(block: ContextBlock) -> bool:
@@ -1286,12 +1464,13 @@ def _build_context_pack_v5(
         blocks.append(block)
         return True
 
-    ws_set = set(map(spelling, ws_files))
-
     def body_tier(rel: str) -> int:
         if rel in ws_set:
             return 0
-        return 1 if (Path(rel).stem in goal or any(s["name"] in goal for s in symbols.get(rel, []))) else 2
+        path = Path(rel)
+        if path.name in goal.path_hints or path.stem in goal.path_hints or path.stem in goal.exact_ids:
+            return 1
+        return 1 if any(s["name"] in goal.exact_ids for s in symbols.get(rel, [])) else 2
 
     for rel in sorted(included_files, key=body_tier):
         sr = reads.get(rel)
@@ -1299,14 +1478,11 @@ def _build_context_pack_v5(
             deliveries[rel] = FileDelivery(path=rel, representation="unavailable", reason="unreadable")
             continue
         block, delivery, manifest = _body_block(
-            rel, sr, symbols.get(rel, []), goal, background, max(1, max_lines_per_file), pack_id,
+            rel, sr, symbols.get(rel, []), goal, background, limit, pack_id,
         )
-        if sr.oversized:
-            truncated = True
         if keep(block):
             delivered_manifest.extend(manifest)
         else:
-            truncated = True
             delivery.representation = "outline" if rel in rendered_paths else "omitted"
             delivery.rendered_bytes = 0
             delivery.reason = "budget_exceeded"
@@ -1317,11 +1493,11 @@ def _build_context_pack_v5(
             base_lines.append(f"- `{cid}`: exit={b.get('exit_code')} passed={b.get('passed')}")
         keep(ContextBlock(id="blk:baseline", kind="baseline", priority=4, content="\n".join(base_lines),
                           provenance="host:baseline"))
-    if indexed_callers:
+    if visible_callers:
         caller_lines = ["### Indexed 1-Hop References"]
-        for c in indexed_callers[:40]:
+        for c in visible_callers:
             caller_lines.append(f"- `{c['symbol']}` <- `{c['file']}:{c['line']}` ({c['snippet']})")
-        keep(
+        accepted = keep(
             ContextBlock(
                 id="blk:callers",
                 kind="callers",
@@ -1331,13 +1507,17 @@ def _build_context_pack_v5(
                 provenance=f"code_index:gen={index_gen}",
             )
         )
+        if not accepted:
+            visible_callers = []
+            callers_partial = True
 
+    truncated = mandatory_overflow or elided or any(d.representation != "full" for d in deliveries.values())
     rendered = "\n\n".join(b.content for b in blocks)
     symbol_definitions = [
         {"file": p, "line": s["start_line"], "kind": s["kind"], "name": s["qualified_name"] or s["name"]}
         for p, rows in symbols.items() for s in rows
     ]
-    pack = ContextPack(
+    return ContextPack(
         pack_id=pack_id,
         base_commit=str(base_commit or ""),
         pack_version=_PACK_FORMAT_VERSION_V5,
@@ -1346,7 +1526,7 @@ def _build_context_pack_v5(
         delivered_manifest=delivered_manifest,
         blocks=blocks,
         symbol_definitions=sorted(symbol_definitions, key=lambda d: (d["file"], d["line"], d["name"])),
-        symbol_callers=indexed_callers,
+        symbol_callers=visible_callers,
         grading_checks=grading_checks,
         baseline_excerpts=baseline_dict,
         rendered_markdown=rendered,
@@ -1359,12 +1539,8 @@ def _build_context_pack_v5(
         code_index_tree_key=index.meta.tree_key if index else "",
         code_index_root=index.root if index else "",
         mandatory_skeleton_bytes=len(skeleton.encode()),
-        callers_partial=partial or (include_callers and (not index or index.meta.coverage != "complete")),
+        callers_partial=callers_partial,
     )
-    if cache_dir is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(cache_dir / f"{pack_id}.json", pack.model_dump_json(indent=2))
-    return pack
 
 
 def build_context_pack(

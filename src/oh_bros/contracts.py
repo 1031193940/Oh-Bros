@@ -1312,7 +1312,7 @@ class PerfRolloutConfig(BaseModel):
 
 
 class CodeIndexingConfig(BaseModel):
-    """Independent top-level `code_indexing:` section in `preferences.yaml` (all default False).
+    """Independent top-level `code_indexing:` section in `preferences.yaml`.
 
     Strict isolation invariant (R2-08 / S2-11): `PerfRolloutConfig` stays frozen at 9 fields,
     and validation diagnostics in `code_indexing:` NEVER pollute `PerfRolloutConfig` or disable
@@ -1320,38 +1320,64 @@ class CodeIndexingConfig(BaseModel):
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
-    code_index: bool = False
-    context_pack_v5: bool = False
-    prefix_cache: bool = False
+    code_index: bool = True
+    context_pack_v5: bool = True
+    prefix_cache: bool = True
     micro_coalescing: bool = False
+
+    @field_validator("micro_coalescing")
+    @classmethod
+    def _reserved_switch(cls, value: bool) -> bool:
+        if value:
+            raise ValueError("micro_coalescing is reserved and unsupported")
+        return value
+
+    @classmethod
+    def disabled(cls) -> Self:
+        return cls(code_index=False, context_pack_v5=False, prefix_cache=False, micro_coalescing=False)
 
 
 def load_code_indexing_config_with_diagnostics(paths: Any = None) -> tuple[CodeIndexingConfig, str | None]:
     """Load `preferences.yaml`'s independent `code_indexing:` section; fail closed to all-False on error."""
+    import stat
+
     import yaml
     from oh_bros.paths import resolve_paths
 
-    resolved = paths or resolve_paths()
-    pref_path = resolved.config_dir / "preferences.yaml"
-    if not pref_path.is_file():
-        return CodeIndexingConfig(), None
     try:
-        raw = yaml.safe_load(pref_path.read_text(encoding="utf-8"))
+        pref_path = (paths or resolve_paths()).config_dir / "preferences.yaml"
+        try:
+            mode = pref_path.lstat().st_mode
+        except FileNotFoundError:
+            return CodeIndexingConfig(), None
+        if not stat.S_ISREG(mode):
+            raise ValueError("preferences.yaml is not a regular file")
+        loader = yaml.SafeLoader(pref_path.read_text(encoding="utf-8-sig"))
+        try:
+            node = loader.get_single_node()
+            if node is None:
+                return CodeIndexingConfig(), None
+            raw = loader.construct_document(node)
+        finally:
+            loader.dispose()
     except Exception as exc:
-        return CodeIndexingConfig(), f"code_indexing_yaml_error: {exc}"
-    if raw is None:
+        return CodeIndexingConfig.disabled(), f"code_indexing_yaml_error: {exc}"
+    if not isinstance(raw, dict) or not isinstance(node, yaml.MappingNode):
+        return CodeIndexingConfig.disabled(), "code_indexing_preferences_not_mapping"
+    # SafeLoader collapses duplicate keys. Compare only the two mappings we consume.
+    if len(node.value) != len(raw):
+        return CodeIndexingConfig.disabled(), "code_indexing_duplicate_preferences_key"
+    if "code_indexing" not in raw:
         return CodeIndexingConfig(), None
-    if not isinstance(raw, dict):
-        return CodeIndexingConfig(), "code_indexing_preferences_not_mapping"
-    section = raw.get("code_indexing")
-    if section is None:
-        return CodeIndexingConfig(), None
+    section = raw["code_indexing"]
     if not isinstance(section, dict):
-        return CodeIndexingConfig(), "code_indexing_section_not_mapping"
+        return CodeIndexingConfig.disabled(), "code_indexing_section_not_mapping"
+    if any(k.value == "code_indexing" and len(v.value) != len(section) for k, v in node.value):
+        return CodeIndexingConfig.disabled(), "code_indexing_duplicate_section_key"
     try:
         return CodeIndexingConfig.model_validate(section), None
     except Exception as exc:
-        return CodeIndexingConfig(), f"code_indexing_invalid: {exc}"
+        return CodeIndexingConfig.disabled(), f"code_indexing_invalid: {exc}"
 
 
 def load_code_indexing_config(paths: Any = None) -> CodeIndexingConfig:

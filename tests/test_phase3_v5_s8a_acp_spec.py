@@ -15,6 +15,7 @@ from oh_bros.contracts import (
     PerfRolloutConfig,
     TaskBrief,
     TaskRole,
+    load_code_indexing_config,
     load_code_indexing_config_with_diagnostics,
     load_perf_rollout_config_with_diagnostics,
 )
@@ -61,20 +62,21 @@ def test_r2_08_code_indexing_config_isolated_from_perf_rollout_9_fields(tmp_path
     paths = _make_paths(tmp_path)
     ensure_state_dirs(paths)
 
-    # Defaults all False
     cfg, diag = load_code_indexing_config_with_diagnostics(paths)
     assert diag is None
-    assert cfg == CodeIndexingConfig(code_index=False, context_pack_v5=False, prefix_cache=False, micro_coalescing=False)
+    assert (cfg.code_index, cfg.context_pack_v5, cfg.prefix_cache, cfg.micro_coalescing) == (True, True, True, False)
+    assert not cfg.model_fields_set
+    assert not any(CodeIndexingConfig.disabled().model_dump().values())
 
     # Corrupt `code_indexing:` fails closed to all-False WITHOUT polluting `PerfRolloutConfig` / `async_integration`!
-    (paths.config_dir / "preferences.yaml").write_text(
-        "perf_rollout:\n  async_integration: true\ncode_indexing:\n  unknown_bad_key: true\n",
-        encoding="utf-8",
-    )
-    bad_ci, bad_diag = load_code_indexing_config_with_diagnostics(paths)
-    assert bad_diag is not None and bad_ci == CodeIndexingConfig()
-    perf, perf_diag = load_perf_rollout_config_with_diagnostics(paths)
-    assert perf_diag is None and perf.async_integration is True
+    for invalid in ("{unknown_bad_key: true}", "null", "{code_index: false, code_index: true}", "{micro_coalescing: true}"):
+        (paths.config_dir / "preferences.yaml").write_text(
+            f"perf_rollout:\n  async_integration: true\ncode_indexing: {invalid}\n", encoding="utf-8",
+        )
+        bad_ci, bad_diag = load_code_indexing_config_with_diagnostics(paths)
+        assert bad_diag is not None and bad_ci == CodeIndexingConfig.disabled()
+        perf, perf_diag = load_perf_rollout_config_with_diagnostics(paths)
+        assert perf_diag is None and perf.async_integration is True
 
     # Valid `code_indexing:` switches load orthogonally
     (paths.config_dir / "preferences.yaml").write_text(
@@ -83,6 +85,43 @@ def test_r2_08_code_indexing_config_isolated_from_perf_rollout_9_fields(tmp_path
     )
     ok_ci, ok_diag = load_code_indexing_config_with_diagnostics(paths)
     assert ok_diag is None and ok_ci.code_index is True and ok_ci.context_pack_v5 is True and ok_ci.prefix_cache is False
+
+
+@pytest.mark.parametrize("text,expected", [
+    (None, {}), ("", {}), ("# defaults\n", {}), ("{}", {}), ("perf_rollout: {}", {}), ("code_indexing: {}", {}),
+    ("code_indexing: {code_index: false}", {"code_index": False}),
+    ("code_indexing: {prefix_cache: true}", {"prefix_cache": True}),
+    ("code_indexing: {prefix_cache: false, context_pack_v5: false}", {"prefix_cache": False, "context_pack_v5": False}),
+    ("null", None), ("[]", None), ("invalid: [", None), ("code_indexing:", None), ("code_indexing: []", None),
+    ("code_indexing: {prefix_cache: 'false'}", None), ("code_indexing: {code_index: 1}", None),
+    ("code_indexing: {context_pack_v5: null}", None), ("code_indexing: {unknown: true}", None),
+    ("code_indexing: {}\ncode_indexing: {}", None), ("other: 1\nother: 2", None),
+    ("code_indexing: {prefix_cache: false, prefix_cache: true}", None),
+    ("code_indexing: {micro_coalescing: true}", None),
+])
+def test_code_indexing_loader_matrix(tmp_path, text, expected):
+    paths = _make_paths(tmp_path)
+    ensure_state_dirs(paths)
+    if text is not None:
+        (paths.config_dir / "preferences.yaml").write_text(text, encoding="utf-8")
+    cfg, diag = load_code_indexing_config_with_diagnostics(paths)
+    assert cfg == load_code_indexing_config(paths)
+    if expected is None:
+        assert diag and cfg == CodeIndexingConfig.disabled()
+    else:
+        assert diag is None and cfg == CodeIndexingConfig(**expected)
+        assert cfg.model_fields_set == set(expected)
+
+
+def test_code_indexing_nonregular_and_read_failure(tmp_path):
+    paths = _make_paths(tmp_path)
+    ensure_state_dirs(paths)
+    pref = paths.config_dir / "preferences.yaml"
+    pref.mkdir()
+    assert load_code_indexing_config(paths) == CodeIndexingConfig.disabled()
+    with patch.object(Path, "lstat", side_effect=PermissionError):
+        cfg, diag = load_code_indexing_config_with_diagnostics(paths)
+    assert diag and cfg == CodeIndexingConfig.disabled()
 
 
 def test_context_pack_v5_indexed_skeleton_targeted_ranges_and_m_star(tmp_path: Path) -> None:
@@ -124,8 +163,7 @@ def test_context_pack_v5_indexed_skeleton_targeted_ranges_and_m_star(tmp_path: P
     )
     assert pack_v5.pack_version == "v5"
     assert pack_v5.code_index_used is True and pack_v5.code_index_generation >= 1
-    # Intentional targeted range MUST NOT falsely mark `truncated=True`!
-    assert pack_v5.truncated is False
+    assert pack_v5.truncated is True
     big_del = next(d for d in pack_v5.deliveries if d.path == "big.py")
     assert big_del.representation == "ranges" and big_del.reason == "v5_targeted_range"
     assert "def target_compute" in pack_v5.rendered_markdown

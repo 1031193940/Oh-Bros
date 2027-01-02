@@ -1473,7 +1473,7 @@ def _publish_pack_query_auth(
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 pass  # Missing, expired or invalid grants must be rebuilt from a sealed host snapshot.
             with open_pinned_sealed_snapshot(paths, project_root) as pinned:
-                if pinned is None or pinned[1].coverage != "complete":
+                if pinned is None or pinned[1].source_coverage != "complete":
                     return
                 tree_key = pinned[1].tree_key
         else:
@@ -6049,18 +6049,19 @@ def _run_claimed_attempt(
             and not getattr(hydration, "editable_probe_ran", False)
         )
         code_idx_cfg, code_idx_diag = load_code_indexing_config_with_diagnostics(paths)
-        if code_idx_diag is not None:
+        valid_code_idx = code_idx_diag is None
+        if not valid_code_idx:
             logger.warning("Disabling code indexing and prefix caching: %s", code_idx_diag)
             prefix_cache_requested = False
         elif "prefix_cache" in code_idx_cfg.model_fields_set:
             prefix_cache_requested = code_idx_cfg.prefix_cache
         else:
-            prefix_cache_requested = evidence_enabled
+            prefix_cache_requested = code_idx_cfg.prefix_cache and perf_rollout.evidence_delivery
         composer_disabled_by_arm = os.environ.get("OH_BROS_CTX_ARM_DISABLE_COMPOSER") == "1"
         use_composer = ctx_cfg.mode != "off" and not composer_disabled_by_arm
         prompt_budget_bytes = ctx_cfg.worker.prompt_bytes_by_role.get(brief.role.value) if use_composer else None
-        use_v5_pack = code_idx_cfg.context_pack_v5 and not composer_disabled_by_arm
-        code_index_enabled = code_idx_cfg.code_index and not composer_disabled_by_arm
+        use_v5_pack = valid_code_idx and code_idx_cfg.context_pack_v5 and not composer_disabled_by_arm
+        code_index_enabled = valid_code_idx and code_idx_cfg.code_index and not composer_disabled_by_arm
         if not use_resume_delta and pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
             ctx_pack = build_context_pack(
@@ -6085,7 +6086,14 @@ def _run_claimed_attempt(
                     context_pack_markdown = sanitize_blind_review_preserving_paths(
                         context_pack_markdown, kind="pack", paths=ctx_pack.included_files,
                     )
-                common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
+                artifact = pack_cache_dir / f"{ctx_pack.pack_id}.json"
+                if not use_v5_pack or ctx_pack.cache_hit or ctx_pack._cache_persisted:
+                    try:
+                        if (not is_reparse_or_symlink(pack_cache_dir) and not is_reparse_or_symlink(artifact)
+                                and artifact.is_file()):
+                            common_obs["context_pack_ref"] = str(artifact)
+                    except OSError:
+                        pass
                 common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
         _publish_pack_query_auth(
@@ -6102,12 +6110,15 @@ def _run_claimed_attempt(
             and prefix_caps and prefix_caps.supports_native_prefix_cache
         )
         if not use_resume_delta:
-            if prefix_cache_enabled:
-                renderer = partial(renderer, supports_native_prefix_cache=True)
             if s8a_active:
                 renderer = partial(renderer, evidence_delivery_enabled=True, run_id=run_id,
                     evidence_manifest=getattr(ctx_pack, "delivered_manifest", ()),
                     protected_paths=protected, delivered_manifest_out=delivered)
+            # Estimate initial coverage before adding guidance and the prefix layout's extra separator.
+            # Every guided render uses the actual dispatch layout for trimming and replanning.
+            initial_renderer = renderer
+            if prefix_cache_enabled:
+                renderer = partial(renderer, supports_native_prefix_cache=True)
             full_feedback = effective_feedback
             if brief.session_mode == "resume" and effective_feedback:
                 # Keep leading/trailing whitespace inside the full renderer's upstream block.
@@ -6135,7 +6146,8 @@ def _run_claimed_attempt(
                         feedback=full_feedback, context_pack_markdown=context_pack_markdown, deliveries=deliveries,
                         budget_guidance=budget_guidance, epoch_card=epoch_card_text, active_amendments=active_amendments,
                         intent_revision=current_intent_rev, pack_has_ac_catalog=pack_has_ac_catalog,
-                        max_utf8_bytes=prompt_budget_bytes, prompt_mode=full_mode, renderer=renderer,
+                        max_utf8_bytes=prompt_budget_bytes, prompt_mode=full_mode,
+                        renderer=renderer if budget_guidance else initial_renderer,
                     )
                     return composed_prompt.prompt_text
                 return renderer(
@@ -7580,7 +7592,19 @@ def _run_claimed_attempt(
             )
             cold_audit_failed = _write_context_summary(attempt_dir, summary_payload) is None
         round_events: list[UsageEvent] = []
-        if perf_rollout.usage_v2 or evidence_enabled or prefix_cache_requested:
+        prefix_transport_ok = bool(
+            evidence_round is not None and evidence_round.prefix_cache_enabled and worker_error is None
+            and cli_process_spawned and (not resume_sid or evidence_round.session == resume_sid)
+            and _arena_cli_transport_ok(agent_transport, prompt_text, spec, attempt_dir, stdin_receipt, events)
+        )
+        # Explicit rollout requests need all-turn watermarks. With only implicit defaults,
+        # respect a usage_v2 opt-out unless delivery actually needs an S8-C receipt.
+        record_usage = perf_rollout.usage_v2 or evidence_enabled or prefix_transport_ok or (
+            prefix_cache_requested and (
+                "prefix_cache" in code_idx_cfg.model_fields_set or "evidence_delivery" in perf_rollout.model_fields_set
+            )
+        )
+        if record_usage:
             if acp_result is None:
                 round_events = record_round_usage_v2(
                     ledger, events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id, task_id=task_id,
@@ -7609,11 +7633,6 @@ def _run_claimed_attempt(
                     round_label=f"acp_round:{_spawn_round}",
                 )
         if evidence_round is not None:
-            prefix_transport_ok = (
-                evidence_round.prefix_cache_enabled and worker_error is None and cli_process_spawned
-                and (not resume_sid or evidence_round.session == resume_sid)
-                and _arena_cli_transport_ok(agent_transport, prompt_text, spec, attempt_dir, stdin_receipt, events)
-            )
             confirmed_manifest = evidence_round.close(round_events, transport_ok=prefix_transport_ok)
             if isinstance(evidence_round, _EvidenceRound):
                 summary_payload["confirmed_manifest"] = confirmed_manifest
@@ -8234,7 +8253,7 @@ def _run_claimed_attempt(
                     agent_start=wrapup_start_ts, agent_end=wrap_agent_end, exit_ts=wrap_exit_ts,
                 )
                 _accumulate_round_usage(common_obs, wrapup_usage)
-                if perf_rollout.usage_v2 or evidence_enabled or prefix_cache_requested:
+                if record_usage:
                     if wrap_io is not None:
                         record_round_usage_v2(
                             ledger, wrapup_events, adapter_kind=adapter_kind, adapter=adapter, run_id=run_id,
