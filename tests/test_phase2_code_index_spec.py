@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -15,6 +16,8 @@ from oh_bros.paths import OhBrosPaths, ensure_state_dirs
 from oh_bros.recursion_guard import ALLOW_WORKTREE_HOST_ENV, check_code_query_host_guard
 from oh_bros.storage.code_index import (
     CodeIndexStore,
+    ExtractedRef,
+    L1BlobRecord,
     decode_code_query_token,
     encode_code_query_token,
     find_latest_sealed_snapshot,
@@ -284,3 +287,97 @@ def test_r2_03_hmac_cursor_query_auth_cli_zero_ledger_and_dual_hooks(
             prev_overlay_paths=[],
         )
     assert committed is False and fb.coverage == "partial" and fb.negative_result_authoritative is False
+
+
+def _extract(text: str, path: str = "sample.py") -> L1BlobRecord:
+    raw = text.encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    return index_source.extract_l1_blob(
+        rel_path=path, raw_sha256=digest, rendered_sha256=digest, rendered_text=text,
+        line_table=build_physical_line_table(raw), byte_size=len(raw),
+    )
+
+
+def test_full_ast_imports_and_calls_follow_source_and_alias_order() -> None:
+    text = """\
+from . import *
+if TYPE_CHECKING:
+    from ..pkg import zebra as z, apple, len
+class Worker:
+    import team.member as teammate
+    async def run(self):
+        first(); import pkg.mod as local, other, other as alias; last()
+        try:
+            with manager():
+                from .inner import assist as helper
+                helper(); helper(); self.helper()
+        except Exception:
+            def nested():
+                import nested.deep
+                return wrap(inside())
+finish()
+"""
+    blob = _extract(text)
+    assert blob == _extract(text)
+    assert blob.refs_state == "complete"
+    assert blob.raw_imports == (
+        "from . import *", "from ..pkg import zebra, apple, len", "team.member", "pkg.mod",
+        "other", "other", "from .inner import assist", "nested.deep",
+    )
+    assert blob.refs == (
+        ExtractedRef("zebra", 3, "import"), ExtractedRef("apple", 3, "import"),
+        ExtractedRef("member", 5, "import"), ExtractedRef("first", 7, "call"),
+        ExtractedRef("mod", 7, "import"), ExtractedRef("other", 7, "import"),
+        ExtractedRef("last", 7, "call"), ExtractedRef("manager", 9, "call"),
+        ExtractedRef("assist", 10, "import"), ExtractedRef("helper", 11, "call"),
+        ExtractedRef("helper", 11, "attr"), ExtractedRef("deep", 14, "import"),
+        ExtractedRef("wrap", 15, "call"), ExtractedRef("inside", 15, "call"),
+        ExtractedRef("finish", 16, "call"),
+    )
+    assert [s.qualified_name for s in blob.symbols] == ["Worker", "Worker.run"]
+    assert "async def run" in blob.skeleton_text
+
+
+@pytest.mark.parametrize("path", ["sample.py", "sample.js"])
+def test_ref_bound_counts_only_distinct_eligible_triples(path: str) -> None:
+    text = "step()\n" * 8191 + "late(); late(); print(); len([])\n"
+    exact = _extract(text, path)
+    assert len(exact.refs) == 8192 and exact.refs_state == "complete"
+    assert exact.refs[400] == ExtractedRef("step", 401, "call")
+    assert exact.refs[2805] == ExtractedRef("step", 2806, "call")
+    assert exact.refs[-1] == ExtractedRef("late", 8192, "call")
+
+    tail = "import after\nclass Kept: pass\n" if path.endswith(".py") else "import after\nclass Kept {}\n"
+    overflow = _extract(text + "omitted()\n" + tail, path)
+    assert overflow.refs == exact.refs and overflow.refs_state == "overflow"
+    assert overflow.raw_imports[-1].endswith("after")
+    assert overflow.symbols[-1].name == "Kept" and "Kept" in overflow.skeleton_text
+
+
+def test_python_imports_share_the_call_budget_and_keep_raw_imports() -> None:
+    aliases = ", ".join(f"alias{i}" for i in range(8191))
+    text = f"early()\nfrom . import {aliases}, alias0, len\n"
+    exact = _extract(text)
+    assert exact.refs_state == "complete" and len(exact.refs) == 8192
+    assert exact.refs[0] == ExtractedRef("early", 1, "call")
+    assert exact.refs[-1] == ExtractedRef("alias8190", 2, "import")
+    overflow = _extract(text + "import pkg.extra\nfrom . import tail\n")
+    assert overflow.refs_state == "overflow" and overflow.refs == exact.refs
+    assert overflow.raw_imports[-2:] == ("pkg.extra", "from . import tail")
+
+
+def test_find_references_in_real_cli_and_hook_sources(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    root = tmp_path / "repo"
+    # Index the repository's real callers in isolation from other working tree changes.
+    callers = {"src/oh_bros/cli.py", "src/oh_bros/hooks_cmd.py"}
+    for rel in callers:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((Path(__file__).parents[1] / rel).read_bytes())
+    with patch.object(perforce, "detect_p4_workspace", return_value=None):
+        result = index_source.sync_code_index(root, paths=paths)
+    assert result.committed and result.coverage == "complete"
+    refs = query_sealed_snapshot(paths, root, {"op": "find_references", "symbol": "check_code_query_host_guard"})
+    for kind in ("call", "import"):
+        assert {r["rel_path"] for r in refs["items"] if r["ref_kind"] == kind} == callers

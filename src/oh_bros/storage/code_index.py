@@ -28,9 +28,18 @@ from typing import Any
 
 from oh_bros.paths import OhBrosPaths, ensure_cache_dir, ensure_state_dirs
 
-INDEX_SCHEMA_VERSION = 1
-PARSER_VERSION = "v1"
+INDEX_SCHEMA_VERSION = 2
+PARSER_VERSION = "v2"
 RESOLVER_VERSION = "v1"
+STOP_REF_NAMES = frozenset(
+    {
+        "if", "for", "while", "return", "print", "len", "str", "int", "float", "bool", "dict",
+        "list", "set", "tuple", "range", "isinstance", "issubclass", "getattr", "setattr",
+        "hasattr", "super", "type", "object", "sorted", "enumerate", "zip", "any", "all",
+        "min", "max", "sum", "open", "repr", "next", "iter", "map", "filter", "Exception",
+        "ValueError", "TypeError", "KeyError", "RuntimeError", "OSError", "AssertionError",
+    }
+)
 DEFAULT_CURSOR_TTL_S = 1800
 DEFAULT_QUERY_AUTH_TTL_S = 3600
 MAX_QUERY_LIMIT = 200
@@ -408,6 +417,7 @@ class L1BlobRecord:
     symbols: tuple[ExtractedSymbol, ...] = ()
     raw_imports: tuple[str, ...] = ()
     refs: tuple[ExtractedRef, ...] = ()
+    refs_state: str = "complete"
 
 
 @dataclass(frozen=True)
@@ -433,6 +443,13 @@ class IndexGenerationMeta:
     prev_overlay_paths: list[str] = field(default_factory=list)
     latest_snapshot_path: str = ""
     updated_at: str = ""
+    schema_version: int = INDEX_SCHEMA_VERSION
+    parser_version: str = PARSER_VERSION
+    source_coverage: str = "complete"
+
+    @property
+    def is_current(self) -> bool:
+        return self.schema_version == INDEX_SCHEMA_VERSION and self.parser_version == PARSER_VERSION
 
 
 # ── Non-blocking single-writer lock & SQLite WAL + sealed immutable snapshot store ──
@@ -499,7 +516,9 @@ def _try_writer_lock(index_dir: Path) -> Iterator[bool]:
                 pass
 
 
-_SCHEMA_SQL = """
+_REFS_STATES = ("complete", "overflow", "fallback", "fallback_overflow")
+_REFS_STATE_COLUMN = f"refs_state TEXT CHECK(refs_state IN {_REFS_STATES})"
+_SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -516,7 +535,8 @@ CREATE TABLE IF NOT EXISTS l1_blobs (
     skeleton_text TEXT NOT NULL,
     symbols_json TEXT NOT NULL,
     raw_imports_json TEXT NOT NULL,
-    refs_json TEXT
+    refs_json TEXT,
+    {_REFS_STATE_COLUMN}
 );
 CREATE TABLE IF NOT EXISTS l2_files (
     tree_key TEXT NOT NULL,
@@ -563,12 +583,17 @@ CREATE INDEX IF NOT EXISTS idx_l2_refs_path ON l2_refs (tree_key, rel_path);
 """
 
 
-def _has_refs_column(conn: sqlite3.Connection) -> bool:
-    return any(row[1] == "refs_json" for row in conn.execute("PRAGMA table_info(l1_blobs)"))
+def _l1_columns(conn: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in conn.execute("PRAGMA table_info(l1_blobs)")}
 
 
 class IndexReadError(RuntimeError):
     """A sync cannot safely determine the state of an existing index."""
+
+
+def _check_schema_version(version: str) -> None:
+    if version not in ("1", str(INDEX_SCHEMA_VERSION)):
+        raise IndexReadError("unsupported index schema_version")
 
 
 def _is_valid_refs_json(raw: Any) -> bool:
@@ -600,6 +625,16 @@ def make_l1_key(
     ).hexdigest()[:32]
 
 
+def _valid_ref_cache_row(row: sqlite3.Row) -> bool:
+    return (
+        row["parser_version"] == PARSER_VERSION
+        and row["decoding_policy"] == "utf-8-strict-lf"
+        and row["refs_state"] in _REFS_STATES
+        and row["l1_key"] == make_l1_key(row["raw_sha256"], row["language"])
+        and _is_valid_refs_json(row["refs_json"])
+    )
+
+
 class CodeIndexStore:
     """Host-owned independent SQLite WAL store + sealed immutable snapshot publisher."""
 
@@ -612,14 +647,27 @@ class CodeIndexStore:
 
     def _connect_rw(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=2.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.executescript(_SCHEMA_SQL)
-        if not _has_refs_column(conn):
-            conn.execute("ALTER TABLE l1_blobs ADD COLUMN refs_json TEXT")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            # Check before even changing journal mode. Publish the new version keys
+            # only in the transaction that replaces the old active tree.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+                version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if version:
+                    _check_schema_version(version[0])
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.executescript(_SCHEMA_SQL)
+            columns = _l1_columns(conn)
+            if "refs_json" not in columns:
+                conn.execute("ALTER TABLE l1_blobs ADD COLUMN refs_json TEXT")
+            if "refs_state" not in columns:
+                conn.execute(f"ALTER TABLE l1_blobs ADD COLUMN {_REFS_STATE_COLUMN}")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _check_db_for_read(self) -> bool:
         try:
@@ -671,16 +719,16 @@ class CodeIndexStore:
             return False
 
     def get_l1_blob(self, l1_key: str) -> L1BlobRecord | None:
-        """Read only complete, strict-decoded blobs. Old or malformed entries are cache misses."""
+        """Reuse current strict-decoded blobs, preserving any known extraction limits."""
         if not self.db_path.is_file() or _is_link(self.db_path):
             return None
         try:
             with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
-                if not _has_refs_column(conn):
+                if not {"refs_json", "refs_state"} <= _l1_columns(conn):
                     return None
                 conn.row_factory = sqlite3.Row
                 row = conn.execute("SELECT * FROM l1_blobs WHERE l1_key = ?", (l1_key,)).fetchone()
-            if row is None or row["decoding_policy"] != "utf-8-strict-lf" or not _is_valid_refs_json(row["refs_json"]):
+            if row is None or not _valid_ref_cache_row(row):
                 return None
             symbols, imports, refs = (json.loads(row[k]) for k in ("symbols_json", "raw_imports_json", "refs_json"))
             if not isinstance(symbols, list) or not isinstance(imports, list):
@@ -692,7 +740,7 @@ class CodeIndexStore:
                 parser_version=row["parser_version"], decoding_policy=row["decoding_policy"],
                 rendered_sha256=row["rendered_sha256"], line_count=row["line_count"], byte_size=row["byte_size"],
                 skeleton_text=row["skeleton_text"], symbols=tuple(ExtractedSymbol(**s) for s in symbols),
-                raw_imports=tuple(imports), refs=tuple(ExtractedRef(*ref) for ref in refs),
+                raw_imports=tuple(imports), refs=tuple(ExtractedRef(*ref) for ref in refs), refs_state=row["refs_state"],
             )
         except (sqlite3.Error, OSError, ValueError, TypeError, IndexError, RecursionError):
             return None
@@ -703,17 +751,21 @@ class CodeIndexStore:
             return set()
         try:
             with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)) as conn:
-                if not _has_refs_column(conn):
+                if not {"refs_json", "refs_state"} <= _l1_columns(conn):
                     sql = "SELECT f.rel_path FROM l2_files f WHERE f.tree_key = ?"
                     return {str(row[0]) for row in conn.execute(sql, (tree_key,))}
+                conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    """SELECT f.rel_path, b.l1_key, b.decoding_policy, b.refs_json
+                    """SELECT f.rel_path, f.coverage, f.raw_sha256 AS file_sha256,
+                              b.l1_key, b.raw_sha256, b.language, b.parser_version,
+                              b.decoding_policy, b.refs_json, b.refs_state
                        FROM l2_files f LEFT JOIN l1_blobs b ON b.l1_key = f.l1_key WHERE f.tree_key = ?""",
                     (tree_key,),
                 )
                 return {
-                    str(rel) for rel, key, policy, refs in rows
-                    if key is None or policy != "utf-8-strict-lf" or not _is_valid_refs_json(refs)
+                    str(row["rel_path"]) for row in rows
+                    if not _valid_ref_cache_row(row) or row["file_sha256"] != row["raw_sha256"]
+                    or row["coverage"] != ("complete" if row["refs_state"] == "complete" else "partial")
                 }
         except (sqlite3.Error, OSError) as exc:
             raise IndexReadError(str(exc)) from exc
@@ -729,6 +781,7 @@ class CodeIndexStore:
         prev_dirty_paths: Sequence[str],
         prev_overlay_paths: Sequence[str],
         coverage: str = "complete",
+        source_coverage: str | None = None,
         negative_result_authoritative: bool = True,
         reset_tree: bool = False,
         expected_base_generation: int | None = None,
@@ -738,6 +791,9 @@ class CodeIndexStore:
         Returns `(committed, meta)`. On lock contention or DB corruption, returns `(False, fallback_meta)`
         with `coverage="partial", negative_result_authoritative=False`.
         """
+        # Retain the original coverage keyword for callers reporting acquisition status.
+        if source_coverage is None:
+            source_coverage = coverage
         with _try_writer_lock(self.index_dir) as acquired:
             if not acquired:
                 fallback = self.read_meta()
@@ -754,8 +810,12 @@ class CodeIndexStore:
                 with closing(self._connect_rw()) as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     kv = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-                    cur_meta = _meta_from_kv(kv)
-                    if expected_base_generation is not None and cur_meta.generation != expected_base_generation:
+                    cur_meta = _meta_from_kv(kv, strict=True)
+                    if (
+                        (expected_base_generation is not None and cur_meta.generation != expected_base_generation)
+                        or (not cur_meta.is_current and not reset_tree)
+                        or source_coverage not in ("complete", "partial")
+                    ):
                         conn.rollback()
                         cur_meta.coverage = "partial"
                         cur_meta.negative_result_authoritative = False
@@ -776,11 +836,13 @@ class CodeIndexStore:
                     # 2. Apply L1 (path-independent) and L2 (path-bound) upserts.
                     for item in upserts:
                         blob = item.l1
+                        if blob.refs_state not in _REFS_STATES or blob.parser_version != PARSER_VERSION:
+                            raise IndexReadError("invalid L1 reference metadata")
                         conn.execute(
                             """INSERT OR REPLACE INTO l1_blobs
                                (l1_key, raw_sha256, language, parser_version, decoding_policy, rendered_sha256,
-                                line_count, byte_size, skeleton_text, symbols_json, raw_imports_json, refs_json)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                line_count, byte_size, skeleton_text, symbols_json, raw_imports_json, refs_json, refs_state)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (
                                 blob.l1_key,
                                 blob.raw_sha256,
@@ -814,6 +876,7 @@ class CodeIndexStore:
                                     [[r.target_name, r.line, r.ref_kind] for r in blob.refs],
                                     ensure_ascii=False, separators=(",", ":"),
                                 ),
+                                blob.refs_state,
                             ),
                         )
                         conn.execute(
@@ -833,7 +896,7 @@ class CodeIndexStore:
                                 RESOLVER_VERSION,
                                 item.mtime_ns,
                                 item.file_size,
-                                item.coverage,
+                                "complete" if blob.refs_state == "complete" else "partial",
                             ),
                         )
                         conn.execute(
@@ -879,6 +942,13 @@ class CodeIndexStore:
                                 ],
                             )
 
+                    # Include untouched rows, and allow the last repair or deletion
+                    # to restore authority without a full scan.
+                    has_incomplete_file = conn.execute(
+                        "SELECT EXISTS(SELECT 1 FROM l2_files WHERE tree_key = ? AND coverage != 'complete')",
+                        (tree_key,),
+                    ).fetchone()[0]
+                    complete = source_coverage == "complete" and not has_incomplete_file
                     updated_at = _utc_now_iso()
                     snap_digest = hashlib.sha256(
                         f"{tree_key}:{next_gen}:{head_commit}:{updated_at}".encode("utf-8")
@@ -886,12 +956,14 @@ class CodeIndexStore:
                     snap_path = self.snapshots_dir / f"gen-{next_gen:06d}-{snap_digest}.sqlite"
                     new_kv = {
                         "schema_version": str(INDEX_SCHEMA_VERSION),
+                        "parser_version": PARSER_VERSION,
                         "generation": str(next_gen),
                         "tree_key": tree_key,
                         "head_commit": head_commit,
                         "source_kind": source_kind,
-                        "coverage": coverage,
-                        "negative_result_authoritative": "1" if (negative_result_authoritative and coverage == "complete") else "0",
+                        "source_coverage": source_coverage,
+                        "coverage": "complete" if complete else "partial",
+                        "negative_result_authoritative": "1" if negative_result_authoritative and complete else "0",
                         "prev_dirty_paths_json": json.dumps(sorted(set(prev_dirty_paths)), ensure_ascii=False),
                         "prev_overlay_paths_json": json.dumps(sorted(set(prev_overlay_paths)), ensure_ascii=False),
                         "latest_snapshot_path": str(snap_path),
@@ -906,7 +978,7 @@ class CodeIndexStore:
                     self._publish_sealed_snapshot(conn, snap_path)
                     self._prune_old_snapshots(keep_path=snap_path)
                     return True, _meta_from_kv(new_kv)
-            except (sqlite3.Error, OSError, OverflowError):
+            except (sqlite3.Error, OSError, OverflowError, IndexReadError):
                 fallback = self.read_meta()
                 fallback.coverage = "partial"
                 fallback.negative_result_authoritative = False
@@ -948,6 +1020,9 @@ class CodeIndexStore:
 
 
 def _meta_from_kv(kv: Mapping[str, str], *, strict: bool = False) -> IndexGenerationMeta:
+    if not kv:
+        return IndexGenerationMeta()
+
     def _load_list(key: str) -> list[str]:
         raw = kv.get(key, "[]")
         try:
@@ -961,27 +1036,38 @@ def _meta_from_kv(kv: Mapping[str, str], *, strict: bool = False) -> IndexGenera
             return []
 
     try:
-        gen = int(kv["generation"]) if kv else 0
+        gen = int(kv["generation"])
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         if strict:
             raise IndexReadError("invalid generation") from exc
         gen = 0
-    if strict and kv and (gen < 0 or kv.get("coverage") not in ("complete", "partial")):
-        raise IndexReadError("invalid generation or coverage")
-    coverage = str(kv.get("coverage") or "partial")
-    neg_auth = kv.get("negative_result_authoritative") == "1" and coverage == "complete"
-    return IndexGenerationMeta(
+    schema = kv.get("schema_version", "1")
+    source_coverage = kv.get("source_coverage", "partial")
+    if strict:
+        _check_schema_version(schema)
+        if gen < 0 or kv.get("coverage") not in ("complete", "partial") or source_coverage not in ("complete", "partial"):
+            raise IndexReadError("invalid generation or coverage")
+    try:
+        schema_version = int(schema)
+    except (ValueError, TypeError, OverflowError):
+        schema_version = 0
+    meta = IndexGenerationMeta(
+        schema_version=schema_version,
+        parser_version=kv.get("parser_version", ""),
+        source_coverage=source_coverage,
         generation=gen,
         tree_key=str(kv.get("tree_key") or ""),
         head_commit=str(kv.get("head_commit") or ""),
         source_kind=str(kv.get("source_kind") or "local"),
-        coverage=coverage,
-        negative_result_authoritative=neg_auth,
         prev_dirty_paths=_load_list("prev_dirty_paths_json"),
         prev_overlay_paths=_load_list("prev_overlay_paths_json"),
         latest_snapshot_path=str(kv.get("latest_snapshot_path") or ""),
         updated_at=str(kv.get("updated_at") or ""),
     )
+    if meta.is_current and source_coverage == "complete" and kv.get("coverage") == "complete":
+        meta.coverage = "complete"
+        meta.negative_result_authoritative = kv.get("negative_result_authoritative") == "1"
+    return meta
 
 
 def find_latest_sealed_snapshot(paths: OhBrosPaths, project_root: Path) -> Path | None:
@@ -1007,10 +1093,33 @@ def _open_sealed_immutable(snapshot_path: Path) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
-def _snapshot_meta(conn: sqlite3.Connection) -> IndexGenerationMeta:
-    meta = _meta_from_kv(dict(conn.execute("SELECT key, value FROM meta")))
+def _snapshot_meta(conn: sqlite3.Connection, *, require_current: bool = False) -> IndexGenerationMeta:
+    kv = dict(conn.execute("SELECT key, value FROM meta"))
+    meta = _meta_from_kv(kv)
     if not meta.tree_key or meta.generation < 1:
         raise ValueError("invalid_snapshot_meta")
+    if require_current:
+        if (
+            not meta.is_current
+            or kv.get("source_coverage") not in ("complete", "partial")
+            or kv.get("coverage") not in ("complete", "partial")
+            or kv.get("negative_result_authoritative") not in ("0", "1")
+        ):
+            raise ValueError("incompatible_index_snapshot")
+        # Resolve every column used by the query surface without reading any rows.
+        conn.execute(
+            """SELECT l1_key, language, parser_version, line_count, byte_size, skeleton_text,
+                      symbols_json, raw_imports_json, refs_json, refs_state FROM l1_blobs LIMIT 0"""
+        )
+        conn.execute(
+            """SELECT tree_key, rel_path, module_name, raw_sha256, rendered_sha256, l1_key,
+                      file_size, coverage FROM l2_files LIMIT 0"""
+        )
+        conn.execute(
+            """SELECT tree_key, rel_path, symbol_id, name, qualified_name, kind, signature,
+                      start_line, end_line, start_byte, end_byte FROM l2_symbols LIMIT 0"""
+        )
+        conn.execute("SELECT tree_key, target_name, rel_path, line, ref_kind FROM l2_refs LIMIT 0")
     return meta
 
 
@@ -1021,11 +1130,10 @@ def is_valid_sealed_snapshot(
     """Validate the seal and optional generation, tree and cache requirements without writing."""
     try:
         with _open_sealed_immutable(snap_path) as conn:
-            meta = _snapshot_meta(conn)
+            meta = _snapshot_meta(conn, require_current=require_refs_json)
             return (
                 (expected_tree_key is None or meta.tree_key == expected_tree_key)
                 and (expected_generation is None or meta.generation == expected_generation)
-                and (not require_refs_json or _has_refs_column(conn))
             )
     except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
         return False
@@ -1046,7 +1154,7 @@ def open_pinned_sealed_snapshot(
             # Only retry opening/reading metadata. Exceptions from the caller must propagate.
             try:
                 conn = stack.enter_context(_open_sealed_immutable(snap))
-                meta = _snapshot_meta(conn)
+                meta = _snapshot_meta(conn, require_current=True)
             except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
                 continue
             if expected_tree_key and meta.tree_key != expected_tree_key:
@@ -1054,6 +1162,16 @@ def open_pinned_sealed_snapshot(
             yield conn, meta, snap
             return
     yield None
+
+
+def _unavailable_query() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "code_index_unavailable",
+        "coverage": "partial",
+        "negative_result_authoritative": False,
+        "items": [],
+    }
 
 
 def query_sealed_snapshot(
@@ -1068,13 +1186,7 @@ def query_sealed_snapshot(
     """Execute a read-only query against the latest sealed immutable snapshot."""
     with open_pinned_sealed_snapshot(paths, project_root) as pinned:
         if pinned is None:
-            return {
-                "ok": False,
-                "error": "code_index_unavailable",
-                "coverage": "partial",
-                "negative_result_authoritative": False,
-                "items": [],
-            }
+            return _unavailable_query()
         conn, meta, snap_path = pinned
         if expected_tree_key and meta.tree_key != expected_tree_key:
             return {
@@ -1091,6 +1203,11 @@ def query_pinned_connection(
     query: Mapping[str, Any], *, cursor_token: str | None = None, policy_digest: str = "",
 ) -> dict[str, Any]:
     """Query a caller-owned pinned snapshot, leaving its connection open."""
+    try:
+        if not meta.is_current or _snapshot_meta(conn, require_current=True) != meta:
+            return _unavailable_query()
+    except (sqlite3.Error, ValueError, TypeError, RecursionError):
+        return _unavailable_query()
     op = str(query.get("op") or "").strip()
     if op not in _VALID_QUERY_OPS:
         return {"ok": False, "error": f"unsupported_code_query_op:{op}", "items": []}
@@ -1098,6 +1215,19 @@ def query_pinned_connection(
     raw_limit = query.get("limit", 50)
     limit = max(1, min(int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 50, MAX_QUERY_LIMIT))
     q_digest = _query_digest(query)
+    envelope = {
+        "ok": True,
+        "op": op,
+        "generation": meta.generation,
+        "tree_key": meta.tree_key,
+        "head_commit": meta.head_commit,
+        "source_kind": meta.source_kind,
+        "schema_version": meta.schema_version,
+        "parser_version": meta.parser_version,
+        "source_coverage": meta.source_coverage,
+        "coverage": meta.coverage,
+        "negative_result_authoritative": meta.negative_result_authoritative,
+    }
 
     with closing(conn.cursor()) as cursor:
         cursor.row_factory = sqlite3.Row
@@ -1126,22 +1256,19 @@ def query_pinned_connection(
         has_more = False
 
         if op == "index_stats":
-            file_count = int(cursor.execute("SELECT COUNT(*) FROM l2_files WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
+            file_count, incomplete_files = cursor.execute(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE coverage != 'complete') FROM l2_files WHERE tree_key = ?",
+                (meta.tree_key,),
+            ).fetchone()
             sym_count = int(cursor.execute("SELECT COUNT(*) FROM l2_symbols WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
             ref_count = int(cursor.execute("SELECT COUNT(*) FROM l2_refs WHERE tree_key = ?", (meta.tree_key,)).fetchone()[0])
             l1_count = int(cursor.execute("SELECT COUNT(*) FROM l1_blobs").fetchone()[0])
             return {
-                "ok": True,
-                "op": op,
-                "generation": meta.generation,
-                "tree_key": meta.tree_key,
-                "head_commit": meta.head_commit,
-                "source_kind": meta.source_kind,
-                "coverage": meta.coverage,
-                "negative_result_authoritative": meta.negative_result_authoritative,
+                **envelope,
                 "snapshot": snap_path.name,
                 "stats": {
                     "files": file_count,
+                    "incomplete_files": incomplete_files,
                     "symbols": sym_count,
                     "refs": ref_count,
                     "l1_blobs": l1_count,
@@ -1193,6 +1320,8 @@ def query_pinned_connection(
 
         elif op == "find_references":
             symbol = str(query.get("symbol") or query.get("name") or "").strip()
+            if symbol in STOP_REF_NAMES:
+                envelope["negative_result_authoritative"] = False
             path_prefix = str(query.get("path_prefix") or "").strip()
             where = ["tree_key = ?"]
             params = [meta.tree_key]
@@ -1242,7 +1371,7 @@ def query_pinned_connection(
                 params.append(str(after_key[0]))
             rows = cursor.execute(
                 f"""SELECT f.rel_path, f.module_name, f.raw_sha256, f.rendered_sha256, f.coverage,
-                           b.language, b.line_count, b.byte_size, b.skeleton_text, b.symbols_json, b.raw_imports_json
+                           b.language, b.line_count, b.byte_size, b.refs_state, b.skeleton_text, b.symbols_json, b.raw_imports_json
                     FROM l2_files f
                     JOIN l1_blobs b ON b.l1_key = f.l1_key
                     WHERE {' AND '.join(where)}
@@ -1263,6 +1392,7 @@ def query_pinned_connection(
                         "raw_sha256": r["raw_sha256"],
                         "rendered_sha256": r["rendered_sha256"],
                         "coverage": r["coverage"],
+                        "refs_state": r["refs_state"],
                         "skeleton_text": r["skeleton_text"],
                         "symbols": json.loads(r["symbols_json"]),
                         "raw_imports": json.loads(r["raw_imports_json"]),
@@ -1308,13 +1438,7 @@ def query_pinned_connection(
             )
 
         return {
-            "ok": True,
-            "op": op,
-            "generation": meta.generation,
-            "tree_key": meta.tree_key,
-            "head_commit": meta.head_commit,
-            "coverage": meta.coverage,
-            "negative_result_authoritative": meta.negative_result_authoritative,
+            **envelope,
             "items": items,
             "has_more": has_more,
             "next_cursor": next_cursor,
@@ -1346,6 +1470,7 @@ __all__ = [
     "L2FileUpsert",
     "PARSER_VERSION",
     "RESOLVER_VERSION",
+    "STOP_REF_NAMES",
     "decode_code_query_token",
     "encode_code_query_token",
     "encode_signed_cursor",

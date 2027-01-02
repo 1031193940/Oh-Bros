@@ -89,7 +89,7 @@ def _prefix_rows(lab):
 @pytest.mark.parametrize("prefix", [None, True, False, "invalid"])
 @pytest.mark.parametrize("evidence", [False, True])
 @pytest.mark.parametrize("access", ["read_only", "write"])
-@pytest.mark.parametrize("role", ["explore", "implement", "verify_review"])
+@pytest.mark.parametrize("role", ["explore", "implement", "verify_review", "verify_ui"])
 def test_prefix_config_matrix(lab, worker, transport, prefix, evidence, access, role):
     _configure(lab, evidence=evidence, prefix=prefix, context="off")
     tid = phase1.task(lab, "matrix", role=role, access=access, files=["core.py"],
@@ -100,9 +100,10 @@ def test_prefix_config_matrix(lab, worker, transport, prefix, evidence, access, 
     assert transport, result.observed.failure_detail
     (_, spec, before), = transport
     (_, prompt, attempt), = worker.turns
-    active = evidence and access == "write" and role != "verify_review"
-    requested = active if prefix is None else prefix is True
-    enabled = requested and role != "verify_review"
+    eligible = role not in ("verify_review", "verify_ui")
+    active = evidence and access == "write" and eligible
+    requested = evidence if prefix is None else prefix is True
+    enabled = requested and eligible
     assert (prompt.index("Required Final Response") < prompt.index("Assignment:")) is enabled
     assert ("oh-bros evidence" in prompt) is active
     assert create.call_count == int(active)
@@ -123,6 +124,29 @@ def test_prefix_config_matrix(lab, worker, transport, prefix, evidence, access, 
         assert receipt["transport_confirmed"] and receipt["delivered_mode"] == "cache_hit"
         assert receipt["source_digest"] == runner._static_prompt_prefix(prompt)[1]
         assert receipt["usage_event_id"] == usage[0]["id"]
+
+
+@pytest.mark.parametrize("prefs,v5,prefix", [
+    (None, True, True),
+    ("code_indexing: {prefix_cache: false}", True, False),
+    ("code_indexing: {code_index: false, context_pack_v5: false}", False, True),
+    ("code_indexing: null", False, False),
+    ("code_indexing: {micro_coalescing: true, prefix_cache: true}", False, False),
+])
+def test_read_only_default_prefix_and_invalid_preference_fallback(lab, worker, transport, prefs, v5, prefix):
+    if prefs is not None:
+        phase1.put(lab.paths.config_dir, "preferences.yaml", "perf_rollout: {evidence_delivery: true}\n" + prefs)
+    else:
+        assert not (lab.paths.config_dir / "preferences.yaml").exists()
+    tid = phase1.task(lab, "defaults", role="design", files=["core.py"])
+    _script(worker, "defaults", _usage())
+    with patch.object(runner, "build_context_pack", wraps=runner.build_context_pack) as build:
+        result = runner.execute_task(tid, paths=lab.paths)
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert build.call_args.kwargs["pack_version"] == ("v5" if v5 else "v4")
+    assert build.call_args.kwargs["code_index_enabled"] is v5
+    assert bool(_prefix_rows(lab)) is prefix
+    assert ROUND_ENV not in transport[0][1].env
 
 
 @pytest.mark.parametrize("evidence", [False, True])
@@ -420,12 +444,24 @@ def test_host_pack_publishes_on_sync_and_cache_hit(lab, worker, indexed):
             code_index.publish_query_auth(lab.paths, indexed, run_id="phase1", project_root=lab.repo, tree_key="stale")
 
 
-@pytest.mark.parametrize("grant", ["absent", "short", "wrong_policy", "corrupt", "fresh", "partial_snapshot"])
+def test_cache_write_failure_delivers_without_artifact_ref(lab, worker, indexed):
+    tid = phase1.task(lab, "no-disk", role="explore", files=["core.py"])
+    with patch("oh_bros.workspace.context_pack.write_text_atomic", side_effect=OSError("full")) as write:
+        result = runner.execute_task(tid, paths=lab.paths)
+    assert write.called and result.state.value == "succeeded", result.observed.failure_detail
+    assert "def core" in worker.turns[0][1]
+    assert not result.observed.context_pack_cache_hit and result.observed.context_pack_ref is None
+
+
+@pytest.mark.parametrize("grant", ["absent", "short", "wrong_policy", "corrupt", "fresh", "partial_snapshot", "partial_refs"])
 def test_delta_renews_only_from_complete_host_snapshot(lab, worker, indexed, grant):
+    if grant == "partial_refs":
+        phase1.put(lab.repo, "broken.py", "def missing(\n")
     sync = index_source.sync_code_index(
         lab.repo, paths=lab.paths, network_policy="offline" if grant == "partial_snapshot" else "auto",
     )
-    assert sync.committed and (sync.coverage == "partial") is (grant == "partial_snapshot")
+    assert sync.committed and (sync.source_coverage == "partial") is (grant == "partial_snapshot")
+    assert (sync.coverage == "partial") is (grant in {"partial_snapshot", "partial_refs"})
     if grant in {"short", "wrong_policy", "fresh"}:
         code_index.publish_query_auth(
             lab.paths, indexed, run_id="phase1", project_root=lab.repo, tree_key=sync.tree_key,

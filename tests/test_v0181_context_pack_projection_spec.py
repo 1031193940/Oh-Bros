@@ -1,5 +1,6 @@
 """Slice 2 regressions for V5 projection, physical evidence and immutable worktree overlays."""
 
+import ast
 import hashlib
 import os
 import sqlite3
@@ -370,16 +371,85 @@ def test_rollout_key_preview_and_utf8_tail_validation(tmp_path):
 def test_cache_inputs_and_optional_baseline(tmp_path):
     (tmp_path / "a.txt").write_bytes("雪\n".encode())
     brief = TaskBrief(goal="inspect", files=["a.txt"])
-    pack = build(tmp_path, brief)
+    cache = tmp_path / "packs"
+    pack = build(tmp_path, brief, cache_dir=cache)
     size = len(pack.rendered_markdown.encode())
-    for extra in (dict(max_utf8_bytes=size), dict(max_lines_per_file=5), dict(base_commit="new")):
+    for extra in (dict(max_lines_per_file=5), dict(base_commit="new"), dict(allowed_paths=["a.txt"])):
         assert build(tmp_path, brief, **extra).pack_id != pack.pack_id
-    for field, value in (("goal", "edit"), ("background", "notes"), ("access", "write"), ("role", "design")):
+    for field, value in (("access", "write"), ("network_policy", "offline"), ("write_scope", ["a.txt"])):
         assert build(tmp_path, brief.model_copy(update={field: value})).pack_id != pack.pack_id
-    fit = build(tmp_path, brief, max_utf8_bytes=size, baseline_map={"unit": {"passed": False}})
+    changed = brief.model_copy(update={"goal": "edit", "background": "notes", "role": "design"})
+    shared = build(tmp_path, changed, max_utf8_bytes=size, cache_dir=cache)
+    assert shared.cache_hit and shared.pack_id == pack.pack_id
+    short = build(tmp_path, brief, max_utf8_bytes=size - 1, cache_dir=cache)
+    assert short.truncated and not short.cache_hit and not short.rendered_markdown and not short.delivered_manifest
+    assert build(tmp_path, brief, max_utf8_bytes=size - 1, cache_dir=cache).cache_hit
+    for field, value in (("goal", "edit"), ("background", "notes"), ("role", "design")):
+        other = build(tmp_path, brief.model_copy(update={field: value}), max_utf8_bytes=size - 1)
+        assert other.pack_id != short.pack_id
+    baseline = {"unit": {"passed": False}}
+    complete = build(tmp_path, brief, baseline_map=baseline, cache_dir=cache)
+    fit = build(tmp_path, brief, max_utf8_bytes=size, baseline_map=baseline, cache_dir=cache)
     assert not fit.truncated and fit.rendered_markdown == pack.rendered_markdown
-    short = build(tmp_path, brief, max_utf8_bytes=size - 1)
-    assert short.truncated and not short.rendered_markdown and not short.delivered_manifest
+    assert fit.pack_id != complete.pack_id and not fit.cache_hit
+    assert fit.delivered_manifest[0].ref == f"{fit.pack_id}:a.txt"
+    assert build(tmp_path, changed, baseline_map=baseline, cache_dir=cache).pack_id == complete.pack_id
+
+
+@pytest.mark.parametrize("roles", [("verify_review", "explore"), ("explore", "verify_review")])
+def test_full_cache_shared_after_exhaustive_empty_search(tmp_path, paths, roles):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_bytes(b"def first(): pass\ndef second(): pass\n")
+    opts = dict(paths=paths, code_index_enabled=True, cache_dir=paths.cache_dir / "packs")
+    first = build(root, TaskBrief(role=roles[0], goal="second", files=["a.py"]), **opts)
+    other = TaskBrief(role=roles[1], goal="first", background="new", files=["a.py"])
+    size = len(first.rendered_markdown.encode())
+    shared = build(root, other, max_utf8_bytes=size, **opts)
+    assert first.code_index_used and not first.cache_hit and not first.truncated
+    assert first.rendered_markdown.index("function first") < first.rendered_markdown.index("function second")
+    assert shared.cache_hit and shared.pack_id == first.pack_id
+    assert not shared.symbol_callers and not shared.callers_partial
+    smaller = build(root, other, max_utf8_bytes=size - 1, **opts)
+    assert not smaller.cache_hit and smaller.pack_id != first.pack_id and smaller.truncated
+
+
+def test_review_cache_cannot_suppress_explore_callers(tmp_path, paths):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_bytes(b"def target(): pass\n")
+    (root / "b.py").write_bytes(b"target()\n")
+    opts = dict(paths=paths, code_index_enabled=True, cache_dir=paths.cache_dir / "packs")
+    review = TaskBrief(role="verify_review", goal="inspect", files=["a.py"])
+    explore = TaskBrief(role="explore", goal="inspect", files=["a.py"])
+    blind = build(root, review, **opts)
+    pack = build(root, explore, **opts)
+    assert not blind.symbol_callers and not blind.callers_partial
+    assert pack.pack_id != blind.pack_id and not pack.cache_hit
+    assert [r["file"] for r in pack.symbol_callers] == ["b.py"]
+    assert build(root, explore, **opts).cache_hit
+    assert build(root, review, **opts).cache_hit
+    for change in (dict(max_utf8_bytes=20_000), dict(max_utf8_bytes=30_000)):
+        assert build(root, explore, **change, **opts).pack_id != pack.pack_id
+    # Even a correctly named cache entry must respect the caller exclusion.
+    poisoned = pack.model_copy(update={"pack_id": blind.pack_id, "delivered_manifest": blind.delivered_manifest})
+    (opts["cache_dir"] / f"{blind.pack_id}.json").write_text(poisoned.model_dump_json(), encoding="utf-8")
+    restored = build(root, review, **opts)
+    assert not restored.cache_hit and not restored.symbol_callers and "blk:callers" not in restored.model_dump_json()
+
+
+@pytest.mark.parametrize("link", ["directory", "file"])
+def test_v5_cache_reparse_exclusion(tmp_path, monkeypatch, link):
+    (tmp_path / "a.py").write_bytes(b"def target(): pass\n")
+    brief = TaskBrief(goal="inspect", files=["a.py"])
+    cache = tmp_path / "packs"
+    stored = build(tmp_path, brief, cache_dir=cache)
+    unsafe = cache if link == "directory" else cache / f"{stored.pack_id}.json"
+    real = cp.is_reparse_or_symlink
+    monkeypatch.setattr(cp, "is_reparse_or_symlink", lambda path: path == unsafe or real(path))
+    monkeypatch.setattr(cp, "write_text_atomic", lambda *args: pytest.fail("unsafe cache write"))
+    fresh = build(tmp_path, brief, cache_dir=cache)
+    assert not fresh.cache_hit and fresh.rendered_markdown == stored.rendered_markdown
 
 
 def test_local_direct_caller_caps_and_optional_omission(tmp_path, paths):
@@ -394,11 +464,73 @@ def test_local_direct_caller_caps_and_optional_omission(tmp_path, paths):
     opts = dict(project_root=host, paths=paths, code_index_enabled=True)
     pack = build(work, brief, **opts)
     assert pack.code_index_root == str(work.resolve()) and not code_index.repo_index_dir(paths, host).exists()
-    assert len(pack.symbol_callers) == 120 and pack.rendered_markdown.count(" <- ") == 40
-    assert [c["symbol"] for c in pack.symbol_callers[:40]] == ["target_6"] * 20 + ["target_4"] * 20
+    assert len(pack.symbol_callers) == 40 and pack.rendered_markdown.count(" <- ") == 40
+    assert pack.callers_partial and not pack.truncated
+    assert [c["symbol"] for c in pack.symbol_callers] == ["target_6"] * 20 + ["target_4"] * 20
     without = pack.rendered_markdown.partition("\n\n### Indexed 1-Hop References")[0]
     short = build(work, brief, **opts, max_chars=len(without))
     assert short.rendered_markdown == without and not short.truncated
+    assert short.symbol_callers == [] and short.callers_partial
+    assert all(b.id != "blk:callers" for b in short.blocks)
+
+
+@pytest.mark.parametrize("data,options,representation", [
+    (b"", {}, "full"),
+    (b"x\n" * 120, {}, "full"),
+    (b"x\n" * 121, {}, "ranges"),
+    (b"x" * (cp._MAX_FILE_BYTES + 1), {"max_chars": 600000}, "ranges"),
+    (b"\xff", {}, "unavailable"),
+    (b"#" * 400, {"max_chars": 200}, "omitted"),
+    (b"def hello(): pass\n#" + b"x" * 400, {"max_chars": 250}, "outline"),
+])
+def test_v5_delivery_coverage_matrix(tmp_path, data, options, representation):
+    (tmp_path / "a.py").write_bytes(data)
+    brief = TaskBrief(goal="inspect", files=["a.py"])
+    pack = build(tmp_path, brief, **options)
+    assert pack.deliveries[0].representation == representation
+    assert pack.truncated is (representation != "full")
+    assert not pack.mandatory_overflow and not pack.callers_partial
+    assert all(m.ref.startswith(pack.pack_id + ":a.py") for m in pack.delivered_manifest)
+
+
+def test_runner_goal_rejects_header_noise(pytestconfig):
+    rel = "src/oh_bros/runner.py"
+    goal = ("Inspect _publish_pack_query_auth and record_acp_round_usage_v2 in src/oh_bros/runner.py, "
+            "and ACPTransportKey in src/oh_bros/execution/acp_bridge.py.")
+    root = pytestconfig.rootpath
+    pack = build(root, TaskBrief(goal=goal, files=[rel]))
+    names = {"_publish_pack_query_auth", "record_acp_round_usage_v2"}
+    tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+    targets = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {node.name for node in targets} == names
+    required = {n for node in targets for n in range(node.lineno, node.end_lineno + 1)}
+    delivered = {n for m in pack.delivered_manifest for n in range(m.start_line, m.end_line + 1)}
+    assert required <= delivered and len(delivered) <= 120
+
+
+@pytest.mark.parametrize("hint", ["pkg/noise_id.py:42", r"pkg\noise_id.py", "noise_id.py::targetSymbol"])
+def test_fallback_skips_prose_paths_and_prefers_calls(tmp_path, hint):
+    source = ("# Inspect Output Check Verify noise_id\nfrom lib import targetSymbol\n" + "#\n" * 60
+              + "targetSymbol()\n" + "#\n" * 80)
+    (tmp_path / "a.py").write_bytes(source.encode())
+    brief = TaskBrief(goal=f"Inspect Output Check Verify {hint} targetSymbol", files=["a.py"])
+    pack = build(tmp_path, brief, max_lines_per_file=10)
+    assert [(m.start_line, m.end_line) for m in pack.delivered_manifest] == [(63, 72)]
+
+
+@pytest.mark.parametrize("count,partial", [(20, False), (21, True)])
+def test_exact_caller_caps_and_seed_clipping(tmp_path, paths, count, partial):
+    root = tmp_path / "repo"
+    root.mkdir()
+    opts = dict(paths=paths, code_index_enabled=True)
+    brief = TaskBrief(goal="trace target", files=["a.py"])
+    (root / "a.py").write_bytes(b"def target(): pass\n")
+    (root / "calls.py").write_bytes(b"target()\n" * count)
+    pack = build(root, brief, **opts)
+    assert len(pack.symbol_callers) == 20 and pack.callers_partial is partial
+    (root / "a.py").write_bytes("".join(f"def f_{i}(): pass\n" for i in range(count)).encode())
+    clipped = build(root, brief, **opts)
+    assert not clipped.symbol_callers and clipped.callers_partial is partial
 
 
 def test_generic_range_prioritizes_goal_before_earlier_declarations(tmp_path):
@@ -493,6 +625,23 @@ def test_unreadable_worktree_file_masks_cached_outline_and_references(pair, path
     assert [c["file"] for c in second.symbol_callers] == ["old.py"]
 
 
+def test_linked_worktree_donor_survives_syntax_error_partial_refs(pair, paths, monkeypatch):
+    root, work = pair
+    (root / "broken.py").write_bytes(b"def incomplete(\n")
+    sync = index_source.sync_code_index(root, paths=paths)
+    assert sync.source_coverage == "complete" and sync.coverage == "partial"
+    assert not sync.negative_result_authoritative
+    monkeypatch.setattr(index_source, "sync_code_index", lambda *a, **kw: pytest.fail("donor write"))
+    opts = dict(paths=paths, code_index_enabled=True, project_root=root, cache_dir=paths.cache_dir / "packs")
+    brief = TaskBrief(goal="trace api_func", files=["api.py"])
+    first = build(work, brief, **opts)
+    assert first.code_index_used and first.code_index_generation == sync.generation and first.callers_partial
+    assert {row["file"] for row in first.symbol_callers} == {"old.py", "use.py"}
+    assert build(work, brief, **opts).cache_hit
+    review = build(work, TaskBrief(goal="trace", files=["api.py"], role="verify_review"), **opts)
+    assert not review.callers_partial and not review.symbol_callers
+
+
 def test_uncached_partial_donor_and_query_failure(pair, paths, monkeypatch):
     root, work = pair
     brief = TaskBrief(goal="inspect", files=["api.py"])
@@ -503,7 +652,7 @@ def test_uncached_partial_donor_and_query_failure(pair, paths, monkeypatch):
     @contextmanager
     def incomplete(*args):
         with pin(*args) as snapshot:
-            snapshot[1].negative_result_authoritative = False
+            snapshot[1].source_coverage = "partial"
             yield snapshot
 
     with monkeypatch.context() as patch:

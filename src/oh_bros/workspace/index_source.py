@@ -19,7 +19,9 @@ from typing import Any
 
 from oh_bros.paths import OhBrosPaths
 from oh_bros.storage.code_index import (
+    INDEX_SCHEMA_VERSION,
     PARSER_VERSION,
+    STOP_REF_NAMES as _STOP_REF_NAMES,
     CodeIndexStore,
     ExtractedRef,
     ExtractedSymbol,
@@ -45,7 +47,7 @@ _REGULAR_GIT_MODES = frozenset({"100644", "100755"})
 _DEFAULT_MAX_LOCAL_FILES = 4000
 _DEFAULT_MAX_LOCAL_BYTES = 64 * 1024 * 1024
 _DEFAULT_LOCAL_TIMEOUT_S = 8.0
-_MAX_REFS_PER_FILE = 400
+_MAX_REFS_PER_FILE = 8192
 _MAX_SKELETON_LINES = 120
 
 _EXT_LANGUAGE: dict[str, str] = {
@@ -108,15 +110,32 @@ _GENERIC_DEF_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
 
 _IMPORT_LINE_RE = re.compile(r"^\s*(?:import\s+.*|from\s+\S+\s+import\s+.*|use\s+[^;]+;|#include\s+[<\"][^>\"]+[>\"])")
 _CALL_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,63})\s*\(")
-_STOP_REF_NAMES = frozenset(
-    {
-        "if", "for", "while", "return", "print", "len", "str", "int", "float", "bool", "dict",
-        "list", "set", "tuple", "range", "isinstance", "issubclass", "getattr", "setattr",
-        "hasattr", "super", "type", "object", "sorted", "enumerate", "zip", "any", "all",
-        "min", "max", "sum", "open", "repr", "next", "iter", "map", "filter", "Exception",
-        "ValueError", "TypeError", "KeyError", "RuntimeError", "OSError", "AssertionError",
-    }
-)
+
+
+@dataclass
+class _RefAccumulator:
+    """Keep the first distinct triples in source order, detecting actual omissions."""
+
+    entries: dict[ExtractedRef, None] = field(default_factory=dict)
+    overflow: bool = False
+    fallback: bool = False
+
+    def add(self, name: str, line: int, kind: str) -> None:
+        if self.overflow or not name or name == "*" or name in _STOP_REF_NAMES:
+            return
+        ref = ExtractedRef(name, line, kind)
+        if ref in self.entries:
+            return
+        if len(self.entries) == _MAX_REFS_PER_FILE:
+            self.overflow = True
+            return
+        self.entries[ref] = None
+
+    @property
+    def state(self) -> str:
+        if self.fallback:
+            return "fallback_overflow" if self.overflow else "fallback"
+        return "overflow" if self.overflow else "complete"
 
 
 def detect_language(rel_path: str) -> str:
@@ -174,36 +193,20 @@ def _format_py_class_signature(node: ast.ClassDef) -> str:
 def _extract_python_l1(
     rendered_text: str,
     line_table: PhysicalLineTable,
-) -> tuple[list[ExtractedSymbol], list[str], list[ExtractedRef], str]:
+) -> tuple[list[ExtractedSymbol], list[str], _RefAccumulator, str]:
     symbols: list[ExtractedSymbol] = []
     raw_imports: list[str] = []
-    refs: list[ExtractedRef] = []
+    refs = _RefAccumulator()
     skeleton_lines: list[str] = []
 
     try:
         tree = ast.parse(rendered_text)
     except SyntaxError:
-        return _extract_generic_l1(rendered_text, line_table, "python")
+        return _extract_generic_l1(rendered_text, line_table, "python", fallback=True)
 
     def _visit_body(body: list[ast.stmt], class_prefix: str = "") -> None:
         for node in body:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    raw_imports.append(alias.name)
-                    top = alias.name.split(".")[-1]
-                    if top and top not in _STOP_REF_NAMES:
-                        refs.append(ExtractedRef(target_name=top, line=int(getattr(node, "lineno", 1)), ref_kind="import"))
-            elif isinstance(node, ast.ImportFrom):
-                dots = "." * int(node.level or 0)
-                mod = f"{dots}{node.module or ''}"
-                names = [a.name for a in node.names]
-                raw_imports.append(f"from {mod} import {', '.join(names)}")
-                for alias in node.names:
-                    if alias.name != "*" and alias.name not in _STOP_REF_NAMES:
-                        refs.append(
-                            ExtractedRef(target_name=alias.name, line=int(getattr(node, "lineno", 1)), ref_kind="import")
-                        )
-            elif isinstance(node, ast.ClassDef):
+            if isinstance(node, ast.ClassDef):
                 start = int(getattr(node, "lineno", 1))
                 end = int(getattr(node, "end_lineno", start) or start)
                 sb, eb = line_table.byte_span(start, end)
@@ -272,23 +275,24 @@ def _extract_python_l1(
 
     _visit_body(tree.body)
 
-    # Extract call and attribute reference inverted-index entries across the AST.
-    seen_refs: set[tuple[str, int, str]] = {(r.target_name, r.line, r.ref_kind) for r in refs}
-    for node in ast.walk(tree):
-        if len(refs) >= _MAX_REFS_PER_FILE:
-            break
-        if isinstance(node, ast.Call):
-            line = int(getattr(node, "lineno", 1))
-            if isinstance(node.func, ast.Name):
-                name = node.func.id
-                if name not in _STOP_REF_NAMES and (name, line, "call") not in seen_refs:
-                    seen_refs.add((name, line, "call"))
-                    refs.append(ExtractedRef(target_name=name, line=line, ref_kind="call"))
-            elif isinstance(node.func, ast.Attribute):
-                name = node.func.attr
-                if name not in _STOP_REF_NAMES and (name, line, "attr") not in seen_refs:
-                    seen_refs.add((name, line, "attr"))
-                    refs.append(ExtractedRef(target_name=name, line=line, ref_kind="attr"))
+    # ast.walk is breadth-first. Apply the bound in source order across all scopes.
+    rank = {ast.Import: 0, ast.ImportFrom: 1, ast.Call: 2}
+    nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom, ast.Call))]
+    nodes.sort(key=lambda n: (n.lineno, n.col_offset, rank[type(n)]))
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                raw_imports.append(alias.name)
+                refs.add(alias.name.rsplit(".", 1)[-1], node.lineno, "import")
+        elif isinstance(node, ast.ImportFrom):
+            mod = "." * node.level + (node.module or "")
+            raw_imports.append(f"from {mod} import {', '.join(a.name for a in node.names)}")
+            for alias in node.names:
+                refs.add(alias.name, node.lineno, "import")
+        elif isinstance(node.func, ast.Name):
+            refs.add(node.func.id, node.lineno, "call")
+        elif isinstance(node.func, ast.Attribute):
+            refs.add(node.func.attr, node.lineno, "attr")
 
     return symbols, raw_imports, refs, "\n".join(skeleton_lines)
 
@@ -297,13 +301,14 @@ def _extract_generic_l1(
     rendered_text: str,
     line_table: PhysicalLineTable,
     language: str,
-) -> tuple[list[ExtractedSymbol], list[str], list[ExtractedRef], str]:
+    *,
+    fallback: bool = False,
+) -> tuple[list[ExtractedSymbol], list[str], _RefAccumulator, str]:
     symbols: list[ExtractedSymbol] = []
     raw_imports: list[str] = []
-    refs: list[ExtractedRef] = []
+    refs = _RefAccumulator(fallback=fallback)
     skeleton_lines: list[str] = []
     patterns = _GENERIC_DEF_PATTERNS.get(language, ())
-    seen_refs: set[tuple[str, int, str]] = set()
 
     for lineno, line in enumerate(rendered_text.split("\n"), start=1):
         stripped = line.strip()
@@ -335,14 +340,11 @@ def _extract_generic_l1(
                     skeleton_lines.append(f"L{lineno}: {sig}")
                 matched_def = True
                 break
-        if not matched_def and len(refs) < _MAX_REFS_PER_FILE and language not in ("markdown", "json", "yaml", "toml"):
+        if not matched_def and not refs.overflow and language not in ("markdown", "json", "yaml", "toml"):
             for cm in _CALL_IDENT_RE.finditer(line):
-                cname = cm.group(1)
-                if cname not in _STOP_REF_NAMES and (cname, lineno, "call") not in seen_refs:
-                    seen_refs.add((cname, lineno, "call"))
-                    refs.append(ExtractedRef(target_name=cname, line=lineno, ref_kind="call"))
-                    if len(refs) >= _MAX_REFS_PER_FILE:
-                        break
+                refs.add(cm.group(1), lineno, "call")
+                if refs.overflow:
+                    break
 
     return symbols, raw_imports, refs, "\n".join(skeleton_lines)
 
@@ -375,7 +377,8 @@ def extract_l1_blob(
         skeleton_text=skeleton,
         symbols=tuple(symbols),
         raw_imports=tuple(raw_imports),
-        refs=tuple(refs),
+        refs=tuple(refs.entries),
+        refs_state=refs.state,
     )
 
 
@@ -555,7 +558,11 @@ def _bounded_local_scan(
     partial = False
     total_bytes = 0
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def scan_error(exc: OSError) -> None:
+        nonlocal partial
+        partial = True
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=scan_error):
         if time.monotonic() > deadline:
             partial = True
             break
@@ -564,7 +571,11 @@ def _bounded_local_scan(
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
             child = cur_dir / dname
-            if is_reparse_or_symlink(child):
+            try:
+                if is_reparse_or_symlink(child):
+                    continue
+            except OSError:
+                partial = True
                 continue
             rel_d = f"{rel_dir}/{dname}" if rel_dir else dname
             outcome = validate_index_rel_path(rel_d)
@@ -580,8 +591,6 @@ def _bounded_local_scan(
                 partial = True
                 break
             child = cur_dir / fname
-            if is_reparse_or_symlink(child):
-                continue
             rel_f = f"{rel_dir}/{fname}" if rel_dir else fname
             outcome = validate_index_rel_path(rel_f)
             if outcome.isolated_backslash:
@@ -592,8 +601,11 @@ def _bounded_local_scan(
             if Path(outcome.rel_path).suffix.lower() not in _INDEXABLE_SUFFIXES:
                 continue
             try:
+                if is_reparse_or_symlink(child):
+                    continue
                 st = os.lstat(child)
             except OSError:
+                partial = True
                 continue
             if st.st_size > _MAX_FILE_BYTES:
                 partial = True
@@ -622,6 +634,9 @@ class IndexSyncResult:
     unstable_files: int = 0
     snapshot_path: str = ""
     meta: IndexGenerationMeta = field(default_factory=IndexGenerationMeta)
+    source_coverage: str = "partial"
+    parser_version: str = PARSER_VERSION
+    schema_version: int = INDEX_SCHEMA_VERSION
 
 
 def _read_abort_result(source_kind: str, tree_key: str) -> IndexSyncResult:
@@ -661,7 +676,7 @@ def _extract_candidates(
     reused_l1 = 0
     isolated_bs = 0
     unstable = 0
-    oversized_count = 0
+    unreadable_count = 0
     extract_audit: _ExtractAudit = {}
     legacy = legacy_or_missing_refs or set()
     rehash = (force_rehash_paths or set()) | legacy
@@ -690,17 +705,18 @@ def _extract_candidates(
             if rel not in rehash and prev_stamp is not None and prev_stamp[:2] == (st.st_mtime_ns, st.st_size):
                 continue
         except OSError:
+            unreadable_count += 1
             extra_tombstones.append(rel)
             continue
 
-        read_res = read_file_stable_dual_digest(
-            project_root, work_resolved, rel, require_single_link=True, strict_utf8_no_nul=True, report_oversized=True,
-        )
-        if read_res is None:
-            extra_tombstones.append(rel)
-            continue
-        if read_res.oversized:
-            oversized_count += 1
+        try:
+            read_res = read_file_stable_dual_digest(
+                project_root, work_resolved, rel, require_single_link=True, strict_utf8_no_nul=True, report_oversized=True,
+            )
+        except OSError:
+            read_res = None
+        if read_res is None or read_res.oversized:
+            unreadable_count += 1
             extra_tombstones.append(rel)
             continue
         if read_res.unstable_source:
@@ -739,11 +755,11 @@ def _extract_candidates(
                 package_root=pkg_root,
                 mtime_ns=read_res.mtime_ns,
                 file_size=read_res.size,
-                coverage="complete",
+                coverage="complete" if blob.refs_state == "complete" else "partial",
             )
         )
 
-    return upserts, extra_tombstones, reused_l1, isolated_bs, unstable, oversized_count, extract_audit
+    return upserts, extra_tombstones, reused_l1, isolated_bs, unstable, unreadable_count, extract_audit
 
 
 def _git_status(root: Path) -> tuple[set[str], set[str], set[str]] | None:
@@ -798,7 +814,7 @@ def _git_drift(
 
 
 def _snapshot_matches(meta: IndexGenerationMeta) -> bool:
-    return bool(meta.latest_snapshot_path) and is_valid_sealed_snapshot(
+    return meta.is_current and bool(meta.latest_snapshot_path) and is_valid_sealed_snapshot(
         Path(meta.latest_snapshot_path), expected_tree_key=meta.tree_key,
         expected_generation=meta.generation, require_refs_json=True,
     )
@@ -835,7 +851,7 @@ def sync_code_index(
         tree_key = _compute_tree_key(root, "git", head_commit or "unborn")
         same_tree_base = (
             not force_full and not unborn and prev_meta.generation > 0
-            and prev_meta.source_kind == "git" and prev_meta.coverage == "complete"
+            and prev_meta.source_kind == "git" and prev_meta.is_current and prev_meta.source_coverage == "complete"
             and bool(prev_meta.head_commit)
         )
         reset_tree = not same_tree_base or prev_meta.tree_key != tree_key
@@ -885,14 +901,14 @@ def sync_code_index(
                 tombstones.add(rel)
         candidates.update(legacy)
         candidates.difference_update(tombstones)
-        upserts, extra_tombs, reused_l1, isolated_bs, unstable, oversized, audit = _extract_candidates(
+        upserts, extra_tombs, reused_l1, isolated_bs, unstable, unreadable, audit = _extract_candidates(
             root, work_resolved, candidates, existing_stamps, store,
             force_rehash_paths=curr_dirty | cleaned_paths | legacy, legacy_or_missing_refs=legacy,
         )
         tombstones.update(extra_tombs)
         if not reset_tree:
             tombstones.intersection_update(existing_stamps)
-        partial |= bool(isolated_bs or unstable or oversized)
+        partial |= bool(isolated_bs or unstable or unreadable)
         if (upserts or tombstones or reset_tree) and not partial and not unborn:
             drift, changed = _git_drift(root, work_resolved, head_commit, curr_dirty, head_tracked, audit)
             if drift:
@@ -901,7 +917,7 @@ def sync_code_index(
                     continue
                 curr_dirty.update(changed)
                 partial = True
-        coverage = "partial" if partial else "complete"
+        source_coverage = "partial" if partial else "complete"
         if (
             not reset_tree
             and not upserts
@@ -909,7 +925,7 @@ def sync_code_index(
             and prev_meta.generation > 0
             and prev_meta.tree_key == tree_key
             and prev_meta.head_commit == head_commit
-            and prev_meta.coverage == coverage
+            and source_coverage == "complete"
             and sorted(curr_dirty) == prev_meta.prev_dirty_paths
             and not legacy
             and _snapshot_matches(prev_meta)
@@ -920,6 +936,7 @@ def sync_code_index(
                 source_kind="git",
                 tree_key=prev_meta.tree_key,
                 generation=prev_meta.generation,
+                source_coverage=prev_meta.source_coverage,
                 coverage=prev_meta.coverage,
                 negative_result_authoritative=prev_meta.negative_result_authoritative,
                 indexed_files=0,
@@ -938,8 +955,7 @@ def sync_code_index(
             tombstones=sorted(tombstones),
             prev_dirty_paths=sorted(curr_dirty),
             prev_overlay_paths=[],
-            coverage=coverage,
-            negative_result_authoritative=(coverage == "complete"),
+            source_coverage=source_coverage,
             reset_tree=reset_tree,
             expected_base_generation=prev_meta.generation,
         )
@@ -949,6 +965,9 @@ def sync_code_index(
             source_kind="git",
             tree_key=new_meta.tree_key or tree_key,
             generation=new_meta.generation,
+            source_coverage=new_meta.source_coverage,
+            parser_version=new_meta.parser_version,
+            schema_version=new_meta.schema_version,
             coverage=new_meta.coverage,
             negative_result_authoritative=new_meta.negative_result_authoritative,
             indexed_files=len(upserts),
@@ -991,7 +1010,7 @@ def sync_code_index(
         rehash = overlay_paths | reconciled_overlay
 
     tree_key = _compute_tree_key(root, source_kind, client_name)
-    reset_tree = force_full or prev_meta.tree_key != tree_key
+    reset_tree = force_full or not prev_meta.is_current or prev_meta.tree_key != tree_key
     try:
         existing_stamps = {} if reset_tree else store.existing_file_stamps(tree_key, strict=True)
         legacy = set() if reset_tree else store.legacy_or_missing_refs_paths(tree_key)
@@ -999,13 +1018,13 @@ def sync_code_index(
         return _read_abort_result(source_kind, tree_key)
     cand_set.difference_update(tombstones)
     tombstones.update(set(existing_stamps) - cand_set)
-    upserts, extra_tombs, reused_l1, isolated_bs, unstable, oversized, _ = _extract_candidates(
+    upserts, extra_tombs, reused_l1, isolated_bs, unstable, unreadable, _ = _extract_candidates(
         root, work_resolved, cand_set, existing_stamps, store,
         force_rehash_paths=rehash | legacy, legacy_or_missing_refs=legacy,
     )
     tombstones.update(extra_tombs)
-    partial |= offline or bool(isolated_bs or unstable or oversized)
-    coverage = "partial" if partial else "complete"
+    partial |= offline or bool(isolated_bs or unstable or unreadable)
+    source_coverage = "partial" if partial else "complete"
     if (
         source_kind == "local"
         and not reset_tree
@@ -1013,7 +1032,7 @@ def sync_code_index(
         and not tombstones
         and not legacy
         and prev_meta.generation > 0
-        and prev_meta.coverage == coverage
+        and prev_meta.source_coverage == source_coverage == "complete"
         and _snapshot_matches(prev_meta)
     ):
         return IndexSyncResult(
@@ -1022,6 +1041,7 @@ def sync_code_index(
             source_kind="local",
             tree_key=prev_meta.tree_key,
             generation=prev_meta.generation,
+            source_coverage=prev_meta.source_coverage,
             coverage=prev_meta.coverage,
             negative_result_authoritative=prev_meta.negative_result_authoritative,
             indexed_files=0,
@@ -1040,8 +1060,7 @@ def sync_code_index(
         tombstones=sorted(tombstones),
         prev_dirty_paths=[],
         prev_overlay_paths=sorted(overlay_paths),
-        coverage=coverage,
-        negative_result_authoritative=(coverage == "complete"),
+        source_coverage=source_coverage,
         reset_tree=reset_tree,
         expected_base_generation=prev_meta.generation,
     )
@@ -1051,6 +1070,9 @@ def sync_code_index(
         source_kind=source_kind,
         tree_key=new_meta.tree_key or tree_key,
         generation=new_meta.generation,
+        source_coverage=new_meta.source_coverage,
+        parser_version=new_meta.parser_version,
+        schema_version=new_meta.schema_version,
         coverage=new_meta.coverage,
         negative_result_authoritative=new_meta.negative_result_authoritative,
         indexed_files=len(upserts),
