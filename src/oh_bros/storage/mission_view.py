@@ -590,14 +590,24 @@ def _latest_reviews_with_unions(
     *,
     strict_contract: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, frozenset[str]]]:
+    latest, unions, _ = _latest_reviews_with_meta(gate, tasks, strict_contract=strict_contract)
+    return latest, unions
+
+
+def _latest_reviews_with_meta(
+    gate: Mapping[str, Any] | None,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    strict_contract: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, frozenset[str]], dict[str, dict[str, bool]]]:
     if not isinstance(gate, Mapping):
-        return {}, {}
+        return {}, {}, {}
     state_id = gate.get("state_id")
     if not isinstance(state_id, str) or not state_id.strip():
-        return {}, {}
+        return {}, {}, {}
     spec_digest = gate.get("spec_digest")
     if not isinstance(spec_digest, str) or not spec_digest.strip():
-        return {}, {}
+        return {}, {}, {}
     policy_digest = gate.get("review_policy_digest")
     contract_sha = gate.get("contract_sha256")
     if (
@@ -605,14 +615,14 @@ def _latest_reviews_with_unions(
         or not isinstance(contract_sha, str)
         or not contract_sha.strip()
     ):
-        return {}, {}
+        return {}, {}, {}
     raw_authors = gate.get("author_families")
     if isinstance(raw_authors, (str, bytes, bytearray)) or not isinstance(raw_authors, Iterable):
-        return {}, {}
+        return {}, {}, {}
     author_families: set[str] = set()
     for author in raw_authors:
         if not isinstance(author, str):
-            return {}, {}
+            return {}, {}, {}
         author_families.add(author.strip().casefold())
 
     ordered = sorted(
@@ -622,6 +632,8 @@ def _latest_reviews_with_unions(
     )
     latest: dict[str, dict[str, Any]] = {}
     unions: dict[str, frozenset[str]] = {}
+    seen_families: set[str] = set()
+    meta: dict[str, dict[str, bool]] = {}
     for task in ordered:
         if str(task.get("state")) not in _REVIEW_EVIDENCE_STATES:
             continue
@@ -669,7 +681,21 @@ def _latest_reviews_with_unions(
                 continue
         task_fam = normalize_family(task.get("family"))
         extra = observed.get("author_families")
+        valid_extra, _ = validate_reviewer_families(extra)
+        raw_union = valid_extra | ({task_fam, normalize_family(observed.get("family"))} - {""})
+        if raw_union & author_families or task_fam in seen_families:
+            continue
+        verdict = str(observed.get("review_verdict") or "").strip().casefold() or "unknown"
+        if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
+            continue
+        if raw_brief and str(brief_data.get("review_target") or "").startswith("competing_group:"):
+            continue
+        degraded = observed.get("review_independence") == "degraded"
         if strict_contract:
+            if degraded:
+                if task_fam:
+                    seen_families.add(task_fam)
+                continue
             union, reason = reviewer_family_union(
                 task_family=task_fam, observed_family=observed.get("family"), reviewer_families=extra,
             )
@@ -677,17 +703,13 @@ def _latest_reviews_with_unions(
                 continue
         else:
             # Keep malformed legacy rows visible so a newer veto cannot disappear.
-            valid_extra, _ = validate_reviewer_families(extra)
-            union = valid_extra.union({task_fam, normalize_family(observed.get("family"))}) - {""}
-        if union & author_families or task_fam in latest:
-            continue
-        verdict = str(observed.get("review_verdict") or "").strip().casefold() or "unknown"
-        if verdict == "pass" and raw_brief and has_delta_pack(brief_data.get("upstream_refs") or []):
-            continue
+            union = raw_union
+        seen_families.add(task_fam)
+        meta[task_fam] = {
+            "degraded_clean_pass": verdict == "pass" and degraded and observed.get("review_coverage_ok") is not False,
+        }
         coverage_ok = observed.get("review_coverage_ok") is True
         if raw_brief:
-            if str(brief_data.get("review_target") or "").startswith("competing_group:"):
-                continue
             # Older integration projections contain only the gate, without a run row.
             run_row = gate.get("run_row")
             if isinstance(run_row, Mapping):
@@ -708,7 +730,7 @@ def _latest_reviews_with_unions(
             "coverage_ok": coverage_ok,
             "passed": verdict == "pass" and coverage_ok,
         }
-    return latest, unions
+    return latest, unions, meta
 
 
 def same_open_round(
@@ -782,8 +804,10 @@ def _compat_reviews_consistent(
 ) -> bool:
     if not _gate_review_lists_consistent(gate, latest, unions):
         return False
-    compat_latest = _latest_reviews_by_family(gate, tasks, strict_contract=False)
-    return compat_latest == latest and all(item["passed"] for item in compat_latest.values())
+    compat_latest, _, compat_meta = _latest_reviews_with_meta(gate, tasks)
+    return all(compat_latest.get(fam) == item and item["passed"] for fam, item in latest.items()) and all(
+        compat_meta[fam]["degraded_clean_pass"] for fam in compat_latest.keys() - latest.keys()
+    )
 
 
 def _strict_independent_review_ok(

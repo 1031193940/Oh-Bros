@@ -192,7 +192,7 @@ from oh_bros.quality.context_projection import (
 )
 from oh_bros.check_rules import (
     collect_target_author_families, evaluate_reviewer_independence, extract_task_author_families,
-    validate_reviewer_families,
+    is_virtual_read_uri, is_windows_drive_relative, validate_reviewer_families,
 )
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
@@ -1451,6 +1451,21 @@ def _read_bounded_manifest_bytes(
         os.close(fd)
 
 
+def _update_env_case_aware(target_env: dict[str, str], extra_env: Mapping[str, str]) -> None:
+    for key, value in extra_env.items():
+        if os.name == "nt":
+            for alias in list(target_env):
+                if alias != key and alias.upper() == key.upper():
+                    del target_env[alias]
+        target_env[key] = value
+
+
+def _env_lookup_case_aware(env: Mapping[str, str], key: str) -> str | None:
+    if os.name != "nt":
+        return env.get(key)
+    return next((value for name, value in env.items() if name.upper() == key.upper()), None)
+
+
 def _absolute_read_paths(read_paths: Sequence[str], work_dir: Path) -> list[str]:
     """Resolve relative CLI read receipts against the reviewer's own worktree.
 
@@ -1462,7 +1477,7 @@ def _absolute_read_paths(read_paths: Sequence[str], work_dir: Path) -> list[str]
     resolved: list[str] = []
     for raw in read_paths:
         text = str(raw).strip()
-        if not text:
+        if not text or is_virtual_read_uri(text) or is_windows_drive_relative(text):
             continue
         candidate = Path(os.path.expanduser(text))
         if not candidate.is_absolute():
@@ -6206,15 +6221,26 @@ def _run_claimed_attempt(
         )
         return finish_attempt(state=TaskState.FAILED, obs=obs)
 
-    def check_invocation_effort(spec: InvocationSpec, risk: RiskLevel) -> TaskExecutionResult | None:
+    def check_invocation_effort(
+        spec: InvocationSpec, risk: RiskLevel, *, is_wrapup: bool = False,
+    ) -> TaskExecutionResult | str | None:
+        reported = bool(getattr(spec, "effort_reported", False))
         effective = getattr(spec, "effective_effort", None)
-        if effective is not None:
-            common_obs["effort"] = effective
-            if risk == RiskLevel.CRITICAL and EFFORT_RANK.get(effective, -1) < EFFORT_RANK["xhigh"]:
-                return reject_invocation(
-                    FailureKind.PERMISSION_BLOCKED,
-                    f"CRITICAL requires at least xhigh effort, but the adapter selected '{effective}'.",
-                )
+        env_key = getattr(spec, "effort_env_key", None)
+        env_val = getattr(spec, "effort_env_value", None)
+        if env_key and isinstance(getattr(spec, "env", None), Mapping):
+            if _env_lookup_case_aware(spec.env, env_key) != env_val:
+                effective = None
+        if not reported and effective is None:
+            return None
+        eff_norm = effective.strip().casefold() if isinstance(effective, str) and effective.strip() else None
+        if not is_wrapup:
+            common_obs["effort"] = eff_norm
+        if risk == RiskLevel.CRITICAL and (eff_norm is None or EFFORT_RANK.get(eff_norm, -1) < EFFORT_RANK["xhigh"]):
+            detail = f"CRITICAL requires at least xhigh effort, but the adapter selected '{eff_norm or 'none'}'."
+            if is_wrapup:
+                return detail
+            return reject_invocation(FailureKind.PERMISSION_BLOCKED, detail)
         return None
 
     selfcheck_portal: SelfCheckPortal | None = (
@@ -6889,13 +6915,14 @@ def _run_claimed_attempt(
                 )
             except ValueError as exc:
                 return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
+            _update_env_case_aware(spec.env, hydration.extra_env)
             if rejected := check_invocation_effort(spec, round_risk):
+                assert not isinstance(rejected, str)
                 return rejected
             # Codex reads the raw prompt from stdin. Fill an omitted payload before
             # dispatch so the writer must still prove delivery of this round's bytes.
             if arena_plan is not None and adapter_kind == "codex" and spec.stdin_bytes == b"":
                 spec.stdin_bytes = prompt_text.encode("utf-8")
-            spec.env.update(hydration.extra_env)
             if evidence_enabled:
                 evidence_round = _EvidenceRound(
                     ledger, run_id, task_id, attempt, active_epoch_id, brief, protected, evidence_tree_key(ws.work_dir),
@@ -7800,9 +7827,13 @@ def _run_claimed_attempt(
                         wrapup_build_error = True
                         wrapup_allowed = False
                         raise _WrapupSkipped
-                    if rejected := check_invocation_effort(wrap_spec, round_risk):
-                        return rejected
-                    wrap_spec.env.update(hydration.extra_env)
+                    _update_env_case_aware(wrap_spec.env, hydration.extra_env)
+                    if wrap_detail := check_invocation_effort(wrap_spec, round_risk, is_wrapup=True):
+                        assert isinstance(wrap_detail, str)
+                        wrapup_build_error = True
+                        wrapup_allowed = False
+                        wrap_error = wrap_detail
+                        raise _WrapupSkipped
                     wrap_last_message_file = wrap_spec.last_message_file
                     rem_before_spawn = wrapup_deadline - time.monotonic()
                     wrapup_fence.plan = replace(

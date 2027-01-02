@@ -24,6 +24,37 @@ from oh_bros.contracts import (
 
 _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
+_READ_LINE_RANGE_RE = re.compile(r":([1-9][0-9]*(?:-[1-9][0-9]*)?(?:,[1-9][0-9]*(?:-[1-9][0-9]*)?)*)\Z", re.ASCII)
+
+
+def is_virtual_read_uri(raw: str) -> bool:
+    return re.match(r"^[A-Za-z][A-Za-z0-9+.-]+://", raw, re.ASCII) is not None
+
+
+def is_windows_drive_relative(raw: str) -> bool:
+    return re.match(r"^[A-Za-z]:(?![/\\])", raw, re.ASCII) is not None
+
+
+def strip_read_line_range(raw: str) -> str:
+    """Remove one OMP line selector, preserving ambiguous or malformed file names."""
+    text = raw.strip()
+    if not text or is_virtual_read_uri(text) or is_windows_drive_relative(text):
+        return text
+    match = _READ_LINE_RANGE_RE.search(text)
+    if match is None:
+        return text
+    base = text[:match.start()]
+    trimmed = base.replace("\\", "/")
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    if len(trimmed) <= 1 or trimmed.rsplit("/", 1)[-1] in {"", ".", ".."}:
+        return text
+    for token in match[1].split(","):
+        lo, _, hi = token.partition("-")
+        # Positive decimal numbers without leading zeros can be compared without an int size limit.
+        if hi and (len(lo), lo) > (len(hi), hi):
+            return text
+    return base
 
 
 _INTAKE = {"intake", "host_intake", "host", "host_prepare", "host/prepare", "prepare", "mcp_prepare"}

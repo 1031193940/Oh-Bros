@@ -2713,6 +2713,7 @@ def evaluate_release_gate_policy(
         "modes": modes, "input_digest": hashlib.sha256(canonical.encode()).hexdigest(),
         "delivery_gate": delivery.model_dump(mode="json"),
         "review_ok": delivery.delivered_review_families >= delivery.required_review_families
+        and "non_independent_review_failed" not in reasons
         and bool(evidence.get("review_task_id")) and bool(verdicts)
         and not invalid_unions and all(families) and len(families) == len(verdicts) and all(v == "pass" for v in verdicts)
         and evidence.get("review_pending") is None,

@@ -128,6 +128,7 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
         argv.append(f"--tools={tools}")
         if model and model != "default":
             argv.append(f"--model={model}")
+        effort = (effort or "").strip().casefold()
         if effort and effort != "default":
             selector = model if model and model != "default" else agent.default_model
             supported = next((
@@ -143,6 +144,7 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
         env = self.build_env(agent=agent, env_overrides=env_overrides)
         return InvocationSpec(
             argv=argv, cwd=cwd, env=env, stdin_bytes=prompt_text.encode("utf-8"), effective_effort=effort,
+            effort_reported=True,
         )
 
     def parse_event_line(self, line: str) -> NormalizedEvent | None:

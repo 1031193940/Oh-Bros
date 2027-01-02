@@ -22,7 +22,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard
+from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, TypeGuard
 
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -3855,10 +3855,14 @@ def arena_pack_ref(refs: Sequence[str], group_name: str) -> str | None:
 def arena_ref_binding(run_dir: Path, ref: str | Path) -> str | None:
     """Only a missing sidecar is compatible with a pre-snapshot receipt."""
     sidecar = pack_manifest_path(Path(ref))
+    if _is_link_fail_closed(run_dir) or _is_link_fail_closed(sidecar.parent):
+        raise ValueError("unsafe_arena_sidecar")
     try:
         sidecar.lstat()
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise ValueError("arena_binding_lost") from exc
     try:
         manifest = json.loads(_arena_file(run_dir, sidecar, 16 << 20), object_pairs_hook=_reject_duplicate_json_keys)
         binding = manifest["arena_binding_sha256"]
@@ -4035,6 +4039,22 @@ def _clean_arena_text(redacted: str) -> str:
     return clean.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _reject_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _snapshot_dir_safe(run_dir: Path, binding: str) -> Path:
+    snapshot = run_dir / "arena" / "snapshots" / binding
+    try:
+        if any(_is_link_fail_closed(path) for path in (run_dir, snapshot.parent.parent, snapshot.parent, snapshot)):
+            raise ValueError("unsafe_arena_snapshot")
+        if not stat.S_ISDIR(snapshot.lstat().st_mode):
+            raise ValueError("unsafe_arena_snapshot")
+    except OSError as exc:
+        raise ValueError("unsafe_arena_snapshot") from exc
+    return snapshot
+
+
 def pack_spec_redacted(
     pack_path: Path | str | None, *, run_dir: Path | None = None, binding: str | None = None,
     objective: str | None = None,
@@ -4044,21 +4064,33 @@ def pack_spec_redacted(
         run_dir = Path(pack_path).parent.parent
     if run_dir is None:
         return False
-    try:
-        if binding is None and pack_path:
+    if binding is None and pack_path:
+        try:
             binding = arena_ref_binding(run_dir, pack_path)
-        if not is_arena_binding(binding):
-            return False
-        flag = run_dir / "arena" / "snapshots" / binding / "spec_redaction.json"
+        except ValueError:
+            return True
+    if not is_arena_binding(binding):
+        return False
+    try:
+        snapshot = _snapshot_dir_safe(run_dir, binding)
+        flag = snapshot / "spec_redaction.json"
         try:
             flag.lstat()
         except FileNotFoundError:
             pass
         else:
-            data = json.loads(_arena_file(run_dir, flag, 4096), object_pairs_hook=_reject_duplicate_json_keys)
-            if not isinstance(data, dict) or data.get("arena_binding_sha256") != binding:
-                return False
-            return data.get("spec_redacted") is True
+            data = json.loads(
+                _arena_file(run_dir, flag, 4096), object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_json_constant,
+            )
+            if (
+                not isinstance(data, dict)
+                or type(data.get("schema_version")) is not int or data["schema_version"] != 1
+                or data.get("arena_binding_sha256") != binding
+                or not isinstance(data.get("spec_redacted"), bool)
+            ):
+                return True
+            return data["spec_redacted"]
 
         source, meta = arena_prompt_source(run_dir, binding)
         redact = arena_identity_redactor(meta["tokens"], meta["literals"])
@@ -4075,7 +4107,7 @@ def pack_spec_redacted(
         spec = _arena_spec(source)
         return redacted != original and (spec == expected or spec.startswith(expected + "\n\n## Active Intent Amendments\n"))
     except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return False
+        return True
 
 
 def build_competing_group_blind_pack(
@@ -4173,7 +4205,8 @@ def build_competing_group_blind_pack(
     snapshot_sha256 = _arena_digest(frozen)
     truncated = any(entry["truncated"] for entry in mapping)
     target = f"competing_group:{group_name}"
-    spec = "## Objective\n" + anonymize(str(run.get("objective") or "").strip(), "objective")
+    objective = str(run.get("objective") or "").strip()
+    spec = "## Objective\n" + anonymize(objective, "objective")
     if rubric.strip():
         spec += "\n\n## Evaluation Rubric\n" + anonymize(rubric.strip(), "rubric")
     intent_rev, effective_hash = _run_intent_binding(run)
@@ -4236,6 +4269,8 @@ def build_competing_group_blind_pack(
             "schema_version": 1, "arena_binding_sha256": binding, "spec_redacted": spec_redacted,
         }),
     })
+    if os.path.lexists(snapshot / "spec_redaction.json"):
+        spec_redacted = pack_spec_redacted(pack_path, run_dir=run_dir, binding=binding, objective=objective)
     write_text_atomic(pack_path, content)
     write_text_atomic(manifest_path, manifest_json)
     if update_latest_pointer:

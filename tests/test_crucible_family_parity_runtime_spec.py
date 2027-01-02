@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -21,6 +22,9 @@ from test_output_contract_spec import BACKSTAGE
 from test_recovery_projection_spec import _convergence, _gate, _raw_rounds, _review_row
 
 from oh_bros import check_rules, hooks_cmd, mcp_server, runner, task_ops
+from oh_bros.adapters.base import InvocationSpec
+from oh_bros.adapters.codex import CodexAdapter
+from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.omp import OmpAdapter
 from oh_bros.contracts import (
     AgentRecord, BinaryCandidate, BreakerState, CircuitBreakerRecord, ClaimedReport, CredentialStatus, ExecutorKind,
@@ -30,7 +34,7 @@ from oh_bros.contracts import (
 from oh_bros.discovery import engine
 from oh_bros.host_family import resolve_host_native_family, resolve_host_native_family_status
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
-from oh_bros.quality import blind_review, bugfix, bugfix_review, review_orchestrator
+from oh_bros.quality import blind_review, bugfix, bugfix_review, review_orchestrator, review_replay
 from oh_bros.quality.review_orchestrator import review_evidence_trusted
 from oh_bros.queue import dispatcher
 from oh_bros.routing.ratchet import evaluate_release_gate_policy
@@ -1105,7 +1109,9 @@ def test_critical_auto_close_cutoff_uses_best_disjoint_pair_capped_by_current_re
 
 
 
-def test_integrator_exports_positionally_bound_json_unions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _verified_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Ledger, dict[str, Any], dict[str, Any]]:
     ledger = Ledger(tmp_path / "ledger.db")
     _evidence_row(ledger, tmp_path, 1, "anthropic", target=None)
     run = dict(ledger.get_run("union"), base_commit="base", integration_worktree=str(tmp_path))
@@ -1120,6 +1126,11 @@ def test_integrator_exports_positionally_bound_json_unions(tmp_path: Path, monke
         conn.execute("UPDATE integration_verifications SET created_at=? WHERE run_id='union'", (_at(2),))
     _evidence_row(ledger, tmp_path, 10, "google", **binding)
     _evidence_row(ledger, tmp_path, 20, "openai", extra=(" XAI ", "openai"), **binding)
+    return ledger, run, binding
+
+
+def test_integrator_exports_positionally_bound_json_unions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ledger, run, binding = _verified_gate(tmp_path, monkeypatch)
     _evidence_row(ledger, tmp_path, 30, "moonshot", extra=("anthropic",), **binding)
     evidence = integrator.collect_release_gate_evidence(run, tmp_path, ledger)
     assert evidence["delivered_review_families"] == ["openai", "google"]
@@ -1237,3 +1248,267 @@ def test_critical_projection_distinguishes_partial_quorum_from_completed_review(
     gate["review_ok"] = False
     projected = mission_view.project_review_convergence(_convergence(), gate, tasks, raw_rounds=_raw_rounds())
     assert projected == (None if overlap else _convergence())
+
+
+@pytest.mark.parametrize(("change", "veto"), [
+    ({}, False), ({"review_verdict": "fail"}, True), ({"review_coverage_ok": False}, True),
+    ({"review_verdict": "unverified"}, True), ({"review_coverage_ok": None}, False),
+])
+def test_degraded_shadow_keeps_release_and_projection_aligned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any], veto: bool,
+) -> None:
+    ledger, run, binding = _verified_gate(tmp_path, monkeypatch)
+    _evidence_row(ledger, tmp_path, 25, "moonshot", **binding)
+    _evidence_row(ledger, tmp_path, 30, "moonshot", review_independence="degraded", **binding, **change)
+    _evidence_row(ledger, tmp_path, 40, "google", review_independence="degraded", review_verdict="fail",
+                  extra=(" Anthropic ",), **binding)
+    evidence = integrator.collect_release_gate_evidence(run, tmp_path, ledger)
+    assert evidence["delivered_review_families"] == ["openai", "google"]
+    assert evidence["delivered_review_family_unions"] == [["openai", "xai"], ["google"]]
+    assert evidence["review_verdicts"] == ["pass", "pass"]
+    assert evidence["active_failures"].count("non_independent_review_failed") == int(veto)
+    policy = evaluate_release_gate_policy(evidence)
+    assert policy["review_ok"] is not veto
+    rows = ledger.list_tasks("union")
+    gate = _gate(**{**evidence, "required_review_families": 2, "review_ok": True, "active_failures": []})
+    latest = mission_view._latest_reviews_by_family(gate, rows)
+    assert list(latest) == ["openai", "google"] and evidence["review_task_id"] == latest["openai"]["task_id"]
+    assert mission_view._strict_independent_review_ok(gate, rows) is not veto
+
+
+@pytest.mark.parametrize(("family", "observed", "verdict"), [
+    ("", "", "fail"), ("xai", "google", "fail"), ("xai", "unknown", "pass"),
+])
+def test_ineligible_extras_never_consume_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, observed: str, verdict: str,
+) -> None:
+    ledger, run, binding = _verified_gate(tmp_path, monkeypatch)
+    row = _evidence_row(ledger, tmp_path, 30, "xai", review_verdict=verdict, **binding)
+    payload = json.loads(row["result_json"])
+    payload["observed"]["family"] = observed
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET family=?, result_json=? WHERE task_id=?", (family, json.dumps(payload), row["task_id"]))
+    evidence = integrator.collect_release_gate_evidence(run, tmp_path, ledger)
+    assert evidence["review_verdicts"] == ["pass", "pass"]
+    assert evaluate_release_gate_policy(evidence)["review_ok"] is (verdict == "pass")
+    extra = _review_row("extra", family, observed_family=observed, observed_changes={"review_verdict": verdict})
+    assert not mission_view._strict_independent_review_ok(_gate(), [_review_row(), extra])
+
+
+@pytest.mark.parametrize(("config", "requested", "wire", "canonical"), [
+    ({"effort_map": {"XHIGH": " HiGh "}}, "XHigh", "HiGh", "high"),
+    ({"effort_map": {"XHIGH": "vendor"}}, "xhigh", "vendor", "xhigh"),
+    ({"effort_map": {"fast": "vendor"}}, "fast", "vendor", None),
+    ({"effort_map": {"high": "vendor"}}, "xhigh", "vendor", "high"),
+    ({"effort_map": {"high": "MAX"}}, "xhigh", "MAX", "max"),
+    ({"effort_map": {"high": None}}, "xhigh", None, None),
+    ({"effort_map": {"high": " "}}, "high", None, None),
+    ({"efforts": ["HIGH"]}, "xhigh", "HIGH", "high"),
+    ({"efforts": ["HIGH"]}, "vendor", None, None),
+    ({"efforts": ["Vendor"]}, "vendor", "Vendor", None),
+    ({"default_effort": "MAX"}, "default", "MAX", "max"),
+    ({}, "Custom", "Custom", None), ({}, " XHIGH ", "XHIGH", "xhigh"),
+])
+def test_generic_wire_and_canonical_efforts(
+    tmp_path: Path, config: dict[str, Any], requested: str, wire: str | None, canonical: str | None,
+) -> None:
+    agent = _make_agent("proxy", "openai", "gpt-5.4")
+    agent.efforts = []
+    adapter = GenericCLIAdapter("proxy", dict(config, effort_flag="--level="))
+    resolved, notes = adapter._resolve_effort(requested, agent)
+    assert resolved == wire
+    spec = adapter.build_invocation(agent=agent, brief=TaskBrief(goal="Check"), prompt_text="", cwd=tmp_path,
+                                    attempt_dir=tmp_path, model=None, effort=requested, resume_session_id=None,
+                                    fallback_write_sandbox=False)
+    assert spec.notes == notes and spec.effort_reported and spec.effective_effort == canonical
+    assert spec.argv == [agent.selected_binary, *([f"--level={wire}"] if wire else [])]
+
+
+def test_effort_requires_delivery_and_honors_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = _make_agent("proxy", "openai", "gpt-5.4")
+    kwargs: dict[str, Any] = dict(agent=agent, brief=TaskBrief(goal="Check"), prompt_text="", cwd=tmp_path,
+                                  attempt_dir=tmp_path, model=None, resume_session_id=None, fallback_write_sandbox=False)
+    for value, expected in [(" XHIGH ", "xhigh"), (" DEFAULT ", None), (" ", None), (None, None)]:
+        spec = OmpAdapter().build_invocation(**kwargs, effort=value)
+        assert spec.effort_reported and spec.effective_effort == expected
+        assert [a for a in spec.argv if a.startswith("--thinking=")] == (["--thinking=xhigh"] if expected else [])
+    key = "OB_TEST_EFFORT"
+    monkeypatch.delenv(key, raising=False)
+    for config in ({}, {"effort_env": "PATH"}, {"effort_flag": " "}):
+        spec = GenericCLIAdapter("proxy", config).build_invocation(**kwargs, effort="xhigh")
+        assert spec.effort_reported and spec.effective_effort is None
+    adapter = GenericCLIAdapter("proxy", {"effort_env": key})
+    for overrides in ({}, {key: "xhigh"}, {key: "high"}, {key.lower(): "xhigh"}):
+        spec = adapter.build_invocation(**kwargs, effort="xhigh", env_overrides=overrides)
+        delivered = not overrides or runner._env_lookup_case_aware(overrides, key) == "xhigh"
+        assert (spec.effective_effort, spec.effort_env_key, spec.effort_env_value) == (
+            ("xhigh", key, "xhigh") if delivered else (None, None, None)
+        )
+    adapter.config["effort_flag"] = "--level"
+    spec = adapter.build_invocation(**kwargs, effort="xhigh", env_overrides={key: "low"})
+    assert spec.effective_effort == "xhigh" and spec.effort_env_key is spec.effort_env_value is None
+    env = {key: "xhigh"}
+    runner._update_env_case_aware(env, {key.lower(): "low"})
+    assert env == ({key.lower(): "low"} if os.name == "nt" else {key: "xhigh", key.lower(): "low"})
+
+
+@pytest.mark.parametrize("wrapup", [False, True])
+def test_critical_checks_final_env_before_each_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrapup: bool,
+) -> None:
+    paths, _, _ = _setup_env(monkeypatch, [_make_agent("codex", "openai", "gpt-5.4")])
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    prepared = _prep("floor", "floor", repo, "Check", agent="codex", risk=RiskLevel.CRITICAL, effort="xhigh",
+                     role="explore", tool_budget_mode="strict", max_tool_calls=1, timeout_s=300)
+    assert prepared["ok"], prepared
+    key = "OB_TEST_LEVEL"
+    hydration = runner.HydrationResult(extra_env={key.lower() if os.name == "nt" else key: "low"})
+    monkeypatch.setattr(runner, "HydrationResult", lambda **kw: hydration)
+    monkeypatch.setattr(runner, "hydrate_workspace", lambda **kw: hydration)
+    events = [{"type": "thread.started", "thread_id": "session"},
+              {"type": "item.completed", "item": {"type": "agent_message", "text": "raw notes"}},
+              {"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}]
+    script = "".join(f"print({json.dumps(event)!r}, flush=True)\n" for event in events) + "import time; time.sleep(10)"
+
+    def build(self: CodexAdapter, *, cwd: Path, attempt_dir: Path, **kw: Any) -> InvocationSpec:
+        env_only = not wrapup or attempt_dir.name == "wrapup"
+        return InvocationSpec([sys.executable, "-I", "-c", script], cwd, {**os.environ, key: "xhigh"}, b"",
+                              effective_effort=" XHIGH ", effort_reported=True,
+                              effort_env_key=key if env_only else None, effort_env_value="xhigh" if env_only else None)
+
+    monkeypatch.setattr(CodexAdapter, "build_invocation", build)
+    spawn = Mock(wraps=runner.spawn_managed_process)
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn)
+    result = runner.execute_task(prepared["task_id"], paths=paths)
+    obs = result.observed
+    assert spawn.call_count == int(wrapup)
+    if wrapup:
+        assert obs.effort == "xhigh" and obs.rounds_total == obs.rounds_missing_usage == 1
+        assert obs.tool_budget and obs.tool_budget.wrapup_failure_reason == "build_error"
+        assert "selected 'none'" in (obs.tool_budget.wrapup_failure_detail or "")
+    else:
+        assert obs.effort is None and obs.failure_kind == FailureKind.PERMISSION_BLOCKED
+        assert "selected 'none'" in obs.failure_detail
+
+
+def test_redaction_corrupt_flag_never_falls_back_or_rewrites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, ledger, run, _ = _redaction_candidates(tmp_path, monkeypatch, "Compare")
+    pack, meta = blind_review.build_competing_group_blind_pack(run, group_name=_ARENA_GROUP, ledger=ledger, paths=paths)
+    flag = meta.with_name("spec_redaction.json")
+    valid = json.loads(flag.read_bytes())
+    assert not pack.spec_redacted and not blind_review.pack_spec_redacted(pack.pack_path)
+    raw = json.dumps(valid)
+    for bad in [
+        "{", "[]", "{}", raw + " " * 4096, raw[:-1] + ', "spec_redacted": false}',
+        raw[:-1] + ', "extra": NaN}', raw[:-1] + ', "extra": Infinity}',
+        *(json.dumps(dict(valid, schema_version=v)) for v in (True, 0, 1.0, "1")),
+        *(json.dumps(dict(valid, spec_redacted=v)) for v in (None, 0, "false")),
+        json.dumps(dict(valid, arena_binding_sha256="0" * 64)),
+    ]:
+        flag.write_text(bad, encoding="utf-8")
+        assert blind_review.pack_spec_redacted(pack.pack_path, objective="Compare"), bad
+    rebuilt, same_meta = blind_review.build_competing_group_blind_pack(run, group_name=_ARENA_GROUP, ledger=ledger, paths=paths)
+    assert rebuilt.spec_redacted and same_meta == meta and flag.read_text(encoding="utf-8") == bad
+
+
+def test_redaction_requires_safe_snapshot_and_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ref = tmp_path / "reviews" / "pack.md"
+    ref.parent.mkdir()
+    sidecar = blind_review.pack_manifest_path(ref)
+    binding = "a" * 64
+    assert not blind_review.pack_spec_redacted(ref)
+    assert not blind_review.pack_spec_redacted(None, run_dir=tmp_path, binding="invalid")
+    sidecar.write_text("{", encoding="utf-8")
+    assert blind_review.pack_spec_redacted(ref)
+    sidecar.write_text(json.dumps({"arena_binding_sha256": binding}), encoding="utf-8")
+    assert blind_review.pack_spec_redacted(ref)
+    snapshot = tmp_path / "arena" / "snapshots" / binding
+    snapshot.mkdir(parents=True)
+    assert blind_review.pack_spec_redacted(ref)  # Missing legacy metadata.
+    flag = snapshot / "spec_redaction.json"
+    flag.write_text(json.dumps(dict(schema_version=1, arena_binding_sha256=binding, spec_redacted=False)), encoding="utf-8")
+    assert not blind_review.pack_spec_redacted(ref)
+    for linked in (tmp_path, ref.parent, snapshot.parent.parent, snapshot.parent, snapshot):
+        monkeypatch.setattr(blind_review, "_is_link_fail_closed", lambda path: path == linked)
+        assert blind_review.pack_spec_redacted(ref)
+    monkeypatch.setattr(blind_review, "_is_link_fail_closed", lambda path: False)
+    original = Path.lstat
+
+    def denied(path: Path) -> os.stat_result:
+        if path == sidecar:
+            raise PermissionError
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    with pytest.raises(ValueError, match="arena_binding_lost"):
+        blind_review.arena_ref_binding(tmp_path, ref)
+    assert blind_review.pack_spec_redacted(ref)
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (" ./src/a.py:2,9-10,15 ", "./src/a.py"), (r"C:\repo\a.py:2-2", r"C:\repo\a.py"),
+    ("C://repo/a.py:1-5", "C://repo/a.py"), ("name:1:2", "name:1"),
+    *((s, s) for s in ("", "a:1-5", "./a:1-5", "file:0", "file:01", "file:9-2", "file:1,10-9",
+                       "file:1,", "file:١", "dir/:1", "dir/.:1", "dir/..:1", "C:repo/a.py:1", "git://repo/a.py:1")),
+])
+def test_omp_line_selector_grammar(raw: str, expected: str) -> None:
+    assert check_rules.strip_read_line_range(raw) == expected
+
+
+def _receipts(tmp_path: Path, *events: dict[str, Any]) -> list[str]:
+    log = tmp_path / "events.ndjson"
+    log.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    return review_replay.extract_cli_read_files(log)
+
+
+def test_omp_correlates_only_clean_unique_reads(tmp_path: Path) -> None:
+    fake = {"name": "read", "args": {"path": "forged.py"}}
+    start = {"type": "tool_execution_start", "toolCallId": "r", "toolName": "read", "args": {"path": "./src/a.py:1:2"}}
+    update = {"type": "tool_execution_update", "toolCallId": "r", "partialResult": fake}
+    end = {"type": "tool_execution_end", "toolCallId": "r", "result": fake}
+    assert not _receipts(tmp_path, start, update, {"type": "tool_end", "toolCallId": "r"})
+    assert not _receipts(tmp_path, end, start, start, end)
+    assert not _receipts(tmp_path, dict(start, toolCallId=" "), dict(end, toolCallId=" "))
+    assert not _receipts(tmp_path, dict(start, args={"path": "help://src/a.py:1"}), end)
+    for bad in ({"toolName": "write"}, {"kind": "edit"}, {"isError": 1}, {"status": "denied"}):
+        assert not _receipts(tmp_path, dict(start, **bad), end, start, end)
+    for error in ({"isError": True}, {"isError": 1}, {"isError": "oops"}, {"exitCode": 1}, {"success": False}):
+        assert not _receipts(tmp_path, start, dict(update, partialResult=error), end, start, end)
+        assert not _receipts(tmp_path, start, dict(end, result=error), end, start, end)
+    assert not _receipts(tmp_path, start, dict(update, isError="1"), end)
+    assert not _receipts(tmp_path, dict(update, status="failed"), start, end)
+    for bad in ({"isError": "1"}, {"toolName": "edit"}, {"status": "failed"}):
+        assert not _receipts(tmp_path, start, dict(end, **bad), start, end)
+    for marker in (False, 0, "False", "0", " No ", "none", ""):
+        assert _receipts(tmp_path, start, update, dict(end, isError=marker), dict(start, args=fake["args"]), end) == ["src/a.py:1"]
+    transcripts = [{"type": kind, "message": fake} for kind in
+                   ("message_start", "message_update", "message_end", "turn_end", "agent_end")]
+    assert not _receipts(tmp_path, *transcripts)
+    assert _receipts(tmp_path, start, dict(fake, type="tool_start", toolCallId="r"), end,
+                     {"type": "tool_end", "toolCallId": "r"}) == ["src/a.py:1", "forged.py"]
+    clean = dict(start, args={"path": r".\src\app.py:1-3,5"})
+    reads = _receipts(tmp_path, clean, dict(clean, toolCallId="second"), end, dict(end, toolCallId="second"))
+    assert reads == ["src/app.py"]
+    absolute = runner._absolute_read_paths(reads, tmp_path)
+    assert review_orchestrator._trusted_read_paths(absolute, str(tmp_path)) == reads
+
+
+def test_read_receipts_preserve_literal_names_and_exclude_virtual_paths(tmp_path: Path) -> None:
+    literal = "src/name.py:1-5"
+    receipt = {"name": "read", "args": {"path": literal}}
+    assert _receipts(tmp_path, receipt) == [literal]
+    row = {"result_json": json.dumps({"observed": {"diff_files": [literal]}})}
+    assert review_replay._task_target_files(row, None) == [literal]
+    assert runner._absolute_read_paths([literal], tmp_path) == [str(tmp_path / literal)]
+    trusted = review_orchestrator._trusted_read_paths
+    assert trusted([literal, "../bad", r"a\..\bad"], None) == [literal]
+    assert trusted(["C://repo/src/a.py"], "C:/repo") == ["src/a.py"]
+    for raw in ("git://repo/a", "help://a", "https://a", "file://a", "ab+.-1://a"):
+        payload = dict(receipt, args={"path": raw}, result={"success": True})
+        cursor = {"type": "tool_call", "subtype": "completed"}
+        assert not _receipts(tmp_path, payload, dict(cursor, tool_call={"readToolCall": payload}),
+                             dict(cursor, tool_call={"function": payload}))
+    invalid = ["git://repo/a", "help://a", "http://a", "file://a", "C:foo", "D:"]
+    assert not runner._absolute_read_paths(invalid, tmp_path)
+    assert not trusted(invalid, None) and not trusted(invalid, str(tmp_path))

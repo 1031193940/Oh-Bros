@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from oh_bros.check_rules import _is_build_or_dependency_path
+from oh_bros.check_rules import _is_build_or_dependency_path, is_virtual_read_uri, is_windows_drive_relative
 from oh_bros.contracts import (
     AgentRecord,
     CredentialStatus,
@@ -680,7 +680,7 @@ def _trusted_read_paths(
 
     When a root is given, absolute receipts are relativized to the deepest matching root (never
     compared by string suffix), and both out-of-root absolutes and relative `..` traversal are
-    dropped. Without a root, receipts keep the legacy normalization for backward compatibility.
+    dropped. Unbound receipts also reject parent traversal.
     """
     if read_files is None:
         return []
@@ -693,7 +693,9 @@ def _trusted_read_paths(
     seen: set[str] = set()
     for raw in read_files:
         text = str(raw).strip()
-        if not text:
+        if not text or is_virtual_read_uri(text) or is_windows_drive_relative(text):
+            continue
+        if not bind_root and _has_parent_traversal(text):
             continue
         absolute = _normalized_absolute_read_path(text)
         if absolute is not None:
